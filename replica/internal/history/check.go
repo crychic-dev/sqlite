@@ -64,6 +64,11 @@ var (
 	// ErrEpochChange: a new epoch that does more than begin: keep the end
 	// and the manifest, open an empty run, add a start mark.
 	ErrEpochChange = errors.New("history: a new epoch out of the rules")
+	// ErrNamedAgain: a key of a file or a manifest named again after a
+	// version took it off the lists (Rules.Dropped).
+	ErrNamedAgain = errors.New("history: a key taken off the lists named again")
+	// ErrRules: Rules without what the writer must give.
+	ErrRules = errors.New("history: the rules lack what the writer knows")
 	// ErrLatestSnapshot: the newest snapshot removed.
 	ErrLatestSnapshot = errors.New("history: the newest snapshot removed")
 	// ErrRetention: a snapshot removed while no newer kept snapshot is
@@ -95,11 +100,27 @@ type Rules struct {
 	L1Keep time.Duration
 	// Retention: a snapshot goes once a newer one was made Retention ago.
 	Retention time.Duration
+
+	// What the writer knows of its own epoch, which the two versions do not
+	// say. CheckNext refuses Rules without Confirmed or Dropped (ErrRules),
+	// and a version whose end moved without the files it appends
+	// (ErrAppend), so that no check passes for want of them.
+
 	// Confirmed gives the state after the level 0 file of a TXID that this
 	// epoch uploaded and a confirmed version named, when the writer knows
-	// it. A snapshot can be named at such a TXID, and every state
-	// the next version says must agree with it. Nil knows nothing.
+	// it, and false when it does not. A snapshot or a merged file may end
+	// at such a TXID, and every state the next version says must agree
+	// with it.
 	Confirmed func(txid uint64) (lsr.State, bool)
+	// Dropped says a key of this epoch, of a file or a manifest, was taken
+	// off the lists by a version this writer confirmed. Such a key is never
+	// named again: its deletion is on its way. One epoch is one process,
+	// so the writer knows every key its epoch dropped, and a key of an
+	// older epoch is never new.
+	Dropped func(Key) bool
+	// Appended is the level 0 files next appends after the end of prev, in
+	// order, as the writer staged them: none when the end does not move.
+	Appended []Appended
 }
 
 // pair is two versions and what the checks share about them.
@@ -116,11 +137,15 @@ type pair struct {
 // CheckNext runs every check of the version next, to be written over prev,
 // and returns the first that fails. The writer runs it before each write
 // of the head. The checks are, in order: both versions valid, next follows
-// prev, one history (states, then the end), a new epoch, the runs, the
+// prev, one history (states, then the end), a new epoch, the files
+// appended, the runs, the
 // manifest and its files, the files maintenance takes away, the marks,
 // the level 0 files maintenance takes away, and that the version restores
 // from every snapshot last, as it costs the most.
 func CheckNext(prev, next Meta, r Rules) error {
+	if r.Confirmed == nil || r.Dropped == nil {
+		return fmt.Errorf("%w: Confirmed and Dropped are needed", ErrRules)
+	}
 	if err := prev.Validate(); err != nil {
 		return fmt.Errorf("the version before: %w", err)
 	}
@@ -142,7 +167,7 @@ func CheckNext(prev, next Meta, r Rules) error {
 		p.oldest = s[0].Max
 	}
 	for _, check := range []func() error{
-		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkRuns, p.checkManifest,
+		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkAppended, p.checkRuns, p.checkManifest,
 		p.checkFiles, p.checkRemovedFiles, p.checkMarks, p.checkRemovedL0, next.checkRestorable,
 		next.checkStranded,
 	} {
@@ -202,10 +227,8 @@ func (p *pair) checkStates() error {
 		if old, ok := p.prevKnown[t]; ok && old != s {
 			return fmt.Errorf("%w: TXID %d in state %v, before %v", ErrStateChanged, t, s, old)
 		}
-		if p.rules.Confirmed != nil {
-			if c, ok := p.rules.Confirmed(t); ok && c != s {
-				return fmt.Errorf("%w: TXID %d in state %v, the writer confirmed %v", ErrStateChanged, t, s, c)
-			}
+		if c, ok := p.rules.Confirmed(t); ok && c != s {
+			return fmt.Errorf("%w: TXID %d in state %v, the writer confirmed %v", ErrStateChanged, t, s, c)
 		}
 	}
 	return nil
@@ -363,6 +386,9 @@ func (p *pair) checkManifest() error {
 	if b.Epoch != p.next.Head.Epoch {
 		return fmt.Errorf("%w: a new manifest of epoch %d in epoch %d", ErrManifestReused, b.Epoch, p.next.Head.Epoch)
 	}
+	if k := (Key{Kind: KeyManifest, Epoch: b.Epoch, N: b.N}); p.rules.Dropped(k) {
+		return fmt.Errorf("%w: manifest %v", ErrNamedAgain, k)
+	}
 	return nil
 }
 
@@ -377,6 +403,9 @@ func (p *pair) checkFiles() error {
 		old, ok := before[f.Key()]
 		if ok && old != f {
 			return fmt.Errorf("%w: %v is %+v, before %+v", ErrFileChanged, f.Key(), f, old)
+		}
+		if !ok && p.rules.Dropped(f.Key()) {
+			return fmt.Errorf("%w: %v", ErrNamedAgain, f.Key())
 		}
 		if ok {
 			continue
@@ -407,7 +436,7 @@ func (p *pair) nameSnapshot(f File) error {
 		return fmt.Errorf("%w: snapshot %v after the end %d before", ErrNameSnapshot, f.Key(), a.End.TXID)
 	}
 	s, ok := p.prevKnown[f.Max]
-	if !ok && p.rules.Confirmed != nil {
+	if !ok {
 		s, ok = p.rules.Confirmed(f.Max)
 	}
 	if !ok {
@@ -422,7 +451,8 @@ func (p *pair) nameSnapshot(f File) error {
 // nameMerged: a new merged file is of this epoch, starts at a TXID whose
 // state the version before says, crosses none of its marks, and the
 // planner goes from its start to its end through files the version
-// before names: so it holds named files only, and they are all there.
+// before names: so it holds named files only, and they are all there. It
+// ends in a state the version before says or this epoch confirmed.
 // That its pages are theirs the merge checked page by page.
 func (p *pair) nameMerged(f File) error {
 	a, b := p.prev.Head, p.next.Head
@@ -453,6 +483,15 @@ func (p *pair) nameMerged(f File) error {
 	}
 	if i, ok := pl.at[f.Min-1]; !ok || !pl.known[i] || pl.state[i] != f.Pre || !pl.ok[i] {
 		return bad("holds files the version before does not name")
+	}
+	// Its post is a state the version before says, or one this epoch
+	// confirmed. checkStates holds it to both, so that no TXID gets another
+	// state than an older version gave it, even one the version before
+	// no longer says.
+	if _, ok := p.prevKnown[f.Max]; !ok {
+		if _, ok := p.rules.Confirmed(f.Max); !ok {
+			return bad("ends at %d, of no state the version before says or this epoch confirmed", f.Max)
+		}
 	}
 	return nil
 }
@@ -580,12 +619,17 @@ type Appended struct {
 	Post   lsr.State
 }
 
-// CheckAppended checks the level 0 files next appends to prev, which the
-// writer has: one file for each TXID after the end of prev up to the end
+// checkAppended checks the level 0 files next appends to prev, which the
+// writer gives in Rules.Appended: one file for each TXID after the end of prev up to the end
 // of next, each of this replica, each from the state the one before left,
 // the first from the end of prev, the last to the end of next at its time,
-// and a full mark before each full file and no other.
-func CheckAppended(prev, next Head, files []Appended) error {
+// a full mark before each full file and no other, and each mark from the
+// end of prev to the end of next in the state the files give there.
+func (p *pair) checkAppended() error {
+	return checkAppended(p.prev.Head, p.next.Head, p.rules.Appended)
+}
+
+func checkAppended(prev, next Head, files []Appended) error {
 	if next.End.TXID < prev.End.TXID || uint64(len(files)) != next.End.TXID-prev.End.TXID {
 		return fmt.Errorf("%w: %d files from %d to %d", ErrAppend, len(files), prev.End.TXID, next.End.TXID)
 	}
@@ -606,6 +650,8 @@ func CheckAppended(prev, next Head, files []Appended) error {
 			return fmt.Errorf("%w: file %d from %v, the state before is %v", ErrAppend, t, h.Pre, state)
 		case h.Full != marks[t-1].Full:
 			return fmt.Errorf("%w: file %d full %v, with a full mark before it %v", ErrAppend, t, h.Full, marks[t-1].Full)
+		case marks[t-1] != (Mark{}) && marks[t-1].State != state:
+			return fmt.Errorf("%w: the mark at %d in state %v, the files give %v", ErrAppend, t-1, marks[t-1].State, state)
 		}
 		state = f.Post
 	}

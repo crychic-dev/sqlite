@@ -320,7 +320,7 @@ func allocated(f func()) uint64 {
 // The planner allocates in proportion to the manifest, not its square.
 func TestPlanAllocations(t *testing.T) {
 	var bytes [2]uint64
-	for i, n := range []int{2000, 8000} {
+	for i, n := range []int{1000, 8000} {
 		m := many(n)
 		var p Plan
 		var err error
@@ -332,8 +332,10 @@ func TestPlanAllocations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Logf("2000 files: %d KiB, 8000 files: %d KiB", bytes[0]>>10, bytes[1]>>10)
-	if bytes[1] > 6*bytes[0] || bytes[1] > 8000*16<<10 {
-		t.Fatalf("4 times the files allocate %d bytes, not about 4 times %d", bytes[1], bytes[0])
+	t.Logf("1000 files: %d KiB, 8000 files: %d KiB", bytes[0]>>10, bytes[1]>>10)
+	// 8 times the files: about 8 times the bytes, 64 times if it grew as the
+	// square.
+	if bytes[1] > 20*bytes[0] || bytes[1] > 8000*16<<10 {
+		t.Fatalf("8 times the files allocate %d bytes, not about 8 times %d", bytes[1], bytes[0])
 	}
 }

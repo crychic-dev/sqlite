@@ -18,7 +18,32 @@ import (
 var testNow = time.UnixMilli(10_000_000_000)
 
 func testRules() Rules {
-	return Rules{Now: testNow, L0Keep: 30 * time.Minute, L1Keep: 24 * time.Hour, Retention: 24 * time.Hour}
+	return Rules{Now: testNow, L0Keep: 30 * time.Minute, L1Keep: 24 * time.Hour, Retention: 24 * time.Hour,
+		Confirmed: func(uint64) (lsr.State, bool) { return lsr.State{}, false },
+		Dropped:   func(Key) bool { return false }}
+}
+
+// l0 is the level 0 file of TXID txid in the made up states of st.
+func l0(txid uint64, full bool) Appended {
+	h := lsr.Header{Full: full, Replica: testReplica, MinTXID: txid, MaxTXID: txid, Pre: st(txid - 1),
+		Pages: st(txid).Pages, PageSize: 4096, Time: int64(txid) * 1000}
+	return Appended{Header: h, Post: st(txid)}
+}
+
+// appended gives r the level 0 files next appends to prev, in the made up
+// states, when the test did not give them.
+func appended(r *Rules, prev, next Meta) {
+	if r.Appended != nil {
+		return
+	}
+	full := map[uint64]bool{}
+	for _, k := range next.Head.Marks {
+		full[k.TXID] = k.Full
+	}
+	r.Appended = []Appended{}
+	for t := prev.Head.End.TXID + 1; t <= next.Head.End.TXID; t++ {
+		r.Appended = append(r.Appended, l0(t, full[t-1]))
+	}
 }
 
 // recent is a Made of a minute before testNow.
@@ -98,7 +123,9 @@ func TestCheckNextGood(t *testing.T) {
 		{"name a merged file", example, func(m *Meta) {
 			appendTo(m, 201)
 			addFiles(m, file(1, L1, 121, 180, 4))
-		}, nil},
+		}, func(r *Rules) {
+			r.Confirmed = func(txid uint64) (lsr.State, bool) { return st(txid), txid > 1 && txid <= 200 }
+		}},
 		{"name a merged file of merged files", func() Meta { return wide(t) }, func(m *Meta) {
 			addFiles(m, file(1, L2, 2, 120, 6))
 		}, nil},
@@ -167,6 +194,7 @@ func TestCheckNextGood(t *testing.T) {
 		if c.rules != nil {
 			c.rules(&r)
 		}
+		appended(&r, prev, next)
 		if err := CheckNext(prev, next, r); err != nil {
 			t.Errorf("%s: %v", c.name, err)
 		}
@@ -401,6 +429,7 @@ func TestCheckNextRefuses(t *testing.T) {
 		if c.rules != nil {
 			c.rules(&r)
 		}
+		appended(&r, prev, next)
 		err := CheckNext(prev, next, r)
 		if !errors.Is(err, c.is) {
 			t.Errorf("%s: %v, want %v", c.name, err, c.is)
@@ -458,13 +487,8 @@ func TestCheckAppended(t *testing.T) {
 	next := nextOf(t, prev)
 	appendTo(&next, 203)
 	addMark(t, &next, Mark{TXID: 201, State: st(201), Full: true})
-	l0 := func(txid uint64, full bool) Appended {
-		h := lsr.Header{Full: full, Replica: testReplica, MinTXID: txid, MaxTXID: txid, Pre: st(txid - 1),
-			Pages: st(txid).Pages, PageSize: 4096, Time: int64(txid) * 1000}
-		return Appended{Header: h, Post: st(txid)}
-	}
 	good := []Appended{l0(201, false), l0(202, true), l0(203, false)}
-	if err := CheckAppended(prev.Head, next.Head, good); err != nil {
+	if err := checkAppended(prev.Head, next.Head, good); err != nil {
 		t.Fatal(err)
 	}
 	cases := map[string]func(fs []Appended){
@@ -481,12 +505,19 @@ func TestCheckAppended(t *testing.T) {
 	for name, change := range cases {
 		fs := slices.Clone(good)
 		change(fs)
-		if err := CheckAppended(prev.Head, next.Head, fs); !errors.Is(err, ErrAppend) {
+		if err := checkAppended(prev.Head, next.Head, fs); !errors.Is(err, ErrAppend) {
 			t.Errorf("%s: %v, want ErrAppend", name, err)
 		}
 	}
-	if err := CheckAppended(prev.Head, next.Head, good[:2]); !errors.Is(err, ErrAppend) {
+	if err := checkAppended(prev.Head, next.Head, good[:2]); !errors.Is(err, ErrAppend) {
 		t.Errorf("a file short: %v", err)
+	}
+	// A full mark gives the state before the full file: the state after the
+	// file before it.
+	bad := next.clone()
+	bad.Head.Marks[1].State = st(7)
+	if err := checkAppended(prev.Head, bad.Head, good); !errors.Is(err, ErrAppend) {
+		t.Errorf("a full mark in another state: %v", err)
 	}
 }
 
@@ -540,5 +571,108 @@ func TestCheckNextKeepsL1Reachable(t *testing.T) {
 	drop(&next, 120, 180, 200)
 	if err := CheckNext(prev, next, testRules()); err != nil {
 		t.Fatalf("all the L1 under the L2: %v", err)
+	}
+}
+
+// The rules a writer must give: what it confirmed, what it took off the
+// lists, and the files it appends. Without them the checks would pass what
+// they cannot see.
+func TestCheckNextRules(t *testing.T) {
+	prev := example()
+	next := nextOf(t, prev)
+	appendTo(&next, 201)
+	r := testRules()
+	appended(&r, prev, next)
+	if err := CheckNext(prev, next, r); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(r *Rules){
+		"no Confirmed": func(r *Rules) { r.Confirmed = nil },
+		"no Dropped":   func(r *Rules) { r.Dropped = nil },
+	} {
+		r := r
+		change(&r)
+		if err := CheckNext(prev, next, r); !errors.Is(err, ErrRules) {
+			t.Errorf("%s: %v, want ErrRules", name, err)
+		}
+	}
+	r.Appended = nil
+	if err := CheckNext(prev, next, r); !errors.Is(err, ErrAppend) {
+		t.Errorf("no files appended: %v, want ErrAppend", err)
+	}
+}
+
+// A key a version took off the lists is never named again: its deletion is
+// on its way, and a later version would name an object that is gone.
+func TestCheckNextNamedAgain(t *testing.T) {
+	dropped := func(keys ...Key) func(Key) bool {
+		return func(k Key) bool { return slices.Contains(keys, k) }
+	}
+	// The manifest 3, then 103, then 3 again.
+	prev := example()
+	mid := nextOf(t, prev)
+	rename(&mid) // manifest 106
+	seal(&mid)
+	r := testRules()
+	appended(&r, prev, mid)
+	if err := CheckNext(prev, mid, r); err != nil {
+		t.Fatal(err)
+	}
+	back := nextOf(t, mid)
+	back.Head.Manifest.Epoch, back.Head.Manifest.N = 1, 3
+	seal(&back)
+	r.Dropped = dropped(Key{Kind: KeyManifest, Epoch: 1, N: 3})
+	if err := CheckNext(mid, back, r); !errors.Is(err, ErrNamedAgain) {
+		t.Errorf("a manifest named again: %v", err)
+	}
+
+	// An L1 under an L2 taken off, then named again.
+	prev = wide(t)
+	prev.Manifest.Files = append(prev.Manifest.Files, file(1, L2, 2, 120, 6))
+	slices.SortFunc(prev.Manifest.Files, compareFiles)
+	seal(&prev)
+	gone := nextOf(t, prev)
+	dropFiles(&gone, func(f File) bool { return f.Level != L1 || f.Max != 120 })
+	seal(&gone)
+	r = testRules()
+	appended(&r, prev, gone)
+	if err := CheckNext(prev, gone, r); err != nil {
+		t.Fatal(err)
+	}
+	again := nextOf(t, gone)
+	addFiles(&again, file(1, L1, 2, 120, 2))
+	seal(&again)
+	r.Dropped = dropped(Key{Kind: KeyFile, Epoch: 1, Level: L1, Min: 2, Max: 120, N: 2})
+	if err := CheckNext(gone, again, r); !errors.Is(err, ErrNamedAgain) {
+		t.Errorf("an L1 named again: %v", err)
+	}
+}
+
+// A merged file ends in a state the version before says, or one the
+// writer confirmed: else a wrong post would give a TXID another state than
+// an older version gave it, with the one in between knowing none.
+func TestCheckNextMergedPost(t *testing.T) {
+	prev := example()
+	appendTo(&prev, 201) // 200 is now inside the run, of no known state
+	seal(&prev)
+	next := nextOf(t, prev)
+	bad := file(1, L1, 121, 200, 4)
+	bad.Post = st(999)
+	addFiles(&next, bad)
+	seal(&next)
+	r := testRules()
+	appended(&r, prev, next)
+	if err := CheckNext(prev, next, r); !errors.Is(err, ErrNameMerged) {
+		t.Errorf("a post of no known state: %v, want ErrNameMerged", err)
+	}
+	r.Confirmed = func(txid uint64) (lsr.State, bool) { return st(txid), txid > 1 }
+	if err := CheckNext(prev, next, r); !errors.Is(err, ErrStateChanged) {
+		t.Errorf("a post the writer confirmed otherwise: %v, want ErrStateChanged", err)
+	}
+	good := nextOf(t, prev)
+	addFiles(&good, file(1, L1, 121, 200, 4))
+	seal(&good)
+	if err := CheckNext(prev, good, r); err != nil {
+		t.Errorf("a post the writer confirmed: %v", err)
 	}
 }
