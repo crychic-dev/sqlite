@@ -192,8 +192,8 @@ type maintView struct {
 	next    time.Time       // of the deletes and the sweep
 }
 
-func (r *replicator) view(now time.Time) (v maintView, err error) {
-	err = r.held(context.Background(), func() error {
+func (r *replicator) view(ctx context.Context, now time.Time) (v maintView, err error) {
+	err = r.held(ctx, func() error {
 		m := &r.maint
 		v = maintView{base: cloneMeta(r.com.Base()), queued: len(m.queue), off: m.off != nil, pending: map[string]bool{}}
 		for _, d := range m.deletes {
@@ -227,7 +227,7 @@ func earliest(a, b time.Time) time.Time {
 // is due next, zero when none is until the end moves.
 func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 	now := r.sched.now()
-	v, err := r.view(now)
+	v, err := r.view(ctx, now)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -263,7 +263,7 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 	if err := errors.Join(errs...); err != nil {
 		return time.Time{}, err
 	}
-	return r.nextDue(r.sched.now())
+	return r.nextDue(ctx, r.sched.now())
 }
 
 // make runs the merges and the snapshot due at now on base, and gives the
@@ -299,8 +299,8 @@ func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time)
 }
 
 // nextDue is when work is due next, from what the replica holds now.
-func (r *replicator) nextDue(now time.Time) (time.Time, error) {
-	v, err := r.view(now)
+func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, error) {
+	v, err := r.view(ctx, now)
 	if err != nil {
 		return time.Time{}, err
 	}
