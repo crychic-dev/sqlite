@@ -769,3 +769,49 @@ func TestIdle(t *testing.T) {
 		t.Fatalf("the replica ends at %d, the database at %d", txid, r.Status().Uploaded)
 	}
 }
+
+// A store that refuses every DELETE: the deletes fail, are reported and
+// tried again, and the merges go on being named, also with no commit to
+// name them.
+func TestDeletesFail(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("makes the store in memory refuse the deletes")
+	}
+	cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
+		if q.Op == "DELETE" {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 403, Code: "AccessDenied"}
+		}
+		return s3mem.Fault{}
+	})
+	m := newMaintained(t, cfg)
+	failed := 0
+	for i := range 150 {
+		run(t, m.r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		syncNow(t, m.r)
+		m.clock.Add(19 * time.Second)
+		if _, err := m.r.maintain(context.Background()); err != nil {
+			if !strings.Contains(err.Error(), "AccessDenied") {
+				t.Fatal(err)
+			}
+			failed++
+		}
+	}
+	if failed == 0 {
+		t.Fatal("no delete failed")
+	}
+	// Idle: the pass that merges names the merged file itself.
+	m.clock.Add(time.Minute)
+	if _, err := m.r.maintain(context.Background()); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("the pass with the deletes due: %v", err)
+	}
+	v := meta(t, m.cfg)
+	if i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.L1 && f.Max == v.Head.End.TXID }); i < 0 {
+		t.Fatalf("no L1 file ends at %d", v.Head.End.TXID)
+	}
+	lv := levels(meta(t, m.cfg))
+	if lv[1] < 40 || lv[0] > 100 {
+		t.Fatalf("files by level %v, %d passes failed", lv, failed)
+	}
+	sameAs(t, m.cfg, m.name)
+}

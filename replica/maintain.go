@@ -248,20 +248,19 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 		}
 		errs = append(errs, err)
 	}
-	if err := errors.Join(errs...); err != nil {
-		if errors.Is(err, headcas.ErrTakenOver) {
-			return time.Time{}, r.held(ctx, func() error { return r.halt(err) })
-		}
-		return time.Time{}, err
+	if err := errors.Join(errs...); errors.Is(err, headcas.ErrTakenOver) {
+		return time.Time{}, r.held(ctx, func() error { return r.halt(err) })
 	}
 	// The version that names what was made, and takes off the lists what
-	// is due: with the files staged meanwhile, or alone.
-	if err := r.held(ctx, func() error {
+	// is due: with the files staged meanwhile, or alone. A delete that
+	// failed does not hold it back.
+	errs = append(errs, r.held(ctx, func() error {
 		if r.com.Base().Head.End.TXID >= r.c.Durable() && !r.maintDue() {
 			return nil
 		}
 		return r.uploadAll(ctx, true)
-	}); err != nil {
+	}))
+	if err := errors.Join(errs...); err != nil {
 		return time.Time{}, err
 	}
 	return r.nextDue(r.sched.now())
