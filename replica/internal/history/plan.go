@@ -383,26 +383,25 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 		}
 		panic("history: past the level 0 files")
 	}
-	var ferr error
-	// The first file staged after t.
-	first := sort.Search(int(n), func(i int) bool {
-		if ferr != nil {
-			return true
-		}
-		e, txid := at2(uint64(i))
+	// The first file staged after t, by halves in 64 bits: n may be more
+	// than an int holds.
+	first, end := uint64(0), n
+	for first < end {
+		mid := first + (end-first)/2
+		e, txid := at2(mid)
 		ms, err := l0Time(e, txid)
 		if err != nil {
-			ferr = err
-			return true
+			return Plan{}, err
 		}
-		return ms > at
-	})
-	if ferr != nil {
-		return Plan{}, ferr
+		if ms > at {
+			end = mid
+		} else {
+			first = mid + 1
+		}
 	}
 	target := lo
 	if first > 0 {
-		_, target = at2(uint64(first - 1))
+		_, target = at2(first - 1)
 	}
 	return m.Plan(target)
 }

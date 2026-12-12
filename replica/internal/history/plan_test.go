@@ -8,6 +8,7 @@ package history
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -261,5 +262,30 @@ func TestPlanTime(t *testing.T) {
 	failing := func(epoch, txid uint64) (int64, error) { return 0, errNo }
 	if _, err := ex.PlanTime(time.UnixMilli(150_500), failing); !errors.Is(err, errNo) {
 		t.Fatalf("the error of the time of a level 0 file: %v", err)
+	}
+}
+
+// A run of more level 0 files than an int counts: the search by halves
+// still finds the TXID of the time.
+func TestPlanTimeHugeRun(t *testing.T) {
+	m := example()
+	end := uint64(1)<<63 + 122
+	m.Head.Runs[0].Hi, m.Head.Runs[0].Post = end, st(end)
+	m.Head.End = Point{TXID: end, State: st(end), Time: math.MaxInt64}
+	seal(&m)
+	calls := 0
+	l0 := func(epoch, txid uint64) (int64, error) {
+		calls++
+		if txid > 1<<40 {
+			return math.MaxInt64, nil
+		}
+		return int64(txid) * 1000, nil
+	}
+	p, err := m.PlanTime(time.UnixMilli(150_500), l0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Target != 150 || calls == 0 || calls > 70 {
+		t.Fatalf("target %d after %d calls, want 150", p.Target, calls)
 	}
 }
