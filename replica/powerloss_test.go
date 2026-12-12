@@ -463,14 +463,19 @@ type plCase struct {
 	// durable: a commit that returned is not lost, and the database is
 	// never behind the staged files, so no full copy follows a power loss.
 	durable bool
+	// maintain: the run takes two seconds, in which the replicator also
+	// merges into levels 1 and 2, takes snapshots, and deletes what left
+	// the lists.
+	maintain bool
 }
 
 var plCases = []plCase{
-	{"full", "_pragma=synchronous(FULL)", true},
+	{"full", "_pragma=synchronous(FULL)", true, false},
 	// The WAL is synced at a checkpoint: the commits since can be lost, and
 	// with them what was staged and uploaded of them. The replicator then
 	// uploads a full copy of the database as the next TXID.
-	{"normal", "_pragma=synchronous(NORMAL)", false},
+	{"normal", "_pragma=synchronous(NORMAL)", false, false},
+	{"full with maintenance", "_pragma=synchronous(FULL)", true, true},
 }
 
 func TestPowerLoss(t *testing.T) {
@@ -504,6 +509,14 @@ func TestPowerLoss(t *testing.T) {
 			rcfg, closeStore := plStore(t, cfg, l)
 			rcfg.SyncInterval = 2 * time.Millisecond
 			rcfg.DSN = tc.pragmas
+			if tc.maintain {
+				rcfg.Retention = 600 * time.Millisecond
+				rcfg.schedule = func(s *schedule) {
+					s.l1, s.l2 = 100*time.Millisecond, 300*time.Millisecond
+					s.l0Keep, s.l1Keep = 200*time.Millisecond, 400*time.Millisecond
+					s.grace = 100 * time.Millisecond
+				}
+			}
 			ctx := context.Background()
 			r, err := New(ctx, name, rcfg)
 			if err != nil {
@@ -515,6 +528,9 @@ func TestPowerLoss(t *testing.T) {
 					t.Fatal(err)
 				}
 				l.add(plEntry{kind: plAck, n: n})
+				if tc.maintain {
+					time.Sleep(25 * time.Millisecond)
+				}
 				if n%7 == 6 {
 					if err := r.Sync(ctx); err != nil {
 						t.Fatal(err)
@@ -532,13 +548,26 @@ func TestPowerLoss(t *testing.T) {
 			if t.Failed() {
 				t.FailNow()
 			}
-			puts := 0
+			// What the store got of each level, and what it deleted.
+			puts := map[string]int{}
+			deletes := 0
 			for _, e := range log {
-				if e.kind == plPutDone {
-					puts++
+				switch e.kind {
+				case plPutDone:
+					// <replica>/e/<epoch>/<level>/...
+					if parts := strings.Split(e.obj.key, "/"); len(parts) == 5 {
+						puts[parts[3]]++
+					} else {
+						puts[e.obj.key]++
+					}
+				case plDeleted:
+					deletes++
 				}
 			}
-			t.Logf("the store got %d objects", puts)
+			t.Logf("the store got by level %v, and %d deletes", puts, deletes)
+			if tc.maintain && (puts["1"] == 0 || puts["2"] == 0 || puts["9"] < 2 || deletes == 0) {
+				t.Fatal("the run did not merge, take snapshots and delete")
+			}
 			plPlay(t, tc, cfg, start, log)
 		})
 	}

@@ -122,13 +122,15 @@ type options struct {
 	acceptLocal    string
 	alwaysTakeOver bool
 
-	checkpointFrames uint32       // set by tests: capture.Options.CheckpointFrames
-	manual           bool         // set by tests: nothing runs in the background, only Sync and Close upload
-	onError          func(error)  // set by tests: gets each error of the background as it is reported
-	restoredHook     func()       // set by tests: runs once Start restored the replica beside the database
-	takeoverHook     func() error // set by tests: runs once a process that waited took the lock, before it opens the staging, and its error fails the takeover
-	planHook         func()       // set by tests: runs as the start decides how to go on, before it reads the head
-	closeHook        func()       // set by tests: runs as db.Close ends replication, once the capturer closed and before the last upload
+	checkpointFrames uint32              // set by tests: capture.Options.CheckpointFrames
+	manual           bool                // set by tests: nothing runs in the background, only Sync and Close upload
+	onError          func(error)         // set by tests: gets each error of the background as it is reported
+	restoredHook     func()              // set by tests: runs once Start restored the replica beside the database
+	takeoverHook     func() error        // set by tests: runs once a process that waited took the lock, before it opens the staging, and its error fails the takeover
+	planHook         func()              // set by tests: runs as the start decides how to go on, before it reads the head
+	closeHook        func()              // set by tests: runs as db.Close ends replication, once the capturer closed and before the last upload
+	schedule         func(*schedule)     // set by tests: changes when the work on the replica runs
+	maintHook        func(*history.Meta) // set by tests: changes each version the work on the replica changed, before its checks
 }
 
 // SyncInterval is the most time between a commit and its copy into the
@@ -265,8 +267,18 @@ type replicator struct {
 	uploaded  map[uint64]lsr.State
 	confirmed map[uint64]lsr.State
 	// n counts the objects of this epoch with a number in their key
-	// (manifests, merged files, snapshots), under busy.
-	n uint64
+	// (manifests, merged files, snapshots).
+	n atomic.Uint64
+
+	// The work on the replica (maintain.go): when it runs, what it keeps
+	// under busy, and the wall clock of the version being built, under
+	// busy. wake tells it the end moved, and maintDone is closed once it
+	// returned.
+	sched     schedule
+	maint     maintenance
+	wall      time.Time
+	wake      chan struct{}
+	maintDone chan struct{}
 	// stopped is why replication stopped for good, nil while it goes on.
 	// Set under busy, read with no lock.
 	stopped atomic.Pointer[StoppedError]
@@ -521,8 +533,13 @@ func errWrittenBefore(name string) error {
 
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
-	return &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
-		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]lsr.State{}, confirmed: map[uint64]lsr.State{}}
+	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
+		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]lsr.State{}, confirmed: map[uint64]lsr.State{},
+		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{})}
+	if n.opt.schedule != nil {
+		n.opt.schedule(&r.sched)
+	}
+	return r
 }
 
 // open replicates the database of r from this process, which holds the
@@ -546,6 +563,7 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 	r.c, err = capture.Open(ctx, r.name, capture.Options{
 		Interval:         r.opt.syncInterval,
 		CheckpointFrames: r.opt.checkpointFrames,
+		Now:              r.sched.now,
 		Limit:            r.opt.stagingLimit,
 		OnError:          r.report,
 		Hold:             true,
@@ -603,8 +621,10 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 	if err := lk.Ready(); err != nil {
 		return fail(err)
 	}
+	r.maint.sweepAt = r.sched.now().Add(r.sched.grace)
 	r.stop, r.cancel = context.WithCancel(context.Background())
 	go r.run(r.stop)
+	go r.maintLoop(r.stop)
 	return nil
 }
 
@@ -1093,6 +1113,7 @@ func (r *replicator) close() error {
 func (r *replicator) closeNow() error {
 	r.cancel()
 	<-r.done
+	<-r.maintDone
 	ctx, cancel := context.WithTimeout(context.Background(), closeTime)
 	defer cancel()
 	// As a Sync: staging stopped at StagingLimit goes on only once what is
@@ -1121,7 +1142,7 @@ func (r *replicator) closeNow() error {
 	// A process that starts now waits for the lock (readyState), not for
 	// this one.
 	r.writeState(phaseClosed)
-	uerr := r.uploadAll(ctx)
+	uerr := r.uploadAll(ctx, false)
 	if st := r.stopped.Load(); st != nil {
 		r.setStatus(func(s *State) { s.Phase = PhaseClosed })
 		r.writeState(phaseClosed)

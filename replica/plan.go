@@ -47,8 +47,11 @@ func (r *replicator) headConfig() headcas.Config {
 	return headcas.Config{
 		Store: r.client, Path: r.path, URL: r.store.URL, StateFile: headState(r.name),
 		Process: processID, Host: host, PID: int64(os.Getpid()), Started: processStarted,
-		Limits: headcas.Limits{Retention: r.opt.retention},
-		Sleep:  headSleep,
+		Limits: headcas.Limits{L0Keep: r.sched.l0Keep, L1Keep: r.sched.l1Keep, Retention: r.sched.retention},
+		// The wall clock of the version being built: its checks judge by
+		// the time maintChange took off the lists at.
+		Wall:  func() time.Time { return r.wall },
+		Sleep: headSleep,
 	}
 }
 
@@ -91,6 +94,7 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 		local.TXID, local.Time = last.TXID(), last.Header.Time
 	}
 	opt := headcas.Options{TakeOver: r.opt.takeOver, AcceptLocal: r.opt.acceptLocal, AlwaysTakeOver: r.opt.alwaysTakeOver}
+	r.wall = r.sched.now()
 	started, err := headcas.Start(ctx, r.headConfig(), local, opt, func(ctx context.Context, layout history.Layout) (history.Meta, error) {
 		return r.create(ctx, l, layout)
 	})
@@ -204,9 +208,8 @@ func (r *replicator) create(ctx context.Context, l capture.Local, layout history
 	if err != nil {
 		return history.Meta{}, err
 	}
-	r.n++
-	file := history.File{Epoch: 1, Level: history.Snapshot, Min: 1, Max: 1, N: r.n, Full: true,
-		Pre: f.Header.Pre, Post: f.Post, Time: f.Header.Time, Made: time.Now().UnixMilli(), Size: f.Size}
+	file := history.File{Epoch: 1, Level: history.Snapshot, Min: 1, Max: 1, N: r.n.Add(1), Full: true,
+		Pre: f.Header.Pre, Post: f.Post, Time: f.Header.Time, Made: r.sched.now().UnixMilli(), Size: f.Size}
 	if file.SHA256, err = r.putFile(ctx, layout.Key(file.Key()), f.Name); err != nil {
 		return history.Meta{}, err
 	}
@@ -215,8 +218,8 @@ func (r *replicator) create(ctx context.Context, l capture.Local, layout history
 	if err != nil {
 		return history.Meta{}, err
 	}
-	r.n++
-	if err := r.putOnce(ctx, layout.Manifest(1, r.n), raw); err != nil {
+	n := r.n.Add(1)
+	if err := r.putOnce(ctx, layout.Manifest(1, n), raw); err != nil {
 		return history.Meta{}, err
 	}
 	s := f.Post
@@ -225,7 +228,7 @@ func (r *replicator) create(ctx context.Context, l capture.Local, layout history
 			Runs:     []history.Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}},
 			Marks:    []history.Mark{{TXID: 1, State: s, Snapshot: true}},
 			End:      history.Point{TXID: 1, State: s, Time: f.Header.Time},
-			Manifest: &history.ManifestRef{Epoch: 1, N: r.n, SHA256: sum},
+			Manifest: &history.ManifestRef{Epoch: 1, N: n, SHA256: sum},
 		},
 		Manifest: man,
 	}, nil

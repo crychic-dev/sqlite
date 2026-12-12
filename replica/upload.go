@@ -103,7 +103,7 @@ func (r *replicator) upload(ctx context.Context) error {
 	if r.closed {
 		return errClosed
 	}
-	return r.uploadAll(ctx)
+	return r.uploadAll(ctx, false)
 }
 
 // uploadTo has the staged files up to TXID t in a version of the head
@@ -134,14 +134,19 @@ func (r *replicator) confirmedEnd() uint64 {
 // uploadAll runs rounds of the commit path until a version of the head
 // confirmed holds every file staged as it began, holding busy. Every round
 // goes through it, so that Status.Err and the state file always tell how
-// the last one went.
-func (r *replicator) uploadAll(ctx context.Context) (err error) {
+// the last one went. With maint, a version follows that names the files of
+// the work on the replica and takes off the lists what is due, when the
+// rounds did not.
+func (r *replicator) uploadAll(ctx context.Context, maint bool) (err error) {
 	if st := r.stopped.Load(); st != nil {
 		return st
 	}
 	durable := r.c.Durable()
 	for err == nil && r.com.Base().Head.End.TXID < durable {
 		err = r.round(ctx, durable)
+	}
+	if err == nil && maint && r.maintDue() {
+		_, err = r.commitFiles(ctx, nil)
 	}
 	defer r.saveState()
 	if st := r.stopped.Load(); st != nil {
@@ -181,7 +186,9 @@ func (r *replicator) round(ctx context.Context, to uint64) error {
 // confirmed version of the head, as level 0 files of this epoch (those
 // not uploaded before), and writes a version that appends them. n is how
 // many the version confirmed holds: all, or fewer when a write of the head
-// sent before for fewer landed late.
+// sent before for fewer landed late. The version also names what the work
+// on the replica made, and takes off the lists what is due (maintain.go):
+// with no files, it is written only for that.
 func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile) (n int, err error) {
 	if st := r.stopped.Load(); st != nil {
 		return 0, st
@@ -220,10 +227,29 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		h.End = history.Point{TXID: t, State: f.Post, Time: f.Header.Time}
 		appended = append(appended, history.Appended{Header: f.Header, Post: f.Post})
 	}
-	if len(appended) == 0 {
+	// The work on the replica goes with the version: when its part fails
+	// the checks, a bug, the version goes without it (R2).
+	r.wall = r.sched.now()
+	plain := next
+	next, withMaint, err := r.withMaintenance(ctx, base, plain)
+	switch {
+	case errors.Is(err, headcas.ErrCheck):
+		r.maintFailed(err)
+		next, withMaint = plain, false
+	case err != nil:
+		return 0, err
+	}
+	if len(appended) == 0 && !withMaint {
 		return 0, nil
 	}
 	conf, err := r.com.Write(ctx, headcas.Change{Next: next, Appended: appended, Confirmed: r.confirmedState})
+	if withMaint && errors.Is(err, headcas.ErrCheck) {
+		r.maintFailed(err)
+		if len(appended) == 0 {
+			return 0, nil
+		}
+		conf, err = r.com.Write(ctx, headcas.Change{Next: plain, Appended: appended, Confirmed: r.confirmedState})
+	}
 	switch {
 	case err == nil:
 	case errors.Is(err, headcas.ErrNotConfirmed):
@@ -235,14 +261,15 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		// The state file could not be written: nothing was sent.
 		return 0, err
 	}
-	// conf.Removed is what the version took off the lists, deleted G
-	// after (design 6.9 (i)): no version of this replicator takes
-	// anything off yet.
+	r.maintConfirmed(conf)
 	confEnd := conf.Meta.Head.End.TXID
 	for t := base.Head.End.TXID + 1; t <= confEnd; t++ {
 		r.confirmed[t] = r.uploaded[t]
 	}
 	r.setLatest(conf.Meta)
+	if confEnd > base.Head.End.TXID {
+		r.wakeMaint()
+	}
 	if r.c != nil {
 		if err := r.c.Done(confEnd); err != nil {
 			return int(confEnd - base.Head.End.TXID), err
@@ -334,7 +361,7 @@ func (r *replicator) takenOverAt(ctx context.Context, key string) error {
 		return err
 	}
 	return &headcas.TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch,
-		Fork: headcas.ForkOf(h, r.com.Epoch(), r.com.Base().Head.End.TXID)}
+		Fork: headcas.ForkOf(h, r.com.Epoch(), r.confirmedEnd())}
 }
 
 // halt stops replication for good, for why (design 6.6): writes to the

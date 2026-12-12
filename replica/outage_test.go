@@ -227,6 +227,12 @@ func TestSoak(t *testing.T) {
 	cfg.StagingLimit = 8 << 20
 	cfg.checkpointFrames = 1000
 	cfg.Retention = 20 * time.Second
+	cfg.schedule = func(s *schedule) {
+		s.l1, s.l2 = time.Second, 5*time.Second
+		s.l0Keep, s.l1Keep = 2*time.Second, 8*time.Second
+		s.snapshots = 10 * time.Second
+		s.grace, s.sweep = time.Second, 5*time.Second
+	}
 	var stops, copies atomic.Int64
 	cfg.OnError = func(err error) {
 		switch {
@@ -328,16 +334,32 @@ func TestSoak(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	points[r.c.Durable()] = dump(t, name)
+	// The work on the replica waits while the points restore: it takes off
+	// the lists the files that end at a point once later files hold it.
+	r.busy <- struct{}{}
+	held := true
+	release := func() {
+		if held {
+			held = false
+			<-r.busy
+		}
+	}
+	defer release()
+	v := meta(t, cfg)
 	checked := 0
 	for txid, want := range points {
+		if _, err := v.Plan(txid); err != nil {
+			continue
+		}
 		out, got := restoreTo(t, cfg, restoreAt{TXID: uint64(txid)})
 		if got != uint64(txid) || dump(t, out) != want {
 			t.Fatalf("the restore of TXID %d", txid)
 		}
 		checked++
 	}
-	t.Logf("%d points, %d restored, %d requests, %d stops at the limit, %d full copies",
-		len(points), checked, cnt.n.Load(), stops.Load(), copies.Load())
+	release()
+	t.Logf("%d points, %d restored, %d requests, %d stops at the limit, %d full copies, files by level %v",
+		len(points), checked, cnt.n.Load(), stops.Load(), copies.Load(), levels(v))
 	if checked == 0 {
 		t.Fatal("no point restored")
 	}

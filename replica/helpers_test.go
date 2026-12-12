@@ -77,6 +77,10 @@ type config struct {
 
 	checkpointFrames uint32
 	manual           bool
+	// schedule changes when the work on the replica runs, and maintHook
+	// what it changes in a version (options.schedule, options.maintHook).
+	schedule  func(*schedule)
+	maintHook func(*history.Meta)
 }
 
 func (c config) store() Store {
@@ -90,6 +94,7 @@ func (c config) store() Store {
 func (c config) options() []Option {
 	opts := []Option{func(o *options) {
 		o.checkpointFrames, o.manual, o.onError = c.checkpointFrames, c.manual, c.OnError
+		o.schedule, o.maintHook = c.schedule, c.maintHook
 	}}
 	if c.SyncInterval > 0 {
 		opts = append(opts, SyncInterval(c.SyncInterval))

@@ -1,0 +1,771 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package replica
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
+)
+
+// fakeClock is the clock of the writer in a test that moves it: the wall
+// clock of the replica and the clock of the grace before a delete.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+// newClock is a clock at the start of an hour, so that the minutes and
+// hours of the work on the replica fall where the test expects.
+func newClock() *fakeClock {
+	return &fakeClock{t: time.Now().Truncate(time.Hour).Add(-48 * time.Hour)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Add(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+// use makes the schedule run on c.
+func (c *fakeClock) use(s *schedule) { s.now = c.Now }
+
+// maintainNow does the work on the replica that is due, as the work in the
+// background does.
+func maintainNow(t *testing.T, r *testReplica) {
+	t.Helper()
+	if _, err := r.maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// meta is the version of the head of the replica of cfg, with its
+// manifest.
+func meta(t *testing.T, cfg config) history.Meta {
+	t.Helper()
+	h := head(t, cfg)
+	c, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := history.Meta{Head: h}
+	if r := h.Manifest; r != nil {
+		l := history.Layout{Path: path, Replica: h.Replica}
+		raw, _, err := c.GetObject(context.Background(), l.Manifest(r.Epoch, r.N), 1<<30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Manifest, err = history.DecodeManifest(raw, r.SHA256); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return m
+}
+
+// named is the keys the version m of the replica of cfg names.
+func named(t *testing.T, cfg config, m history.Meta) map[string]bool {
+	t.Helper()
+	_, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := history.Layout{Path: path, Replica: m.Head.Replica}
+	out := map[string]bool{l.Head(): true}
+	if r := m.Head.Manifest; r != nil {
+		out[l.Manifest(r.Epoch, r.N)] = true
+	}
+	for _, f := range m.Manifest.Files {
+		out[l.Key(f.Key())] = true
+	}
+	for _, r := range m.Head.Runs {
+		for x := r.Lo; x <= r.Hi; x++ {
+			out[l.L0(r.Epoch, x)] = true
+		}
+	}
+	return out
+}
+
+// levels counts the files of m by level, level 0 included.
+func levels(m history.Meta) map[int]int {
+	out := map[int]int{}
+	for _, f := range m.Manifest.Files {
+		out[f.Level]++
+	}
+	for _, r := range m.Head.Runs {
+		if !r.Empty() {
+			out[0] += int(r.Hi - r.Lo + 1)
+		}
+	}
+	return out
+}
+
+// maintained is a replica the test drives with a clock of its own: it
+// commits, syncs and runs the work due, and remembers the database at each
+// TXID, when it was staged, and when each key left the lists.
+type maintained struct {
+	t      *testing.T
+	cfg    config
+	clock  *fakeClock
+	r      *testReplica
+	name   string
+	dumps  map[uint64]string
+	staged map[uint64]time.Time
+	// left is when each key left the lists of the head.
+	left  map[string]time.Time
+	names map[string]bool
+}
+
+func newMaintained(t *testing.T, cfg config) *maintained {
+	clock := newClock()
+	cfg.manual = true
+	cfg.schedule = clock.use
+	m := &maintained{t: t, cfg: cfg, clock: clock, name: filepath.Join(t.TempDir(), "x.db"),
+		dumps: map[uint64]string{}, staged: map[uint64]time.Time{}, left: map[string]time.Time{}, names: map[string]bool{}}
+	m.r = newReplica(t, m.name, cfg)
+	run(t, m.r.db, "CREATE TABLE t(x)")
+	return m
+}
+
+// commit inserts a row, syncs, notes the state, moves the clock by step and
+// runs the work due.
+func (m *maintained) commit(i int, step time.Duration) {
+	m.t.Helper()
+	run(m.t, m.r.db, fmt.Sprintf("INSERT INTO t VALUES (randomblob(%d))", 100+i%7*40), "DELETE FROM t WHERE rowid % 9 = 0")
+	syncNow(m.t, m.r)
+	txid := m.r.Status().Uploaded
+	m.staged[txid] = m.clock.Now()
+	m.dumps[txid] = dump(m.t, m.name)
+	m.note()
+	m.clock.Add(step)
+	m.maintain()
+}
+
+// maintain runs the work due and notes what left the lists. A sync takes
+// off the lists too: commit notes it as well.
+func (m *maintained) maintain() {
+	m.t.Helper()
+	maintainNow(m.t, m.r)
+	m.note()
+}
+
+// note notes the keys that left the lists of the head since the last look.
+func (m *maintained) note() {
+	m.t.Helper()
+	now := named(m.t, m.cfg, meta(m.t, m.cfg))
+	for k := range m.names {
+		if !now[k] {
+			if _, ok := m.left[k]; !ok {
+				m.left[k] = m.clock.Now()
+			}
+		}
+	}
+	for k := range now {
+		m.names[k] = true
+	}
+}
+
+// checkDeletes: a key off the lists for less than the grace is in the
+// store, one off for longer is gone, and every key named is there.
+func (m *maintained) checkDeletes() {
+	m.t.Helper()
+	there := map[string]bool{}
+	for _, k := range keys(m.t, m.cfg) {
+		there[k] = true
+	}
+	for k := range named(m.t, m.cfg, meta(m.t, m.cfg)) {
+		if !there[k] {
+			m.t.Fatalf("%s is named and gone", k)
+		}
+	}
+	for k, at := range m.left {
+		age := m.clock.Now().Sub(at)
+		if age < 10*time.Minute && !there[k] {
+			m.t.Fatalf("%s gone %v after it left the lists", k, age)
+		}
+		if age > 11*time.Minute && there[k] {
+			m.t.Fatalf("%s still there %v after it left the lists", k, age)
+		}
+	}
+}
+
+// restores checks that TXID txid restores to the database as it was.
+func (m *maintained) restores(txid uint64) {
+	m.t.Helper()
+	out, got := restoreTo(m.t, m.cfg, restoreAt{TXID: txid})
+	if got != txid || dump(m.t, out) != m.dumps[txid] {
+		m.t.Fatalf("the restore of TXID %d", txid)
+	}
+}
+
+// The work on the replica over 70 minutes of commits every 20 seconds:
+// level 0 files merge into L1 files each minute and those into L2 each
+// hour, the level 0 files leave the lists 30 minutes after an L1 holds
+// them, and are deleted 10 minutes after that. Every TXID of the last 30
+// minutes restores, and the end of each L1.
+func TestMaintain(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 210 {
+		m.commit(i, 20*time.Second)
+	}
+	v := meta(t, m.cfg)
+	lv := levels(v)
+	t.Logf("files by level %v, runs %v", lv, v.Head.Runs)
+	if lv[1] < 30 || lv[2] < 2 || lv[0] > 100 {
+		t.Fatalf("files by level %v", lv)
+	}
+	if v.Head.Runs[len(v.Head.Runs)-1].Lo < 50 {
+		t.Fatalf("the level 0 files of the first minutes are still named: %v", v.Head.Runs)
+	}
+	m.checkDeletes()
+	if len(m.left) < 50 {
+		t.Fatalf("%d keys left the lists", len(m.left))
+	}
+	now := m.clock.Now()
+	for txid, at := range m.staged {
+		if now.Sub(at) < 30*time.Minute {
+			m.restores(txid)
+		}
+	}
+	for _, f := range v.Manifest.Files {
+		if f.Level == history.L1 && f.Max%5 == 0 {
+			m.restores(f.Max)
+		}
+	}
+	sameAs(t, m.cfg, m.name)
+}
+
+// Restores by time after the work on the replica: every staged state of
+// the last 30 minutes, the minute within a day, the hour before.
+func TestRestorePrecision(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Retention = 72 * time.Hour
+	m := newMaintained(t, cfg)
+	start := m.clock.Now()
+	const step = 15 * time.Second
+	for i := range int(2 * time.Hour / step) {
+		m.commit(i, step)
+	}
+	// at checks that a restore to the time at gives the last state staged
+	// by then, or one staged at most within before it.
+	at := func(when time.Time, within time.Duration) {
+		t.Helper()
+		out, got := restoreTo(t, m.cfg, restoreAt{At: when})
+		if dump(t, out) != m.dumps[got] {
+			t.Fatalf("the restore of %v gives TXID %d, not as it was", when, got)
+		}
+		var want uint64
+		for txid, s := range m.staged {
+			if !s.After(when) && txid > want {
+				want = txid
+			}
+		}
+		if got > want || m.staged[want].Sub(m.staged[got]) > within {
+			t.Fatalf("the restore of %v gives TXID %d staged at %v, the last staged by then is %d at %v",
+				when.Sub(start), got, m.staged[got].Sub(start), want, m.staged[want].Sub(start))
+		}
+	}
+	now := m.clock.Now()
+	// The last 30 minutes: every state, exactly, by time.
+	for _, s := range m.staged {
+		if now.Sub(s) < 29*time.Minute {
+			at(s.Add(time.Millisecond), 0)
+		}
+	}
+	for d := 7 * time.Minute; d < 90*time.Minute; d += 7 * time.Minute {
+		at(start.Add(d), time.Minute+step)
+	}
+	// A day later: the L1 files of the first hour went, those of the
+	// second stay. The L2 of the end of the second hour was made as the
+	// loop ended, and its L1 files go 24 hours after that.
+	for range 23 {
+		m.clock.Add(time.Hour)
+		m.maintain()
+	}
+	m.clock.Add(30 * time.Minute)
+	m.maintain()
+	lv := levels(meta(t, m.cfg))
+	t.Logf("a day later, files by level %v", lv)
+	if lv[0] != 0 {
+		t.Fatalf("%d level 0 files a day later", lv[0])
+	}
+	for d := 65 * time.Minute; d < 2*time.Hour; d += 4 * time.Minute {
+		at(start.Add(d), time.Minute+step)
+	}
+	for d := 5 * time.Minute; d < time.Hour; d += 11 * time.Minute {
+		at(start.Add(d), time.Hour+step)
+	}
+	m.checkDeletes()
+}
+
+// Over thirteen hours, a pass every 20 minutes and a retention of three
+// hours: the state of a retention ago restores, and each state after the
+// oldest snapshot. Old snapshots go, the newest always stays.
+func TestRetention(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Retention = 3 * time.Hour
+	m := newMaintained(t, cfg)
+	made := map[string]bool{}
+	for i := range 40 {
+		m.commit(i, 20*time.Minute)
+		v := meta(t, m.cfg)
+		var snaps []history.File
+		for _, f := range v.Manifest.Files {
+			if f.Level == history.Snapshot {
+				snaps = append(snaps, f)
+				made[f.Key().String()] = true
+			}
+		}
+		if last := snaps[len(snaps)-1]; last.Max < v.Head.End.TXID && m.clock.Now().Sub(time.UnixMilli(last.Made)) > 3*time.Hour+20*time.Minute {
+			t.Fatalf("pass %d: the newest snapshot, of TXID %d, is %v old", i, last.Max, m.clock.Now().Sub(time.UnixMilli(last.Made)))
+		}
+		if len(snaps) > 3 {
+			t.Fatalf("pass %d: %d snapshots", i, len(snaps))
+		}
+		// The state of a retention ago.
+		line := m.clock.Now().Add(-cfg.Retention)
+		var back uint64
+		for txid, s := range m.staged {
+			if !s.After(line) && txid > back {
+				back = txid
+			}
+		}
+		if back > 0 {
+			m.restores(back)
+		}
+		oldest := snaps[0].Max
+		for txid := range m.staged {
+			if txid >= oldest && txid%3 == 0 {
+				m.restores(txid)
+			}
+		}
+		if lv := levels(v); lv[0] > 3 {
+			t.Fatalf("pass %d: %d level 0 files", i, lv[0])
+		}
+	}
+	v := meta(t, m.cfg)
+	kept := 0
+	for _, f := range v.Manifest.Files {
+		if f.Level == history.Snapshot {
+			kept++
+		}
+	}
+	if kept == len(made) {
+		t.Fatalf("no snapshot went: %d made", len(made))
+	}
+	if _, err := restoreOut(context.Background(), filepath.Join(t.TempDir(), "x.db"), m.cfg, restoreAt{TXID: 2}); !errors.Is(err, history.ErrBeforeSnapshot) {
+		t.Fatalf("the restore of TXID 2, before the oldest snapshot: %v", err)
+	}
+	m.checkDeletes()
+	sameAs(t, m.cfg, m.name)
+}
+
+// A writer that starts again and stays idle takes a snapshot of the end
+// the one before left, once it is due.
+func TestIdleRestartSnapshot(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 20 {
+		m.commit(i, 20*time.Second)
+	}
+	end := m.r.Status().Uploaded
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := newReplica(t, m.name, m.cfg)
+	m.r = r
+	if h := head(t, m.cfg); h.Epoch != 2 || h.End.TXID != end {
+		t.Fatalf("head of epoch %d at %d after the restart", h.Epoch, h.End.TXID)
+	}
+	m.clock.Add(25 * time.Hour)
+	m.maintain()
+	v := meta(t, m.cfg)
+	i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot && f.Max == end })
+	if i < 0 || v.Manifest.Files[i].Epoch != 2 {
+		t.Fatalf("no snapshot of TXID %d of epoch 2: %v", end, v.Manifest.Files)
+	}
+	if v.Head.End.TXID != end {
+		t.Fatalf("the end moved to %d with no write", v.Head.End.TXID)
+	}
+	// Then it is idle: no version more.
+	version := v.Head.Version
+	for range 3 {
+		m.clock.Add(time.Hour)
+		m.maintain()
+	}
+	m.clock.Add(25 * time.Hour)
+	m.maintain()
+	m.maintain()
+	if h := head(t, m.cfg); h.Version > version+3 {
+		t.Fatalf("version %d of an idle replica, after %d", h.Version, version)
+	}
+	sameAs(t, m.cfg, m.name)
+	m.restores(end)
+}
+
+// The orphan sweep: the first comes the grace after Start, and deletes
+// the objects of the epochs before that no version names: not the ones
+// named, and not keys it cannot read as keys of this replica.
+func TestOrphanSweep(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 5 {
+		m.commit(i, time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v := meta(t, m.cfg)
+	c, path, err := m.cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := history.Layout{Path: path, Replica: v.Head.Replica}
+	orphan := l.File(1, history.L1, 3, 4, 999)
+	junk := []string{
+		l.Epochs() + "0000000000000001/0/junk",                                             // no key of the replica
+		l.Epochs() + "0000000000000001/1/0001-0002.1.lsr",                                  // no key of the replica
+		path + "/probe/orders/head",                                                        // another replica set under the path
+		path + "/" + history.ID{1}.String() + "/e/0000000000000001/0/0000000000000002.lsr", // of another replica ID
+	}
+	for _, k := range append([]string{orphan}, junk...) {
+		if _, err := c.PutObject(context.Background(), k, bytes.NewReader([]byte("x")), 1, s3.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	there := func(k string) bool {
+		_, err := c.Head(context.Background(), k)
+		return err == nil
+	}
+	m.clock.Add(9 * time.Minute)
+	m.maintain()
+	if !there(orphan) {
+		t.Fatal("the orphan went before the grace after Start")
+	}
+	m.clock.Add(2 * time.Minute)
+	m.maintain()
+	if there(orphan) {
+		t.Fatal("the orphan is there after the grace")
+	}
+	for _, k := range junk {
+		if !there(k) {
+			t.Fatalf("the sweep deleted %s", k)
+		}
+	}
+	// The manifest of the epoch before, which the head still names, stays.
+	for k := range named(t, m.cfg, meta(t, m.cfg)) {
+		if !there(k) {
+			t.Fatalf("the sweep deleted %s, which the head names", k)
+		}
+	}
+	sameAs(t, m.cfg, m.name)
+}
+
+// A list change confirmed, then the process ends before the grace: the
+// keys it took off stay, and the sweep of the next process deletes them,
+// the grace after it starts.
+func TestCrashBeforeDelete(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 120 {
+		m.commit(i, 20*time.Second)
+	}
+	if len(m.left) == 0 {
+		t.Fatal("nothing left the lists")
+	}
+	// The keys that left the lists in the last minutes are not deleted yet.
+	var waiting []string
+	for k, at := range m.left {
+		if m.clock.Now().Sub(at) < 5*time.Minute {
+			waiting = append(waiting, k)
+		}
+	}
+	if len(waiting) == 0 {
+		t.Fatal("no key left the lists in the last 5 minutes")
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.clock.Add(time.Hour)
+	m.r = newReplica(t, m.name, m.cfg)
+	c, _, err := m.cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := func(k string) bool {
+		_, err := c.Head(context.Background(), k)
+		return errors.Is(err, s3.ErrNotFound)
+	}
+	m.clock.Add(5 * time.Minute)
+	m.maintain()
+	for _, k := range waiting {
+		if gone(k) {
+			t.Fatalf("%s deleted before the grace after Start", k)
+		}
+	}
+	m.clock.Add(6 * time.Minute)
+	m.maintain()
+	for _, k := range waiting {
+		if !gone(k) {
+			t.Fatalf("%s is there after the sweep", k)
+		}
+	}
+	// What this process took off the lists waits for its grace.
+	m.checkDeletes()
+	sameAs(t, m.cfg, m.name)
+}
+
+// A PUT of a level 0 file held back lands after its key was merged, taken
+// off the lists and deleted: the key is never named again, and the sweep
+// of the next process deletes it.
+func TestLatePutRecreates(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("holds a request in the store in memory")
+	}
+	m := newMaintained(t, cfg)
+	m.commit(0, 20*time.Second)
+	var hold atomic.Bool
+	hold.Store(true)
+	cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
+		if q.Op == "PUT" && strings.Contains(q.Key, "/0/") && hold.CompareAndSwap(true, false) {
+			return s3mem.Fault{Action: s3mem.Late}
+		}
+		return s3mem.Fault{}
+	})
+	run(t, m.r.db, "INSERT INTO t VALUES (1)")
+	if err := m.r.Sync(context.Background()); err == nil {
+		// The upload with no answer is sent again, in a round of its own.
+		t.Log("Sync went through the PUT held")
+	}
+	syncNow(t, m.r)
+	held := cfg.mem.Held()
+	if len(held) != 1 {
+		t.Fatalf("%d requests held", len(held))
+	}
+	key := held[0].Request().Key
+	for i := range 150 {
+		m.commit(i, 20*time.Second)
+	}
+	if _, ok := m.left[key]; !ok {
+		t.Fatalf("%s did not leave the lists", key)
+	}
+	m.checkDeletes()
+	if _, _, ok := cfg.mem.Object(key); ok {
+		t.Fatalf("%s is there before the late PUT", key)
+	}
+	if err := held[0].Release(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := cfg.mem.Object(key); !ok {
+		t.Fatal("the late PUT did not land")
+	}
+	for i := range 30 {
+		m.commit(i, 20*time.Second)
+		if named(t, m.cfg, meta(t, m.cfg))[key] {
+			t.Fatalf("%s is named again", key)
+		}
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	m.clock.Add(11 * time.Minute)
+	m.maintain()
+	if _, _, ok := cfg.mem.Object(key); ok {
+		t.Fatal("the sweep left the key the late PUT made")
+	}
+	sameAs(t, m.cfg, m.name)
+}
+
+// Another machine takes the replica over while a merge runs: the merged
+// file is never named, the machine taken over stops, and the sweep of the
+// new writer deletes the file.
+func TestTakeoverDuringMerge(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	m := newMaintained(t, cfg)
+	for i := range 10 {
+		m.commit(i, 5*time.Second)
+	}
+	other := filepath.Join(t.TempDir(), "x.db")
+	var b *testReplica
+	var mergedKey string
+	var once sync.Once
+	put := func(key string) {
+		if !strings.Contains(key, "/1/") {
+			return
+		}
+		once.Do(func() {
+			mergedKey = key
+			var err error
+			b, err = New(context.Background(), other, m.cfg.with(takeOver(t, m.cfg)))
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	cnt.put.Store(&put)
+	m.clock.Add(time.Minute)
+	_, err := m.r.maintain(context.Background())
+	cnt.put.Store(nil)
+	if b == nil {
+		t.Fatalf("no merge: %v", err)
+	}
+	defer b.Close()
+	if !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("the merge as another machine took over: %v", err)
+	}
+	if _, err := m.r.db.Exec("INSERT INTO t VALUES (1)"); !errors.Is(err, ErrStopped) {
+		t.Fatalf("a write of the machine taken over: %v", err)
+	}
+	if named(t, m.cfg, meta(t, m.cfg))[mergedKey] {
+		t.Fatal("the merged file of the machine taken over is named")
+	}
+	c := must(t, m.cfg)
+	if _, err := c.Head(context.Background(), mergedKey); err != nil {
+		t.Fatalf("the merged file before the sweep: %v", err)
+	}
+	// The new writer's sweep deletes it, the grace after its start.
+	m.clock.Add(11 * time.Minute)
+	if _, err := b.maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Head(context.Background(), mergedKey); !errors.Is(err, s3.ErrNotFound) {
+		t.Fatalf("the merged file of the machine taken over after the sweep: %v", err)
+	}
+	sameAs(t, m.cfg, other)
+}
+
+// must is the store of cfg.
+func must(t *testing.T, cfg config) storeAPI {
+	t.Helper()
+	c, _, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// A version whose maintenance fails its checks, a bug: the version goes
+// without it, the commits go on, the bug is reported, and maintenance
+// stops until the next Start.
+func TestMaintainCheckFails(t *testing.T) {
+	cfg := testConfig(t)
+	var reported atomic.Pointer[error]
+	cfg.OnError = func(err error) {
+		if strings.Contains(err.Error(), "bug") {
+			reported.Store(&err)
+		}
+	}
+	bug := true
+	cfg.maintHook = func(m *history.Meta) {
+		if bug {
+			// Every snapshot taken away: the version does not restore.
+			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot })
+			m.Head.Marks = slices.DeleteFunc(m.Head.Marks, func(k history.Mark) bool { return k.Snapshot })
+		}
+	}
+	m := newMaintained(t, cfg)
+	for i := range 10 {
+		m.commit(i, 10*time.Second)
+	}
+	if reported.Load() == nil {
+		t.Fatal("the bug was not reported")
+	}
+	if s := m.r.Status(); s.Err != nil || s.Phase != PhaseReplicating {
+		t.Fatalf("status %+v", s)
+	}
+	if lv := levels(meta(t, m.cfg)); lv[1] != 0 {
+		t.Fatalf("files by level %v after the bug", lv)
+	}
+	sameAs(t, m.cfg, m.name)
+	m.restores(m.r.Status().Uploaded)
+}
+
+// An idle database makes no requests once the work due is done, and the
+// work in the background merges, takes snapshots and deletes.
+func TestIdle(t *testing.T) {
+	cfg := testConfig(t)
+	cfg, cnt := countingStore(t, cfg)
+	cfg.SyncInterval = 20 * time.Millisecond
+	cfg.Retention = 600 * time.Millisecond
+	var bgErrs atomic.Int64
+	cfg.OnError = func(err error) {
+		bgErrs.Add(1)
+		t.Logf("replica: %v", err)
+	}
+	cfg.schedule = func(s *schedule) {
+		s.l1, s.l2 = 100*time.Millisecond, 300*time.Millisecond
+		s.l0Keep, s.l1Keep = 200*time.Millisecond, 400*time.Millisecond
+		s.grace = 100 * time.Millisecond
+		s.sweep = time.Hour
+	}
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	for start := time.Now(); time.Since(start) < 2*time.Second; {
+		run(t, r.db, "INSERT INTO t VALUES (randomblob(100))")
+	}
+	// Settle: merges, snapshots, retention and the deletes.
+	time.Sleep(3 * time.Second)
+	before := cnt.n.Load()
+	time.Sleep(2 * time.Second)
+	if n := cnt.n.Load() - before; n != 0 {
+		t.Fatalf("%d requests in 2s of an idle database", n)
+	}
+	if s := r.Status(); s.Err != nil {
+		t.Fatal(s.Err)
+	}
+	if n := bgErrs.Load(); n > 0 {
+		t.Fatalf("%d errors in the background", n)
+	}
+	v := meta(t, cfg)
+	lv := levels(v)
+	t.Logf("files by level %v", lv)
+	made := map[string]int{}
+	cnt.puts.Range(func(k, _ any) bool {
+		for _, level := range []string{"/1/", "/2/", "/9/"} {
+			if strings.Contains(k.(string), level) {
+				made[level]++
+			}
+		}
+		return true
+	})
+	if made["/1/"] == 0 || made["/2/"] == 0 || made["/9/"] < 2 {
+		t.Fatalf("files made by level %v", made)
+	}
+	if v.Manifest.Files[0].Max == 1 {
+		t.Fatal("the first snapshot is still kept")
+	}
+	deleted := 0
+	cnt.puts.Range(func(k, _ any) bool {
+		if _, err := r.client.Head(context.Background(), k.(string)); errors.Is(err, s3.ErrNotFound) {
+			deleted++
+		}
+		return true
+	})
+	if deleted == 0 {
+		t.Fatal("nothing was deleted")
+	}
+	if txid := sameAs(t, cfg, name); txid != r.Status().Uploaded {
+		t.Fatalf("the replica ends at %d, the database at %d", txid, r.Status().Uploaded)
+	}
+}
