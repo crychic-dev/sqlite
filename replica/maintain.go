@@ -328,8 +328,8 @@ func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, err
 }
 
 // mergeDue is when the next merge into level is due: at the multiple of
-// its interval after the newest file of the level was made, at once when
-// there is none.
+// its interval after the newest file of the level was made, or with none
+// the newest snapshot, as when the replica was made.
 func (r *replicator) mergeDue(base history.Meta, level int) time.Time {
 	every := r.sched.l1
 	if level == history.L2 {
@@ -342,7 +342,8 @@ func (r *replicator) mergeDue(base history.Meta, level int) time.Time {
 		}
 	}
 	if made == 0 {
-		return time.Time{}
+		snaps := base.Snapshots()
+		made = snaps[len(snaps)-1].Made
 	}
 	return time.UnixMilli(made).Truncate(every).Add(every)
 }

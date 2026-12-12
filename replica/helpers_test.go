@@ -115,13 +115,15 @@ func (c config) with(opts ...Option) config {
 }
 
 // testConfig is a config for a replica of its own on the test store, which
-// stages nothing in the background: the tests call Sync. The store is the
+// stages nothing in the background: the tests call Sync. The work on the
+// replica is quiet: the tests of it set a schedule of their own. The store is the
 // one of package s3test when one is set, else a store in memory.
 func testConfig(t testing.TB) config {
 	t.Helper()
 	cfg := config{
 		SyncInterval: time.Hour,
 		OnError:      func(err error) { t.Logf("replica: %v", err) },
+		schedule:     quiet,
 	}
 	if !s3test.Configured() {
 		cfg.mem = s3mem.New()
@@ -736,4 +738,11 @@ func copyDir(t *testing.T, dst, src string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// quiet is the schedule of the tests that are not about the work on the
+// replica: no merge and no snapshot comes due while they run, so that what
+// they see of the store is theirs.
+func quiet(s *schedule) {
+	s.l1, s.l2, s.snapshots = 1000*time.Hour, 1000*time.Hour, 1000*time.Hour
 }

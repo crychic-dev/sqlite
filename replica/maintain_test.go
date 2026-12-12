@@ -143,6 +143,8 @@ func newMaintained(t *testing.T, cfg config) *maintained {
 	m := &maintained{t: t, cfg: cfg, clock: clock, name: filepath.Join(t.TempDir(), "x.db"),
 		dumps: map[uint64]string{}, staged: map[uint64]time.Time{}, left: map[string]time.Time{}, names: map[string]bool{}}
 	m.r = newReplica(t, m.name, cfg)
+	// TXID 1, the snapshot Start made of the database.
+	m.staged[1], m.dumps[1] = clock.Now(), dump(t, m.name)
 	run(t, m.r.db, "CREATE TABLE t(x)")
 	return m
 }
@@ -231,7 +233,7 @@ func TestMaintain(t *testing.T) {
 	v := meta(t, m.cfg)
 	lv := levels(v)
 	t.Logf("files by level %v, runs %v", lv, v.Head.Runs)
-	if lv[1] < 30 || lv[2] < 2 || lv[0] > 100 {
+	if lv[1] < 30 || lv[2] < 1 || lv[0] > 100 {
 		t.Fatalf("files by level %v", lv)
 	}
 	if v.Head.Runs[len(v.Head.Runs)-1].Lo < 50 {
