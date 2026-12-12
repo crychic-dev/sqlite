@@ -461,13 +461,15 @@ func missed(t *testing.T, db *sql.DB, table string) int {
 // them, as the changes since may be wrong or missing.
 func TestRenameColumn(t *testing.T) {
 	db, _ := openDB(t)
-	renameStatus := func() {
+	renameStatus := func(db interface {
+		Exec(string, ...any) (sql.Result, error)
+	}) {
 		mustExec(t, db, `ALTER TABLE orders RENAME COLUMN status TO old_status`)
 		mustExec(t, db, `ALTER TABLE orders ADD COLUMN status TEXT`)
 	}
 	opts := []Option{Columns("status")}
 	q := watch(t, db, "orders", opts...)
-	renameStatus()
+	renameStatus(db)
 	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (1, 'old', 'new')`)
 	q = watch(t, db, "orders", opts...)
 	if n := missed(t, db, "orders"); n != 1 {
@@ -482,16 +484,30 @@ func TestRenameColumn(t *testing.T) {
 		t.Fatalf("changes %s and %s", got[0].New, got[1].New)
 	}
 
-	// A When, and the check of a Consume that runs.
+	// A When, and the check of a Consume that runs. The Consume above ends
+	// first: it consumes the same subscription, and would take the Missed
+	// message of the table made again, which the Watch below or its own
+	// check writes, before the Consume below starts.
+	r.stop(t)
 	mustExec(t, db, `DROP TABLE orders`)
 	mustExec(t, db, `CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)`)
 	opts = []Option{On(Insert), When("NEW.status IS NOT NULL")}
 	q = watch(t, db, "orders", opts...)
-	r.stop(t)
 	r = start(t, q, nil)
+	r.waitLost(t, 1)
 	before := missed(t, db, "orders")
-	renameStatus()
-	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (3, NULL, 'new')`)
+	// Row 3 commits with the rename, so that no check runs in between: the
+	// trigger SQLite rewrote reads the When of old_status, which is NULL,
+	// and writes no change of it.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	renameStatus(tx)
+	mustExec(t, tx, `INSERT INTO orders (id, old_status, status) VALUES (3, NULL, 'new')`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	r.waitLost(t, 2)
 	if n := missed(t, db, "orders"); n != before+1 {
 		t.Fatalf("%d Missed messages after the check made the triggers again, want %d", n, before+1)
