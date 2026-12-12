@@ -8,6 +8,7 @@ package headcas
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"slices"
 	"sync"
@@ -559,5 +560,95 @@ func TestWriteRefusedLeaveTheStateFile(t *testing.T) {
 	}
 	e.store.SetFault(nil)
 	e.mustWrite(c, 2)
+	e.check()
+}
+
+// noETag is a store whose answers about the head carry no ETag: to a PUT
+// while put is set, to a GET while get is set.
+type noETag struct {
+	*s3mem.Store
+	put, get bool
+}
+
+func (s *noETag) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
+	etag, err := s.Store.PutObject(ctx, key, body, size, opt)
+	if s.put && key == testPath+"/head" {
+		etag = ""
+	}
+	return etag, err
+}
+
+func (s *noETag) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
+	b, etag, err := s.Store.GetObject(ctx, key, limit)
+	if s.get && key == testPath+"/head" {
+		etag = ""
+	}
+	return b, etag, err
+}
+
+// The answer to the write that makes the head has no ETag: the writer
+// reads the head for it, and its next write still goes over the ETag of
+// its base. Another writer took over meanwhile: the write is refused, and
+// the history of the other stays.
+func TestWriteNoETag(t *testing.T) {
+	e := newEnv(t)
+	store := &noETag{Store: e.store, put: true}
+	cfg := e.config("a")
+	cfg.Store = store
+	s, err := e.startWith(cfg, local(1), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := s.Committer
+	if a.baseETag == "" {
+		t.Fatal("the base has no ETag")
+	}
+	store.put = false
+	var ow *OtherWriterError
+	if _, err := e.start("b", local(1), Options{}); !errors.As(err, &ow) {
+		t.Fatal(err)
+	}
+	b := e.mustStart("b", local(1), Options{TakeOver: ow.Token})
+	e.mustWrite(b, 4)
+	if _, err := e.write(a, 2); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("a: %v", err)
+	}
+	if e.head().End.TXID != 4 {
+		t.Fatalf("the head ends at %d", e.head().End.TXID)
+	}
+	e.check()
+}
+
+// No ETag in the answers to writes and reads of the head: Start fails and
+// takes nothing as its base, and a write of a writer whose reads of the
+// head lost their ETag is not confirmed. Once the ETags are back, each
+// goes on.
+func TestStartNoETag(t *testing.T) {
+	e := newEnv(t)
+	store := &noETag{Store: e.store, put: true, get: true}
+	cfg := e.config("a")
+	cfg.Store = store
+	if _, err := e.startWith(cfg, local(1), Options{}); !errors.Is(err, errNoETag) {
+		t.Fatalf("Start: %v", err)
+	}
+	store.put, store.get = false, false
+	a, err := e.startWith(cfg, local(1), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := a.Committer
+	store.put, store.get = true, true
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) || !errors.Is(err, errNoETag) {
+		t.Fatalf("Write: %v", err)
+	}
+	if c.baseETag == "" {
+		t.Fatal("the base has no ETag")
+	}
+	// The write to 2 landed: the next confirms it by its bytes.
+	store.put, store.get = false, false
+	if got, err := e.write(c, 3); err != nil || got.Intent != uint64(2) {
+		t.Fatalf("Write: %v %v", got.Intent, err)
+	}
+	e.mustWrite(c, 3)
 	e.check()
 }

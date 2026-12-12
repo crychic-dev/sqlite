@@ -180,6 +180,11 @@ var (
 	ErrCheck = errors.New("headcas: the version fails its checks")
 )
 
+// errNoETag: an answer about the head that should carry its ETag has none.
+// Every write of the head goes over the ETag of its base, so a base with
+// no ETag is never taken.
+var errNoETag = errors.New("headcas: no ETag in the answer about the head")
+
 // OtherWriterError is ErrOtherWriter with what it knows of the writer of
 // the head.
 type OtherWriterError struct {

@@ -162,7 +162,7 @@ var errAgain = errors.New("headcas: the head changed to a write of this disk")
 func (s *starter) run(ctx context.Context) (*Started, error) {
 	c := s.c
 	for {
-		raw, etag, err := c.cfg.Store.GetObject(ctx, c.cfg.Path+"/head", headLimit)
+		raw, etag, err := c.getHead(ctx, history.Layout{Path: c.cfg.Path}.Head())
 		if errors.Is(err, s3.ErrNotFound) {
 			var done *Started
 			done, raw, etag, err = s.noHead(ctx)
@@ -340,6 +340,10 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 		}
 		etag, err := c.cfg.Store.PutObject(ctx, c.layout.Head(), bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfNoneMatch: true, Once: true})
 		c.lastSent = c.cfg.Now()
+		if err == nil && etag == "" {
+			// Made, with no ETag to write the next over: the read tells it.
+			err = errNoETag
+		}
 		if err == nil {
 			return s.created(etag)
 		}
@@ -347,8 +351,10 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 		if errors.As(err, &e) && e.StatusCode == 429 {
 			c.slowDown()
 		}
-		got, getag, gerr := c.cfg.Store.GetObject(ctx, c.layout.Head(), headLimit)
+		got, getag, gerr := c.getHead(ctx, c.layout.Head())
 		switch {
+		case errors.Is(gerr, errNoETag):
+			return nil, nil, "", gerr
 		case errors.Is(gerr, s3.ErrNotFound), gerr != nil:
 			// Not made yet, or not known: the same bytes again.
 			if ctx.Err() != nil {

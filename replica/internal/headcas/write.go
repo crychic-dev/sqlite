@@ -239,6 +239,10 @@ func (c *Committer) try(ctx context.Context, ch Change) (result, error) {
 	}
 	etag, err := c.cfg.Store.PutObject(ctx, c.layout.Head(), bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfMatch: new(c.baseETag), Once: true})
 	c.lastSent = c.cfg.Now()
+	if err == nil && etag == "" {
+		// Landed, with no ETag to write the next over: the read tells it.
+		err = errNoETag
+	}
 	if err == nil {
 		return result{kind: confirmed, confirmed: c.confirm(len(c.pending)-1, etag)}, nil
 	}
@@ -265,7 +269,7 @@ func (c *Committer) record() error {
 
 // settle reads the head after a write that had no 200 (R5).
 func (c *Committer) settle(ctx context.Context, putErr error) result {
-	raw, etag, err := c.cfg.Store.GetObject(ctx, c.layout.Head(), headLimit)
+	raw, etag, err := c.getHead(ctx, c.layout.Head())
 	if err == nil {
 		if i := slices.IndexFunc(c.pending, func(a attempt) bool { return bytes.Equal(a.raw, raw) }); i >= 0 {
 			return result{kind: confirmed, confirmed: c.confirm(i, etag)}
@@ -307,11 +311,24 @@ func (c *Committer) settle(ctx context.Context, putErr error) result {
 	return result{kind: notWritten, cause: putErr}
 }
 
+// getHead reads the head at key and its ETag: an answer with no ETag is
+// errNoETag.
+func (c *Committer) getHead(ctx context.Context, key string) ([]byte, string, error) {
+	raw, etag, err := c.cfg.Store.GetObject(ctx, key, headLimit)
+	if err == nil && etag == "" {
+		return nil, "", fmt.Errorf("%w: GET %s", errNoETag, key)
+	}
+	return raw, etag, err
+}
+
 // confirm makes the write pending[i], whose ETag is etag, the base: every
 // other write over the old base is void, and the state file records the
 // new base before the next write goes out. What it took off the lists of
 // the base is dropped for good.
 func (c *Committer) confirm(i int, etag string) Confirmed {
+	if etag == "" {
+		panic("headcas: a base with no ETag")
+	}
 	a := c.pending[i]
 	removed := removedKeys(c.base, a.meta)
 	for _, k := range removed {
