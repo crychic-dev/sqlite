@@ -133,3 +133,13 @@ func BenchmarkPageHash4K(b *testing.B) {
 		PageHash(1, data)
 	}
 }
+
+func TestHasher(t *testing.T) {
+	h := NewHasher()
+	for i, data := range [][]byte{make([]byte, 512), []byte("page"), make([]byte, 4096)} {
+		data[0] = byte(i)
+		if got, want := h.Page(uint32(i+1), data), PageHash(uint32(i+1), data); got != want {
+			t.Errorf("page %d: %v, want %v", i+1, got, want)
+		}
+	}
+}

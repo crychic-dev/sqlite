@@ -221,3 +221,25 @@ func (d *Decoder) Summary() (Summary, error) {
 	}
 	return Summary{}, d.err
 }
+
+// ReadEnds reads the header and the trailer of the file r holds, of size
+// bytes, and nothing between: the state after the file, unchecked against
+// its pages, for a file this process wrote and synced itself.
+func ReadEnds(r io.ReaderAt, size int64) (Header, State, error) {
+	if size < HeaderSize+TrailerSize {
+		return Header{}, State{}, corrupt("%d bytes", size)
+	}
+	b := make([]byte, HeaderSize)
+	if _, err := r.ReadAt(b, 0); err != nil {
+		return Header{}, State{}, cut(err, "header")
+	}
+	h, err := parseHeader(b)
+	if err != nil {
+		return Header{}, State{}, err
+	}
+	t := make([]byte, TrailerSize)
+	if _, err := r.ReadAt(t, size-TrailerSize); err != nil {
+		return Header{}, State{}, cut(err, "trailer")
+	}
+	return h, h.Post(hashAt(t[8:24])), nil
+}

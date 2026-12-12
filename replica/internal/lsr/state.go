@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash"
 	"math/bits"
 )
 
@@ -90,4 +91,24 @@ func (s State) valid() bool { return s.Pages > 0 || s.Sum == (Hash{}) }
 
 func (s State) String() string {
 	return fmt.Sprintf("%v/%d/%d", s.Sum, s.Pages, s.PageSize)
+}
+
+// Hasher computes PageHash with no allocation for each page. It is not
+// safe for concurrent use.
+type Hasher struct {
+	h   hash.Hash
+	num [4]byte
+	out [sha256.Size]byte
+}
+
+// NewHasher is a Hasher.
+func NewHasher() *Hasher { return &Hasher{h: sha256.New()} }
+
+// Page is PageHash(pgno, data).
+func (s *Hasher) Page(pgno uint32, data []byte) Hash {
+	s.h.Reset()
+	binary.BigEndian.PutUint32(s.num[:], pgno)
+	s.h.Write(s.num[:])
+	s.h.Write(data)
+	return hashAt(s.h.Sum(s.out[:0]))
 }
