@@ -20,8 +20,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/superfly/ltx"
 )
 
 // The kill helper stages the changes of the database named in its
@@ -104,7 +102,7 @@ func killHelper(name string) int {
 		if ch.Kind != ChangeRename {
 			return
 		}
-		if _, txid, err := ltx.ParseFilename(filepath.Base(ch.To)); err == nil {
+		if _, txid, ok := parseName(filepath.Base(ch.To)); ok {
 			fmt.Println("placed", int(txid))
 		}
 	})
@@ -261,9 +259,9 @@ func testKill(t *testing.T, rounds int, slow time.Duration) {
 		out, txid := rebuild(t, StageDir(realPath(t, name)))
 		k := check(t, out)
 		if err := checkKill(events, txid, k); err != nil {
-			t.Fatalf("round %d: the staged files end at TXID %s, writer 0 at k=%d: %v", round, txid, k, err)
+			t.Fatalf("round %d: the staged files end at TXID %d, writer 0 at k=%d: %v", round, txid, k, err)
 		}
-		t.Logf("round %d: TXID %s, writer 0 at k=%d, %d events", round, txid, k, len(events))
+		t.Logf("round %d: TXID %d, writer 0 at k=%d, %d events", round, txid, k, len(events))
 	}
 	c := open(t, name, testOptions(t))
 	if c.FullCopies() != 0 {
@@ -357,16 +355,16 @@ const (
 // a file and syncs its folder), and is not bounded here. While a commit not
 // staged waits, the capturer must not stay out of a capture for idleTicks
 // ticks. The time the machine does not run the helper has no ticks.
-func checkKill(events []killEvent, txid ltx.TXID, k int) error {
+func checkKill(events []killEvent, txid uint64, k int) error {
 	placed := -1
 	for i, e := range events {
-		if e.what == "placed" && ltx.TXID(e.n) < txid {
+		if e.what == "placed" && uint64(e.n) < txid {
 			placed = i
 		}
 	}
 	for _, e := range events[:placed+1] {
 		if e.what == "committed" && e.n > k {
-			return fmt.Errorf("k=%d was committed before TXID %s was placed, and is not staged", e.n, ltx.TXID(events[placed].n))
+			return fmt.Errorf("k=%d was committed before TXID %d was placed, and is not staged", e.n, uint64(events[placed].n))
 		}
 	}
 	// Whether the capturer is out of a capture: a capture that started
@@ -423,7 +421,7 @@ func TestCheckKill(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		events string
-		txid   ltx.TXID
+		txid   uint64
 		k      int
 		ok     bool
 	}{

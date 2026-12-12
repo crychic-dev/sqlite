@@ -157,3 +157,11 @@ func freeAddr() string {
 	defer l.Close()
 	return l.Addr().String()
 }
+
+// Configured says a store is set (MINIO, or S3_TEST_ENDPOINT), or that
+// S3_TEST_REQUIRED wants one: then Store gives it, or fails the test. The
+// tests that can run on a store in memory take one when it is false.
+func Configured() bool {
+	store.once.Do(start)
+	return store.err != nil || store.cfg.Endpoint != "" || os.Getenv("S3_TEST_REQUIRED") != ""
+}

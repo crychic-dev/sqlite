@@ -162,6 +162,7 @@ func TestKill(t *testing.T) {
 		t.Skip("kills processes")
 	}
 	cfg := testConfig(t)
+	otherProcess(t, cfg)
 	cr, err := cfg.Credentials.Credentials(context.Background())
 	if err != nil {
 		t.Fatal(err)

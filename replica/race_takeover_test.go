@@ -20,6 +20,8 @@ import (
 // Start of a process that follows returns while its waiter may take over
 // at once: under the race detector, nothing it returns races with that.
 func TestStartReturnsBesideTakeover(t *testing.T) {
+	// A store the waiter reaches: a takeover reads and writes the head.
+	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	if err := db.Ping(); err != nil {
@@ -48,13 +50,12 @@ func TestStartReturnsBesideTakeover(t *testing.T) {
 	if ok, err := replhook.LockExclusive(ready); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	const url = "s3://bucket/app.db?endpoint=http://127.0.0.1:1"
-	if err := writeStateFile(real, stateFile{PID: os.Getppid(), ID: "x", Phase: phaseReady, URL: url}); err != nil {
+	if err := writeStateFile(real, stateFile{PID: os.Getppid(), ID: "x", Phase: phaseReady, URL: cfg.URL}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := start(ctx, db, Store{URL: url}, []Option{func(o *options) { o.manual = true }}); err != nil {
+	if _, err := start(ctx, db, cfg.store(), append(cfg.options(), func(o *options) { o.manual = true })); err != nil {
 		t.Fatal(err)
 	}
 	ready.Close()

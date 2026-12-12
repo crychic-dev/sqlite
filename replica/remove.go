@@ -6,7 +6,6 @@
 package replica
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,65 +16,93 @@ import (
 	"strings"
 	"time"
 
-	"github.com/superfly/ltx"
-
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/headcas"
+	"github.com/liustack/sqlite/replica/internal/restore"
 )
 
+// A Removal is what RemoveLocal did.
+type Removal struct {
+	// MovedTo is the folder the files were moved into, "" when they were
+	// removed or there were none.
+	MovedTo string
+	// Why says why the files were moved and not removed: the database is
+	// not the latest state of the replica, this machine staged writes the
+	// replica does not hold, or the replica could not be read. Nil when
+	// they were removed.
+	Why error
+	// End is where the replica ends, zero when it could not be read.
+	End Point
+	// Unsent are the TXIDs of the staged writes of this machine after the
+	// end of the replica, which the replica does not hold, 0 and 0 when
+	// there are none.
+	UnsentFrom, UnsentTo uint64
+	// Fork, when the files were moved and this machine wrote the replica,
+	// is where its history leaves the replica: the writes after it are
+	// only in the files moved (docs/replication.md, "Bringing writes
+	// back").
+	Fork *ForkPoint
+}
+
 // RemoveLocal removes the database name from this machine, with its WAL,
-// shared memory and staging folder, so that the next Start restores the
-// latest state of the replica. Stop every process that has the database
-// open first: RemoveLocal fails while one does, or while one replicates it,
-// and keeps both out until it returns.
+// shared memory and staging folder, so that it can start from the
+// replica again. Stop every process that has the database open first:
+// RemoveLocal fails while one does, or while one replicates it, and keeps
+// both out until it returns.
 //
-// It uploads the staged files not uploaded yet that go on from the end of
-// the replica, restores the replica with every check RestoreFile makes, and
-// removes the files only when the restored database is the local one, page
-// for page. It never stages anything. When the replica does not hold the
-// database as it is (it went apart, its last commits were never staged, the
-// replica cannot be restored, or the store cannot be reached), it moves the
-// files into a new folder beside the database instead, and returns its
-// path: nothing is ever lost. Before it removes or moves anything, it
-// writes the name of that folder in name.removing: from then on until it
-// ends, no connection of the driver opens the database, in any process
-// (sqlite.Open fails, naming RemoveLocal). A connection that opened it a
-// moment before waits for its lock, and once the files are gone, a write
-// it tries fails: nothing it writes commits. A removal or a move that stopped
-// half way, such as when the process was killed, goes on into the same
-// folder the next time RemoveLocal runs.
+// It restores the latest state of the replica with every check
+// RestoreFile makes, and removes the files only when the restored database
+// is the local one, page for page, and nothing staged is after the end of
+// the replica. It never uploads or stages anything. Otherwise (the
+// database went apart, its last commits are only staged, the replica
+// cannot be restored, or the store cannot be reached), it moves the files
+// into a new folder beside the database instead, and says where and why,
+// with the fork point when this machine wrote the replica: nothing is
+// ever lost. Before it removes or moves anything, it writes the name of
+// that folder in name.removing: from then on until it ends, no connection
+// of the driver opens the database, in any process (sqlite.Open fails,
+// naming RemoveLocal). A connection that opened it a moment before waits
+// for its lock, and once the files are gone, a write it tries fails:
+// nothing it writes commits. A removal or a move that stopped half way,
+// such as when the process was killed, goes on into the same folder the
+// next time RemoveLocal runs.
+//
+// The staging folder goes with the database, and with it what this
+// machine knew of the replica: the next Start fails with ErrOtherWriter,
+// whose token (TakeOver) restores the replica into the database.
 //
 // opts may hold DriverOptions, for the check of the restore. At and AtTXID
 // are refused: the latest state is the one compared.
-func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreOption) (movedTo string, err error) {
+func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreOption) (Removal, error) {
 	if err := store.check(); err != nil {
-		return "", err
+		return Removal{}, err
 	}
 	o, err := restoreOpts(opts)
 	if err != nil {
-		return "", err
+		return Removal{}, err
 	}
 	if o.n > 0 {
-		return "", errors.New("replica: RemoveLocal compares the latest state: At and AtTXID are refused")
+		return Removal{}, errors.New("replica: RemoveLocal compares the latest state: At and AtTXID are refused")
 	}
 	if name, err = resolvedName(name); err != nil {
-		return "", err
+		return Removal{}, err
 	}
 	dir, moving, err := readIntent(name)
 	if err != nil {
-		return "", err
+		return Removal{}, err
 	}
 	if !moving && len(localFiles(name)) == 0 {
-		return "", nil
+		return Removal{}, nil
 	}
 	// No process replicates the database or opens it until the end.
 	lk, err := capture.TryLockStaging(name)
 	if errors.Is(err, capture.ErrStagedElsewhere) {
-		return "", fmt.Errorf("replica: a process replicates %s: stop it before RemoveLocal", name)
+		return Removal{}, fmt.Errorf("replica: a process replicates %s: stop it before RemoveLocal", name)
 	} else if err != nil {
-		return "", err
+		return Removal{}, err
 	}
 	var db *csqlite.Conn
 	if _, err := os.Lstat(name); err == nil {
@@ -85,20 +112,16 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 		allow()
 		if err != nil {
 			lk.Unlock()
-			return "", err
+			return Removal{}, err
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		lk.Unlock()
-		return "", err
+		return Removal{}, err
 	}
 	if moving {
-		return dir, moveAside(name, dir, db, lk)
+		return Removal{MovedTo: dir, Why: errors.New("replica: a RemoveLocal that stopped half way moved the files aside")}, moveAside(name, dir, db, lk)
 	}
-	same := false
-	if db != nil {
-		// When the replica cannot tell, the files are kept.
-		same, _ = heldByReplica(ctx, name, store, db, o)
-	}
+	rm := compareLocal(ctx, name, store, db, o)
 	// From the note on, no connection of the driver opens the database, in
 	// any process (replhook.OpenGuard): nothing writes to it between the
 	// check and the removal, also once db is closed where an open file
@@ -110,17 +133,70 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 			db.Close()
 		}
 		lk.Unlock()
-		return "", err
+		return Removal{}, err
 	}
-	if same {
+	if rm.Why == nil {
 		if removeChecked != nil {
 			removeChecked()
 		}
-		return "", removeFiles(name, dir, db, lk)
+		return rm, removeFiles(name, dir, db, lk)
 	}
 	// Staged files with no database, or a database the replica does not
 	// hold: kept.
-	return dir, moveAside(name, dir, db, lk)
+	rm.MovedTo = dir
+	return rm, moveAside(name, dir, db, lk)
+}
+
+// compareLocal restores the latest state of the replica and compares it
+// with the database db holds locked, and with the staged files (design
+// 6.11): the Removal says why the files stay, nil when they go. It never
+// writes to the store.
+func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Conn, o restoreOptions) Removal {
+	if db == nil {
+		return Removal{Why: fmt.Errorf("replica: %s has staged files and no database", name)}
+	}
+	client, path, err := store.open()
+	if err != nil {
+		return Removal{Why: err}
+	}
+	local := restore.Local{DB: db}
+	staged, err := capture.Staged(name)
+	if err != nil {
+		return Removal{Why: err}
+	}
+	for _, f := range staged {
+		local.Staged = append(local.Staged, f.Header)
+	}
+	if st, ok, err := headcas.LoadState(headState(name)); err != nil {
+		return Removal{Why: err}
+	} else if ok {
+		local.State = &st
+	}
+	if err := beginRead(db); err != nil {
+		return Removal{Why: err}
+	}
+	defer db.Exec("ROLLBACK")
+	local.PageSize = uint32(db.PageSize())
+	c, err := restore.CheckLocal(ctx, restore.Config{Store: client, Path: path, Beside: name, Schema: o.schema}, local)
+	if err != nil {
+		return Removal{Why: fmt.Errorf("replica: reading the replica: %w", restoreErr(err))}
+	}
+	rm := Removal{End: point(c.End), UnsentFrom: c.Unsent.From, UnsentTo: c.Unsent.To}
+	if c.Fork != nil {
+		f := forkPoint(*c.Fork)
+		rm.Fork = &f
+	}
+	switch {
+	case c.Remove:
+		rm.Fork = nil
+	case c.RestoreErr != nil:
+		rm.Why = fmt.Errorf("replica: the replica could not be restored to compare it: %w", restoreErr(c.RestoreErr))
+	case !c.Same:
+		rm.Why = fmt.Errorf("replica: %s is not the latest state of the replica, at TXID %d", name, c.End.TXID)
+	default:
+		rm.Why = fmt.Errorf("replica: this machine staged TXIDs %d to %d, which the replica does not hold", c.Unsent.From, c.Unsent.To)
+	}
+	return rm
 }
 
 // resolvedName is the name SQLite gives the file it opens at name (its
@@ -162,100 +238,6 @@ func lockDB(name string) (*csqlite.Conn, error) {
 		return nil, fmt.Errorf("replica: %s is open in a process: stop every process that has it open before RemoveLocal (%w)", name, err)
 	}
 	return c, nil
-}
-
-// heldByReplica uploads the staged files of the database name that go on
-// from the end of the replica, restores the replica, and reports whether it
-// is the database db has open, page for page.
-func heldByReplica(ctx context.Context, name string, store Store, db *csqlite.Conn, opt restoreOptions) (bool, error) {
-	client, path, err := store.client()
-	if err != nil {
-		return false, err
-	}
-	r := &replicator{store: store, client: client, path: path, name: name, sched: defaultSchedule(24 * time.Hour)}
-	if err := probe(ctx, client, path); err != nil {
-		return false, err
-	}
-	files, err := listRemote(ctx, client, path)
-	if err != nil {
-		return false, err
-	}
-	end, err := readEnd(ctx, client, files)
-	if err != nil {
-		return false, err
-	}
-	staged, err := capture.Staged(name)
-	if err != nil {
-		return false, err
-	}
-	for _, f := range staged {
-		if f.TXID <= end.txid {
-			continue
-		}
-		// Each goes on from the replica as it ends.
-		if f.Min != end.txid+1 || end.txid > 0 && f.Pre != end.post || end.txid == 0 && f.Min != 1 {
-			return false, nil
-		}
-		if err := r.putFile(ctx, 0, filepath.Join(capture.StageDir(name), ltx.FormatFilename(f.Min, f.TXID))); err != nil {
-			return false, err
-		}
-		end = remoteEnd{txid: f.TXID, post: f.Post}
-	}
-	if end.txid == 0 {
-		return false, nil
-	}
-	b, err := restoreBeside(ctx, client, path, name, opt)
-	if err != nil {
-		return false, err
-	}
-	defer b.remove()
-	if b.txid != end.txid {
-		return false, nil
-	}
-	return samePages(db, b.tmp, b.pageSize)
-}
-
-// samePages says the database db has open holds the pages of the file
-// restored, of size bytes each, and no more.
-func samePages(db *csqlite.Conn, restored string, size int) (bool, error) {
-	f, err := os.Open(restored)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return false, err
-	}
-	if err := beginRead(db); err != nil {
-		return false, err
-	}
-	defer db.Exec("ROLLBACK")
-	n, err := db.PageCount()
-	if err != nil {
-		return false, err
-	}
-	if int64(n)*int64(size) != st.Size() {
-		return false, nil
-	}
-	lock := ltx.LockPgno(uint32(size))
-	mine, theirs := make([]byte, size), make([]byte, size)
-	for p := uint32(1); p <= n; p++ {
-		if p == lock {
-			continue
-		}
-		if err := db.ReadPage(p, mine); err != nil {
-			// Another page size: not the same database.
-			return false, nil
-		}
-		if _, err := f.ReadAt(theirs, int64(p-1)*int64(size)); err != nil {
-			return false, err
-		}
-		if !bytes.Equal(mine, theirs) {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // beginRead opens a read transaction on conn.

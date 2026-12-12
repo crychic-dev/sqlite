@@ -16,9 +16,6 @@ import (
 	"io"
 	"maps"
 	"math/rand/v2"
-	"net/http"
-	"net/http/httptest"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,6 +29,7 @@ import (
 	"github.com/liustack/sqlite/internal/powerloss"
 	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -63,6 +61,8 @@ const (
 	plDeleteFail               // obj.key: the store refused it, or the delete broke
 	plAck                      // n: the commit of transaction n returned
 	plSynced                   // n: a Sync that started after the commit of n returned
+	plHead                     // data: the head state file has a new name, data
+	plHeadSynced               // data: and the folder of the head state file is synced
 )
 
 // plObject is an object of the replica. key is what follows the path of
@@ -77,7 +77,7 @@ type plEntry struct {
 	kind  plKind
 	db    vfs.Change
 	stage capture.Change
-	data  []byte // of the staged file, for capture.ChangeWritten
+	data  []byte // of the staged file, for capture.ChangeWritten, or of the head state file
 	obj   *plObject
 	n     int
 }
@@ -108,6 +108,10 @@ func (e plEntry) String() string {
 		return "store: no delete of " + e.obj.key
 	case plAck:
 		return fmt.Sprintf("commit %d returned", e.n)
+	case plHead:
+		return "head state file: renamed"
+	case plHeadSynced:
+		return "head state file: its folder synced"
 	}
 	return fmt.Sprintf("Sync returned, after commit %d", e.n)
 }
@@ -136,9 +140,9 @@ func (l *plLog) entries() []plEntry {
 	return slices.Clone(l.log)
 }
 
-// plRecord starts the log of the database in dir and of its staging folder
-// stage, until stop.
-func plRecord(t *testing.T, dir, stage string) (l *plLog, stop func()) {
+// plRecord starts the log of the database in dir, of its staging folder
+// stage and of the state file of its head, head, until stop.
+func plRecord(t *testing.T, dir, stage, head string) (l *plLog, stop func()) {
 	l = &plLog{}
 	prefix := dir + string(filepath.Separator)
 	vfs.SetTrace(func(c vfs.Change) {
@@ -164,110 +168,125 @@ func plRecord(t *testing.T, dir, stage string) (l *plLog, stop func()) {
 		}
 		l.add(e)
 	})
+	headcas.SetTrace(func(path string, data []byte, synced bool) {
+		if path != head {
+			return
+		}
+		kind := plHead
+		if synced {
+			kind = plHeadSynced
+		}
+		l.add(plEntry{kind: kind, data: data})
+	})
 	stop = func() {
 		vfs.SetTrace(nil)
 		capture.SetTrace(nil)
+		headcas.SetTrace(nil)
 	}
 	t.Cleanup(stop)
 	return l, stop
 }
 
-// plStore puts a proxy before the store of cfg that writes each upload and
-// delete of the replica into l, before the replicator gets the answer.
-// closeStore closes the proxy once the requests it serves are done: a
-// request the replicator gave up, as Close does to the work under way, can
-// still reach the store after Close returns, and adds to l then.
+// plStore puts a logger in front of the store of cfg that writes each
+// upload and delete of the replica into l, before the replicator gets the
+// answer. The probe of the store is not logged: it has nothing to do with
+// a power loss. closeStore waits for the requests under way: a request the
+// replicator gave up, as Close does to the work under way, still reaches
+// the store, and adds to l then.
 func plStore(t *testing.T, cfg config, l *plLog) (_ config, closeStore func()) {
 	t.Helper()
-	u, err := url.Parse(cfg.URL)
+	api, path, err := cfg.store().open()
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := u.Query()
-	target, err := url.Parse(q.Get("endpoint"))
-	if err != nil {
-		t.Fatal(err)
+	s := &plAPI{storeAPI: api, t: t, l: l, path: path}
+	cfg.api = s
+	return cfg, s.wg.Wait
+}
+
+// plAPI is a store that logs the writes and deletes of the replica at
+// path into l.
+type plAPI struct {
+	storeAPI
+	t    *testing.T
+	l    *plLog
+	path string
+	wg   sync.WaitGroup
+}
+
+// follow gives the key of the replica, and whether the log follows it.
+func (s *plAPI) follow(op, key string) (string, bool) {
+	rel, ok := strings.CutPrefix(key, s.path+"/")
+	if !ok {
+		s.t.Errorf("the test does not follow %s %s", op, key)
 	}
-	base := "/" + u.Host + u.Path + "/" // of the keys of the replica, as paths
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	// The request is signed for the proxy's host, which the store gets.
-	director := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		host := req.Host
-		director(req)
-		req.Host = host
+	return rel, ok && !strings.HasPrefix(rel, "probe/")
+}
+
+// send runs the request do in full, even when the replicator gives it up,
+// so that the log knows what became of it, and logs its outcome before the
+// replicator gets the answer.
+func (s *plAPI) send(ctx context.Context, do func(context.Context) (string, error), done func(error)) (string, error) {
+	type answer struct {
+		etag string
+		err  error
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method == http.MethodGet || req.Method == http.MethodHead {
-			proxy.ServeHTTP(w, req)
-			return
-		}
-		key, ok := strings.CutPrefix(req.URL.Path, base)
-		if !ok || req.URL.RawQuery != "" || req.Method != http.MethodPut && req.Method != http.MethodDelete {
-			t.Errorf("the test does not follow %s %s", req.Method, req.URL)
-			http.Error(w, "not followed", http.StatusNotImplemented)
-			return
-		}
-		obj := &plObject{key: key}
-		if req.Method == http.MethodPut {
-			body, err := io.ReadAll(req.Body)
-			if err != nil {
-				// The replicator gave the upload up before its end, as
-				// Close does to a compaction: the store never gets it.
-				return
-			}
-			obj.body = body
-			req.Body = io.NopCloser(bytes.NewReader(obj.body))
-			obj.meta = map[string]string{}
-			for name, v := range req.Header {
-				if m, ok := strings.CutPrefix(name, "X-Amz-Meta-"); ok {
-					obj.meta[strings.ToLower(m)] = v[0]
-				}
-			}
-			l.add(plEntry{kind: plPut, obj: obj})
-		} else {
-			l.add(plEntry{kind: plDelete, obj: obj})
-		}
-		// The store gets the whole request even when the replicator gives
-		// it up, so that the log knows what became of it. The answer waits
-		// for the log: what the replicator does once it knows comes after
-		// it there.
-		rec := httptest.NewRecorder()
-		proxy.ServeHTTP(rec, req.WithContext(context.WithoutCancel(req.Context())))
-		ok = rec.Code/100 == 2
+	ch := make(chan answer, 1)
+	s.wg.Go(func() {
+		etag, err := do(context.WithoutCancel(ctx))
+		done(err)
+		ch <- answer{etag, err}
+	})
+	select {
+	case a := <-ch:
+		return a.etag, a.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (s *plAPI) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
+	rel, ok := s.follow("PUT", key)
+	if !ok {
+		return s.storeAPI.PutObject(ctx, key, body, size, opt)
+	}
+	b := make([]byte, size)
+	if n, err := body.ReadAt(b, 0); n < len(b) {
+		return "", err
+	}
+	obj := &plObject{key: rel, body: b, meta: maps.Clone(opt.Metadata)}
+	s.l.add(plEntry{kind: plPut, obj: obj})
+	return s.send(ctx, func(ctx context.Context) (string, error) {
+		return s.storeAPI.PutObject(ctx, key, bytes.NewReader(b), size, opt)
+	}, func(err error) {
 		switch {
-		case req.Method == http.MethodDelete && ok:
-			l.add(plEntry{kind: plDeleted, obj: obj})
-		case req.Method == http.MethodDelete:
-			l.add(plEntry{kind: plDeleteFail, obj: obj})
-		case req.Method == http.MethodPut && ok:
-			l.add(plEntry{kind: plPutDone, obj: obj})
-		case req.Method == http.MethodPut && rec.Code == http.StatusPreconditionFailed:
-			l.add(plEntry{kind: plPutThere, obj: obj})
-		case req.Method == http.MethodPut:
-			l.add(plEntry{kind: plPutFail, obj: obj})
+		case err == nil:
+			s.l.add(plEntry{kind: plPutDone, obj: obj})
+		case errors.Is(err, s3.ErrPreconditionFailed):
+			s.l.add(plEntry{kind: plPutThere, obj: obj})
+		default:
+			s.l.add(plEntry{kind: plPutFail, obj: obj})
 		}
-		maps.Copy(w.Header(), rec.Header())
-		w.WriteHeader(rec.Code)
-		w.Write(rec.Body.Bytes())
-	}))
-	t.Cleanup(srv.Close)
-	q.Set("endpoint", srv.URL)
-	u.RawQuery = q.Encode()
-	cfg.URL = u.String()
-	// The requests are signed for the proxy's host: a store that checks the
-	// host a request was signed for, as R2 and AWS do, refuses them.
-	c, path := client(t, cfg)
-	for _, err := range c.List(context.Background(), path+"/", "") {
-		var e *s3.Error
-		if errors.As(err, &e) && e.StatusCode == http.StatusForbidden {
-			t.Skipf("goes through a proxy, which this store refuses: %v", err)
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		break
+	})
+}
+
+func (s *plAPI) Delete(ctx context.Context, key string) error {
+	rel, ok := s.follow("DELETE", key)
+	if !ok {
+		return s.storeAPI.Delete(ctx, key)
 	}
-	return cfg, srv.Close
+	obj := &plObject{key: rel}
+	s.l.add(plEntry{kind: plDelete, obj: obj})
+	_, err := s.send(ctx, func(ctx context.Context) (string, error) {
+		return "", s.storeAPI.Delete(ctx, key)
+	}, func(err error) {
+		if err == nil {
+			s.l.add(plEntry{kind: plDeleted, obj: obj})
+		} else {
+			s.l.add(plEntry{kind: plDeleteFail, obj: obj})
+		}
+	})
+	return err
 }
 
 // plState is the machine and the store at a moment of the log.
@@ -276,8 +295,11 @@ type plState struct {
 	store     map[string]*plObject
 	going     map[*plObject]bool // the uploads under way
 	leaving   map[string]int     // the deletes under way of each key
-	acked     int                // the last commit that returned, -1 for none
-	synced    int                // the last commit a Sync returned after
+	// head is the state file of the head as on the disk, and headNext the
+	// one with its name and no sync of the folder yet, or nil.
+	head, headNext []byte
+	acked          int // the last commit that returned, -1 for none
+	synced         int // the last commit a Sync returned after
 }
 
 // apply is entry seq of the log.
@@ -336,6 +358,10 @@ func (s *plState) apply(seq int, e plEntry) (err error) {
 		s.acked = e.n
 	case plSynced:
 		s.synced = e.n
+	case plHead:
+		s.headNext = e.data
+	case plHeadSynced:
+		s.head, s.headNext = e.data, nil
 	}
 	return nil
 }
@@ -437,19 +463,14 @@ type plCase struct {
 	// durable: a commit that returned is not lost, and the database is
 	// never behind the staged files, so no full copy follows a power loss.
 	durable bool
-	// maintain: the run takes two seconds, in which the replicator also
-	// compacts into levels 1 and 2, takes snapshots, and deletes the level
-	// 0 files compacted and what retention lets go.
-	maintain bool
 }
 
 var plCases = []plCase{
-	{"full", "_pragma=synchronous(FULL)", true, false},
+	{"full", "_pragma=synchronous(FULL)", true},
 	// The WAL is synced at a checkpoint: the commits since can be lost, and
 	// with them what was staged and uploaded of them. The replicator then
 	// uploads a full copy of the database as the next TXID.
-	{"normal", "_pragma=synchronous(NORMAL)", false, false},
-	{"full with compactions", "_pragma=synchronous(FULL)", true, true},
+	{"normal", "_pragma=synchronous(NORMAL)", false},
 }
 
 func TestPowerLoss(t *testing.T) {
@@ -457,16 +478,12 @@ func TestPowerLoss(t *testing.T) {
 	for _, tc := range plCases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig(t)
-			// The probe of New uploads in parts, which the log does not
-			// follow, and has nothing to do with a power loss.
-			cfg.SingleWriter = true
 			cfg.checkpointFrames = 30
 			dir, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}
 			name := filepath.Join(dir, "p.db")
-			dsn := "file:" + name + "?" + tc.pragmas
 			// From outside the driver, as a program run before: a write of
 			// this process through it would make Start fail.
 			outside(t, name,
@@ -483,32 +500,21 @@ func TestPowerLoss(t *testing.T) {
 			if start.db, err = powerloss.Start(dir); err != nil {
 				t.Fatal(err)
 			}
-			l, stop := plRecord(t, dir, capture.StageDir(name))
+			l, stop := plRecord(t, dir, capture.StageDir(name), headState(name))
 			rcfg, closeStore := plStore(t, cfg, l)
 			rcfg.SyncInterval = 2 * time.Millisecond
-			if tc.maintain {
-				rcfg.Retention = 600 * time.Millisecond
-				rcfg.schedule = func(s *schedule) {
-					s.levels = []time.Duration{100 * time.Millisecond, 300 * time.Millisecond}
-					s.keepL0 = 200 * time.Millisecond
-				}
-			}
+			rcfg.DSN = tc.pragmas
 			ctx := context.Background()
 			r, err := New(ctx, name, rcfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if db, err = sql.Open("sqlite", dsn); err != nil {
-				t.Fatal(err)
-			}
+			db = r.db
 			for n := range txns {
 				if err := plCommit(db, n); err != nil {
 					t.Fatal(err)
 				}
 				l.add(plEntry{kind: plAck, n: n})
-				if tc.maintain {
-					time.Sleep(25 * time.Millisecond)
-				}
 				if n%7 == 6 {
 					if err := r.Sync(ctx); err != nil {
 						t.Fatal(err)
@@ -516,34 +522,23 @@ func TestPowerLoss(t *testing.T) {
 					l.add(plEntry{kind: plSynced, n: n})
 				}
 			}
-			db.Close()
 			if err := r.Close(); err != nil {
 				t.Fatal(err)
 			}
 			stop()
-			// The log is whole once the proxy served the requests Close gave up.
+			// The log is whole once the requests Close gave up are done.
 			closeStore()
 			log := l.entries()
 			if t.Failed() {
 				t.FailNow()
 			}
-			// What the store got of each level, and what it deleted.
-			var puts [snapshotLevel + 1]int
-			deletes := 0
+			puts := 0
 			for _, e := range log {
-				switch e.kind {
-				case plPutDone:
-					if level, err := strconv.ParseUint(e.obj.key[:4], 16, 8); err == nil && level <= snapshotLevel {
-						puts[level]++
-					}
-				case plDeleted:
-					deletes++
+				if e.kind == plPutDone {
+					puts++
 				}
 			}
-			t.Logf("the store got %d files of level 0, %d of level 1, %d of level 2, %d snapshots and %d deletes", puts[0], puts[1], puts[2], puts[snapshotLevel], deletes)
-			if tc.maintain && (puts[1] == 0 || puts[2] == 0 || puts[snapshotLevel] < 2 || deletes == 0) {
-				t.Fatal("the run did not compact, take snapshots and delete")
-			}
+			t.Logf("the store got %d objects", puts)
 			plPlay(t, tc, cfg, start, log)
 		})
 	}
@@ -632,7 +627,9 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 	}
 	going := slices.SortedFunc(maps.Keys(s.going), func(a, b *plObject) int { return strings.Compare(a.key, b.key) })
 	for _, o := range going {
-		if s.store[o.key] == nil && arrived() {
+		// The head is written over: a write of it under way arrived or
+		// did not. Every other key is written once.
+		if (s.store[o.key] == nil || o.key == "head") && arrived() {
 			objs = append(objs, o)
 		}
 	}
@@ -644,11 +641,23 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 	cfg.URL = u.String()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	c, path := client(t, cfg)
+	c, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, o := range objs {
-		if err := c.Put(ctx, path+"/"+o.key, bytes.NewReader(o.body), int64(len(o.body)), s3.PutOptions{Metadata: o.meta}); err != nil {
+		if _, err := c.PutObject(ctx, path+"/"+o.key, bytes.NewReader(o.body), int64(len(o.body)), s3.PutOptions{Metadata: o.meta}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// The state file of the head: the one before, or the one with its
+	// name and no sync of the folder after, of the replica at its new URL.
+	hb := s.head
+	if s.headNext != nil && arrived() {
+		hb = s.headNext
+	}
+	if hb != nil {
+		plHeadFile(t, headState(name), hb, cfg.URL)
 	}
 	// POWERLOSS_KEEP names a directory that gets the files of the power
 	// loss that fails, as they were before they were opened.
@@ -662,7 +671,7 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 	// The machine is gone: the replica alone restores a database at a
 	// commit, with every commit a Sync returned after.
 	gone := filepath.Join(dir, "gone.db")
-	if _, err := restore(ctx, gone, cfg, restoreAt{}); err == nil {
+	if _, err := restoreOut(ctx, gone, cfg, restoreAt{}); err == nil {
 		last, err := plCheck(gone)
 		if err != nil {
 			return 0, fmt.Errorf("the replica alone: %w", err)
@@ -683,9 +692,18 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 		errs = append(errs, err)
 		mu.Unlock()
 	}
+	cfg.DSN = tc.pragmas
 	r, err := New(ctx, name, cfg)
+	// With synchronous=NORMAL the database can lose commits the staged
+	// files hold: it is behind them then, which Start cannot tell from a
+	// database another program wrote, and a person puts it after the
+	// replica with the token.
+	var de *DivergedError
+	if !tc.durable && errors.As(err, &de) && de.Token != "" {
+		r, err = New(ctx, name, cfg.with(AcceptLocal(de.Token)))
+	}
 	if err != nil {
-		return 0, fmt.Errorf("New: %w", err)
+		return 0, fmt.Errorf("Start: %w", err)
 	}
 	closed := false
 	defer func() {
@@ -700,19 +718,13 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 	if tc.durable && last < s.acked {
 		return 0, fmt.Errorf("the database is at transaction %d, and the commit of %d returned", last, s.acked)
 	}
-	db, err := sql.Open("sqlite", "file:"+name+"?"+tc.pragmas)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if err := plCommit(db, last+1); err != nil {
+	if err := plCommit(r.db, last+1); err != nil {
 		return 0, err
 	}
 	if err := r.Sync(ctx); err != nil {
 		return 0, fmt.Errorf("Sync: %w", err)
 	}
 	copies = r.c.FullCopies()
-	db.Close()
 	closed = true
 	if err := r.Close(); err != nil {
 		return 0, fmt.Errorf("Close: %w", err)
@@ -728,7 +740,7 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 		return 0, fmt.Errorf("%d full copies: %v", copies, errs)
 	}
 	back := filepath.Join(dir, "back.db")
-	if _, err := restore(ctx, back, cfg, restoreAt{}); err != nil {
+	if _, err := restoreOut(ctx, back, cfg, restoreAt{}); err != nil {
 		return 0, fmt.Errorf("Restore: %w", err)
 	}
 	got, err := plCheck(back)
@@ -739,4 +751,27 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 		return 0, fmt.Errorf("the replica restores transaction %d, the database is at %d", got, last+1)
 	}
 	return copies, nil
+}
+
+// plHeadFile writes b as the state file of the head at path, for the
+// replica at url: a power loss gets a replica of its own, at a path of its
+// own.
+func plHeadFile(t *testing.T, path string, b []byte, url string) {
+	t.Helper()
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, ok, err := headcas.LoadState(path)
+	if err != nil || !ok {
+		t.Fatalf("the state file of the head: %v", err)
+	}
+	if st.URL != "" {
+		st.URL = url
+	}
+	if st.Creating != nil {
+		st.Creating.URL = url
+	}
+	if err := headcas.SaveState(path, st); err != nil {
+		t.Fatal(err)
+	}
 }

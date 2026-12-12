@@ -18,7 +18,6 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
-	"github.com/superfly/ltx"
 )
 
 // While a reader holds frames of the WAL, a PASSIVE checkpoint copies what
@@ -161,7 +160,7 @@ func TestWALLimitAtCommit(t *testing.T) {
 		}
 		return max(st.Size()-32, 0) / (4096 + 24)
 	}
-	staged := func() ltx.TXID {
+	staged := func() uint64 {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.txid

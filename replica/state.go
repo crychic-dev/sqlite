@@ -33,13 +33,7 @@ type stateFile struct {
 	Phase string `json:"phase"` // phaseStarting, phaseReady or phaseClosed
 	URL   string `json:"url"`   // of the replica, which holds no secret
 
-	// AtTXID and AtPost are the state of the replica the database was at,
-	// with nothing staged, as the holder started (replicator.at), 0 for
-	// none.
-	AtTXID uint64 `json:"at_txid,omitempty"`
-	AtPost uint64 `json:"at_post,omitempty"`
-
-	// Latest is the newest state uploaded.
+	// Latest is the end of the last version of the head confirmed.
 	Latest     uint64    `json:"latest_txid,omitempty"`
 	LatestTime time.Time `json:"latest_time,omitzero"`
 
@@ -63,7 +57,7 @@ const (
 
 // The kinds of error of the state file.
 const (
-	errKindConflict    = "conflict"
+	errKindStopped     = "stopped"
 	errKindStagingFull = "staging-full"
 	errKindOther       = "other"
 )
@@ -73,8 +67,8 @@ func errKind(err error) string {
 	switch {
 	case err == nil:
 		return ""
-	case errors.Is(err, ErrConflict):
-		return errKindConflict
+	case errors.Is(err, ErrStopped):
+		return errKindStopped
 	case errors.Is(err, ErrStagingFull):
 		return errKindStagingFull
 	}
@@ -97,8 +91,8 @@ func (s stateFile) err() error {
 	}
 	e := &holderError{text: s.Err}
 	switch s.ErrKind {
-	case errKindConflict:
-		e.kind = ErrConflict
+	case errKindStopped:
+		e.kind = ErrStopped
 	case errKindStagingFull:
 		e.kind = ErrStagingFull
 	}

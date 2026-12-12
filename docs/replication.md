@@ -1,9 +1,10 @@
 ---
-summary: 'How to keep a copy of a database in S3-compatible storage with the replica package, bring it back on a new machine or to an earlier time, what happens when the machine is lost and what the store costs, what replication changes for the program, and its limits'
+summary: 'How to keep a copy of a database in S3-compatible storage with the replica package, bring it back on a new machine or to an earlier time, take it over from another machine, what happens when the machine is lost or the rules are not followed, what the store costs, what replication changes for the program, and its limits'
 read_when:
   - Setting up replication of a database, or restoring one
   - Asked what the replicator guarantees, or what happens while the store is down
   - Asked what a lost machine means for the data, or what replication costs on R2
+  - Start or a write failed with ErrOtherWriter, ErrTakenOver, ErrDiverged, ErrHeadMissing or ErrStopped
   - Looking at the data before a bad deploy, replacing the local database, or moving a replicated database to another machine
   - Changing the user-facing behavior of replica
 audience: users
@@ -17,9 +18,15 @@ The `replica` package keeps a copy of a database in S3-compatible storage (AWS S
 
 ## What it is for, and what it is not
 
-It is for a backup that never breaks. A restore gives back a state the database really had, from one history, and a `Sync` that returned without an error means the data is in the store. When something goes wrong, the backup must be right in the end, even if a person has to step in: a replicator that should not upload stops and says so, and nothing it wrote mixes into the history.
+It is for a backup that never breaks. What it promises:
+
+- A restore gives back a state the database really had, from one history, never a mix of two.
+- A `Sync` that returned without an error means the data is in that history, in the store.
+- A lost machine loses only the writes no `Sync` waited for: about the last second.
 
 It is not for failing over by itself or keeping a database up across machines. When a machine is lost, a person starts the program on another one and it restores the backup. The replicator never trades the backup's correctness for running without a pause or without a person. If a program must keep every write through the loss of a machine, with no manual step, it needs a distributed database, not a backup.
+
+Use it by the rules on this page, and the driver keeps the promises above. Outside them, what happens is yours to handle, and the driver keeps two things only: the backup is not broken, and it tells you loudly what happened. What each case does, and how to handle it step by step, is in [when the rules are not followed](#when-the-rules-are-not-followed).
 
 ## Start
 
@@ -54,7 +61,7 @@ if err := replica.Start(ctx, db, replica.Store{URL: url}); err != nil {
 
 That is the whole setup: one line more than without replication. The name of the database is only in the line that opens it, and `db.Close()` ends replication. Call `Start` right after opening the database, before migrations and `queue.New`: `Start` fails if a statement of your process wrote to the database file through this driver before it, so that the mistake shows the first time the program runs. That counts every write since the process first opened the file while it was not replicated, through any `*sql.DB`, also one closed since, and also a write after `db.Close` ended replication, by a connection that was still in use: a later `Start` in the same process fails then. `PRAGMA` settings in the DSN, such as `_pragma=user_version(3)`, do not count as writes. A write through another database's connection that attached the file (`ATTACH`) and detached it again is not seen. The check is there to catch the mistake while you develop, not to guard the data: a process keeps the last 1024 files it saw written, and on a file system that does not record when a file was made (some on Linux), a file renamed, or deleted and made again at its path, can be taken for another. What `Start` finds in the database is checked all the same ([a new machine](#a-new-machine)).
 
-`Start` also fails when the store cannot be reached (in the process that uploads: see [several processes](#several-processes-on-one-machine)), for a database not in WAL mode (one opened with `_pragma=journal_mode(delete)`, say: `sqlite.Open` and `sql.Open` choose WAL), and for a database in memory or opened read-only. It fails for a `*sql.DB` whose connector another package wraps (as tracing packages do), as `sqlite.OptimizePool` does.
+Each `Start` checks that the store keeps the conditional writes the replica needs ([stores](#stores)), reads the head of the replica (`<path>/head`, the one object that names what the replica holds), and writes it once, so that this process is its one writer from then on. It fails when the store cannot be reached (in the process that uploads: see [several processes](#several-processes-on-one-machine)), when another machine writes the replica (`replica.ErrOtherWriter`, [a new machine](#a-new-machine)), when the database is not where the replica ends (`replica.ErrDiverged`, [below](#when-the-database-and-the-replica-went-apart)), for a database not in WAL mode (one opened with `_pragma=journal_mode(delete)`, say: `sqlite.Open` and `sql.Open` choose WAL), and for a database in memory or opened read-only. It fails for a `*sql.DB` whose connector another package wraps (as tracing packages do), as `sqlite.OptimizePool` does. A `Start` that fails for another machine or the database wrote nothing to the store.
 
 Write nothing to the database until `Start` returned. A write of your process before it makes it fail. While it restores the replica into a new database, it holds the write lock for about a second per GB: a write of another process waits for it, and fails with `database is locked` if that takes longer than its busy timeout.
 
@@ -72,38 +79,82 @@ Options of `Start` you may want to change:
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `replica.SyncInterval(d)` | 1s | How often committed changes are copied into the staging folder. Longer means fewer uploads, and more writes lost with the machine |
-| `replica.Retention(d)` | 24h | How far back a restore can go at least. A snapshot of the database is uploaded every `Retention` or once a day, whichever is more often |
+| `replica.SyncInterval(d)` | 1s | How often committed changes are copied into the staging folder and uploaded. Longer means fewer uploads, and more writes lost with the machine |
+| `replica.Retention(d)` | 24h | How far back a restore can go at least. This version deletes nothing from the replica, so a restore can go back to its start |
 | `replica.StagingLimit(n)` | 1 GiB | Staging stops once staged changes not uploaded pass this size (for example, while the store is down) |
-| `replica.OnEvent(f)` | none | Gets what replication does on its own (a restore, a full copy) and the errors of its work in the background, as they happen ([health](#health)) |
+| `replica.OnEvent(f)` | none | Gets what replication does on its own (a restore, a full copy, a stop) and the errors of its work in the background, as they happen ([health](#health)) |
+| `replica.TakeOver(token)` | none | Takes the replica over from the machine that writes it, with the token of its `ErrOtherWriter` ([a new machine](#a-new-machine)) |
+| `replica.AcceptLocal(token)` | none | Puts the database as it is after the end of the replica, with the token of its `ErrDiverged` ([below](#when-the-database-and-the-replica-went-apart)) |
+| `replica.AlwaysTakeOver()` | off | Takes the replica over with no token whenever the database is empty: only for a machine with no disk that lasts ([below](#a-machine-with-no-disk-that-lasts)) |
 
 ## A new machine
 
-On a new machine, run the same lines. `sqlite.Open` makes an empty database, and when `Start` finds the database empty and the replica holding one, it restores the latest state of the replica into it before it returns, with every check a restore makes ([below](#restoring-to-a-file)). `replica.OnEvent` gets an `EventRestored` with the TXID, and `Status` counts it in `Restores`.
+One machine writes a replica: the one whose staging folder (`app.db-replica/`) wrote the head last. Another machine that starts with the same URL is refused with `replica.ErrOtherWriter` and writes nothing, so that a laptop with a copy of the production settings never writes over the backup. To move the replica to a new machine, or to bring it back after the machine was lost:
 
-"Empty" means the database is new, with what the WAL holds: nothing in `sqlite_schema` (no table, index, view or trigger), no page but the first, and no change of the schema ever made in it (its schema cookie, which `PRAGMA schema_version` reads, is 0). A database whose tables were all dropped is not empty: it is a state of its own, and `Start` never restores the replica over it. `user_version` and `application_id` do not count, so a DSN may set them, as each connection opens: the restored database has the replica's. Replacing it loses nothing. SQLite gives the restored database the schema version and change counter of the new one, so its first page differs from the replica's: `Start` uploads that one page as the replica's next state, not the database. A URL whose path has a typo points to an empty replica, and `Start` cannot tell that from a first start: it starts a new replica there. On a new machine, `Status` with `Restores` at 0 means the URL found nothing to restore: check it. A bucket, an endpoint or credentials that are wrong are errors.
+1. Stop the program on the old machine if it runs. Its `db.Close` uploads the last writes.
+2. Start the program on the new machine. `Start` fails with an `*replica.OtherWriterError` that says which machine wrote the replica last and where it ends, and holds a token.
+3. Start it again with the token, given once, for this start only: from a flag or an environment variable you set for this run and take away after, never from the configuration.
+
+```go
+err := replica.Start(ctx, db, store, replica.TakeOver(os.Getenv("REPLICA_TAKEOVER")))
+```
+
+An empty token is no token: the same line serves every start. The token takes over the version of the head it came from and no other. If the old machine still runs and writes, the head moves on, the token is void, and the new machine gets `ErrOtherWriter` again with a new token: that says the old one is alive. Stop it first.
+
+With the token, `sqlite.Open` makes an empty database, and `Start` restores the latest state of the replica into it before it returns, with every check a restore makes ([below](#restoring-to-a-file)). `replica.OnEvent` gets an `EventRestored` with the TXID, and `Status` counts it in `Restores`. From then on this machine writes the replica, and the old one, if it ever writes again, stops ([taken over](#taken-over)).
+
+"Empty" means the database is new, with what the WAL holds: nothing in `sqlite_schema` (no table, index, view or trigger), no page but the first, and no change of the schema ever made in it (its schema cookie, which `PRAGMA schema_version` reads, is 0). A database whose tables were all dropped is not empty: it is a state of its own, and `Start` never restores the replica over it. `user_version` and `application_id` do not count, so a DSN may set them, as each connection opens: the restored database has the replica's. Replacing it loses nothing. SQLite gives the restored database the schema version and change counter of the new one, so its first page differs from the replica's: `Start` uploads that one page as the replica's next state, not the database.
+
+A first start, with no replica at the URL, makes one: a snapshot of the database, and the head. A URL whose path has a typo points to an empty path, and `Start` cannot tell that from a first start: it starts a new replica there. A machine that wrote another replica before says so with an `EventNewReplica`, which names the old URL, the old replica and where it ended. A bucket, an endpoint or credentials that are wrong are errors.
 
 Run migrations after `Start` returned, on every machine: a migration that runs first makes tables in the new database, `Start` can no longer restore into it and fails with `replica.ErrDiverged`. The same goes for a migration that another process runs, such as a command that runs before the server starts: open the database the same way and call `replica.Start` first, then migrate and close it, or run it only once the server's `Start` returned.
 
 If the replica's pages are of another size than the new database's (8192 bytes against the default 4096, say), `Start` fails and copies nothing. A database in WAL mode cannot change its page size, and rebuilding the replica with other pages (`VACUUM`) can renumber the rows of a table with no `INTEGER PRIMARY KEY`, which would not be the state the replica holds. The error says what to do: delete the new database with its `-wal` and `-shm`, which hold nothing yet, and open it with the replica's page size, `_pragma=page_size(8192)`. A program that opens its database the same way on every machine never meets this.
 
+### A machine with no disk that lasts
+
+On a platform that starts each instance with an empty disk and runs one instance at a time (Fly Machines with no volume, Cloud Run and the like, with deploys that stop the old instance first), every start is a new machine. `replica.AlwaysTakeOver()` takes the replica over with no token whenever the database is empty, and restores it:
+
+```go
+err := replica.Start(ctx, db, store, replica.AlwaysTakeOver())
+```
+
+A database that holds data is not taken over this way: it gets `ErrOtherWriter` as without the option. Use it only where the platform makes sure one instance runs at a time. When a deploy starts the new instance before it stops the old one, the new one takes the replica over at once, the old one stops writing, and the writes of its last round (about a second) are not in the replica. A laptop with these settings and an empty database takes over production ([the table below](#when-the-rules-are-not-followed)).
+
+## When the database and the replica went apart
+
+`Start` fails with `replica.ErrDiverged`, and writes nothing, when the database is not where the replica ends, nor goes on from there. It happens after the database was changed while the program was stopped (with the `sqlite3` shell or another tool that checkpointed), replaced or copied in by hand, when an old disk image is started, and after a power loss with `synchronous=NORMAL` cut commits the replica already holds. The `*replica.DivergedError` says where each one is, and holds a token. Look at both first, then:
+
+- **To keep the local database**, start with the token, given once:
+
+  ```go
+  err := replica.Start(ctx, db, store, replica.AcceptLocal(os.Getenv("REPLICA_ACCEPT")))
+  ```
+
+  The database as it is becomes the next state of the replica, uploaded as a full copy (`EventFullCopy`). Every earlier state stays in the replica, by TXID and by time.
+
+- **To keep the replica**, [start over from the replica](#starting-over-from-the-replica).
+
+`TakeOver` and `AcceptLocal` can be given together, when a machine gets `ErrOtherWriter` and then `ErrDiverged`. Change data through the program itself, so that this never comes up.
+
 ## What changes for your program
 
 - **Writes never wait for S3.** Commits are copied into a staging folder beside the database (`app.db-replica/`) and uploaded in the background. A slow or down store never slows a write or makes it fail.
-- **The database stays in WAL mode, and the replicator runs the checkpoints.** While replication runs, `PRAGMA wal_checkpoint`, setting `wal_autocheckpoint`, any `journal_mode` other than WAL and `locking_mode=EXCLUSIVE` return an error, also on connections that were open before `Start` and in statements prepared before it. The replicator checkpoints every time the WAL grows by 4000 frames (about 16 MB with 4 KiB pages). Once the WAL passes `_wal_limit` (64 MiB by default), the checkpoint waits up to 100 ms for readers so the WAL can start over, just as the driver does without replication ([architecture.md](architecture.md#a-limit-on-the-length-of-the-wal)). Frames still held by a read transaction stay, so a read that never ends lets the WAL grow. The replicator keeps a read transaction of its own open from one read of the WAL to the next, so that no frame leaves the WAL before it is staged. When it waits for readers past `_wal_limit`, it trades that read for one that reads only the database file, once every frame is copied there, and it keeps none while staging is stopped, so it does not keep the WAL from starting over. Snapshots and full copies read the whole database like any other reader, so the WAL grows by whatever is written while they run. On a large database or a slow disk, it grows by more than 4000 frames.
-- **A checkpoint of another program cannot drop changes.** Writes of another process (such as the sqlite3 shell or another program) are staged and uploaded with the others. Because of the read the replicator keeps, its checkpoints copy only what the replicator has staged, and the WAL starts over only when everything in it was staged. So `PRAGMA wal_checkpoint(TRUNCATE)` or `(RESTART)` there usually reports busy. It succeeds only right after the replicator copied the whole WAL into the database file and before anything new was written, and then nothing is lost: every change in the WAL was already staged. If the replicator still finds that the WAL went on in a way it did not see, it stages a full copy of the database and reports it (`EventFullCopy`). Nothing is lost, but the whole file must be uploaded.
+- **The database stays in WAL mode, and the replicator runs the checkpoints.** While replication runs, `PRAGMA wal_checkpoint`, setting `wal_autocheckpoint`, any `journal_mode` other than WAL and `locking_mode=EXCLUSIVE` return an error, also on connections that were open before `Start` and in statements prepared before it. The replicator checkpoints every time the WAL grows by 4000 frames (about 16 MB with 4 KiB pages). Once the WAL passes `_wal_limit` (64 MiB by default), the checkpoint waits up to 100 ms for readers so the WAL can start over, just as the driver does without replication ([architecture.md](architecture.md#a-limit-on-the-length-of-the-wal)). Frames still held by a read transaction stay, so a read that never ends lets the WAL grow. The replicator keeps a read transaction of its own open from one read of the WAL to the next, so that no frame leaves the WAL before it is staged. When it waits for readers past `_wal_limit`, it trades that read for one that reads only the database file, once every frame is copied there, and it keeps none while staging is stopped, so it does not keep the WAL from starting over. Full copies read the whole database like any other reader, so the WAL grows by whatever is written while they run.
+- **A checkpoint of another program cannot drop changes.** Writes of another process (such as the sqlite3 shell or another program) are staged and uploaded with the others. Because of the read the replicator keeps, its checkpoints copy only what the replicator has staged, and the WAL starts over only when everything in it was staged. So `PRAGMA wal_checkpoint(TRUNCATE)` or `(RESTART)` there usually reports busy. It succeeds only right after the replicator copied the whole WAL into the database file and before anything new was written, and then nothing is lost: every change in the WAL was already staged. If the replicator still finds that the WAL went on in a way it did not see, it stages a full copy of the database and reports it (`EventFullCopy`). Nothing is lost, but the whole file must be uploaded. Do not let other programs checkpoint a replicated database all the same: in one rare order of events, a checkpoint of another process could have a state staged that never existed.
 - **A failed sync of the WAL or the database costs a full copy.** Either one stops the WAL, and the replicator learns only that it stopped. When the sync of the WAL failed, the writes cut from it may already have been uploaded. When the sync of the database failed, nothing is cut. Either way, once the WAL works again the replicator stages a full copy of the database and reports it ([architecture.md](architecture.md#when-a-sync-of-the-wal-or-the-database-fails)).
+- **Writes stop for good when another machine took the replica over** ([taken over](#taken-over)), or the head of the replica is gone: each write to the database in this process fails with `replica.ErrStopped`, and reads go on. Only a new process writes again.
 - **One process uploads a database file at a time** ([several processes](#several-processes-on-one-machine)), and one `Start` per file in a process: a second one in the same process fails.
 - **A replicated file cannot be attached.** Running `ATTACH` on it fails, whether from another database's connection or its own, in the process that uploads and in those that follow it, because writes through `ATTACH` would go around the replicator. Likewise, `Start` fails while a connection has the file attached.
 - **A replicated file has one name.** `Start` fails on a database file with more than one name (hard links): SQLite keeps a WAL for each name, and processes that open two names would each replicate the file.
-- **Disk:** the staging folder holds unuploaded changes and the last full copy of the database. Leave room for `StagingLimit`, your largest transaction, a snapshot and your largest merge. Staging stops only after pending data passes `StagingLimit`, so the final staged write (such as a large transaction) can push usage above the limit. Snapshots and merges also use the folder for a while. A snapshot needs one copy of the database. A merge downloads all of its input files (up to 256) before writing the merged output beside them, so a database that rewrites most of its pages every minute may need space for many copies of itself during an hourly merge. A restore on a new machine needs room for one more copy of the database while it runs.
+- **Disk:** the staging folder holds unuploaded changes and the last staged file. Leave room for `StagingLimit`, your largest transaction and a full copy of the database. Staging stops only after pending data passes `StagingLimit`, so the final staged write (such as a large transaction) can push usage above the limit. A restore on a new machine needs room for one more copy of the database, and for the files it downloads, while it runs.
 - **CPU:** copying each commit costs a little on the writer's side. [Benchmarks](benchmarks.md#replication) has the numbers.
 
 ## How far behind the copy is
 
-When the store is up and nothing is backlogged, the copy is usually `SyncInterval` plus one upload behind the last commit. Files upload one at a time. A merge uploads the files staged between its downloads, but a snapshot holds them until it is uploaded, so the copy can fall further behind after an outage, against a distant store, or while the snapshot of a large database goes up.
+When the store is up and nothing is backlogged, the copy is usually `SyncInterval` plus one round of uploads behind the last commit. A round uploads the files staged since the last one, then writes the head that names them: they are in the replica once the head is written.
 
-If a write must reach the store before you go on, call `replica.Sync`: once it returns without an error, everything committed before the call is in the store. The `Point` it returns names that state, and a restore can go back to it later:
+If a write must reach the store before you go on, call `replica.Sync`: once it returns without an error, everything committed before the call is in the replica's history. The `Point` it returns names that state, and a restore can go back to it later:
 
 ```go
 p, err := replica.Sync(ctx, db)
@@ -113,7 +164,7 @@ A `Point` has a `TXID` and a `Time`. A TXID numbers replica files: each copy int
 
 ## Health
 
-`replica.Status` gives a `replica.State`, where replication of a database is: what it does now (`Phase`), the process of this machine that uploads (`Replicator`), the newest state in the replica, how long the oldest commit not in the replica yet has waited, the bytes waiting, what keeps the replica behind, and the restores and full copies since `Start`. For a health check:
+`replica.Status` gives a `replica.State`, where replication of a database is: what it does now (`Phase`), the process of this machine that uploads (`Replicator`), the newest state in the replica (`Latest`), the replica, epoch and version of the head this process writes, how long the oldest commit not in the replica yet has waited, the bytes waiting, what keeps the replica behind, where this machine's history left the replica once it was taken over (`Fork`), and the restores and full copies since `Start`. For a health check:
 
 ```go
 s, err := replica.Status(db)
@@ -122,9 +173,9 @@ if err != nil || s.Err != nil || s.Lag > time.Minute {
 }
 ```
 
-`s.Err` is nil when nothing keeps the replica behind. It is the error of the last upload, an error matching `replica.ErrStagingFull` while staging is stopped, one matching `replica.ErrConflict` once uploads stopped for good (`Phase` is then `replica.PhaseStopped`), or the error of the last copy into the staging folder that failed, such as a folder that cannot be written, until one goes through. `sqlite.Stats()` reports the same numbers in `Replica`, for a status page with everything ([stats.md](stats.md)).
+`s.Err` is nil when nothing keeps the replica behind. It is the error of the last upload, an error matching `replica.ErrStagingFull` while staging is stopped, a `*replica.StoppedError` once replication stopped for good (`Phase` is then `replica.PhaseStopped`, and the error also matches why: `replica.ErrTakenOver`, `replica.ErrHeadMissing`), or the error of the last copy into the staging folder that failed, such as a folder that cannot be written, until one goes through. `sqlite.Stats()` reports the same numbers in `Replica`, for a status page with everything ([stats.md](stats.md)).
 
-The package prints nothing and logs nothing. What replication does on its own goes to `replica.OnEvent`, if you give it, as it happens: a restore (`EventRestored`), a full copy and why (`EventFullCopy`), a failed upload (`EventUploadFailed`, the first and then at most one a minute) and the uploads that go through again (`EventUploadsResumed`), staging stopped (`EventStagingFull`), another replicator (`EventConflict`), a takeover from another process (`EventTookOver`), and a takeover that failed (`EventTakeoverFailed`, the first and then at most one a minute). `OnEvent` runs in a goroutine of its own, one event at a time, with no lock of the replication held, so it may call `Sync` or `Status`. While it has not returned, only the latest event of each kind waits for it, and `db.Close` returns once it got those that wait. An `Event` logs as a group with `log/slog`, so a program that wants a log line writes one line:
+The package prints nothing and logs nothing. What replication does on its own goes to `replica.OnEvent`, if you give it, as it happens: a restore (`EventRestored`), a full copy and why (`EventFullCopy`), a failed upload (`EventUploadFailed`, the first and then at most one a minute) and the uploads that go through again (`EventUploadsResumed`), staging stopped (`EventStagingFull`), another machine that took the replica over (`EventTakenOver`), replication stopped for another reason (`EventStopped`), a new replica made at an empty path by a machine that wrote another one (`EventNewReplica`), a takeover from another process of this machine (`EventTookOver`), and such a takeover that failed (`EventTakeoverFailed`, the first and then at most one a minute). `OnEvent` runs in a goroutine of its own, one event at a time, with no lock of the replication held, so it may call `Sync` or `Status`. While it has not returned, only the latest event of each kind waits for it, and `db.Close` returns once it got those that wait. An `Event` logs as a group with `log/slog`, so a program that wants a log line writes one line:
 
 ```go
 replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
@@ -132,7 +183,7 @@ replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
 }))
 ```
 
-The function runs on a goroutine of the replicator, or in `Start` and `db.Close`: it should return soon, and must not call `db.Close` or wait for a write. The errors `Start`, `Sync` and `db.Close` return carry their facts in fields, for `errors.As`: `*replica.DivergedError`, `*replica.OtherReplicaError` and `*replica.CloseError`.
+The function runs on a goroutine of the replicator, or in `Start` and `db.Close`: it should return soon, and must not call `db.Close` or wait for a write. The errors `Start`, `Sync`, writes and `db.Close` return carry their facts in fields, for `errors.As`: `*replica.OtherWriterError`, `*replica.TakenOverError`, `*replica.HeadMissingError`, `*replica.DivergedError`, `*replica.StoppedError`, `*replica.OtherReplicaError` and `*replica.CloseError`.
 
 ## Shutting down
 
@@ -149,9 +200,9 @@ Closing another `*sql.DB` of the same file does not end replication: only the on
 
 ## When the machine is lost
 
-A single failed disk is handled by the RAID or replicated volume under your VPS. This replica covers the rarer case where the whole machine and its disks are lost: a new machine restores the database with every commit up to about the last second. Any commits from that final second are the ones not uploaded yet.
+A single failed disk is handled by the RAID or replicated volume under your VPS. This replica covers the rarer case where the whole machine and its disks are lost: a new machine takes the replica over ([a new machine](#a-new-machine)) and restores the database with every commit up to about the last second. Any commits from that final second are the ones not uploaded yet.
 
-Measured with `TestLostOnKill` ([bench/README.md](../bench/README.md)): a process replicates to Cloudflare R2 with default settings while goroutines insert rows, then gets SIGKILL so uploads stop immediately, just as when a machine is lost. The replica is restored on the same machine and compared against every write the process had acknowledged. Setup: Apple M4, home internet to R2, 10 s of writes before each kill:
+Measured with `TestLostOnKill` ([bench/README.md](../bench/README.md)) on the previous format of the replica, which uploaded one object per round where this one uploads two: a process replicates to Cloudflare R2 with default settings while goroutines insert rows, then gets SIGKILL so uploads stop immediately, just as when a machine is lost. The replica is restored on the same machine and compared against every write the process had acknowledged. Setup: Apple M4, home internet to R2, 10 s of writes before each kill:
 
 | Writes a second | Kills | Acknowledged writes missing | Newest write in the replica, before the kill | Restore |
 | --: | --: | --: | --: | --: |
@@ -170,13 +221,15 @@ When a write must not be lost even then, call `replica.Sync` before you answer t
 
 ### What it costs on R2
 
-An active database uploads about one file a second while writes happen and nothing while idle, plus one merge per minute and one per hour. R2 counts each upload as a Class A operation: 1 million a month are free, then $4.50 per million, with free downloads ([R2 pricing](https://developers.cloudflare.com/r2/pricing)). A database written to every second of a 30-day month makes about 2.6 million uploads, costing about $7. A database written to for fewer than about 11 days' worth of seconds stays in the free tier. `replica.SyncInterval(3 * time.Second)` also keeps any database in the free tier, making the window about 3 s.
+An active database makes one round of uploads a second while writes happen and nothing while idle. A round is two uploads: the staged file and the head. R2 counts each upload as a Class A operation: 1 million a month are free, then $4.50 per million, with free downloads ([R2 pricing](https://developers.cloudflare.com/r2/pricing)). A database written to every second of a 30-day month makes about 5.2 million uploads, costing about $19. `replica.SyncInterval(6 * time.Second)` keeps any database in the free tier, making the window about 6 s. Each `Start` adds a few small writes to check the store.
 
 ## While the store is down
 
 Writes go on as usual and changes pile up in the staging folder. Any request that fails with a temporary error (no response, 5xx or 429) is tried again up to twice within a second or two, so an occasional dropped connection or brief 503 does not fail the job. After that, the job tries again with longer waits after each failure, up to a minute apart. `OnEvent` gets `EventUploadFailed` at the first failure and at most once a minute after, and `EventUploadsResumed` once uploads go through again.
 
 Once staged changes pass `StagingLimit`, staging stops, `OnEvent` gets `EventStagingFull`, and `Status.Err` matches `replica.ErrStagingFull`. Checkpoints still run, so the WAL does not grow because the store is down. When the store comes back and the staged files finish uploading, the replicator uploads a full copy of the database and goes on staging from there. Changes written while staging was stopped do not have their own restore points. If the machine is lost while the store is down, any unuploaded changes are lost with it: no design can keep them while the store cannot be reached.
+
+A `Start` needs the store, to read and write the head. So does another process of the machine that takes over from the one that uploaded ([several processes](#several-processes-on-one-machine)): until the store answers, it tries again, and the writes of that time wait in the WAL.
 
 ## Looking at an earlier state
 
@@ -186,27 +239,77 @@ The database only goes forward: no earlier state ever becomes the replica's stat
 p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 ```
 
-`replica.At(t)` picks the state just before `t`. A `Point` that `Sync` returned picks one exactly: `replica.AtTXID(p.TXID)`. Read the copy with any SQLite tool, and write what you want back to the database as new writes, through the program. `Start` on the copy fails with `replica.ErrDiverged`, unless it is the latest state.
+`replica.At(t)` picks the last state staged before `t`. A `Point` that `Sync` returned picks one exactly: `replica.AtTXID(p.TXID)`. Read the copy with any SQLite tool, and write what you want back to the database as new writes, through the program. `Start` on the copy fails, unless it is the latest state.
 
 ## Moving to another machine
 
-Stop the program on the old machine first: its `db.Close` uploads the last writes. Then start the program on the new machine with no database there: `Start` restores the replica into it, as on [a new machine](#a-new-machine).
+Stop the program on the old machine first: its `db.Close` uploads the last writes. Then start the program on the new machine with no database there, and take the replica over with the token of the error, as on [a new machine](#a-new-machine).
 
-If the old program still runs when the new one starts, one of them is refused on its next upload and stops uploading with `replica.ErrConflict` ([limits](#one-replicator-per-replica)). Its writes stay in its local database.
+If the old program still runs when the new one takes over, the old one stops writing at its next upload ([taken over](#taken-over)). Its last writes stay on its disk: [bring them back](#bringing-writes-back).
+
+## Taken over
+
+When another machine took the replica over, this one learns it at its next write of the head: replication stops with `replica.ErrTakenOver`, `OnEvent` gets `EventTakenOver`, and from then on each write to the database in this process fails with `replica.ErrStopped`, also `Sync`. Reads go on. The `*replica.TakenOverError` says which machine writes the replica now, and the fork point: the replica holds this machine's states up to that TXID, and what it wrote after is only on its disk. `Status` gives the fork point too (`Fork`).
+
+A fork point can be a lower bound (`ForkPoint.LowerBound`), for a clone of a machine with its memory, which wrote under the same epoch: the replica may hold some writes after it. When the fork is older than the oldest snapshot the replica keeps (`ForkPoint.BeforeOldest`), the error names that snapshot instead.
+
+Stop the program there. Then either [bring its writes back](#bringing-writes-back), [start over from the replica](#starting-over-from-the-replica), or, to keep this machine's database and drop what the other machine wrote, stop the other machine and start this one again with `TakeOver` and, when it then gets `ErrDiverged`, `AcceptLocal`: what the other machine wrote is then not in the latest state, only in the history of the replica, by TXID.
+
+### Bringing writes back
+
+To find what a machine that was taken over wrote after the fork, and write it back:
+
+1. Stop the program on that machine.
+2. Run `RemoveLocal` there ([below](#replacing-the-local-database)). When the database holds writes the replica does not, it is moved aside, with its staging folder, into `app.db.removed-<time>`, never deleted or uploaded, and the result holds the fork point (`Removal.Fork`). When it removed the database instead, the machine held nothing the replica lacks: you are done.
+3. Restore the replica at the fork point, and at its latest state:
+
+   ```go
+   if _, err := replica.RestoreFile(ctx, "base.db", store, replica.AtTXID(fork.TXID)); err != nil {
+   	return err
+   }
+   if _, err := replica.RestoreFile(ctx, "latest.db", store); err != nil {
+   	return err
+   }
+   ```
+
+   The fork point is in the result of `RemoveLocal`, in the `ErrTakenOver` of that machine, in the `ErrOtherWriter` it gets when it starts again, and in its `Status`: any one will do. When it is a lower bound, part of what follows may be in the replica already: step 5 finds it.
+4. `sqldiff base.db app.db.removed-…/app.db` lists what that machine changed after the fork.
+5. Check each change against `latest.db`. Leave out what is there already (a clone may have uploaded it, or the program retried it), and let a person decide on rows the new writer changed since. Write the rest back through the program that runs now, as new writes.
+
+When the error says the fork is before the oldest snapshot, use that snapshot's TXID for `base.db`. Step 4 then also lists the changes the new writer made after the fork, backward (a balance it set from 100 to 200 shows as set back to 100). Do not write the list back as it is: write back only what you can tell this machine did from elsewhere, such as the program's logs or a time column.
+
+### Starting over from the replica
+
+To drop this machine's database and take the latest state of the replica instead, with this machine as the writer:
+
+1. Stop the program on this machine. Make sure no other machine writes the replica, and stop it if one does.
+2. Run `RemoveLocal`. When the database holds writes the replica does not, it is moved aside, not deleted.
+3. Start the program. This machine no longer knows the replica, so `Start` fails with `ErrOtherWriter`: start again with its token, and it restores the latest state and writes the replica from then on. With `AlwaysTakeOver()` that happens on the first start.
+
+### Going back to the fork point
+
+To make the replica's latest state the one at the moment a machine was taken over, dropping what other machines wrote after (it stays in the history of the replica, by TXID):
+
+1. Stop the program on every machine.
+2. Run `RemoveLocal` on the machine that is to write.
+3. `RestoreFile(ctx, "app.db", store, replica.AtTXID(fork.TXID))`, into the place of the database.
+4. Start the program. When it gets `ErrOtherWriter`, start again with `TakeOver` and its token, and when it then gets `ErrDiverged`, with both tokens (`TakeOver` and `AcceptLocal`).
+
+When the fork point is the new empty database of a replica that was taken over before anything was written (TXID 1), there is no data to go back to, and an empty database is restored, not taken as the local one. Use a new path for the replica, and delete the old one with the store's tools.
 
 ## Checking that the backup restores
 
-A backup never restored is not known to be one. `replica.Verify` restores the replica into a temporary file, with every check a restore makes, and removes it:
+A backup never restored is not known to be one. `replica.Verify` restores the latest state of the replica into a temporary file, with every check a restore makes, and removes it:
 
 ```go
 p, err := replica.Verify(ctx, store)
 ```
 
-It only reads the replica, so it can run anywhere, at any time, beside the program. It needs room for one copy of the database in `os.TempDir()`. Run it now and then, from a job of its own.
+It only reads the replica, so it can run anywhere, at any time, beside the program. It needs room for one copy of the database in `os.TempDir()`, and for the files it downloads. Run it now and then, from a job of its own.
 
 ## Restoring to a file
 
-`replica.RestoreFile(ctx, "copy.db", store)` rebuilds a database from the replica as a new file: the latest state, or the one `replica.At` or `replica.AtTXID` picks. It downloads the newest snapshot that fits and every file after it. It checks each file's own checksum, the database's checksum after applying it, and the database's checksum before applying it when it starts where the previous file ended. It then runs `PRAGMA integrity_check` on the result, and puts the file in place only after every check passes. It never writes over a file, nor beside a WAL or journal that is there, and leaves nothing beside the file. The program does not need it: `Start` restores the latest state into a new database itself.
+`replica.RestoreFile(ctx, "copy.db", store)` rebuilds a database from the replica as a new file: the latest state, or the one `replica.At` or `replica.AtTXID` picks. It reads the head and the list of files it names, with no listing of the bucket, downloads the newest snapshot that fits and every file after it, and checks each one: its SHA-256, the state of the database before it, and the state after applying it. It then runs `PRAGMA integrity_check` on the result, and puts the file in place only after every check passes. It never writes over a file, nor beside a WAL or journal that is there, and leaves nothing beside the file. The program does not need it: `Start` restores the latest state into a new database itself.
 
 If an index uses a collation or a function of your program (`x COLLATE fold`, or an index on an expression that calls one), `PRAGMA integrity_check` needs them, as SQLite does to read that index. `Start` takes them from the database it is given. Give them to `RestoreFile`, `Verify` and `RemoveLocal` with `replica.DriverOptions`, the options you give `sqlite.Open` (those of `sqlite.Register` count without it). Without them, the check fails and the error names `DriverOptions`:
 
@@ -216,22 +319,26 @@ p, err := replica.RestoreFile(ctx, "copy.db", store, replica.DriverOptions(sqlit
 
 ## Replacing the local database
 
-When the database and the replica went apart, `Start` fails with `replica.ErrDiverged` and an error that says where each is and what to do. It happens on a new machine where something wrote to the database before `Start` (a migration, a test, another process), after a database was imported, repaired or copied in by hand, and when another machine wrote to the replica. The replica holds the data that counts: stop every process that has the database open, and remove the local database:
+`replica.RemoveLocal` takes the local database away, safely: it removes it when the replica holds all of it, and moves it aside otherwise. Stop every process that has the database open first:
 
 ```go
-movedTo, err := replica.RemoveLocal(ctx, "app.db", store)
+rm, err := replica.RemoveLocal(ctx, "app.db", store)
 ```
 
-It holds the database locked from start to end, so no process reads or writes it meanwhile. It uploads the staged files that go on from the end of the replica, restores the replica with every check a restore makes, and compares it with the database page by page. Only when they are the same does it remove the database, its `-wal`, `-shm` and `-replica`. It never stages anything itself. Otherwise (the database went apart from the replica, its last commits were never staged, the replica does not restore, or the store cannot be reached), it moves them into a new folder beside the database, `app.db.removed-<time>`, and returns its path: nothing is ever lost. Before it removes or moves anything, it writes the name of that folder in `app.db.removing` and moves every commit from the WAL into the database file. From then on until it ends, no process of the driver opens the database: `sqlite.Open` fails and says to run `RemoveLocal` again. A connection that opened the file a moment before, while `RemoveLocal` checked the replica, waits for the lock, and once the files are removed or moved, a write it tries fails with a disk I/O error: nothing it writes commits. So nothing writes to the database between the check and the removal, and when the removal or the move stops half way, as when the process is killed, no program makes a new database at the path. The next `RemoveLocal` goes on into the same folder. It fails while a process has the database open or replicates it. It follows symbolic links as SQLite does, also a linked folder with `..` after it, so it works on the files SQLite opens at the name it is given, and the folder it returns is beside them. Then start the program as usual, with `Start` called before anything writes to the database, migrations too, also those another process runs: `Start` restores the latest state of the replica.
+It holds the database locked from start to end, so no process reads or writes it meanwhile. It restores the latest state of the replica, with every check a restore makes, and compares it with the database page by page. It never uploads anything. Only when they are the same does it remove the database, its `-wal`, `-shm` and `-replica`. Otherwise (the database went apart from the replica, it holds writes that were never uploaded, the replica does not restore, or the store cannot be reached), it moves them into a new folder beside the database, `app.db.removed-<time>`, and says so in the `replica.Removal` it returns: `MovedTo`, why (`Why`), where the replica ends (`End`), the TXIDs staged here and not in the replica (`UnsentFrom` to `UnsentTo`), and, when this machine wrote the replica and another took it over, the fork point (`Fork`). Nothing is ever lost.
+
+Before it removes or moves anything, it writes the name of that folder in `app.db.removing` and moves every commit from the WAL into the database file. From then on until it ends, no process of the driver opens the database: `sqlite.Open` fails and says to run `RemoveLocal` again. A connection that opened the file a moment before, while `RemoveLocal` checked the replica, waits for the lock, and once the files are removed or moved, a write it tries fails with a disk I/O error: nothing it writes commits. So nothing writes to the database between the check and the removal, and when the removal or the move stops half way, as when the process is killed, no program makes a new database at the path. The next `RemoveLocal` goes on into the same folder. It fails while a process has the database open or replicates it. It follows symbolic links as SQLite does, also a linked folder with `..` after it, so it works on the files SQLite opens at the name it is given, and the folder it returns is beside them.
+
+Its staging folder goes with the database, so the next `Start` on this machine no longer knows the replica: it fails with `ErrOtherWriter`, and takes the replica over with its token, as [starting over from the replica](#starting-over-from-the-replica) says.
 
 ## Several processes on one machine
 
 Call `Start` in every process that opens the database, right after opening it: the server, and the commands beside it, such as a migration run before the server starts, or a cron job. One process uploads at a time, the one that holds the lock of the staging folder (`app.db-replica/lock`). The kernel lets the lock go when that process ends, also when it is killed.
 
 - **The process that gets the lock** does what this page says: it checks the replica, restores it into a new database, and uploads. It writes how it stands into `app.db-replica/state` for the other processes. While it starts it also holds `app.db-replica/start`, and once it is ready it holds `app.db-replica/ready` until it lets the lock go, so that the others never take a state file left by an earlier process for its own, also when a process that starts fails or is killed.
-- **A process that does not get it** makes no request to the store and reads no credentials, in `Start`, as it writes and in `db.Close`. `Start` checks that the process that holds the lock replicates to the same bucket and path (else it fails with `replica.ErrOtherReplica`, naming that process and both URLs), waits until that process is ready (on a new machine, until it restored the replica), and returns. Its connections then run no checkpoint and refuse the PRAGMAs that would, so its writes stay in the WAL and the other process uploads them with its own. It takes the lock in the background once it is free, and from then on it uploads, going on from the staging folder: no full copy. Before its first upload it checks that the replica ends where the staged files go on from: when another machine wrote to it meanwhile, it uploads nothing and stops with `replica.ErrConflict`, keeping the lock. When the store cannot be reached then, it stages and checkpoints as usual and catches up later. When it cannot take over, it tries again later, and `Status.Err` and `OnEvent` (`EventTakeoverFailed`) say why. `Start` checks there what it can without a request, such as an `http://` endpoint on another host without `AllowHTTP`, so that such a setting fails at once, not at the takeover.
+- **A process that does not get it** makes no request to the store and reads no credentials, in `Start`, as it writes and in `db.Close`. `Start` checks that the process that holds the lock replicates to the same bucket and path (else it fails with `replica.ErrOtherReplica`, naming that process and both URLs), waits until that process is ready (on a new machine, until it restored the replica), and returns. Its connections then run no checkpoint and refuse the PRAGMAs that would, so its writes stay in the WAL and the other process uploads them with its own. It takes the lock in the background once it is free, and from then on it uploads, going on from the staging folder: no full copy. Its takeover is a `Start` of this machine: it reads the head and writes it. When another machine wrote the replica meanwhile, or the database does not reach its end, it uploads nothing, and `Status.Err` and `OnEvent` (`EventTakeoverFailed`) say why. When the store cannot be reached, it tries again later. `Start` checks there what it can without a request, such as an `http://` endpoint on another host without `AllowHTTP`, so that such a setting fails at once, not at the takeover.
 - **`Status` there** reads only the state file: it gives the other process's numbers, `Phase` is `replica.PhaseFollowing` and `Replicator` is its pid. `Sync` there fails at once with `replica.ErrNotReplicator`: call it in the process that replicates, the one `Replicator` names.
-- **No connection of this driver checkpoints a file another process replicates**, in any process: not the driver's own checkpoints, not `PRAGMA wal_checkpoint` (which returns busy), not a checkpoint through an attached database, and not the one SQLite runs as the last connection of the database closes: while any process holds the lock, the replicator's own process too, that connection leaves the WAL as it is, and the replicator stages it later. So a process that never calls `Start` writes the same way while another process holds the lock, with no checkpoint, also on connections it opened before. While no one holds the lock, it checkpoints as usual, and the next process to replicate uploads a full copy: nothing is lost.
+- **No connection of this driver checkpoints a file another process replicates**, in any process: not the driver's own checkpoints, not `PRAGMA wal_checkpoint` (which returns busy), not a checkpoint through an attached database, and not the one SQLite runs as the last connection of the database closes: while any process holds the lock, the replicator's own process too, that connection leaves the WAL as it is, and the replicator stages it later. So a process that never calls `Start` writes the same way while another process holds the lock, with no checkpoint, also on connections it opened before. While no one holds the lock, it checkpoints as usual, and the next `Start` finds the database where the staged files do not reach: `ErrDiverged` ([above](#when-the-database-and-the-replica-went-apart)).
 - **A cron job or a migration that starts while the server runs** follows it. When the server stops first (a deploy), the job takes over and uploads until its `db.Close`, then the new server takes over. With `Start` in the job too, a new machine needs no order: whichever process starts first restores the replica, and the others wait for it.
 
 The sqlite3 shell and other programs are not covered: their frames are uploaded with the others, and their checkpoints cannot start the WAL over while the replicator runs.
@@ -255,40 +362,76 @@ for _, name := range []string{"app.db", "events.db"} {
 
 Each replicator has its own goroutines, staging folder and connection to the store. After a machine is lost, each file is restored on its own, so the files can be up to a second apart.
 
+## When the rules are not followed
+
+What each case does, and how to handle it. The backup stays whole in every row.
+
+| What you did | What happens | What to do |
+| --- | --- | --- |
+| Took the replica over with `TakeOver` on a new machine while the old one still ran | While the old one writes, the token is most likely void already, and the new machine gets `ErrOtherWriter` again (with a new token): that says the old one is alive. If the old one happened to be idle, the takeover succeeds: the new machine goes on from the latest state of the replica, and the old one gets `ErrTakenOver` at its next write of the replica, after which its writes fail (`ErrStopped`) and its reads go on. The replica holds everything up to the takeover. What the old machine committed after is only on its disk (usually its last second, whose callers got nil) | Not taken over yet: stop the program on the old machine first (its `db.Close` uploads the last writes and writes the head once more, which voids the token you hold), then start the new machine with no token, and start it again with the token of that `ErrOtherWriter`. Taken over already: stop the old machine and [bring its last writes back](#bringing-writes-back). Do not `Start` the old machine again |
+| Started a machine from a disk image (a cloud disk snapshot, a copied disk) that points at the same replica, while the original went on working after the image | The new machine gets `ErrOtherWriter` and writes nothing. The original and the replica are not touched | For a test machine: give it another replica path, or no replication. To have it replace the original: stop the original, then [start over from the replica](#starting-over-from-the-replica) (the database in the image is older than the replica: do not keep it) |
+| The same, but the original never wrote to the replica after the image (its database barely changed) | The two disks are the same, and the new machine is taken for a restart of the original: it takes the replica over. The original gets `ErrTakenOver` at its next write of the replica and refuses writes from then on, reads go on. The replica is whole. The original's last writes are only on its disk, and a few staged at the moment of the image may have been uploaded by the new machine | To keep the new machine: stop the original and [bring its writes back](#bringing-writes-back) (step 5 finds those uploaded already). To keep the original, either stop the new machine, restart the original, and start it with `TakeOver` and its token, then with both tokens if it gets `ErrDiverged`: the original goes on with its own database, and what the new machine wrote is not in the latest state (it stays in the history, by TXID). Or stop the new machine and [start over from the replica](#starting-over-from-the-replica) on the original, keeping what the new machine wrote and dropping the original's writes after the fork. When the original's database is still empty, the first way does not work (an empty database is restored from the replica, it never gets `ErrDiverged`): to drop what the new machine wrote, [go back to the fork point](#going-back-to-the-fork-point) |
+| Copied the production settings (`.env`) to a laptop and ran the program | Usually the laptop gets `ErrOtherWriter` and writes nothing. Production and the replica are not touched. With `AlwaysTakeOver()` in the program and an empty database on the laptop, the laptop takes production over: production gets `ErrTakenOver` and refuses writes from then on (reads go on). The replica is whole, and what the laptop writes after goes into it too. Production's last writes before it was taken over are only on its disk | First case: give the laptop another replica path. Do not use the token of the error with `TakeOver`. Second case: stop the program on the laptop at once, then restart production, with `TakeOver` and its token when it gets `ErrOtherWriter`, and both tokens when it then gets `ErrDiverged`: production goes on with its own database, nothing is lost, and what the laptop wrote is not in the latest state. Except when production's database is still empty (just deployed, no table yet): restarting production does not get `ErrDiverged`, the empty database is restored from the replica, and what the laptop wrote becomes production's latest state. If you do not want it, [go back to the fork point](#going-back-to-the-fork-point), and when the fork point is the new empty database, use a new replica path |
+| Changed the database with the `sqlite3` shell while the program was stopped (or replaced the database file, or wrote it with another tool) | `sqlite3` usually puts the change into the database file as it exits, the next `Start` does not know the database, gets `ErrDiverged`, and writes nothing. The replica is as it was before the change, and the change is in the local database. When the change is still only in the `-wal`, `Start` uploads it as an ordinary write, with no error | Look at where the local database and the replica are, in the error. To keep your change: start with `AcceptLocal` and its token, and the changed database becomes the replica's latest state (the state before can still be restored by time). Not to keep it: [start over from the replica](#starting-over-from-the-replica). Change data through the program from now on |
+| Deleted the staging folder (`app.db-replica/`) | The next `Start` no longer knows how this machine relates to the replica, gets `ErrOtherWriter`, and writes nothing. The local database is still there: nothing is lost, a person only has to confirm | Make sure no other machine writes the replica, then start with `TakeOver` and its token. When this machine has writes not uploaded, it gets `ErrDiverged` next: look, then start with both tokens |
+| Used `AlwaysTakeOver()` on a platform where old and new instances run at once during a deploy | The new instance takes the running old one over as soon as it starts. The old one gets `ErrTakenOver`, and writes sent to it before traffic moved fail. The replica is whole. The old instance's last round of writes (about a second, whose callers got nil) is not in the replica, and is gone once its disk is | Make deploys stop the old instance before they start the new one, or use a disk that lasts and drop `AlwaysTakeOver()`. While the old instance's disk is still there, [bring its last writes back](#bringing-writes-back) |
+| Cloned a machine with its memory (a VM snapshot with memory: two identical processes run at once) | Both take themselves for the writer. At the first write where they differ, one of them (maybe both) gets `ErrTakenOver` and refuses writes. The replica is whole and holds one machine's writes only. What the loser wrote after is only on its disk. Both are of the same epoch, and the replica does not mark where they parted: the fork point in the error is the last TXID the loser confirmed, marked as a lower bound | Stop the one you do not want. If the one to keep stopped too, restart it with the tokens the errors give (`TakeOver`, then `AcceptLocal` when it gets `ErrDiverged`). For the other, [bring its writes back](#bringing-writes-back), from the fork point marked as a lower bound |
+| Someone deleted the head of the replica (`<path>/head`) | The writer gets `ErrHeadMissing` and refuses writes. The local database is whole. The replica can no longer be restored (this version has no tool to rebuild it from the files that are left) | While the writer machine is still there, its database is the latest state: start it with a new replica path, which makes a new replica. Keep the old path for now |
+| Set a lifecycle rule on the bucket that deletes old objects after some days | Nothing shows at first. A file the rule deleted fails a restore and `Verify`, and if the rule deletes early, even the latest state may not restore | Remove the rule (one that only cleans up unfinished multipart uploads can stay). Run `Verify`, and if it fails, start the writer with a new replica path, which makes a new replica of its database |
+| Changed the replica path (on purpose, or by a typo), and the new path is empty | The driver takes it for a new replica of the local database and does not stop it. `Start` sends an `EventNewReplica`, which names the old path, the old replica, the TXID it ends at or after, and the new replica. The old replica stays as it was at that moment, whole, and later writes go only into the new one | Meant to change the path: nothing to do. Keep the old path as history, or delete it with the store's tools. Meant to go on with the old replica: change the path back and start. This machine no longer knows the old replica then and gets `ErrOtherWriter`: start with `TakeOver` and its token, and with both tokens when it then gets `ErrDiverged`, which puts this machine's writes of that time after the old replica. Delete the new replica made by mistake with the store's tools |
+| Pointed the replica path at another replica, or someone emptied the old path | Another replica: `ErrOtherWriter`, nothing written, both replicas untouched. The path emptied: `ErrHeadMissing`, and writes are refused. The local database is whole | Pointed at the wrong path: change it back and start. Emptied: as for a deleted head, above |
+| Wrote to the database after opening it and before `Start` | `Start` fails and does not replicate. As the program exits, SQLite puts those writes into the database file, so the next `Start`, once the order is fixed, does not know the database and gets `ErrDiverged` | Make the program call `Start` right after it opens the database, and only then serve requests, start queues and cdc. When the first start after gets `ErrDiverged`, look at where the database and the replica are, and to keep the local database start with `AcceptLocal` and its token |
+
 ## Limits
 
-### One replicator per replica
+### One writer per replica
 
-A replica must have one process writing to it.
+A replica has one machine writing it, and the store enforces it. Each round of uploads ends with a conditional write of the head (`If-Match` on the version this machine wrote last), and each file is uploaded only if its key has none yet (`If-None-Match`). Another machine that writes the head first makes this one's write fail: it stops, and nothing it wrote is named by the head. Another machine that starts with the same URL is refused with `ErrOtherWriter` before it writes anything.
 
-- **On one machine, this is enforced per database file.** The process that holds the lock of the staging folder uploads, and the others follow it ([several processes](#several-processes-on-one-machine)). It does not stop two different files, such as a copy of the database, from replicating to the same URL.
-- **Across machines, your program must see to it.** S3 has no way to let only the holder of a lease write, so no replicator can enforce this on S3.
-- **What the replicator catches.** Every file uploads only if its key does not exist yet, so a second replicator from the same history is refused on its first upload and stops with `replica.ErrConflict`. Before uploading, if it has not checked for 5 minutes, the replicator also checks that the replica still ends where it left it. Together, these catch a second replicator during normal running and after one of them lost access to the store.
-- **What it can miss.** Some races can slip past these checks, such as an old machine that still runs while a new one takes over, and whose files the new one merged and deleted at the wrong moment. Two histories can then end up in the replica. Because a restore checks every checksum, it never builds a mix of the two, but it may fail or bring back the old machine's history.
-- **When moving a database to another machine:** stop the old program before the new one starts ([above](#moving-to-another-machine)).
+- **On one machine, per database file**, the process that holds the lock of the staging folder uploads, and the others follow it ([several processes](#several-processes-on-one-machine)).
+- **When moving a database to another machine**, stop the old program before the new one takes over ([above](#moving-to-another-machine)).
 
-`Start` checks that the store refuses a second write to the same key (`If-None-Match`). If the store does not, `Start` fails with `replica.ErrNoConditionalWrites` unless the option `replica.SingleWriter()` says your program makes sure only one process replicates. The check writes two small objects under `path/probe/`. The replicator deletes them after an hour but always keeps the newest, so that on MinIO, where deleting the last object under a prefix removes its folder, the checks of two processes that start at the same moment do not fail each other.
+`Start` checks that the store keeps conditional writes (`If-None-Match` on PUT and on multipart uploads, and `If-Match`, which must fail on a key with no object). If it does not, `Start` fails with `replica.ErrNoConditionalWrites`, which names the step that failed. The check writes small objects under `path/probe/` and deletes them. On R2, which takes one write of a key a second, it adds a second or two to each `Start`. Objects a check left when its process was killed are deleted by a later `Start` of the same machine after an hour. Those of a machine gone for good are a few dozen bytes each: delete them with the store's tools.
 
 ### Restoring to a time
 
-`At` picks files by the times in their headers, taken from the clock of the machine that staged them. A restore checks the first skipped file in each level and trusts the times of later files. If that clock moved backward, restoring to a time may give a state slightly before or after the time asked. Restoring by TXID or to the latest state ignores times.
-
-### Telling two databases apart
-
-To tell whether the database is where the replica or the staged files end, `Start` compares one checksum of the whole database: the LTX checksum, which XORs a CRC-64 of each page with its number. Two databases that differ only by two pages swapped have the same one, so a database copied in by hand that is exactly such a swap of the replica's state would be taken for it. `RemoveLocal`, which removes data, compares every page instead.
+`At` picks a state by the time it was staged, by the clock of the machine that staged it: about one state a second. A staged state can miss the last second or so of commits made before that time. If that clock was wrong, restoring to a time may give a state before or after the time asked. Restoring by TXID or to the latest state ignores times.
 
 ### What is left out
 
 - No client-side encryption. Data goes over HTTPS, and the bucket's own encryption at rest applies.
 - No read replicas, no other kind of storage, no command line tool.
+- No automatic failover: a person takes the replica over on another machine.
 - Replication is asynchronous: a commit returns before it reaches the store.
+- This version keeps every file it uploads: it merges nothing, takes no snapshot after the first, and deletes nothing.
 
 ## What the store holds
 
-The replica at `s3://bucket/path` stores LTX files under `path/`: level 0 holds one file per copy into staging, level 1 merges new level 0 files every minute, level 2 merges level 1 files every hour, and level 9 holds snapshots. Level 0 files are deleted 30 minutes after a level 1 file takes them in. After that, single TXIDs inside that level 1 file can no longer be restored. Restoring to a time inside that range gives the state at the end of the last file made before that time: usually up to a minute earlier, or more after an outage when one merge takes in everything staged during the outage. The replica keeps the newest snapshot taken before the `Retention` cutoff, plus every snapshot after it, and deletes older snapshots and the files only they needed.
+Restoring the latest state is the basic promise. A restore by time or by TXID goes to any state staged (about one a second).
 
-An idle database makes no requests once this work finishes. An active database uploads one file every `SyncInterval`, one whenever the WAL grows by 4000 frames, and one for each `Sync` call, plus the merges.
+The replica at `s3://bucket/path` keeps its files in a format of its own:
+
+- `path/head`: the head. It names the replica (a random ID), the epochs of its writers, the runs of files of each, the marks where each writer started, and the list of files (the manifest) a restore starts from. Each writer writes it with a conditional write, and its version goes up by one each time.
+- `path/<replica>/e/<epoch>/`: the files of one epoch, one writer's start. `0/` holds one file per copy into staging, named by its TXID, `9/` the snapshot the replica starts from, and `m/` the manifests.
+- `path/probe/`: what the checks of the store left, for a moment.
+
+Every file is written once, and each object has one piece of metadata: its SHA-256. A first `Start` that crashes before it wrote the head leaves a replica folder that no head names. The driver does not delete it (it cannot tell it from one being made by a machine started from an image of this disk). Once the head names another replica ID, delete it with the store's tools.
+
+An idle database makes no requests. An active database uploads one file and writes the head every `SyncInterval`, once each time the WAL grows by 4000 frames, and once for each `Sync` call.
 
 ## Stores
 
-The replicator is tested against MinIO. AWS S3 and Cloudflare R2 support the conditional writes it needs. Any store that speaks the S3 API, uses SigV4 signing and supports `If-None-Match: *` on PUT and multipart upload completion works the same way. For a store without conditional writes, pass `replica.SingleWriter()` and make sure on your own that only one process replicates.
+The replicator needs `If-None-Match: *` on PUT and on the completion of a multipart upload, `If-Match` on PUT that fails on a key with no object, conditional writes of one key that are linearizable, and objects that can be read as soon as they are written. `Start` checks the first two each time.
+
+| Store | Works |
+| --- | --- |
+| AWS S3 | Yes |
+| Cloudflare R2 | Yes. R2 takes one write of a key a second, so a round takes at least a second |
+| MinIO, one server | Yes, from the release with fix #21526 (2025-09-06), which `Start` checks |
+| MinIO, distributed | From the release with fix #21603 (2025-10-24). Before, it did not keep conditional writes when a read quorum failed, which `Start` cannot check: not supported |
+| MinIO with site replication | No |
+| Tigris | Single-region buckets only. Global and dual-region buckets are not supported |
+| Google Cloud Storage | No: its XML API takes `x-goog-if-generation-match` for conditional writes, and the check fails |
+| Other stores without `If-Match` | No |
+
+The replicator is tested against MinIO.

@@ -98,23 +98,27 @@ var TryLock func(path string) (unlock func(), ok bool, err error)
 // replica.State says: the phase, the process that uploads, the newest state
 // in the replica and its time, how long the oldest staged commit not
 // uploaded has waited, the bytes staged and not uploaded, what keeps the
-// replica behind ("" when nothing does), the lease, and the restores and
-// full copies since Start.
+// replica behind ("" when nothing does), the replica, the epoch, the
+// staging folder and the version of the head, the fork point once
+// another machine took the replica over, and the restores and full copies
+// since Start.
 type Stats struct {
-	Phase         string
-	Replicator    int
-	LatestTXID    uint64
-	LatestTime    time.Time
-	Lag           time.Duration
-	Pending       int64
-	Err           string
-	LeaseHolder   string
-	LeaseRenewed  time.Duration
-	LeaseRefusing bool
-	Restores      int64
-	LastRestore   time.Time
-	FullCopies    int64
-	LastFullCopy  time.Time
+	Phase        string
+	Replicator   int
+	LatestTXID   uint64
+	LatestTime   time.Time
+	Lag          time.Duration
+	Pending      int64
+	Err          string
+	Replica      string
+	Epoch        uint64
+	Lineage      string
+	HeadVersion  uint64
+	Fork         string
+	Restores     int64
+	LastRestore  time.Time
+	FullCopies   int64
+	LastFullCopy time.Time
 }
 
 // SetStats gives the driver the function it calls for the Stats of the

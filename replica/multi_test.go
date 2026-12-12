@@ -24,8 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/superfly/ltx"
-
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/replica/internal/capture"
@@ -48,6 +46,7 @@ type proc struct {
 // startProc starts a proc, with the credentials of cfg in its environment.
 func startProc(t *testing.T, cfg config) *proc {
 	t.Helper()
+	otherProcess(t, cfg)
 	cr, err := cfg.Credentials.Credentials(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +123,7 @@ type procStatus struct {
 	Replicator int
 	TXID       uint64
 	Err        string
-	Conflict   bool
+	Stopped    bool
 }
 
 // procHelper is the proc. Commands:
@@ -153,7 +152,8 @@ func procHelper() int {
 			db, err = sqlite.Open(arg)
 		case "start", "start-trap", "start-hang":
 			store := Store{URL: arg, AllowHTTP: true}
-			opts := []Option{SyncInterval(20 * time.Millisecond)}
+			// A new machine, whose empty database takes the replica over.
+			opts := []Option{SyncInterval(20 * time.Millisecond), AlwaysTakeOver()}
 			switch command {
 			case "start-trap":
 				store.Credentials = trapCredentials{}
@@ -184,7 +184,7 @@ func procHelper() int {
 		case "status":
 			var s State
 			if s, err = Status(db); err == nil {
-				ps := procStatus{Phase: s.Phase.String(), Replicator: s.Replicator, TXID: s.Latest.TXID, Conflict: errors.Is(s.Err, ErrConflict)}
+				ps := procStatus{Phase: s.Phase.String(), Replicator: s.Replicator, TXID: s.Latest.TXID, Stopped: errors.Is(s.Err, ErrStopped)}
 				if s.Err != nil {
 					ps.Err = s.Err.Error()
 				}
@@ -285,7 +285,7 @@ func withEndpoint(t *testing.T, u, endpoint string) string {
 func count(t *testing.T, cfg config, table string) int {
 	t.Helper()
 	name := filepath.Join(t.TempDir(), "check.db")
-	if _, err := restore(context.Background(), name, cfg, restoreAt{}); err != nil {
+	if _, err := restoreOut(context.Background(), name, cfg, restoreAt{}); err != nil {
 		t.Fatal(err)
 	}
 	db := openDB(t, name)
@@ -331,6 +331,7 @@ func following(t *testing.T, db *sql.DB) bool {
 // multiConfig is testConfig with uploads in the background.
 func multiConfig(t *testing.T) config {
 	cfg := testConfig(t)
+	otherProcess(t, cfg)
 	cfg.SyncInterval = 20 * time.Millisecond
 	return cfg
 }
@@ -503,9 +504,10 @@ func TestTakeoverAfterKill(t *testing.T) {
 	}
 }
 
-// The store cannot be reached as the process takes over: it stages and
-// checkpoints as ever, Status says why the replica is behind, and it
-// catches up once the store is back.
+// The store cannot be reached as the process would take over: taking over
+// reads and writes the head, so it waits, and Status says why no process
+// replicates. Writes go on meanwhile, into the WAL, and once the store is
+// back the process takes over and uploads them.
 func TestTakeoverStoreDown(t *testing.T) {
 	cfg, cnt := countingStore(t, multiConfig(t))
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -519,7 +521,6 @@ func TestTakeoverStoreDown(t *testing.T) {
 	}
 	cnt.down.Store(1)
 	a.kill()
-	holderOf(t, db, 5*time.Second)
 	run(t, db, "CREATE TABLE b(x)", "INSERT INTO b VALUES (1)")
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if s, err := Status(db); err == nil && s.Err != nil {
@@ -529,7 +530,14 @@ func TestTakeoverStoreDown(t *testing.T) {
 			t.Fatal("Status has no error while the store is down")
 		}
 	}
+	running.Lock()
+	r := running.dbs[db].holder()
+	running.Unlock()
+	if r != nil {
+		t.Fatal("took over with the store down")
+	}
 	cnt.down.Store(0)
+	holderOf(t, db, 30*time.Second)
 	if _, err := Sync(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
@@ -538,8 +546,10 @@ func TestTakeoverStoreDown(t *testing.T) {
 	}
 }
 
-// Another machine wrote to the replica before this process took over: it
-// uploads nothing, Status says ErrConflict, and it keeps the lock.
+// Another machine, made from an image of the disk, wrote to the replica
+// before this process took over: the takeover is refused with
+// ErrOtherWriter and uploads nothing, Status says so, and it is tried
+// again later.
 func TestTakeoverDiverged(t *testing.T) {
 	cfg := multiConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -559,7 +569,7 @@ func TestTakeoverDiverged(t *testing.T) {
 	}
 	a.must("close")
 	a.exit()
-	// The other machine: a copy of the database, which goes on from the
+	// The other machine: an image of the disk, which goes on from the
 	// replica's end with a history of its own.
 	other := copyDB(t, name)
 	odb := openApp(t, other)
@@ -571,35 +581,19 @@ func TestTakeoverDiverged(t *testing.T) {
 	}
 	odb.Close()
 	close(took)
-	r := holderOf(t, db, 5*time.Second)
 	run(t, db, "CREATE TABLE b(x)")
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if s, _ := Status(db); errors.Is(s.Err, ErrConflict) {
+		if s, _ := Status(db); errors.Is(s.Err, ErrOtherWriter) && s.Phase == PhaseFollowing {
 			break
 		}
 		if time.Now().After(deadline) {
 			s, _ := Status(db)
-			t.Fatalf("Status after taking over a replica another machine wrote: %+v", s)
+			t.Fatalf("Status after a takeover of a replica another machine wrote: %+v", s)
 		}
 	}
-	if top := r.uploaded(); top > ltx.TXID(p.TXID) {
-		t.Fatalf("uploaded TXID %d over the other machine's %d", top, p.TXID)
-	}
-	got.wait(t, EventConflict)
-	if s, _ := Status(db); s.Phase != PhaseStopped {
-		t.Fatalf("Phase %s after a conflict", s.Phase)
-	}
-	if !capture.Replicated(name) {
-		t.Fatal("the lock was let go")
-	}
-	// What is staged after the conflict is dropped too, as after one an
-	// upload found: staging never stops at its limit for it.
-	for range 5 {
-		run(t, db, "INSERT INTO b VALUES (randomblob(3000))")
-		time.Sleep(50 * time.Millisecond)
-	}
-	if n := r.c.Pending(); n != 0 {
-		t.Fatalf("%d bytes staged and pending after the conflict", n)
+	got.wait(t, EventTakeoverFailed)
+	if h := head(t, cfg); h.End.TXID != p.TXID {
+		t.Fatalf("the replica ends at TXID %d, the other machine's end is %d", h.End.TXID, p.TXID)
 	}
 }
 
@@ -609,6 +603,7 @@ func TestTakeoverDiverged(t *testing.T) {
 func TestStartWaitsReady(t *testing.T) {
 	cfg := multiConfig(t)
 	want, _ := history0(t, cfg)
+	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	reached, goOn := make(chan struct{}), make(chan struct{})
@@ -664,6 +659,7 @@ func TestStartWaitsReady(t *testing.T) {
 func TestStartHolderDiesWhileRestoring(t *testing.T) {
 	cfg := multiConfig(t)
 	want, _ := history0(t, cfg)
+	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	a := startProc(t, cfg)
 	a.must("open " + name)
@@ -816,7 +812,7 @@ func TestHolderSyncAfterMergedWrite(t *testing.T) {
 	for i, txid := range txids {
 		if at[txid] == nil {
 			name := filepath.Join(t.TempDir(), "check.db")
-			if _, err := restore(context.Background(), name, cfg, restoreAt{TXID: txid}); err != nil {
+			if _, err := restoreOut(context.Background(), name, cfg, restoreAt{TXID: txid}); err != nil {
 				t.Fatal(err)
 			}
 			rows, err := openDB(t, name).Query("SELECT id FROM t")
@@ -842,6 +838,7 @@ func TestHolderSyncAfterMergedWrite(t *testing.T) {
 func TestCloseWhileStartWaits(t *testing.T) {
 	cfg := multiConfig(t)
 	history0(t, cfg)
+	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	a := startProc(t, cfg)
 	a.must("open " + name)
@@ -886,6 +883,7 @@ func TestCloseWhileStartWaits(t *testing.T) {
 func TestStartIgnoresReadyOfAnother(t *testing.T) {
 	cfg := multiConfig(t)
 	history0(t, cfg)
+	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	a := startProc(t, cfg)
 	a.must("open " + name)
@@ -1026,8 +1024,8 @@ func TestTakeoverFails(t *testing.T) {
 }
 
 // A process that took over from a holder that staged nothing stages a
-// commit of its own as it checks the replica before its first upload: that
-// commit is not taken for another process's history.
+// commit of its own as it reads the head: that commit is not taken for
+// another process's history.
 func TestTakeoverStagesAsItChecks(t *testing.T) {
 	cfg := multiConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -1050,23 +1048,11 @@ func TestTakeoverStagesAsItChecks(t *testing.T) {
 			return
 		}
 		hooked.Store(true)
-		staged, err := capture.Staged(r.name)
-		if err != nil {
-			t.Error(err)
-			return
-		}
 		if _, err := db.Exec("INSERT INTO t VALUES (2)"); err != nil {
 			t.Error(err)
-			return
 		}
-		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-			if now, err := capture.Staged(r.name); err == nil && len(now) > len(staged) {
-				return
-			}
-		}
-		t.Error("the commit was not staged as the replica was checked")
 	}
-	if r := startOn(t, db, cfg, func(o *options) { o.verifyHook = hook }); r != nil {
+	if r := startOn(t, db, cfg, func(o *options) { o.planHook = hook }); r != nil {
 		t.Fatal("this process holds the lock")
 	}
 	a.must("close")
@@ -1076,7 +1062,7 @@ func TestTakeoverStagesAsItChecks(t *testing.T) {
 		t.Fatalf("Sync after taking over: %v", err)
 	}
 	if !hooked.Load() {
-		t.Fatal("the check before the first upload did not run")
+		t.Fatal("the hook of the start did not run")
 	}
 	if n := count(t, cfg, "t"); n != 2 {
 		t.Fatalf("%d rows in the replica", n)

@@ -21,8 +21,6 @@
 // integrity_check before it is given. A named object that is gone (404)
 // means the history moved on meanwhile: the restore throws its work away
 // and begins again from the head, a few times.
-//
-// Nothing here is called by the public API yet.
 package restore
 
 import (

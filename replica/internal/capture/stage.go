@@ -8,11 +8,9 @@ package capture
 import (
 	"bufio"
 	"cmp"
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
 	"hash/crc64"
 	"io"
 	"io/fs"
@@ -23,118 +21,114 @@ import (
 	"sync"
 	"time"
 
-	"github.com/superfly/ltx"
-
 	"github.com/liustack/sqlite/internal/replhook"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
-// The staging folder holds the LTX files captured and not yet uploaded:
-// <db>-replica/ltx/0/<min>-<max>.ltx.
+// The staging folder holds the files captured and not yet uploaded, in the
+// format of the replica: <db>-replica/stage/<min>-<max>.lsr, with min and
+// max the TXIDs in 16 hex digits.
 
-// StageDir is the folder of the level 0 files of the database path.
-func StageDir(path string) string { return filepath.Join(path+"-replica", "ltx", "0") }
+// StageDir is the folder of the staged files of the database path.
+func StageDir(path string) string { return filepath.Join(path+"-replica", "stage") }
 
-// lastStaged is the header and post-apply checksum of the staged file with
-// the highest TXID, ok false when there is none. Files left from a write
-// that did not finish are removed. The file is read whole, so that its
-// checksums are checked.
-func lastStaged(dir string) (hdr ltx.Header, post ltx.Checksum, ok bool, err error) {
+// FileName is the name of the staged file of TXIDs min to max.
+func FileName(min, max uint64) string { return fmt.Sprintf("%016x-%016x.lsr", min, max) }
+
+// parseName reads the TXIDs of a name of FileName.
+func parseName(name string) (min, max uint64, ok bool) {
+	if len(name) != 16+1+16+4 || name[16] != '-' || !strings.HasSuffix(name, ".lsr") {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(name, "%016x-%016x.lsr", &min, &max); err != nil || FileName(min, max) != name {
+		return 0, 0, false
+	}
+	return min, max, true
+}
+
+// A StagedFile is a staged file: its header, and the state after it as its
+// trailer says.
+type StagedFile struct {
+	Header lsr.Header
+	Post   lsr.State
+	Size   int64
+	Name   string // the file
+}
+
+// Min and TXID are the first and last TXID of f.
+func (f StagedFile) Min() uint64  { return f.Header.MinTXID }
+func (f StagedFile) TXID() uint64 { return f.Header.MaxTXID }
+
+// lastStaged is the staged file with the highest TXID, read whole so that
+// it is checked, ok false when there is none. Files left from a write that
+// did not finish are removed.
+func lastStaged(dir string) (f StagedFile, ok bool, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return hdr, 0, false, err
+		return f, false, err
 	}
 	var last string
-	var min, max ltx.TXID
+	var min, max uint64
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasSuffix(name, ".tmp") {
 			if err := remove(filepath.Join(dir, name)); err != nil {
-				return hdr, 0, false, err
+				return f, false, err
 			}
 			continue
 		}
-		mn, mx, err := ltx.ParseFilename(name)
-		if err != nil {
-			continue
-		}
-		if mx > max {
+		mn, mx, ok := parseName(name)
+		if ok && mx > max {
 			min, max, last = mn, mx, name
 		}
 	}
 	if last == "" {
-		return hdr, 0, false, nil
+		return f, false, nil
 	}
-	f, err := os.Open(filepath.Join(dir, last))
+	name := filepath.Join(dir, last)
+	file, err := os.Open(name)
 	if err != nil {
-		return hdr, 0, false, err
+		return f, false, err
 	}
-	defer f.Close()
-	hdr, trailer, err := Verify(f)
+	defer file.Close()
+	h, s, err := lsr.Verify(bufio.NewReaderSize(file, 1<<20))
 	if err != nil {
-		return hdr, 0, false, fmt.Errorf("the staged file %s: %w", last, err)
+		return f, false, fmt.Errorf("the staged file %s: %w", last, err)
 	}
-	if hdr.MinTXID != min || hdr.MaxTXID != max {
-		return hdr, 0, false, fmt.Errorf("the staged file %s holds TXIDs %s to %s", last, hdr.MinTXID, hdr.MaxTXID)
+	if h.MinTXID != min || h.MaxTXID != max {
+		return f, false, fmt.Errorf("the staged file %s holds TXIDs %d to %d", last, h.MinTXID, h.MaxTXID)
 	}
-	return hdr, trailer.PostApplyChecksum, true, nil
+	return StagedFile{Header: h, Post: s.Post, Size: s.Size, Name: name}, true, nil
 }
 
-// walPos is where in the WAL a staged file ends: generation salt, frame end.
-func walPos(h ltx.Header) (salt [8]byte, end uint32) {
-	binary.BigEndian.PutUint32(salt[0:], h.WALSalt1)
-	binary.BigEndian.PutUint32(salt[4:], h.WALSalt2)
-	return salt, uint32((h.WALOffset - walHeaderSize + h.WALSize) / frameSize(int(h.PageSize)))
-}
-
-// setWALPos records in h that its file holds frames from+1 to to of the WAL
-// generation salt (none when from == to).
-func setWALPos(h *ltx.Header, salt [8]byte, from, to uint32) {
-	fs := frameSize(int(h.PageSize))
-	h.WALSalt1 = binary.BigEndian.Uint32(salt[0:])
-	h.WALSalt2 = binary.BigEndian.Uint32(salt[4:])
-	h.WALOffset = walHeaderSize + int64(from)*fs
-	h.WALSize = int64(to-from) * fs
-}
-
-// stageFile writes the LTX file of header h into dir: pages calls put for
-// each page in order and returns the post-apply checksum. The file is
-// written to a temporary name, synced, given the time of h (the time of the file), renamed and its
-// folder synced. placed is
-// true once it has its name, even when the folder then fails to sync: the
-// TXID is taken, and another file must not get it. size is the size of the
-// file.
-func stageFile(dir string, mode os.FileMode, h ltx.Header, pages func(put func(pgno uint32, data []byte) error) (ltx.Checksum, error)) (placed bool, size int64, err error) {
-	name := filepath.Join(dir, ltx.FormatFilename(h.MinTXID, h.MaxTXID))
+// stageFile writes the file of header h into dir: pages calls put for each
+// page in order and returns the sum of the database after it. The file is
+// written to a temporary name, synced, given the time of h, renamed and its
+// folder synced. placed is true once it has its name, even when the folder
+// then fails to sync: the TXID is taken, and another file must not get it.
+func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
+	name := filepath.Join(dir, FileName(h.MinTXID, h.MaxTXID))
 	tmp := name + ".tmp"
 	// A file of that name left by a write that failed is written over.
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
-		return false, 0, err
+		return false, sum, err
 	}
 	tell(ChangeCreate, tmp, "")
 	err = func() error {
 		w := bufio.NewWriterSize(f, 1<<20)
-		enc, err := ltx.NewEncoder(w)
+		enc, err := lsr.NewEncoder(w, h)
 		if err != nil {
 			return err
 		}
-		if err := enc.EncodeHeader(h); err != nil {
-			return err
-		}
-		post, err := pages(func(pgno uint32, data []byte) error {
-			return enc.EncodePage(ltx.PageHeader{Pgno: pgno}, data)
-		})
+		post, err := pages(enc.WritePage)
 		if err != nil {
 			return err
 		}
-		enc.SetPostApplyChecksum(post)
-		if err := enc.Close(); err != nil {
+		if sum, err = enc.Finish(post); err != nil {
 			return err
 		}
 		if err := w.Flush(); err != nil {
-			return err
-		}
-		if size, err = f.Seek(0, io.SeekCurrent); err != nil {
 			return err
 		}
 		tell(ChangeWritten, tmp, "")
@@ -148,7 +142,7 @@ func stageFile(dir string, mode os.FileMode, h ltx.Header, pages func(put func(p
 		err = cerr
 	}
 	if err == nil {
-		t := time.UnixMilli(h.Timestamp)
+		t := time.UnixMilli(h.Time)
 		err = os.Chtimes(tmp, t, t)
 	}
 	if err == nil {
@@ -156,29 +150,13 @@ func stageFile(dir string, mode os.FileMode, h ltx.Header, pages func(put func(p
 	}
 	if err != nil {
 		remove(tmp)
-		return false, 0, err
+		return false, sum, err
 	}
-	return true, size, syncDir(dir)
+	return true, sum, syncDir(dir)
 }
 
 // syncDir makes the names in dir durable. Tests make it fail.
 var syncDir = syncDirFS
-
-// pageSummer computes ltx.ChecksumPage without allocating.
-type pageSummer struct {
-	h   hash.Hash64
-	num [4]byte
-}
-
-func newPageSummer() *pageSummer { return &pageSummer{h: crc64.New(crc64.MakeTable(crc64.ISO))} }
-
-func (s *pageSummer) sum(pgno uint32, data []byte) ltx.Checksum {
-	s.h.Reset()
-	binary.BigEndian.PutUint32(s.num[:], pgno)
-	s.h.Write(s.num[:])
-	s.h.Write(data)
-	return ltx.ChecksumFlag | ltx.Checksum(s.h.Sum64())
-}
 
 // readFull reads len(p) bytes at off, an error when the file is shorter.
 func readFull(r io.ReaderAt, p []byte, off int64) error {
@@ -198,20 +176,20 @@ func stagedFiles(dir string) ([]StagedFile, error) {
 	}
 	var files []StagedFile
 	for _, e := range entries {
-		min, max, err := ltx.ParseFilename(e.Name())
-		if err != nil {
+		min, max, ok := parseName(e.Name())
+		if !ok {
 			continue
 		}
 		f, err := readStaged(filepath.Join(dir, e.Name()))
 		if err != nil {
 			return nil, err
 		}
-		if f.Min != min || f.TXID != max {
-			return nil, fmt.Errorf("the staged file %s holds TXIDs %s to %s", e.Name(), f.Min, f.TXID)
+		if f.Min() != min || f.TXID() != max {
+			return nil, fmt.Errorf("the staged file %s holds TXIDs %d to %d", e.Name(), f.Min(), f.TXID())
 		}
 		files = append(files, f)
 	}
-	slices.SortFunc(files, func(a, b StagedFile) int { return cmp.Compare(a.TXID, b.TXID) })
+	slices.SortFunc(files, func(a, b StagedFile) int { return cmp.Compare(a.TXID(), b.TXID()) })
 	return files, nil
 }
 
@@ -226,56 +204,31 @@ func readStaged(name string) (StagedFile, error) {
 	if err != nil {
 		return StagedFile{}, err
 	}
-	var hb [ltx.HeaderSize]byte
-	var tb [ltx.TrailerSize]byte
-	if st.Size() < ltx.HeaderSize+ltx.TrailerSize {
-		return StagedFile{}, fmt.Errorf("the staged file %s is too short", name)
-	}
-	if err := readFull(f, hb[:], 0); err != nil {
-		return StagedFile{}, err
-	}
-	if err := readFull(f, tb[:], st.Size()-ltx.TrailerSize); err != nil {
-		return StagedFile{}, err
-	}
-	var h ltx.Header
-	var t ltx.Trailer
-	if err := h.UnmarshalBinary(hb[:]); err != nil {
-		return StagedFile{}, fmt.Errorf("the staged file %s: %w", name, err)
-	}
-	if err := t.UnmarshalBinary(tb[:]); err != nil {
-		return StagedFile{}, fmt.Errorf("the staged file %s: %w", name, err)
-	}
-	return StagedFile{Min: h.MinTXID, TXID: h.MaxTXID, Pre: h.PreApplyChecksum, Post: t.PostApplyChecksum, Time: time.UnixMilli(h.Timestamp)}, nil
-}
-
-// readHeader reads the header of the staged file name.
-func readHeader(name string) (ltx.Header, error) {
-	f, err := os.Open(name)
+	h, post, err := lsr.ReadEnds(f, st.Size())
 	if err != nil {
-		return ltx.Header{}, err
+		return StagedFile{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
-	defer f.Close()
-	var hb [ltx.HeaderSize]byte
-	if err := readFull(f, hb[:], 0); err != nil {
-		return ltx.Header{}, err
-	}
-	var h ltx.Header
-	if err := h.UnmarshalBinary(hb[:]); err != nil {
-		return ltx.Header{}, fmt.Errorf("the staged file %s: %w", name, err)
-	}
-	return h, nil
+	return StagedFile{Header: h, Post: post, Size: st.Size(), Name: name}, nil
 }
 
-// dropStaged removes the staged files of dir whose TXID drop says, and the
+// dropStaged removes the staged files of dir whose file drop says, and the
 // temporary ones.
-func dropStaged(dir string, drop func(ltx.TXID) bool) error {
+func dropStaged(dir string, drop func(StagedFile) bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if _, max, err := ltx.ParseFilename(name); err == nil && !drop(max) || err != nil && !strings.HasSuffix(name, ".tmp") {
+		if _, _, ok := parseName(name); ok {
+			f, err := readStaged(filepath.Join(dir, name))
+			if err != nil {
+				return err
+			}
+			if !drop(f) {
+				continue
+			}
+		} else if !strings.HasSuffix(name, ".tmp") {
 			continue
 		}
 		if err := remove(filepath.Join(dir, name)); err != nil {
@@ -296,23 +249,6 @@ func syncUp(path string) error {
 			return nil
 		}
 	}
-}
-
-// Verify reads the LTX file in r to its end and checks it. ltx's decoder
-// can panic on a damaged file (one cut less than 8 bytes after its pages
-// slices out of range): that is an error here, as the file may come from
-// the store.
-func Verify(r io.Reader) (h ltx.Header, t ltx.Trailer, err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			h, t, err = ltx.Header{}, ltx.Trailer{}, fmt.Errorf("ltx: a damaged file: %v", p)
-		}
-	}()
-	dec := ltx.NewDecoder(bufio.NewReaderSize(r, 1<<20))
-	if err := dec.Verify(); err != nil {
-		return ltx.Header{}, ltx.Trailer{}, err
-	}
-	return dec.Header(), dec.Trailer(), nil
 }
 
 // ErrStagedElsewhere is the error of TryLockStaging, and under the error
@@ -490,55 +426,37 @@ func lockFile(f *os.File) error {
 	return nil
 }
 
-// CompactDir is the folder the replicator compacts in. Open removes it.
-func CompactDir(path string) string { return filepath.Join(path+"-replica", "ltx", "compact") }
-
-// CompactDir is the folder the replicator compacts in, for the database as
-// the capturer found it.
-func (c *Capturer) CompactDir() string { return CompactDir(c.path) }
-
-// dropCompactions removes what compactions killed on the way left for the
-// database path, also the compact-* folders of earlier versions.
-func dropCompactions(path string) error {
-	parent := filepath.Dir(CompactDir(path))
-	entries, err := os.ReadDir(parent)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if n := e.Name(); n == "compact" || strings.HasPrefix(n, "compact-") {
-			if err := os.RemoveAll(filepath.Join(parent, n)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // A FillMark is what Open writes before it copies a database into an empty
 // one (Plan.Fill): the state copied, and its page 1. A database copied into
 // is that state but for page 1, whose schema cookie and change counter are
 // those of the database before (Plan.Page1).
 type FillMark struct {
-	TXID  ltx.TXID
-	Post  ltx.Checksum
-	Page1 []byte
+	Replica [16]byte
+	TXID    uint64
+	State   lsr.State
+	Page1   []byte
 }
 
 // fillName is the file of the FillMark of the database path.
 func fillName(path string) string { return filepath.Join(path+"-replica", "fill") }
 
 // fillMagic starts a FillMark file.
-const fillMagic = "ltxfill1"
+const fillMagic = "lsrfill1"
+
+// fillFixed is the bytes of a FillMark file before its page 1: the magic,
+// the replica, the TXID, the state and the length of page 1.
+const fillFixed = len(fillMagic) + 16 + 8 + 16 + 4 + 4 + 4
 
 // WriteFill writes m for the database path, durably.
 func WriteFill(path string, m FillMark) error {
-	b := make([]byte, 0, len(fillMagic)+20+len(m.Page1)+8)
+	b := make([]byte, 0, fillFixed+len(m.Page1)+8)
 	b = append(b, fillMagic...)
-	b = binary.BigEndian.AppendUint64(b, uint64(m.TXID))
-	b = binary.BigEndian.AppendUint64(b, uint64(m.Post))
+	b = append(b, m.Replica[:]...)
+	b = binary.BigEndian.AppendUint64(b, m.TXID)
+	b = binary.BigEndian.AppendUint64(b, m.State.Sum.Hi)
+	b = binary.BigEndian.AppendUint64(b, m.State.Sum.Lo)
+	b = binary.BigEndian.AppendUint32(b, m.State.Pages)
+	b = binary.BigEndian.AppendUint32(b, m.State.PageSize)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(m.Page1)))
 	b = append(b, m.Page1...)
 	b = binary.BigEndian.AppendUint64(b, crc64.Checksum(b, crc64.MakeTable(crc64.ISO)))
@@ -575,7 +493,7 @@ func ReadFill(path string) (m FillMark, ok bool, err error) {
 		return FillMark{}, false, err
 	}
 	bad := fmt.Errorf("capture: the mark %s is damaged", fillName(path))
-	n := len(fillMagic) + 20
+	n := fillFixed
 	if len(b) < n+8 || string(b[:len(fillMagic)]) != fillMagic {
 		return FillMark{}, false, bad
 	}
@@ -583,8 +501,10 @@ func ReadFill(path string) (m FillMark, ok bool, err error) {
 	if len(b) != n+size+8 || binary.BigEndian.Uint64(b[n+size:]) != crc64.Checksum(b[:n+size], crc64.MakeTable(crc64.ISO)) {
 		return FillMark{}, false, bad
 	}
-	m.TXID = ltx.TXID(binary.BigEndian.Uint64(b[len(fillMagic):]))
-	m.Post = ltx.Checksum(binary.BigEndian.Uint64(b[len(fillMagic)+8:]))
+	be, o := binary.BigEndian, len(fillMagic)
+	copy(m.Replica[:], b[o:])
+	m.TXID = be.Uint64(b[o+16:])
+	m.State = lsr.State{Sum: lsr.Hash{Hi: be.Uint64(b[o+24:]), Lo: be.Uint64(b[o+32:])}, Pages: be.Uint32(b[o+40:]), PageSize: be.Uint32(b[o+44:])}
 	m.Page1 = b[n : n+size]
 	return m, true, nil
 }
@@ -647,6 +567,12 @@ func dropFullMark(path string) error {
 	return syncDir(filepath.Dir(fullName(path)))
 }
 
+// ReadStaged reads the header and the trailer of the staged file of txid
+// of the database path, not checked.
+func ReadStaged(path string, txid uint64) (StagedFile, error) {
+	return readStaged(filepath.Join(StageDir(path), FileName(txid, txid)))
+}
+
 // Staged are the staged files of the database path, in TXID order (their
 // headers and trailers, not checked), none when it has no staging folder.
 func Staged(path string) ([]StagedFile, error) {
@@ -665,14 +591,16 @@ func SyncDir(dir string) error { return syncDir(dir) }
 // headers and trailers, not checked).
 func (c *Capturer) StagedFiles() ([]StagedFile, error) { return stagedFiles(c.dir) }
 
-// StagedAndBase are StagedFiles and Base read together, between two steps
-// of the capturer, so that a file staged in between is in both or in
-// neither. ctx bounds the wait for a step.
-func (c *Capturer) StagedAndBase(ctx context.Context) (staged []StagedFile, txid ltx.TXID, post ltx.Checksum, err error) {
-	if err := c.mu.LockCtx(ctx); err != nil {
-		return nil, 0, 0, err
+// readHeader reads the header of the staged file name.
+func readHeader(name string) (lsr.Header, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return lsr.Header{}, err
 	}
-	defer c.mu.Unlock()
-	staged, err = stagedFiles(c.dir)
-	return staged, c.txid, c.post, err
+	defer f.Close()
+	h, err := lsr.ReadHeader(f)
+	if err != nil {
+		return lsr.Header{}, fmt.Errorf("the staged file %s: %w", name, err)
+	}
+	return h, nil
 }

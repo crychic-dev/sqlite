@@ -12,37 +12,45 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
-	"github.com/superfly/ltx"
-
+	"github.com/liustack/sqlite/internal/replhook"
+	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/headcas"
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
-// ErrConflict is under the error of the uploads, and of Start, when another
-// process replicates to the same replica: the store refused an upload
-// because the replica has another file of that TXID. Uploads stop. Staging
-// and checkpoints go on, and the program's writes are not touched.
-//
-// The replicator finds another one when the store refuses one of its
-// uploads, and, before an upload, when it has not checked for 5 minutes
-// that the replica ends where it left it. This finds a second replicator
-// in normal running and after one of them could not reach the store, but
-// it is not a fence: in some races both still get files into the replica,
-// such as when the level 0 files one would find were deleted in between
-// its check and its upload. When a database moves to another machine, stop
-// the old program first.
-var ErrConflict = errors.New("replica: another process replicates to the replica")
+// metaSHA256 is the metadata of each object put once: the SHA-256 of the
+// whole object, in hex, by which a write of this process sent again is
+// told from another writer's object at the key (R3).
+const metaSHA256 = "sha256"
 
-// run uploads the staged files as the capturer stages them, and then does
-// the other work on the replica that is due (maintain), until ctx is done.
-// Failed work is tried again later, longer after each failure up to a
-// minute, and new staged files wait for that try: a store that is down gets
-// few requests. After a conflict it only drops what is staged.
+// The most files and bytes of level 0 one version of the head appends. A
+// single file larger goes alone.
+const (
+	roundFiles = 256
+	roundBytes = 64 << 20
+)
+
+// notConfirmedTries is how many rounds in a row whose write of the head
+// was not confirmed a Sync goes through before it gives the error: the
+// head is written again over the same version, after Hmin when the store
+// limited the rate (429).
+const notConfirmedTries = 4
+
+// errClosed is the error of an upload after Close.
+var errClosed = errors.New("replica: closed")
+
+// run uploads the staged files as the capturer stages them, until ctx is
+// done. A failed round is tried again later, longer after each failure up
+// to a minute, and new staged files wait for that try: a store that is
+// down gets few requests. Once replication stopped, it does nothing: the
+// capturer stages and checkpoints on, up to StagingLimit.
 func (r *replicator) run(ctx context.Context) {
 	defer close(r.done)
 	if r.opt.manual {
@@ -50,39 +58,29 @@ func (r *replicator) run(ctx context.Context) {
 		return
 	}
 	var retry <-chan time.Time
-	// The work due at the start, such as dropping the objects of the
-	// probe Start made, runs at once, not with the first staged change.
-	due := time.After(0)
 	staged := r.c.Staged()
 	wait := time.Second
-	reported := false // the conflict
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-staged:
 		case <-retry:
-		case <-due:
 		}
-		retry, due, staged = nil, nil, r.c.Staged()
-		next, err := r.work(ctx)
+		retry, staged = nil, r.c.Staged()
+		err := r.upload(ctx)
 		switch {
+		case r.stopped.Load() != nil:
+			<-ctx.Done()
+			return
 		case err == nil:
 			wait = time.Second
-			if !next.IsZero() {
-				due = time.After(time.Until(next))
-			}
 			if r.stale.Load() {
 				// The state file is written with the next try.
 				retry = time.After(wait)
 			}
 		case ctx.Err() != nil:
 			return
-		case errors.Is(err, ErrConflict):
-			if !reported {
-				r.report(err)
-				reported = true
-			}
 		default:
 			r.report(err)
 			retry = time.After(wait)
@@ -92,249 +90,287 @@ func (r *replicator) run(ctx context.Context) {
 	}
 }
 
-// work uploads what is staged, then does what maintain does, and returns
-// when to run maintain again.
-func (r *replicator) work(ctx context.Context) (time.Time, error) {
-	if err := r.upload(ctx); err != nil {
-		return time.Time{}, err
-	}
-	select {
-	case r.busy <- struct{}{}:
-	case <-ctx.Done():
-		return time.Time{}, ctx.Err()
-	}
-	defer func() { <-r.busy }()
-	if err := r.conflict(); err != nil {
-		return time.Time{}, err
-	}
-	return r.maintain(ctx)
-}
-
-// upload uploads the staged files whose names are synced, in TXID order,
-// and removes those uploaded but the last staged, which the capturer
-// resumes from. It records its error in the status. ctx bounds the wait
-// for another upload too.
+// upload has every file staged up to now in a version of the head
+// confirmed, or fails. It records its error in the status. ctx bounds the
+// wait for another round too.
 func (r *replicator) upload(ctx context.Context) error {
 	select {
 	case r.busy <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	defer func() { <-r.busy }()
 	if r.closed {
-		<-r.busy
 		return errClosed
 	}
-	err := r.uploadHeld(ctx)
-	<-r.busy
-	return err
+	return r.uploadAll(ctx)
 }
 
-// uploadHeld is upload, holding busy. Every upload of the staged files goes
-// through it, also those in the middle of other work on the replica, so
-// that Status.Err and the state file always tell how the last one went.
-func (r *replicator) uploadHeld(ctx context.Context) (err error) {
-	err = r.verify(ctx)
-	if err == nil {
-		err = r.uploadFiles(ctx)
+// uploadTo has the staged files up to TXID t in a version of the head
+// confirmed (R6). A round whose write of the head was not confirmed is
+// tried again, notConfirmedTries times in a row at most.
+func (r *replicator) uploadTo(ctx context.Context, t uint64) error {
+	for tries := 1; ; tries++ {
+		if r.confirmedEnd() >= t {
+			return nil
+		}
+		err := r.upload(ctx)
+		switch {
+		case err == nil:
+		case errors.Is(err, headcas.ErrNotConfirmed) && tries < notConfirmedTries:
+		default:
+			return err
+		}
+	}
+}
+
+// confirmedEnd is the end of the last version of the head confirmed.
+func (r *replicator) confirmedEnd() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.status.Latest.TXID
+}
+
+// uploadAll runs rounds of the commit path until a version of the head
+// confirmed holds every file staged as it began, holding busy. Every round
+// goes through it, so that Status.Err and the state file always tell how
+// the last one went.
+func (r *replicator) uploadAll(ctx context.Context) (err error) {
+	if st := r.stopped.Load(); st != nil {
+		return st
+	}
+	durable := r.c.Durable()
+	for err == nil && r.com.Base().Head.End.TXID < durable {
+		err = r.round(ctx, durable)
 	}
 	defer r.saveState()
-	r.setStatus(func(s *State) {
-		if !errors.Is(s.Err, ErrConflict) {
-			s.Err = err
-		}
-	})
+	if st := r.stopped.Load(); st != nil {
+		return st
+	}
+	r.setStatus(func(s *State) { s.Err = err })
 	if err == nil && r.succeeded() {
 		r.emit(Event{Kind: EventUploadsResumed})
 	}
 	return err
 }
 
-// uploadFiles uploads the staged files not uploaded yet, for uploadHeld
-// alone.
-func (r *replicator) uploadFiles(ctx context.Context) error {
-	// Durable is 1 or more once capture.Open returns.
-	durable := r.c.Durable()
-	err := r.conflict()
-	for txid := r.uploaded() + 1; err == nil && txid <= durable; txid++ {
-		if err = r.recheck(ctx); err != nil {
+// round is one round of the commit path (design 6.5): it uploads the
+// staged files after the end of the confirmed version, up to TXID to,
+// roundFiles or roundBytes at most, and writes a version of the head that
+// appends them.
+func (r *replicator) round(ctx context.Context, to uint64) error {
+	end := r.com.Base().Head.End.TXID
+	var files []capture.StagedFile
+	var size int64
+	for t := end + 1; t <= to && len(files) < roundFiles; t++ {
+		f, err := capture.ReadStaged(r.name, t)
+		if err != nil {
+			return err
+		}
+		if len(files) > 0 && size+f.Size > roundBytes {
 			break
 		}
-		err = r.put(ctx, txid)
+		files = append(files, f)
+		size += f.Size
 	}
-	switch {
-	case err == nil:
-		return r.c.Done(r.uploaded())
-	case errors.Is(err, ErrConflict):
-		// What is staged can no longer go to the replica, from the first
-		// conflict on: only the last file is kept, which the capturer goes
-		// on from. Nothing is pending, so staging does not stop.
-		if derr := r.c.Done(durable); derr != nil {
-			return derr
-		}
-	}
+	_, err := r.commitFiles(ctx, files)
 	return err
 }
 
-// uploadBetween uploads the files staged since the last upload, in the
-// middle of work on the replica that holds busy for as long as it makes
-// requests, such as a compaction: a commit then waits for one of its
-// requests, not for all of them. busy is held.
-func (r *replicator) uploadBetween(ctx context.Context) error {
-	if r.c.Durable() <= r.uploaded() {
-		return nil
+// commitFiles uploads files, the staged files right after the end of the
+// confirmed version of the head, as level 0 files of this epoch (those
+// not uploaded before), and writes a version that appends them. n is how
+// many the version confirmed holds: all, or fewer when a write of the head
+// sent before for fewer landed late.
+func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile) (n int, err error) {
+	if st := r.stopped.Load(); st != nil {
+		return 0, st
 	}
-	return r.uploadHeld(ctx)
-}
-
-// recheck checks, when it last did longer than sched.recheck ago, that the
-// replica still ends where this replicator left it. It is a check made in
-// passing, not a fence: it finds another replicator that went on from the
-// same history while this one could not reach the store, and deleted the
-// level 0 files that an upload of this one would find, where the
-// conditional upload alone would take the key. It cannot rule out every
-// race, such as one that starts after the check. Files past the end it
-// knows of that are its own staged files (an upload whose answer was lost)
-// are not another replicator's.
-func (r *replicator) recheck(ctx context.Context) error {
-	if r.sched.now().Sub(r.checked) < r.sched.recheck {
-		return nil
-	}
-	files, err := listRemote(ctx, r.client, r.path)
-	if err != nil {
-		return err
-	}
-	var end ltx.TXID
+	base := r.com.Base()
+	layout, epoch := r.com.Layout(), r.com.Epoch()
+	next := cloneMeta(base)
+	h := &next.Head
+	appended := make([]history.Appended, 0, len(files))
 	for _, f := range files {
-		end = max(end, f.max)
+		t := h.End.TXID + 1
+		if f.Min() != t || f.TXID() != t {
+			return 0, fmt.Errorf("replica: the staged file %s holds TXIDs %d to %d, and the replica goes on at TXID %d", f.Name, f.Min(), f.TXID(), t)
+		}
+		if f.Header.Pre != h.End.State {
+			return 0, fmt.Errorf("replica: the staged file %s goes on from the state %v, and the replica is at %v", f.Name, f.Header.Pre, h.End.State)
+		}
+		if _, ok := r.uploaded[t]; !ok {
+			if _, err := r.putFile(ctx, layout.L0(epoch, t), f.Name); err != nil {
+				if errors.Is(err, headcas.ErrTakenOver) {
+					return 0, r.halt(err)
+				}
+				return 0, err
+			}
+			r.uploaded[t] = f.Post
+		}
+		if f.Header.Full {
+			marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Full: true})
+			if err != nil {
+				return 0, r.halt(fmt.Errorf("%w: %w", headcas.ErrCheck, err))
+			}
+			h.Marks = marks
+		}
+		run := &h.Runs[len(h.Runs)-1]
+		run.Hi, run.Post = t, f.Post
+		h.End = history.Point{TXID: t, State: f.Post, Time: f.Header.Time}
+		appended = append(appended, history.Appended{Header: f.Header, Post: f.Post})
 	}
-	ok := end == r.top
-	if end > r.top {
-		ok = true
-		for _, f := range files {
-			if f.max <= r.top {
-				continue
-			}
-			if ok, err = r.ours(ctx, f); err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
+	if len(appended) == 0 {
+		return 0, nil
+	}
+	conf, err := r.com.Write(ctx, headcas.Change{Next: next, Appended: appended, Confirmed: r.confirmedState})
+	switch {
+	case err == nil:
+	case errors.Is(err, headcas.ErrNotConfirmed):
+		return 0, err
+	case errors.Is(err, headcas.ErrTakenOver), errors.Is(err, headcas.ErrHeadMissing),
+		errors.Is(err, headcas.ErrNoConditionalWrites), errors.Is(err, headcas.ErrCheck):
+		return 0, r.halt(err)
+	default:
+		// The state file could not be written: nothing was sent.
+		return 0, err
+	}
+	// conf.Removed is what the version took off the lists, deleted G
+	// after (design 6.9 (i)): no version of this replicator takes
+	// anything off yet.
+	confEnd := conf.Meta.Head.End.TXID
+	for t := base.Head.End.TXID + 1; t <= confEnd; t++ {
+		r.confirmed[t] = r.uploaded[t]
+	}
+	r.setLatest(conf.Meta)
+	if r.c != nil {
+		if err := r.c.Done(confEnd); err != nil {
+			return int(confEnd - base.Head.End.TXID), err
 		}
 	}
-	if !ok {
-		err := fmt.Errorf("%w: the replica ends at TXID %s, not at %s where this replicator left it", ErrConflict, end, r.top)
-		r.setStatus(func(s *State) { s.Err = err })
-		return err
-	}
-	r.checked = r.sched.now()
-	return nil
+	return int(confEnd - base.Head.End.TXID), nil
 }
 
-// ours reports whether f is a staged file of this replicator, uploaded as
-// level 0.
-func (r *replicator) ours(ctx context.Context, f remoteFile) (bool, error) {
-	if f.level != 0 || f.min != f.max {
-		return false, nil
-	}
-	file, err := os.Open(filepath.Join(r.c.Dir(), ltx.FormatFilename(f.min, f.max)))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	defer file.Close()
-	digest, err := sha256File(file)
-	if err != nil {
-		return false, err
-	}
-	info, err := r.client.Head(ctx, f.key)
-	if err != nil {
-		return false, err
-	}
-	return info.Metadata[metaSHA256] == digest, nil
+// confirmedState is headcas.Change.Confirmed: the state after the level 0
+// file of txid this epoch uploaded, once a confirmed version named it.
+func (r *replicator) confirmedState(txid uint64) (lsr.State, bool) {
+	s, ok := r.confirmed[txid]
+	return s, ok
 }
 
-// put uploads the staged file of txid as level 0.
-func (r *replicator) put(ctx context.Context, txid ltx.TXID) error {
-	return r.putFile(ctx, 0, filepath.Join(r.c.Dir(), ltx.FormatFilename(txid, txid)))
+// cloneMeta is a copy of m whose lists can change.
+func cloneMeta(m history.Meta) history.Meta {
+	m.Head.Runs = slices.Clone(m.Head.Runs)
+	m.Head.Marks = slices.Clone(m.Head.Marks)
+	if p := m.Head.Manifest; p != nil {
+		c := *p
+		m.Head.Manifest = &c
+	}
+	m.Manifest.Files = slices.Clone(m.Manifest.Files)
+	return m
 }
 
-// putFile uploads the LTX file name to level, once: a 412 means the key
-// has a file, which is the same one when an earlier try got no answer. It
-// adds the file to r.files.
-func (r *replicator) putFile(ctx context.Context, level int, name string) error {
+// putFile puts the file name at key once (put), and gives its SHA-256.
+func (r *replicator) putFile(ctx context.Context, key, name string) (history.Digest, error) {
 	f, err := os.Open(name)
 	if err != nil {
-		return err
+		return history.Digest{}, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return history.Digest{}, err
 	}
-	var hb [ltx.HeaderSize]byte
-	if _, err := f.ReadAt(hb[:], 0); err != nil {
-		return err
+	h := sha256.New()
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, st.Size())); err != nil {
+		return history.Digest{}, err
 	}
-	var h ltx.Header
-	if err := h.UnmarshalBinary(hb[:]); err != nil {
-		return fmt.Errorf("replica: %s: %w", name, err)
-	}
-	digest, err := sha256File(f)
-	if err != nil {
-		return err
-	}
-	key := levelKey(r.path, level, h.MinTXID, h.MaxTXID)
-	err = r.client.Put(ctx, key, f, st.Size(), s3.PutOptions{
-		IfNoneMatch: true,
-		Metadata: map[string]string{
-			metaTime:   time.UnixMilli(h.Timestamp).UTC().Format(time.RFC3339Nano),
-			metaSHA256: digest,
-		},
-	})
-	if errors.Is(err, s3.ErrPreconditionFailed) {
-		info, herr := r.client.Head(ctx, key)
-		if herr != nil {
-			return herr
-		}
-		if info.Metadata[metaSHA256] != digest {
-			// At any level: the replicator stops for good.
-			err := fmt.Errorf("%w: %s has another file", ErrConflict, key)
-			r.setStatus(func(s *State) { s.Err = err })
+	sum := history.Digest(h.Sum(nil))
+	return sum, r.put(ctx, key, f, st.Size(), sum)
+}
+
+// put puts size bytes of body, whose SHA-256 is sum, at key with
+// If-None-Match (R3). A 412 is a key that has an object: the same one is a
+// write of this process sent again, another means another writer took the
+// key, and put fails with ErrTakenOver. A multipart upload whose completion
+// lost its answer (404 NoSuchUpload) is the same: the key has this
+// object, or nothing, and then it goes again.
+func (r *replicator) put(ctx context.Context, key string, body io.ReaderAt, size int64, sum history.Digest) error {
+	digest := hex.EncodeToString(sum[:])
+	opt := s3.PutOptions{IfNoneMatch: true, Metadata: map[string]string{metaSHA256: digest}}
+	for again := false; ; again = true {
+		_, err := r.client.PutObject(ctx, key, body, size, opt)
+		var se *s3.Error
+		lost := errors.As(err, &se) && se.StatusCode == http.StatusNotFound && se.Code == "NoSuchUpload"
+		if err == nil || !errors.Is(err, s3.ErrPreconditionFailed) && !lost {
 			return err
 		}
-	} else if err != nil {
+		info, herr := r.client.Head(ctx, key)
+		switch {
+		case herr == nil && info.Metadata[metaSHA256] == digest:
+			return nil
+		case lost && errors.Is(herr, s3.ErrNotFound) && !again:
+			continue
+		case herr != nil && !errors.Is(herr, s3.ErrNotFound):
+			return herr
+		}
+		return r.takenOverAt(ctx, key)
+	}
+}
+
+// takenOverAt is the error of an upload that found another object at key,
+// of this epoch: ErrTakenOver, with the writer of the head now.
+func (r *replicator) takenOverAt(ctx context.Context, key string) error {
+	err := fmt.Errorf("%w: %s holds an object of another writer", headcas.ErrTakenOver, key)
+	if r.com == nil {
 		return err
 	}
-	r.addFile(remoteFile{level: level, min: h.MinTXID, max: h.MaxTXID, key: key, size: st.Size(), modified: r.sched.now()})
-	r.top = max(r.top, h.MaxTXID)
+	raw, _, gerr := r.client.GetObject(ctx, r.com.Layout().Head(), 64<<20)
+	if gerr != nil {
+		return err
+	}
+	h, derr := history.DecodeHead(raw)
+	if derr != nil {
+		return err
+	}
+	return &headcas.TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch,
+		Fork: headcas.ForkOf(h, r.com.Epoch(), r.com.Base().Head.End.TXID)}
+}
+
+// halt stops replication for good, for why (design 6.6): writes to the
+// database in this process fail from now on with the StoppedError it
+// gives, Status says why, OnEvent gets EventTakenOver or EventStopped,
+// nothing more goes to the store, and the lock of the staging folder stays
+// held until the process ends. It runs once: a second why is dropped.
+func (r *replicator) halt(why error) *StoppedError {
+	if st := r.stopped.Load(); st != nil {
+		return st
+	}
+	pub := publicErr(why, r.name, r.store.URL)
+	if errors.Is(why, headcas.ErrCheck) {
+		pub = fmt.Errorf("replica: a version of the head of %s fails its checks, a bug of the replicator: %w", r.store.URL, why)
+	}
+	st := &StoppedError{Path: r.name, Err: pub}
+	if !r.stopped.CompareAndSwap(nil, st) {
+		return r.stopped.Load()
+	}
+	if err := replhook.Stop(r.name, st); err != nil {
+		r.report(fmt.Errorf("replica: stopping the writes to %s: %w", r.name, err))
+	}
+	var to *TakenOverError
+	taken := errors.As(pub, &to)
 	r.setStatus(func(s *State) {
-		if uint64(h.MaxTXID) > s.Latest.TXID {
-			s.Latest = Point{TXID: uint64(h.MaxTXID), Time: time.UnixMilli(h.Timestamp)}
+		s.Phase, s.Err = PhaseStopped, st
+		if taken {
+			f := to.Fork
+			s.Fork = &f
 		}
 	})
-	return nil
-}
-
-// addFile adds f to r.files, in key order.
-func (r *replicator) addFile(f remoteFile) {
-	i, found := slices.BinarySearchFunc(r.files, f.key, func(g remoteFile, key string) int { return strings.Compare(g.key, key) })
-	if !found {
-		r.files = slices.Insert(r.files, i, f)
+	if taken {
+		r.emit(Event{Kind: EventTakenOver, Err: pub})
+	} else {
+		r.emit(Event{Kind: EventStopped, Err: pub})
 	}
-}
-
-// sha256File is the SHA-256 of the file f, in hex. It reads f from its start
-// and leaves its offset as it was.
-func sha256File(f *os.File) (string, error) {
-	st, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.New()
-	if _, err := io.Copy(sum, io.NewSectionReader(f, 0, st.Size())); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(sum.Sum(nil)), nil
+	r.saveState()
+	return st
 }

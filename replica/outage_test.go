@@ -18,8 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/superfly/ltx"
-
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -215,9 +213,9 @@ func TestSyncStopped(t *testing.T) {
 
 // TestSoak runs for the time REPLICA_SOAK says (such as 10m), and is
 // skipped without it: writers, a store that goes down and comes back at
-// random, a small staging limit, and compaction, snapshots and retention
-// every few seconds. Staging and the WAL stay bounded throughout, and at the
-// end every point the replica still has restores to the database as it was.
+// random and a small staging limit. Staging and the WAL stay bounded
+// throughout, and at the end every point the replica still has restores
+// to the database as it was.
 func TestSoak(t *testing.T) {
 	d, err := time.ParseDuration(os.Getenv("REPLICA_SOAK"))
 	if err != nil {
@@ -237,11 +235,6 @@ func TestSoak(t *testing.T) {
 		case errors.Is(err, ErrStagingFull):
 			stops.Add(1)
 		}
-	}
-	cfg.schedule = func(s *schedule) {
-		s.levels = []time.Duration{time.Second, 5 * time.Second}
-		s.keepL0 = 2 * time.Second
-		s.snapshots = 10 * time.Second
 	}
 	name := filepath.Join(t.TempDir(), "x.db")
 	r := newReplica(t, name, cfg)
@@ -289,7 +282,7 @@ func TestSoak(t *testing.T) {
 	// checkpoints, as when they stopped with the store down, the writers
 	// pass it within seconds.
 	walBound := int64(64 << 20)
-	points := map[ltx.TXID]string{}
+	points := map[uint64]string{}
 	rng := rand.New(rand.NewPCG(7, 7))
 	for start := time.Now(); time.Since(start) < d && !t.Failed(); {
 		// The store goes down a quarter of the time, for up to 2 seconds.
@@ -335,44 +328,16 @@ func TestSoak(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	points[r.c.Durable()] = dump(t, name)
-	// Compaction and retention wait while the points restore: they drop the
-	// files that end at a point once later files cover it.
-	r.busy <- struct{}{}
-	held := true
-	release := func() {
-		if held {
-			held = false
-			<-r.busy
-		}
-	}
-	defer release()
-	files := slices.Clone(r.files)
-	ends := map[ltx.TXID]bool{}
-	var oldest ltx.TXID = 1
-	for _, f := range files {
-		ends[f.max] = true
-		if f.level == snapshotLevel && (oldest == 1 || f.max < oldest) {
-			oldest = f.max
-		}
-	}
 	checked := 0
 	for txid, want := range points {
-		if txid < oldest || !ends[txid] {
-			continue
-		}
 		out, got := restoreTo(t, cfg, restoreAt{TXID: uint64(txid)})
 		if got != uint64(txid) || dump(t, out) != want {
-			t.Fatalf("the restore of TXID %s", txid)
+			t.Fatalf("the restore of TXID %d", txid)
 		}
 		checked++
 	}
-	release()
-	levels := map[int]int{}
-	for _, f := range files {
-		levels[f.level]++
-	}
-	t.Logf("%d points, %d restored, %d requests, %d stops at the limit, %d full copies, files by level %v",
-		len(points), checked, cnt.n.Load(), stops.Load(), copies.Load(), levels)
+	t.Logf("%d points, %d restored, %d requests, %d stops at the limit, %d full copies",
+		len(points), checked, cnt.n.Load(), stops.Load(), copies.Load())
 	if checked == 0 {
 		t.Fatal("no point restored")
 	}
@@ -381,35 +346,25 @@ func TestSoak(t *testing.T) {
 // Close uploads what was committed while staging was stopped at the limit,
 // once the store is back: what is staged goes up first, then a full copy.
 func TestCloseStagingStopped(t *testing.T) {
-	cfg, r, name := stopStaging(t, testConfig(t))
+	cfg, _, r, name := stopStaging(t, testConfig(t))
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
 	sameAs(t, cfg, name)
 }
 
-// failOnce fails the first request for credentials after fail is set.
-type failOnce struct {
-	CredentialsProvider
-	fail atomic.Bool
-}
-
-func (p *failOnce) Credentials(ctx context.Context) (Credentials, error) {
-	if p.fail.Swap(false) {
-		return Credentials{}, errors.New("test: no credentials")
-	}
-	return p.CredentialsProvider.Credentials(ctx)
-}
-
 // When Close cannot upload what is staged before the capturer closes, what
 // was committed while staging was stopped is not staged: Close says so, and
 // the next New stages it as a full copy.
 func TestCloseStagingStoppedFails(t *testing.T) {
-	cfg := testConfig(t)
-	p := &failOnce{CredentialsProvider: cfg.Credentials}
-	cfg.Credentials = p
-	cfg, r, name := stopStaging(t, cfg)
-	p.fail.Store(true)
+	cfg, cnt, r, name := stopStaging(t, testConfig(t))
+	// The first upload of Close fails, with the tries the client of S3
+	// makes again.
+	if cfg.mem != nil {
+		cnt.fail.Store(1)
+	} else {
+		cnt.fail.Store(3)
+	}
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
 	}
@@ -423,7 +378,7 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 // stopStaging gives a replicator whose staging stopped at the limit while
 // the store was down, with a row committed since, the store back up and the
 // database closed.
-func stopStaging(t *testing.T, cfg config) (config, *testReplica, string) {
+func stopStaging(t *testing.T, cfg config) (config, *counter, *testReplica, string) {
 	t.Helper()
 	cfg, cnt := countingStore(t, cfg)
 	cfg.StagingLimit = 1
@@ -444,61 +399,5 @@ func stopStaging(t *testing.T, cfg config) (config, *testReplica, string) {
 	}
 	cnt.down.Store(0)
 	db.Close()
-	return cfg, r, name
-}
-
-// The store takes the first PUT of the probe but its answer is lost: the
-// client sends it again and gets 412. The key is the probe's own, and the
-// probe passes.
-func TestProbeLostAnswer(t *testing.T) {
-	cfg, cnt := countingStore(t, testConfig(t))
-	c, path, err := cfg.store().client()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cnt.lose.Store(1)
-	if err := probe(context.Background(), c, path); err != nil {
-		t.Fatal(err)
-	}
-	if n := cnt.lose.Load(); n != 0 {
-		t.Fatalf("%d answers left to lose", n)
-	}
-}
-
-// Several processes start at once on one replica, as two deploys do, and
-// each probe passes. On a store that keeps objects as files, as MinIO
-// does, deleting the last object under a prefix removes its folder, and a
-// write under that prefix at the same moment fails with 400 IncompleteBody,
-// 403 or 404. A probe deletes none of its objects, so that the folder of
-// the probes is never empty once one ran.
-func TestProbeConcurrent(t *testing.T) {
-	cfg := testConfig(t)
-	const rounds, each = 100, 4
-	ctx := context.Background()
-	for range rounds {
-		var wg sync.WaitGroup
-		errs := make([]error, each)
-		for i := range errs {
-			c, path, err := cfg.store().client()
-			if err != nil {
-				t.Fatal(err)
-			}
-			wg.Go(func() { errs[i] = probe(ctx, c, path) })
-		}
-		wg.Wait()
-		if err := errors.Join(errs...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c, path := client(t, cfg)
-	n := 0
-	for _, err := range c.List(ctx, path+"/probe/", "") {
-		if err != nil {
-			t.Fatal(err)
-		}
-		n++
-	}
-	if want := rounds * each * 2; n != want {
-		t.Fatalf("%d objects of the probes, want %d: a probe deleted some", n, want)
-	}
+	return cfg, cnt, r, name
 }
