@@ -80,7 +80,7 @@ Options of `Start` you may want to change:
 | Option | Default | What it does |
 | --- | --- | --- |
 | `replica.SyncInterval(d)` | 1s | How often committed changes are copied into the staging folder and uploaded. Longer means fewer uploads, and more writes lost with the machine |
-| `replica.Retention(d)` | 24h | How far back a restore can go at least. This version deletes nothing from the replica, so a restore can go back to its start |
+| `replica.Retention(d)` | 24h | How far back a restore can go at least. A snapshot of the database is uploaded every `Retention` or once a day, whichever is more often, and what is older than the newest snapshot made `Retention` ago is deleted. The newest snapshot is always kept |
 | `replica.StagingLimit(n)` | 1 GiB | Staging stops once staged changes not uploaded pass this size (for example, while the store is down) |
 | `replica.OnEvent(f)` | none | Gets what replication does on its own (a restore, a full copy, a stop) and the errors of its work in the background, as they happen ([health](#health)) |
 | `replica.TakeOver(token)` | none | Takes the replica over from the machine that writes it, with the token of its `ErrOtherWriter` ([a new machine](#a-new-machine)) |
@@ -147,7 +147,7 @@ A database that holds data is not taken over this way: it gets `ErrOtherWriter` 
 - **One process uploads a database file at a time** ([several processes](#several-processes-on-one-machine)), and one `Start` per file in a process: a second one in the same process fails.
 - **A replicated file cannot be attached.** Running `ATTACH` on it fails, whether from another database's connection or its own, in the process that uploads and in those that follow it, because writes through `ATTACH` would go around the replicator. Likewise, `Start` fails while a connection has the file attached.
 - **A replicated file has one name.** `Start` fails on a database file with more than one name (hard links): SQLite keeps a WAL for each name, and processes that open two names would each replicate the file.
-- **Disk:** the staging folder holds unuploaded changes and the last staged file. Leave room for `StagingLimit`, your largest transaction and a full copy of the database. Staging stops only after pending data passes `StagingLimit`, so the final staged write (such as a large transaction) can push usage above the limit. A restore on a new machine needs room for one more copy of the database, and for the files it downloads, while it runs.
+- **Disk:** the staging folder holds unuploaded changes and the last staged file. Leave room for `StagingLimit`, your largest transaction, a full copy of the database, and the work on the replica: a snapshot is one more copy of the database, and a merge downloads the files it merges and writes the merged file beside them, so a database that rewrites most of its pages every minute may need room for many copies of itself during the hourly merge. Staging stops only after pending data passes `StagingLimit`, so the final staged write (such as a large transaction) can push usage above the limit. A restore on a new machine needs room for one more copy of the database, and for the files it downloads, while it runs.
 - **CPU:** copying each commit costs a little on the writer's side. [Benchmarks](benchmarks.md#replication) has the numbers.
 
 ## How far behind the copy is
@@ -221,7 +221,7 @@ When a write must not be lost even then, call `replica.Sync` before you answer t
 
 ### What it costs on R2
 
-An active database makes one round of uploads a second while writes happen and nothing while idle. A round is two uploads: the staged file and the head. R2 counts each upload as a Class A operation: 1 million a month are free, then $4.50 per million, with free downloads ([R2 pricing](https://developers.cloudflare.com/r2/pricing)). A database written to every second of a 30-day month makes about 5.2 million uploads, costing about $19. `replica.SyncInterval(6 * time.Second)` keeps any database in the free tier, making the window about 6 s. Each `Start` adds a few small writes to check the store.
+An active database makes one round of uploads a second while writes happen and nothing while idle. A round is two uploads: the staged file and the head. R2 counts each upload as a Class A operation: 1 million a month are free, then $4.50 per million, with free downloads ([R2 pricing](https://developers.cloudflare.com/r2/pricing)). The merges add about 3,000 uploads a day: each merged file, and the new list of files that names it. A database written to every second of a 30-day month makes about 5.2 million uploads, costing about $19. `replica.SyncInterval(6 * time.Second)` keeps any database in the free tier, making the window about 6 s. Each `Start` adds a few small writes to check the store.
 
 ## While the store is down
 
@@ -395,7 +395,7 @@ A replica has one machine writing it, and the store enforces it. Each round of u
 
 ### Restoring to a time
 
-`At` picks a state by the time it was staged, by the clock of the machine that staged it: about one state a second. A staged state can miss the last second or so of commits made before that time. If that clock was wrong, restoring to a time may give a state before or after the time asked. Restoring by TXID or to the latest state ignores times.
+`At` picks a state by the time it was staged, by the clock of the machine that staged it: about one state a second in the last 30 minutes, fewer before ([What the store holds](#what-the-store-holds)). A staged state can miss the last second or so of commits made before that time. If that clock was wrong, restoring to a time may give a state before or after the time asked. Restoring by TXID or to the latest state ignores times.
 
 ### What is left out
 
@@ -403,21 +403,24 @@ A replica has one machine writing it, and the store enforces it. Each round of u
 - No read replicas, no other kind of storage, no command line tool.
 - No automatic failover: a person takes the replica over on another machine.
 - Replication is asynchronous: a commit returns before it reaches the store.
-- This version keeps every file it uploads: it merges nothing, takes no snapshot after the first, and deletes nothing.
 
 ## What the store holds
 
-Restoring the latest state is the basic promise. A restore by time or by TXID goes to any state staged (about one a second).
+Restoring the latest state is the basic promise. A restore by time or by TXID goes to any state staged (about one a second) in the last 30 minutes, to the end of a minute in the last 24 hours, and to the end of an hour before that, back to `Retention` at least.
+
+In the background the replicator merges the files of each minute into one, and the files of each hour into one. The file of each copy into staging leaves the replica 30 minutes after a merged file holds it, and the files of a minute 24 hours after the file of their hour holds them. A snapshot of the database is taken every `Retention` or once a day, whichever is more often, when the database changed since the last one. The replica keeps the newest snapshot made `Retention` ago or before and every snapshot after it, and lets the older ones go with the files only they need. The newest snapshot is always kept. These times are by the clock of the machine that writes the replica: a wrong clock only changes how far back a restore by time can go.
+
+A file leaves the replica first: the next version of the head no longer names it. It is deleted 10 minutes later, so that a restore that read the version before has the time to read it. What a writer left when it stopped (files it made and did not name yet, files it took off and did not delete yet) is deleted by the next writer, 10 minutes after its `Start` and then once an hour.
 
 The replica at `s3://bucket/path` keeps its files in a format of its own:
 
 - `path/head`: the head. It names the replica (a random ID), the epochs of its writers, the runs of files of each, the marks where each writer started, and the list of files (the manifest) a restore starts from. Each writer writes it with a conditional write, and its version goes up by one each time.
-- `path/<replica>/e/<epoch>/`: the files of one epoch, one writer's start. `0/` holds one file per copy into staging, named by its TXID, `9/` the snapshot the replica starts from, and `m/` the manifests.
+- `path/<replica>/e/<epoch>/`: the files of one epoch, one writer's start. `0/` holds one file per copy into staging, named by its TXID, `1/` the merged files of a minute, `2/` the merged files of an hour, `9/` the snapshots, and `m/` the manifests.
 - `path/probe/`: what the checks of the store left, for a moment.
 
 Every file is written once, and each object has one piece of metadata: its SHA-256. A first `Start` that crashes before it wrote the head leaves a replica folder that no head names. The driver does not delete it (it cannot tell it from one being made by a machine started from an image of this disk). Once the head names another replica ID, delete it with the store's tools.
 
-An idle database makes no requests. An active database uploads one file and writes the head every `SyncInterval`, once each time the WAL grows by 4000 frames, and once for each `Sync` call.
+An idle database makes few requests: the work on the replica that its last writes left (the last merges, a snapshot when one is due, the deletes after them, and a version of the head when an old snapshot goes), and one listing of the files of the replica an hour, for what a writer before left. An active database uploads one file and writes the head every `SyncInterval`, once each time the WAL grows by 4000 frames, and once for each `Sync` call, plus the merges and snapshots.
 
 ## Stores
 
