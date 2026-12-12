@@ -29,7 +29,7 @@ func TestConditions(t *testing.T) {
 	put := func(body string, opt s3.PutOptions) (string, error) {
 		return s.PutObject(ctx, "k", strings.NewReader(body), int64(len(body)), opt)
 	}
-	if _, err := put("a", s3.PutOptions{IfMatch: `"x"`}); status(err) != 404 {
+	if _, err := put("a", s3.PutOptions{IfMatch: new(`"x"`)}); status(err) != 404 {
 		t.Errorf("If-Match on no object: %v, want 404", err)
 	}
 	e1, err := put("a", s3.PutOptions{IfNoneMatch: true})
@@ -39,10 +39,10 @@ func TestConditions(t *testing.T) {
 	if _, err := put("b", s3.PutOptions{IfNoneMatch: true}); !errors.Is(err, s3.ErrPreconditionFailed) {
 		t.Errorf("If-None-Match on an object: %v", err)
 	}
-	if _, err := put("b", s3.PutOptions{IfMatch: `"x"`}); !errors.Is(err, s3.ErrPreconditionFailed) {
+	if _, err := put("b", s3.PutOptions{IfMatch: new(`"x"`)}); !errors.Is(err, s3.ErrPreconditionFailed) {
 		t.Errorf("If-Match with a wrong ETag: %v", err)
 	}
-	e2, err := put("b", s3.PutOptions{IfMatch: e1})
+	e2, err := put("b", s3.PutOptions{IfMatch: new(e1)})
 	if err != nil || e2 == e1 {
 		t.Fatalf("If-Match with the right ETag: %s %v", e2, err)
 	}
@@ -53,11 +53,11 @@ func TestConditions(t *testing.T) {
 		t.Errorf("versions %+v", v)
 	}
 	s.SetModes(Modes{MatchMissing412: true})
-	if _, err := s.PutObject(ctx, "k2", strings.NewReader("a"), 1, s3.PutOptions{IfMatch: `"x"`}); status(err) != 412 {
+	if _, err := s.PutObject(ctx, "k2", strings.NewReader("a"), 1, s3.PutOptions{IfMatch: new(`"x"`)}); status(err) != 412 {
 		t.Errorf("If-Match on no object, as R2: %v, want 412", err)
 	}
 	s.SetModes(Modes{MatchMissingWrites: true})
-	if _, err := s.PutObject(ctx, "k3", strings.NewReader("a"), 1, s3.PutOptions{IfMatch: `"x"`}); err != nil {
+	if _, err := s.PutObject(ctx, "k3", strings.NewReader("a"), 1, s3.PutOptions{IfMatch: new(`"x"`)}); err != nil {
 		t.Errorf("If-Match on no object, with the bug: %v", err)
 	}
 }
@@ -180,5 +180,18 @@ func TestLateDelete(t *testing.T) {
 	}
 	if _, _, ok := s.Object("k"); ok || len(s.Held()) != 0 {
 		t.Error("the late DELETE did not land")
+	}
+}
+
+// An If-Match with an empty ETag is refused, as the client refuses it.
+func TestEmptyIfMatch(t *testing.T) {
+	ctx := context.Background()
+	s := New()
+	s.PutObject(ctx, "k", strings.NewReader("a"), 1, s3.PutOptions{})
+	if _, err := s.PutObject(ctx, "k", strings.NewReader("b"), 1, s3.PutOptions{IfMatch: new("")}); err == nil || status(err) != 0 {
+		t.Errorf("If-Match with no ETag: %v, want it refused before the store", err)
+	}
+	if v := s.Versions("k"); len(v) != 1 {
+		t.Errorf("%d versions", len(v))
 	}
 }

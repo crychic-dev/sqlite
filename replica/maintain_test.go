@@ -935,7 +935,7 @@ func TestTwinNamesUnconfirmedManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cfg.mem.PutObject(ctx, l.Head(), bytes.NewReader(b), int64(len(b)), s3.PutOptions{IfMatch: etag}); err != nil {
+	if _, err := cfg.mem.PutObject(ctx, l.Head(), bytes.NewReader(b), int64(len(b)), s3.PutOptions{IfMatch: new(etag)}); err != nil {
 		t.Fatal(err)
 	}
 	// Past the grace, the first twin runs a pass.

@@ -689,7 +689,7 @@ func TestPutObjectIfMatch(t *testing.T) {
 			t.Errorf("%s %s", r.Method, r.URL)
 		}
 	})
-	etag, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: `"e1"`})
+	etag, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new(`"e1"`)})
 	if err != nil || etag != `"e2"` || ifMatch.Load() != `"e1"` {
 		t.Errorf("PutObject: ETag %s, If-Match sent %v, %v", etag, ifMatch.Load(), err)
 	}
@@ -697,10 +697,10 @@ func TestPutObjectIfMatch(t *testing.T) {
 	if err != nil || etag != `"m-1"` {
 		t.Errorf("multipart PutObject: ETag %s, %v", etag, err)
 	}
-	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: `"e1"`, Multipart: true}); err == nil {
+	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new(`"e1"`), Multipart: true}); err == nil {
 		t.Error("If-Match with a multipart upload: no error")
 	}
-	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: `"e1"`, IfNoneMatch: true}); err == nil {
+	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new(`"e1"`), IfNoneMatch: true}); err == nil {
 		t.Error("If-Match with If-None-Match: no error")
 	}
 }
@@ -714,7 +714,7 @@ func TestOnce(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 	c.retryWait = time.Millisecond
-	_, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: `"e"`, Once: true})
+	_, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new(`"e"`), Once: true})
 	if !Retryable(err) || n.Load() != 1 {
 		t.Errorf("PutObject with Once: sent %d times, %v", n.Load(), err)
 	}
@@ -736,5 +736,19 @@ func TestGetObject(t *testing.T) {
 	}
 	if _, _, err := c.GetObject(context.Background(), "k", 9); err == nil {
 		t.Error("GetObject of an object past its limit: no error")
+	}
+}
+
+// An If-Match with an empty ETag is refused, and nothing is sent: a PUT
+// without its condition would write over any object.
+func TestPutObjectEmptyIfMatch(t *testing.T) {
+	var n atomic.Int32
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"e2"`)
+	})
+	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new("")}); err == nil || n.Load() != 0 {
+		t.Errorf("If-Match with no ETag: sent %d times, %v", n.Load(), err)
 	}
 }

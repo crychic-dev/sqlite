@@ -425,7 +425,7 @@ func TestPutIfMatch(t *testing.T) {
 	ctx := context.Background()
 	key := prefix + "head"
 	put := func(body, ifMatch string) (string, error) {
-		return c.PutObject(ctx, key, strings.NewReader(body), int64(len(body)), PutOptions{IfMatch: ifMatch, Once: true})
+		return c.PutObject(ctx, key, strings.NewReader(body), int64(len(body)), PutOptions{IfMatch: new(ifMatch), Once: true})
 	}
 	if _, err := put("v0", `"00000000000000000000000000000000"`); err == nil {
 		t.Fatal("If-Match on a key with no object: no error")

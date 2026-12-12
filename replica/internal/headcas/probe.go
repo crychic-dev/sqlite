@@ -206,7 +206,7 @@ func (p prober) createTwice(ctx context.Context, key string, multipart bool) err
 
 // matchMissing: If-Match on a key with no object must be 404 or 412.
 func (p prober) matchMissing(ctx context.Context, key string) error {
-	_, err := p.put(ctx, key, "1", s3.PutOptions{IfMatch: `"` + newID().String() + `"`})
+	_, err := p.put(ctx, key, "1", s3.PutOptions{IfMatch: new(`"` + newID().String() + `"`)})
 	switch {
 	case err == nil:
 		return broken("a write with If-Match was taken on a key with no object")
@@ -223,7 +223,7 @@ func (p prober) matchRight(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	etag2, err := p.put(ctx, key, "2", s3.PutOptions{IfMatch: etag})
+	etag2, err := p.put(ctx, key, "2", s3.PutOptions{IfMatch: new(etag)})
 	switch {
 	case err != nil:
 		return refused(err, "a write with If-Match of the ETag of the object taken")
@@ -238,7 +238,7 @@ func (p prober) matchWrong(ctx context.Context, key string) error {
 	if _, err := p.created(ctx, key, false); err != nil {
 		return err
 	}
-	_, err := p.put(ctx, key, "2", s3.PutOptions{IfMatch: `"` + newID().String() + `"`})
+	_, err := p.put(ctx, key, "2", s3.PutOptions{IfMatch: new(`"` + newID().String() + `"`)})
 	switch {
 	case err == nil:
 		return broken("a write with If-Match of another ETag was taken")

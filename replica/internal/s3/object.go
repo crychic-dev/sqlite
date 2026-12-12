@@ -26,12 +26,14 @@ type PutOptions struct {
 	// IfNoneMatch writes the object only if the key has none: Put fails
 	// with ErrPreconditionFailed when it has.
 	IfNoneMatch bool
-	// IfMatch writes the object only if the key holds an object of this
-	// ETag, given as the store gives it (with its quotes): Put fails with
-	// ErrPreconditionFailed when it holds another, and with a 404 (AWS) or a
-	// 412 when it holds none. Only one PUT takes it, not a multipart upload,
-	// and not with IfNoneMatch.
-	IfMatch string
+	// IfMatch, when not nil, writes the object only if the key holds an
+	// object of this ETag, given as the store gives it (with its quotes):
+	// Put fails with ErrPreconditionFailed when it holds another, and with a
+	// 404 (AWS) or a 412 when it holds none. Only one PUT takes it, not a
+	// multipart upload, and not with IfNoneMatch. An empty ETag is refused,
+	// and nothing is sent: a write without its condition could write over
+	// any object.
+	IfMatch *string
 	// Once sends each request one time, never again after an error. The
 	// replicator finds out what became of a write of the head by reading
 	// the head, so it sends each one once.
@@ -87,9 +89,11 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, si
 	}
 	multipart := size > c.partSize || opt.Multipart && size > 0
 	switch {
-	case opt.IfMatch != "" && opt.IfNoneMatch:
+	case opt.IfMatch != nil && opt.IfNoneMatch:
 		return "", fmt.Errorf("s3: PUT %s: both If-Match and If-None-Match", key)
-	case opt.IfMatch != "" && multipart:
+	case opt.IfMatch != nil && *opt.IfMatch == "":
+		return "", fmt.Errorf("s3: PUT %s: If-Match with no ETag", key)
+	case opt.IfMatch != nil && multipart:
 		return "", fmt.Errorf("s3: PUT %s: If-Match with a multipart upload", key)
 	}
 	if multipart {
@@ -102,8 +106,8 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, si
 	if opt.IfNoneMatch {
 		h.Set("If-None-Match", "*")
 	}
-	if opt.IfMatch != "" {
-		h.Set("If-Match", opt.IfMatch)
+	if opt.IfMatch != nil {
+		h.Set("If-Match", *opt.IfMatch)
 	}
 	resp, err := c.do(ctx, request{op: "PUT", method: http.MethodPut, key: key, header: h, body: body, size: size, hash: hash, once: opt.Once})
 	if err != nil {

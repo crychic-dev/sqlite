@@ -264,10 +264,13 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	if _, err := body.ReadAt(b, 0); err != nil && !(err == io.EOF && size == 0) {
 		return "", err
 	}
-	if opt.IfMatch != "" && opt.IfNoneMatch {
+	if opt.IfMatch != nil && opt.IfNoneMatch {
 		return "", fmt.Errorf("s3mem: PUT %s: both If-Match and If-None-Match", key)
 	}
-	r := Request{Op: "PUT", Key: key, Body: b, IfMatch: opt.IfMatch, IfNoneMatch: opt.IfNoneMatch, Multipart: opt.Multipart}
+	if opt.IfMatch != nil && *opt.IfMatch == "" {
+		return "", fmt.Errorf("s3mem: PUT %s: If-Match with no ETag", key)
+	}
+	r := Request{Op: "PUT", Key: key, Body: b, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Multipart: opt.Multipart}
 	f, err := s.enter(ctx, r)
 	if err != nil {
 		return "", err
@@ -299,6 +302,14 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	return etag, nil
 }
 
+// ifMatch is the ETag of the If-Match of opt, empty for none.
+func ifMatch(opt s3.PutOptions) string {
+	if opt.IfMatch == nil {
+		return ""
+	}
+	return *opt.IfMatch
+}
+
 // put applies a PUT under s.mu.
 func (s *Store) put(key string, b []byte, meta map[string]string, opt s3.PutOptions) (string, error) {
 	now := s.now()
@@ -312,17 +323,17 @@ func (s *Store) put(key string, b []byte, meta map[string]string, opt s3.PutOpti
 	switch {
 	case opt.IfNoneMatch && exists && !m.IgnoreIfNoneMatch && !(opt.Multipart && m.IgnoreMultipartIfNoneMatch):
 		return "", errorOf("PUT", key, http.StatusPreconditionFailed, "PreconditionFailed")
-	case opt.IfMatch != "" && !exists && !m.MatchMissingWrites:
+	case opt.IfMatch != nil && !exists && !m.MatchMissingWrites:
 		if m.MatchMissing412 {
 			return "", errorOf("PUT", key, http.StatusPreconditionFailed, "PreconditionFailed")
 		}
 		return "", errorOf("PUT", key, http.StatusNotFound, "NoSuchKey")
-	case opt.IfMatch != "" && exists && old.etag != opt.IfMatch && !m.IgnoreIfMatch:
+	case opt.IfMatch != nil && exists && old.etag != *opt.IfMatch && !m.IgnoreIfMatch:
 		return "", errorOf("PUT", key, http.StatusPreconditionFailed, "PreconditionFailed")
 	}
 	etag := etagOf(b, opt.Multipart)
 	s.objects[key] = &object{body: b, etag: etag, meta: meta, modified: now}
-	s.versions[key] = append(s.versions[key], Version{Body: b, ETag: etag, IfMatch: opt.IfMatch, IfNoneMatch: opt.IfNoneMatch, Time: now})
+	s.versions[key] = append(s.versions[key], Version{Body: b, ETag: etag, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Time: now})
 	s.lastWrite[key] = now
 	return etag, nil
 }

@@ -237,7 +237,7 @@ func (c *Committer) try(ctx context.Context, ch Change) (result, error) {
 			return result{}, err
 		}
 	}
-	etag, err := c.cfg.Store.PutObject(ctx, c.layout.Head(), bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfMatch: c.baseETag, Once: true})
+	etag, err := c.cfg.Store.PutObject(ctx, c.layout.Head(), bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfMatch: new(c.baseETag), Once: true})
 	c.lastSent = c.cfg.Now()
 	if err == nil {
 		return result{kind: confirmed, confirmed: c.confirm(len(c.pending)-1, etag)}, nil
