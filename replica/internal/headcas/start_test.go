@@ -622,7 +622,7 @@ func TestStartAcceptEmpty(t *testing.T) {
 	c := e.mustStart("a", local(1), Options{})
 	e.mustWrite(c, 5)
 	before := e.store.Keys()
-	empty := Local{Empty: true, State: st(0), Reaches: func(history.Point) bool { return false }}
+	empty := Local{Empty: true, State: st(0), Reaches: func(history.ID, history.Point) bool { return false }}
 	_, err := e.start("a", empty, Options{})
 	var dv *DivergedError
 	if !errors.As(err, &dv) || dv.Token != "" || !strings.Contains(err.Error(), "restore") {
@@ -633,6 +633,28 @@ func TestStartAcceptEmpty(t *testing.T) {
 		if !errors.Is(err, ErrAcceptEmpty) || !strings.Contains(err.Error(), "restore") {
 			t.Fatalf("AcceptLocal with an empty database: %v", err)
 		}
+	}
+	if !slices.Equal(e.store.Keys(), before) {
+		t.Errorf("keys %v, before %v", e.store.Keys(), before)
+	}
+}
+
+// Local.Check sees the head once the database reaches its end, and its
+// error stops Start before anything is written, not even a probe.
+func TestStartCheckRefuses(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.mustWrite(c, 3)
+	before := e.store.Keys()
+	refuse := errors.New("refused")
+	l := local(0)
+	var seen uint64
+	l.Check = func(h history.Head) error {
+		seen = h.End.TXID
+		return refuse
+	}
+	if _, err := e.start("a", l, Options{}); !errors.Is(err, refuse) || seen != 3 {
+		t.Fatalf("Start: %v, the check saw TXID %d", err, seen)
 	}
 	if !slices.Equal(e.store.Keys(), before) {
 		t.Errorf("keys %v, before %v", e.store.Keys(), before)

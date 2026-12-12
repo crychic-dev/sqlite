@@ -43,10 +43,16 @@ type Local struct {
 	State lsr.State
 	TXID  uint64
 	Time  int64
-	// Reaches says whether the local history gets to end: it has end.TXID
-	// in end.State, or the database is in end.State. For an empty
-	// database: the staged files after end follow it, or there are none.
-	Reaches func(end history.Point) bool
+	// Reaches says whether the local history gets to end of replica: it
+	// has end.TXID in end.State, or the database is in end.State. For an
+	// empty database: the staged files of replica after end follow it, or
+	// there are none. The staged files of another replica never reach it.
+	Reaches func(replica history.ID, end history.Point) bool
+	// Check, when not nil, is called with the head once the database
+	// reaches its end (or a token accepts it), before anything is written
+	// to the bucket: its error stops Start, such as an empty database of
+	// another page size than the replica, which a fill cannot change.
+	Check func(h history.Head) error
 }
 
 // Mode is what Start found to do after the head.
@@ -412,7 +418,7 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if s.local.Empty {
 		mode = Fill
 	}
-	if !s.local.Reaches(h.End) {
+	if !s.local.Reaches(h.Replica, h.End) {
 		if s.opt.AcceptLocal == "" || s.opt.AcceptLocal != AcceptToken(h, s.local.State) {
 			e := &DivergedError{Local: s.local.TXID, LocalTime: s.local.Time, LocalState: s.local.State, End: h.End}
 			if !s.local.Empty {
@@ -421,6 +427,11 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 			return nil, e
 		}
 		mode = Accept
+	}
+	if s.local.Check != nil {
+		if err := s.local.Check(h); err != nil {
+			return nil, err
+		}
 	}
 
 	if !s.probed {
