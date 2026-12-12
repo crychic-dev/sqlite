@@ -35,11 +35,24 @@ type Record struct {
 	runs   map[string]int // the last event of each run (AddRun)
 	// running holds the calls on files under way (IOWatch), received the
 	// event of each call another process sent (Receive).
-	running  map[call]bool // a read, write, sync or truncate
+	running  map[ioCall]struct{}
 	received map[call]int
 }
 
-// A call is a call on a file, known by when it began and what it is.
+// An ioCall is a call on a file under way.
+type ioCall struct {
+	start time.Time
+	path  string
+	op    vfs.Op
+}
+
+// event is c under way until now.
+func (c ioCall) event(now time.Time) event {
+	return event{from: c.start, to: now, what: callName(c.path, c.op), io: diskOp(c.op), under: true}
+}
+
+// A call is an event another process sent, known by when it began and
+// what it is.
 type call struct {
 	start time.Time
 	what  string
@@ -93,9 +106,9 @@ func (r *Record) all(now time.Time) []event {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	all := slices.Clone(r.events)
-	for c, disk := range r.running {
+	for c := range r.running {
 		if now.Sub(c.start) > 5*time.Millisecond {
-			all = append(all, event{from: c.start, to: now, what: c.what, io: disk, under: true})
+			all = append(all, c.event(now))
 		}
 	}
 	return all
@@ -281,7 +294,7 @@ func (r *Record) IOWatch(dir string) (ended func(path string, op vfs.Op, start t
 			return
 		}
 		r.mu.Lock()
-		delete(r.running, call{start, callName(path, op)})
+		delete(r.running, ioCall{start, path, op})
 		r.mu.Unlock()
 		r.addIO(dir, path, op, start, took)
 	}
@@ -291,9 +304,9 @@ func (r *Record) IOWatch(dir string) (ended func(path string, op vfs.Op, start t
 		}
 		r.mu.Lock()
 		if r.running == nil {
-			r.running = map[call]bool{}
+			r.running = map[ioCall]struct{}{}
 		}
-		r.running[call{start, callName(path, op)}] = diskOp(op)
+		r.running[ioCall{start, path, op}] = struct{}{}
 		r.mu.Unlock()
 	}
 	return ended, began
@@ -356,9 +369,9 @@ func (r *Record) Send(w io.Writer) (stop func()) {
 			line(e)
 		}
 		sent = len(r.events)
-		for c, disk := range r.running {
+		for c := range r.running {
 			if now.Sub(c.start) > 5*time.Millisecond {
-				line(event{from: c.start, to: now, what: c.what, io: disk, under: true})
+				line(c.event(now))
 			}
 		}
 		r.mu.Unlock()
