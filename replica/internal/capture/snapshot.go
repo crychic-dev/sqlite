@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
@@ -62,7 +61,7 @@ func (c *Capturer) Snapshot(ctx context.Context) (snap string, _ uint64, err err
 	}
 	h := lsr.Header{
 		Full: true, Replica: c.replica, MinTXID: 1, MaxTXID: txid, Pre: lsr.Empty(uint32(c.pageSize)),
-		Pages: size, PageSize: uint32(c.pageSize), Time: time.Now().UnixMilli(),
+		Pages: size, PageSize: uint32(c.pageSize), Time: c.opt.Now().UnixMilli(),
 	}
 	lock := lsr.LockPage(h.PageSize)
 	page := make([]byte, c.pageSize)

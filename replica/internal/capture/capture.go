@@ -127,6 +127,9 @@ type Options struct {
 	// taken by the caller, which Open uses instead of taking it: the
 	// capturer lets it go as it would its own, also when Open fails.
 	Locked *StagingLock
+	// Now is the clock of the times written in the staged files and the
+	// snapshots: when each was staged. Nil is the machine's.
+	Now func() time.Time
 }
 
 // A Point is a TXID and the state of the database there.
@@ -384,6 +387,9 @@ func Open(ctx context.Context, name string, opt Options) (*Capturer, error) {
 	}
 	if opt.CheckpointFrames == 0 {
 		opt.CheckpointFrames = 4000
+	}
+	if opt.Now == nil {
+		opt.Now = time.Now
 	}
 	conn, err := openConn(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenURI|csqlite.OpenNoMutex)
 	if err != nil {
@@ -1993,7 +1999,7 @@ func (c *Capturer) header(size uint32) lsr.Header {
 		Pre:      c.state,
 		Pages:    size,
 		PageSize: uint32(c.pageSize),
-		Time:     time.Now().UnixMilli(),
+		Time:     c.opt.Now().UnixMilli(),
 	}
 }
 
