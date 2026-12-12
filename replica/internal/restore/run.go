@@ -85,6 +85,7 @@ var errMoved = errors.New("restore: the head moved on as its manifest was read")
 // before, when the head names the same one: then it reads the head alone.
 // When the manifest is gone or another than the head names, it reads the
 // head again: the error is under errMoved when that is another version.
+// An error after the head decoded comes with the head, without a manifest.
 func readMetaOver(ctx context.Context, cfg Config, prev *history.Meta) (history.Meta, error) {
 	h, err := readHead(ctx, cfg)
 	if err != nil {
@@ -109,17 +110,20 @@ func readMetaOver(ctx context.Context, cfg Config, prev *history.Meta) (history.
 	} else {
 		err = fmt.Errorf("restore: %s: %w", key, err)
 	}
+	// The head decoded: m keeps it, for its end and its fork points
+	// (CheckLocal).
+	m = history.Meta{Head: h}
 	if !gone(err) && !errors.Is(err, history.ErrOtherManifest) {
-		return history.Meta{}, err
+		return m, err
 	}
 	now, herr := readHead(ctx, cfg)
 	if herr != nil {
-		return history.Meta{}, errors.Join(err, herr)
+		return m, errors.Join(err, herr)
 	}
 	if now.Replica != h.Replica || now.Version != h.Version {
-		return history.Meta{}, fmt.Errorf("%w (version %d, now %d): %w", errMoved, h.Version, now.Version, err)
+		return m, fmt.Errorf("%w (version %d, now %d): %w", errMoved, h.Version, now.Version, err)
 	}
-	return history.Meta{}, err
+	return m, err
 }
 
 // readHead reads the head. No head is ErrNoReplica.
@@ -176,6 +180,9 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 		} else {
 			read, err := readMeta(ctx, cfg)
 			if err != nil {
+				if read.Head.Version != 0 {
+					m = read
+				}
 				if !gone(err) && !errors.Is(err, errMoved) {
 					return nil, m, err
 				}
