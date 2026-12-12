@@ -147,7 +147,11 @@ func SaveState(path string, s State) error {
 		err = rename(tmp, path)
 	}
 	if err == nil {
+		tell(path, b, false)
 		err = syncDir(filepath.Dir(path))
+	}
+	if err == nil {
+		tell(path, b, true)
 	}
 	if err != nil {
 		return fmt.Errorf("headcas: writing the state file: %w", err)
