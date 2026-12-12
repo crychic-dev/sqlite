@@ -286,7 +286,9 @@ func (s *starter) newReplica(ctx context.Context) (*Started, []byte, string, err
 	if c.st.Replica != (history.ID{}) {
 		ev = &NewReplica{OldURL: c.st.URL, OldReplica: c.st.Replica, OldEnd: c.st.End, Replica: id}
 	}
-	c.st.Creating = &Creating{URL: c.cfg.URL, Replica: id}
+	// The attempts recorded are of another replica, or of another URL: they
+	// go in the same write, so that none is taken for a write of this one.
+	c.st.Creating, c.st.Attempts = &Creating{URL: c.cfg.URL, Replica: id}, nil
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
 		return nil, nil, "", err
 	}
