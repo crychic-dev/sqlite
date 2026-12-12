@@ -10,9 +10,13 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,6 +79,105 @@ func watched(t *testing.T, db *sql.DB, path string) (*queuehook.Signal, *poller)
 	return s, p
 }
 
+// A pollRecord keeps what happened while a poller read (recordPoll): its
+// reads, the stalls of the process and the calls on the files over 5ms.
+type pollRecord struct {
+	*record
+	mu    sync.Mutex
+	reads []pollRead
+}
+
+// pollRead is a read of a poller: when it began and ended, the number it
+// read, its error and whether it fired the signal.
+type pollRead struct {
+	from, to time.Time
+	v        int64
+	err      error
+	fire     bool
+}
+
+// recordPoll records the reads of p, each with the change counter in the
+// header of the file at path as it ended, the stalls of the process and the
+// calls on the files of path over 5ms.
+func recordPoll(t *testing.T, p *poller, path string) *pollRecord {
+	t.Helper()
+	r := &pollRecord{record: &record{}}
+	r.Beat(t)
+	r.IO(t, filepath.Dir(path))
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	watch := func(from, to time.Time, v int64, err error, fire bool) {
+		var b [4]byte
+		counter := "unread"
+		if _, rerr := f.ReadAt(b[:], 24); rerr == nil {
+			counter = fmt.Sprint(binary.BigEndian.Uint32(b[:]))
+		}
+		r.Add(from, to, "read of the poller: data_version %d, error %v, fired %t, change counter in the header of the file %s", v, err, fire, counter)
+		r.mu.Lock()
+		r.reads = append(r.reads, pollRead{from, to, v, err, fire})
+		r.mu.Unlock()
+	}
+	p.watch.Store(&watch)
+	t.Cleanup(func() { p.watch.Store(nil) })
+	return r
+}
+
+// last is the number the last read that did not fail read.
+func (r *pollRecord) last(t *testing.T) int64 {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.reads) - 1; i >= 0; i-- {
+		if r.reads[i].err == nil {
+			return r.reads[i].v
+		}
+	}
+	t.Fatal("no read of the poller that did not fail")
+	return 0
+}
+
+// seen fails the test unless the poller saw a commit of another process,
+// sent at sent and done at done, no later than at the first read that
+// began after done, and not before sent: every read from since that ended
+// before sent read old or failed, and one that began no later than that
+// first read read another number and fired the signal.
+func (r *pollRecord) seen(t *testing.T, since, sent, done time.Time, old int64) {
+	t.Helper()
+	var first pollRead
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		r.mu.Lock()
+		i := slices.IndexFunc(r.reads, func(e pollRead) bool { return e.from.After(done) })
+		if i >= 0 {
+			first = r.reads[i]
+		}
+		r.mu.Unlock()
+		if i >= 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no read of the poller began in the 5s after the commit. What happened:\n%s", r.During(sent, time.Now()))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r.mu.Lock()
+	reads := slices.Clone(r.reads)
+	r.mu.Unlock()
+	for _, e := range reads {
+		if e.from.After(since) && e.to.Before(sent) && e.err == nil && e.v != old {
+			t.Fatalf("a read before the commit read %d, want %d. What happened:\n%s", e.v, old, r.During(e.from, first.to))
+		}
+	}
+	for _, e := range reads {
+		if !e.from.After(first.from) && !e.to.Before(sent) && e.err == nil && e.v != old && e.fire {
+			return
+		}
+	}
+	t.Fatalf("the first read of the poller that began after the commit did not see it: none from the commit on to it read another number than %d and fired the signal. What happened:\n%s", old, r.During(sent.Add(-3*pollEvery), first.to))
+}
+
 // The journal modes a poller is tested in: WAL, and a rollback journal,
 // where SQLite reads the change of the file from its header.
 var pollModes = []struct{ name, dsn string }{
@@ -113,6 +216,51 @@ func TestPollOtherProcess(t *testing.T) {
 					}
 					if n := mCount(t, db, `SELECT count(*) FROM t`); n != i+1 {
 						t.Fatalf("%d rows once the signal fired, want %d", n, i+1)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The first read that begins after another process committed sees the
+// commit, and fires the signal, whatever the reads before it met: the
+// write transaction of the other process open, which no read sees, and in
+// a rollback journal mode its EXCLUSIVE lock, which a read meets as
+// SQLITE_BUSY.
+func TestPollFirstReadAfterCommit(t *testing.T) {
+	for _, m := range pollModes {
+		for _, kind := range peerKinds() {
+			t.Run(m.name+", "+kind, func(t *testing.T) {
+				path := mPath(t)
+				db := mOpen(t, path+m.dsn)
+				mExec(t, db, `CREATE TABLE t (x)`)
+				peer := startPeer(t, kind, path)
+				if kind == "sqlite3" {
+					peer.up()
+				}
+				_, p := watched(t, db, path)
+				rec := recordPoll(t, p, path)
+				for _, begin := range []string{"BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"} {
+					waitReads(t, p, p.reads.Load()+2)
+					old, since := rec.last(t), time.Now()
+					peer.want(begin, "")
+					peer.want(`INSERT INTO t VALUES (1)`, "")
+					opened := time.Now()
+					waitReads(t, p, p.reads.Load()+3)
+					sent := time.Now()
+					peer.want(`COMMIT`, "")
+					done := time.Now()
+					rec.seen(t, since, sent, done, old)
+					if m.dsn == asSQLite && begin == "BEGIN EXCLUSIVE" {
+						rec.mu.Lock()
+						busy := slices.ContainsFunc(rec.reads, func(e pollRead) bool {
+							return e.from.After(opened) && e.to.Before(sent) && errors.Is(e.err, errBusyRead)
+						})
+						rec.mu.Unlock()
+						if !busy {
+							t.Fatalf("no read met SQLITE_BUSY while the other process held the file EXCLUSIVE. What happened:\n%s", rec.During(opened, done))
+						}
 					}
 				}
 			})
