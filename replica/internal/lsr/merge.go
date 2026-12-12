@@ -88,6 +88,24 @@ func merge(w io.Writer, in []Input, marks []uint64, mangle mangle) (Header, Summ
 		post = s.Post
 	}
 	first, last := heads[0], heads[len(heads)-1]
+	// The merged file holds every page past the smallest page count the
+	// chain went down to, up to its own count: applied after a shrink and a
+	// growth, it must leave no page of before the shrink. The inputs hold
+	// every page they add (pageRules), so the table has them. A table
+	// without one is a bug here, not a file to write.
+	low := uint32(0)
+	if !first.Full {
+		low = first.Pre.Pages
+	}
+	for _, h := range heads {
+		low = min(low, h.Pages)
+	}
+	lock := LockPage(last.PageSize)
+	for pgno := uint64(low) + 1; pgno <= uint64(last.Pages); pgno++ {
+		if _, ok := want[uint32(pgno)]; !ok && uint32(pgno) != lock {
+			return Header{}, Summary{}, fmt.Errorf("lsr: the merged file would not hold page %d, past the page count %d the inputs went down to", pgno, low)
+		}
+	}
 	out := Header{
 		Full: first.Full, Replica: first.Replica, MinTXID: first.MinTXID, MaxTXID: last.MaxTXID,
 		Pre: first.Pre, Pages: last.Pages, PageSize: last.PageSize, Time: last.Time,

@@ -26,7 +26,9 @@ import (
 //	 84  WAL salt (8), frame from (4), frame to (4)
 //	100  reserved, 24 bytes of 0
 //	124  CRC32C of bytes 0 to 123
-//	page records, page numbers ascending:
+//	page records, page numbers ascending, none past the page count after,
+//	not the lock page, and every page past the page count before (past 0
+//	in a full file) up to the page count after but the lock page:
 //	  page number (4), stored length (4), the bytes
 //	trailer, 56 bytes:
 //	  0 in place of a page number (4), record count (4), sum after (16),
@@ -176,16 +178,32 @@ type Summary struct {
 }
 
 // pageRules checks the page numbers of a file as they come: ascending, not
-// the lock page, within the page count after, and in a full file each page
-// from 1 to the count but the lock page.
+// the lock page, within the page count after, and each page past the base
+// up to the page count after but the lock page. The base is 0 in a full
+// file, which so holds every page, and the page count before in a file
+// that is not full: a file that grows the database holds every page it
+// adds. SQLite writes each page it adds (allocateBtreePage, and in WAL mode
+// pagerWalFrames writes every dirty page up to the new count), so a page
+// past the old end is never left to what an older file had there, and
+// applying files one after the other never meets a page past the old end
+// that no file wrote.
 type pageRules struct {
 	h    Header
 	lock uint32
 	last uint32 // the last page number, 0 before the first
 	n    uint32 // the pages so far
+	base uint32
+	need uint64 // the next page past the base the file must hold
 }
 
-func newPageRules(h Header) pageRules { return pageRules{h: h, lock: LockPage(h.PageSize)} }
+func newPageRules(h Header) pageRules {
+	r := pageRules{h: h, lock: LockPage(h.PageSize)}
+	if !h.Full {
+		r.base = h.Pre.Pages
+	}
+	r.need = r.after(r.base)
+	return r
+}
 
 // next checks page pgno, the next page of the file.
 func (r *pageRules) next(pgno uint32) error {
@@ -198,16 +216,19 @@ func (r *pageRules) next(pgno uint32) error {
 		return corrupt("the lock page %d", pgno)
 	case pgno > r.h.Pages:
 		return corrupt("page %d past the page count %d", pgno, r.h.Pages)
-	case r.h.Full && uint64(pgno) != r.after(r.last):
-		return corrupt("full file without page %d", r.after(r.last))
+	case pgno > r.base && uint64(pgno) != r.need:
+		return r.missing()
+	}
+	if pgno > r.base {
+		r.need = r.after(pgno)
 	}
 	r.last = pgno
 	r.n++
 	return nil
 }
 
-// after is the page that follows pgno in a full file, in 64 bits so that
-// the page after the last possible one does not wrap to 0.
+// after is the page that follows pgno, past the lock page, in 64 bits so
+// that the page after the last possible one does not wrap to 0.
 func (r *pageRules) after(pgno uint32) uint64 {
 	if pgno+1 == r.lock {
 		return uint64(pgno) + 2
@@ -215,10 +236,17 @@ func (r *pageRules) after(pgno uint32) uint64 {
 	return uint64(pgno) + 1
 }
 
-// end checks that no page is missing at the end of a full file.
+// end checks that no page the file adds is missing at its end.
 func (r *pageRules) end() error {
-	if r.h.Full && r.after(r.last) <= uint64(r.h.Pages) {
-		return corrupt("full file without page %d", r.after(r.last))
+	if r.need <= uint64(r.h.Pages) {
+		return r.missing()
 	}
 	return nil
+}
+
+func (r *pageRules) missing() error {
+	if r.h.Full {
+		return corrupt("full file without page %d", r.need)
+	}
+	return corrupt("file without page %d, which it adds to the database", r.need)
 }

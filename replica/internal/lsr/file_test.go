@@ -177,7 +177,7 @@ func TestRoundTripFull(t *testing.T) {
 
 func TestRoundTripPartial(t *testing.T) {
 	for _, size := range []uint32{512, 65536} {
-		pre := State{Sum: Hash{Hi: 5, Lo: 6}, Pages: 40, PageSize: size}
+		pre := State{Sum: Hash{Hi: 5, Lo: 6}, Pages: 49, PageSize: size}
 		h := Header{
 			Replica: testReplica, MinTXID: 7, MaxTXID: 9, Pre: pre, Pages: 50, PageSize: size,
 			Time: -3, WALSalt: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, FrameFrom: 10, FrameTo: 22,
@@ -366,7 +366,7 @@ func TestDecodeRejects(t *testing.T) {
 	fh := full.marshal()
 	fullRecs := func() []rec { return []rec{plain(1, pg(1)), plain(2, pg(2)), plain(3, pg(3))} }
 	fullSum := sumOf(size, []tpage{{1, pg(1)}, {2, pg(2)}, {3, pg(3)}})
-	good := raw(ph, []rec{plain(2, pg(2)), plain(6, pg(6))}, -1, Hash{})
+	good := raw(ph, []rec{plain(2, pg(2)), plain(5, pg(5)), plain(6, pg(6))}, -1, Hash{})
 	lockHdr := (Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Pages: LockPage(size) + 1, PageSize: size}, Pages: LockPage(size) + 1, PageSize: size}).marshal()
 
 	// with changes a copy of a header and sets its CRC.
@@ -422,6 +422,8 @@ func TestDecodeRejects(t *testing.T) {
 		{"compressed page too short", raw(ph, []rec{short}, -1, Hash{}), "LZ4"},
 		{"cut in a record", good[:HeaderSize+20], "unexpected EOF"},
 
+		{"growth without a new page", raw(ph, []rec{plain(2, pg(2)), plain(6, pg(6))}, -1, Hash{}), "without page 5"},
+		{"growth without the last new page", raw(ph, []rec{plain(5, pg(5))}, -1, Hash{}), "without page 6"},
 		{"full missing a page", raw(fh, []rec{plain(1, pg(1)), plain(3, pg(3))}, -1, fullSum), "full"},
 		{"full missing the last page", raw(fh, []rec{plain(1, pg(1)), plain(2, pg(2))}, -1, fullSum), "full"},
 		{"full with another sum", raw(fh, fullRecs(), -1, fullSum.Add(Hash{Lo: 1})), "sum"},
@@ -557,11 +559,12 @@ func TestEncodeRejects(t *testing.T) {
 	}
 
 	pageCases := map[string][]tpage{
-		"backwards":      {{3, pg}, {2, pg}},
-		"twice":          {{2, pg}, {2, pg}},
-		"page 0":         {{0, pg}},
-		"past the count": {{7, pg}},
-		"short page":     {{2, pg[:100]}},
+		"backwards":                 {{3, pg}, {2, pg}},
+		"twice":                     {{2, pg}, {2, pg}},
+		"page 0":                    {{0, pg}},
+		"past the count":            {{7, pg}},
+		"short page":                {{2, pg[:100]}},
+		"growth without a new page": {{2, pg}, {6, pg}},
 	}
 	for name, pages := range pageCases {
 		enc, err := NewEncoder(io.Discard, partial)
@@ -626,4 +629,31 @@ func (f *failAfter) Write(p []byte) (int, error) {
 	}
 	f.n -= len(p)
 	return len(p), nil
+}
+
+// A file that grows the database holds every page past the count it applies
+// to, up to its own count, but the lock page: SQLite writes each page it
+// adds to a database. So no page past the old end is left to the bytes an
+// older file had there.
+func TestGrowthHoldsEveryNewPage(t *testing.T) {
+	const size = 512
+	h := Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Pages: 4, PageSize: size}, Pages: 6, PageSize: size}
+	enc, err := NewEncoder(io.Discard, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.WritePage(5, compressible(size, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Finish(Hash{}); err == nil || !strings.Contains(err.Error(), "without page 6") {
+		t.Fatalf("Finish of a growth without its last page: %v", err)
+	}
+	// Across the lock page, which no file holds.
+	const big = 65536
+	lock := LockPage(big)
+	across := Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Pages: lock - 1, PageSize: big}, Pages: lock + 1, PageSize: big}
+	checkRoundTrip(t, across, []tpage{{lock + 1, compressible(big, 1)}}, Hash{})
+	// A shrink holds no page past its count.
+	shrink := Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Pages: 6, PageSize: size}, Pages: 2, PageSize: size}
+	checkRoundTrip(t, shrink, []tpage{{1, compressible(size, 1)}}, Hash{Lo: 3})
 }
