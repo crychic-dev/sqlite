@@ -156,12 +156,13 @@ func TestCheckNextGood(t *testing.T) {
 		}, nil},
 	}
 	for _, c := range cases {
-		prev := c.prev()
+		prev := sealed(c.prev())
 		if err := prev.Validate(); err != nil {
 			t.Fatalf("%s: prev: %v", c.name, err)
 		}
 		next := nextOf(t, prev)
 		c.next(&next)
+		seal(&next)
 		r := testRules()
 		if c.rules != nil {
 			c.rules(&r)
@@ -389,12 +390,13 @@ func TestCheckNextRefuses(t *testing.T) {
 		}, nil, ErrL0Keep},
 	}
 	for _, c := range cases {
-		prev := c.prev()
+		prev := sealed(c.prev())
 		if err := prev.Validate(); err != nil {
 			t.Fatalf("%s: prev: %v", c.name, err)
 		}
 		next := nextOf(t, prev)
 		c.next(&next)
+		seal(&next)
 		r := testRules()
 		if c.rules != nil {
 			c.rules(&r)
@@ -414,6 +416,7 @@ func TestCheckFirst(t *testing.T) {
 	m.Manifest.Files = m.Manifest.Files[:1]
 	m.Head.Runs[0] = Run{Epoch: 1, Lo: 2, Hi: 1, Pre: st(1), Post: st(1)}
 	m.Head.End = Point{TXID: 1, State: st(1), Time: 1000}
+	seal(&m)
 	if err := CheckFirst(m); err != nil {
 		t.Fatal(err)
 	}
@@ -429,9 +432,8 @@ func TestCheckFirst(t *testing.T) {
 		"a level 0 file": func(m *Meta) {
 			m.Head.Runs[0] = Run{Epoch: 1, Lo: 1, Hi: 1, Pre: st(1), Post: st(1)}
 		},
-		"a merged file": func(m *Meta) {
-			f := file(1, L1, 1, 1, 5)
-			f.Full, f.Pre = true, lsr.Empty(4096)
+		"another file": func(m *Meta) {
+			f := file(1, Snapshot, 1, 1, 5)
 			m.Manifest.Files = append(m.Manifest.Files, f)
 			slices.SortFunc(m.Manifest.Files, compareFiles)
 		},
@@ -441,6 +443,10 @@ func TestCheckFirst(t *testing.T) {
 	for name, change := range cases {
 		c := m.clone()
 		change(&c)
+		seal(&c)
+		if err := CheckFirst(c); err == nil || testing.Verbose() {
+			t.Logf("%s: %v", name, err)
+		}
 		if err := CheckFirst(c); err == nil {
 			t.Errorf("%s: taken", name)
 		}
@@ -481,5 +487,20 @@ func TestCheckAppended(t *testing.T) {
 	}
 	if err := CheckAppended(prev.Head, next.Head, good[:2]); !errors.Is(err, ErrAppend) {
 		t.Errorf("a file short: %v", err)
+	}
+}
+
+// A new manifest whose SHA-256 in the head is not its own is refused.
+func TestCheckNextManifestDigest(t *testing.T) {
+	prev := example()
+	next := nextOf(t, prev)
+	rename(&next)
+	seal(&next)
+	if err := CheckNext(prev, next, testRules()); err != nil {
+		t.Fatal(err)
+	}
+	next.Head.Manifest.SHA256[0] ^= 1
+	if err := CheckNext(prev, next, testRules()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a manifest of another SHA-256: %v", err)
 	}
 }

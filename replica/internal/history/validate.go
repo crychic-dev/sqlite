@@ -6,6 +6,7 @@
 package history
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"unicode/utf8"
 
@@ -210,8 +211,22 @@ func (m Meta) Validate() error {
 			return invalid("snapshot mark at %d with no snapshot", k.TXID)
 		}
 	}
-	_, err := m.known()
-	return err
+	if _, err := m.known(); err != nil {
+		return err
+	}
+	// Last, as it encodes the manifest: the SHA-256 the head gives is that
+	// of these files, so that a restore, which reads the manifest and
+	// checks it, reads these.
+	if h.Manifest != nil {
+		b, err := encodeManifest(m.Manifest)
+		if err != nil {
+			return err
+		}
+		if sum := Digest(sha256.Sum256(b)); sum != h.Manifest.SHA256 {
+			return invalid("the head gives the manifest SHA-256 %v, the files are %v", h.Manifest.SHA256, sum)
+		}
+	}
+	return nil
 }
 
 // known is the TXIDs whose state the metadata says, and the state. Two

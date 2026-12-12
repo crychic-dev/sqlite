@@ -39,6 +39,7 @@ func withFiles(m Meta, runs []Run, files ...File) Meta {
 	}
 	m.Manifest.Files = append(m.Manifest.Files, files...)
 	slices.SortFunc(m.Manifest.Files, compareFiles)
+	seal(&m)
 	return m
 }
 
@@ -142,6 +143,8 @@ func TestPlanRefuses(t *testing.T) {
 	late.Head.Marks[0] = Mark{TXID: 120, State: st(120), Snapshot: true}
 	late.Manifest.Files = slices.DeleteFunc(late.Manifest.Files, func(f File) bool { return f.Level == L1 })
 	late.Head.Runs[0] = Run{Epoch: 1, Lo: 121, Hi: 200, Pre: st(120), Post: st(200)}
+	seal(&split)
+	seal(&late)
 	cases := []struct {
 		name    string
 		m       Meta

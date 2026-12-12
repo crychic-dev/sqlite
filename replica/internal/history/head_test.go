@@ -48,11 +48,14 @@ func example() Meta {
 		Manifest: &ManifestRef{Epoch: 1, N: 3, SHA256: Digest{9}},
 		Prev:     Digest{8},
 	}
-	return Meta{Head: h, Manifest: m}
+	meta := Meta{Head: h, Manifest: m}
+	seal(&meta)
+	return meta
 }
 
 func TestHeadRoundTrip(t *testing.T) {
 	h := example().Head
+	h.Manifest.SHA256 = Digest{9}
 	b, err := EncodeHead(h)
 	if err != nil {
 		t.Fatal(err)
@@ -303,4 +306,22 @@ func TestAddMark(t *testing.T) {
 	if ms[0].Full || ms[1].Start.To != 2 {
 		t.Fatal("AddMark changed its input")
 	}
+}
+
+// seal sets the SHA-256 the head gives its manifest to that of the
+// manifest, so that a test can change the files and stay valid. A manifest
+// that does not encode keeps the SHA-256 it had.
+func seal(m *Meta) {
+	if m.Head.Manifest == nil {
+		return
+	}
+	if _, sum, err := EncodeManifest(m.Manifest); err == nil {
+		m.Head.Manifest.SHA256 = sum
+	}
+}
+
+func sealed(m Meta) Meta {
+	m = m.clone()
+	seal(&m)
+	return m
 }

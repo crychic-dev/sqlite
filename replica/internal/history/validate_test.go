@@ -58,7 +58,9 @@ func epochs() Meta {
 		Manifest: &ManifestRef{Epoch: 3, N: 6, SHA256: Digest{6}},
 		Prev:     Digest{1},
 	}
-	return Meta{Head: h, Manifest: m}
+	meta := Meta{Head: h, Manifest: m}
+	seal(&meta)
+	return meta
 }
 
 func TestValidateGood(t *testing.T) {
@@ -157,6 +159,7 @@ func TestValidateRefuses(t *testing.T) {
 	for _, c := range cases {
 		m := epochs().clone()
 		c.change(&m)
+		seal(&m)
 		// The files stay in their order, so that each case breaks one rule.
 		slices.SortFunc(m.Manifest.Files, compareFiles)
 		if err := m.Validate(); !errors.Is(err, ErrInvalid) {
@@ -173,5 +176,19 @@ func TestValidateLargestTXID(t *testing.T) {
 	m.Head.End = Point{TXID: top, State: st(top), Time: 1}
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The head gives the SHA-256 of its manifest: a version whose manifest is
+// not that one would not restore, since a restore reads the manifest and
+// checks it.
+func TestValidateManifestDigest(t *testing.T) {
+	m := epochs()
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	m.Head.Manifest.SHA256[0] ^= 1
+	if err := m.Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a head with the SHA-256 of another manifest: %v", err)
 	}
 }
