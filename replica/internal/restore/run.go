@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/liustack/sqlite/replica/internal/headcas"
@@ -71,6 +72,12 @@ func (c *Config) layout(replica history.ID) history.Layout {
 // readMeta reads the head and the manifest it names (design 6.10 step 1).
 // No head is ErrNoReplica, a manifest gone a 404 of a named object.
 func readMeta(ctx context.Context, cfg Config) (history.Meta, error) {
+	return readMetaOver(ctx, cfg, nil)
+}
+
+// readMetaOver is readMeta that takes the manifest of prev, a version read
+// before, when the head names the same one: then it reads the head alone.
+func readMetaOver(ctx context.Context, cfg Config, prev *history.Meta) (history.Meta, error) {
 	key := history.Layout{Path: cfg.Path}.Head()
 	raw, _, err := cfg.Store.GetObject(ctx, key, headLimit)
 	if gone(err) {
@@ -84,7 +91,9 @@ func readMeta(ctx context.Context, cfg Config) (history.Meta, error) {
 		return history.Meta{}, damaged(key, err)
 	}
 	m := history.Meta{Head: h}
-	if r := h.Manifest; r != nil {
+	if r := h.Manifest; r != nil && prev != nil && prev.Head.Replica == h.Replica && prev.Head.Manifest != nil && *prev.Head.Manifest == *r {
+		m.Manifest = prev.Manifest
+	} else if r != nil {
 		key := cfg.layout(h.Replica).Manifest(r.Epoch, r.N)
 		b, _, err := cfg.Store.GetObject(ctx, key, manifestLimit)
 		if err != nil {
@@ -100,7 +109,12 @@ func readMeta(ctx context.Context, cfg Config) (history.Meta, error) {
 // Restore restores target from the head at cfg.Path (design 6.10): it
 // reads the head, plans, and builds and checks the database. When an
 // object the head named is gone, it throws its work away and begins again
-// from the head, maxAgain times at most.
+// from the head, maxAgain times at most. So it does when the head, read
+// again once the files are applied, no longer names a file it read: the
+// writer may have deleted the key after the grace, and a late PUT of a
+// twin (a clone of the writer with its memory) made it again with a file
+// of another branch, which no check of the file alone tells from the one
+// that was named.
 func Restore(ctx context.Context, cfg Config, target Target) (*Result, error) {
 	res, _, err := restoreAgain(ctx, cfg, target)
 	return res, err
@@ -113,26 +127,93 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 		return nil, history.Meta{}, err
 	}
 	var m history.Meta
+	// again is the version read after an attempt, which the next one
+	// plans from.
+	var again *history.Meta
 	var last error
 	for n := 1; n <= 1+maxAgain; n++ {
 		if cfg.onAttempt != nil {
 			cfg.onAttempt(n)
 		}
-		read, err := readMeta(ctx, cfg)
-		if err == nil {
-			m = read
-			var res *Result
-			res, err = restoreMeta(ctx, cfg, m, target)
-			if err == nil {
-				return res, m, nil
+		if again != nil {
+			m, again = *again, nil
+		} else {
+			read, err := readMeta(ctx, cfg)
+			if err != nil {
+				if !gone(err) {
+					return nil, m, err
+				}
+				last = err
+				continue
 			}
+			m = read
 		}
-		if !gone(err) {
+		res, used, err := restoreMeta(ctx, cfg, m, target)
+		if err != nil && !errors.Is(err, ErrBadFile) && !errors.Is(err, ErrIntegrity) {
+			if !gone(err) {
+				return nil, m, err
+			}
+			last = err
+			continue
+		}
+		// The database the files made, or a file that is not what the
+		// head says, holds only while the head names every file read.
+		now, rerr := readMetaOver(ctx, cfg, &m)
+		if rerr != nil {
+			if res != nil {
+				res.Remove()
+			}
+			if !gone(rerr) {
+				return nil, m, errors.Join(err, rerr)
+			}
+			last = rerr
+			continue
+		}
+		key, named := stillNamed(cfg, m, now, used)
+		switch {
+		case named && err != nil:
 			return nil, m, err
+		case named:
+			return res, m, nil
 		}
-		last = err
+		if res != nil {
+			res.Remove()
+		}
+		again = &now
+		last = fmt.Errorf("restore: the head no longer names %s, which the restore read", key)
+		if err != nil {
+			last = fmt.Errorf("%w, and %w", last, err)
+		}
 	}
-	return nil, m, fmt.Errorf("restore: each of %d attempts found an object the head named gone: %w", 1+maxAgain, last)
+	return nil, m, fmt.Errorf("restore: each of %d attempts read an object the head then no longer named: %w", 1+maxAgain, last)
+}
+
+// read is a file of the version a restore planned from that it read: a
+// file of the manifest, or the level 0 file of TXID txid of epoch.
+type read struct {
+	file        *history.File
+	epoch, txid uint64
+}
+
+// stillNamed says whether now, the head read again, names each file of
+// used, which a restore read of m. It gives the key of one it does not.
+func stillNamed(cfg Config, m, now history.Meta, used []read) (string, bool) {
+	l := cfg.layout(m.Head.Replica)
+	same := now.Head.Replica == m.Head.Replica
+	for _, r := range used {
+		if f := r.file; f != nil {
+			if !same || !slices.ContainsFunc(now.Manifest.Files, func(g history.File) bool { return g.Key() == f.Key() && g.SHA256 == f.SHA256 }) {
+				return l.Key(f.Key()), false
+			}
+			continue
+		}
+		if !same || !slices.ContainsFunc(now.Head.Runs, func(run history.Run) bool {
+			return run.Epoch == r.epoch && run.Lo <= r.txid && r.txid <= run.Hi
+		}) {
+			return l.L0(r.epoch, r.txid), false
+		}
+	}
+	return "", true
 }
 
 // Fill restores the end of m, a version the writer confirmed, as Start
@@ -146,15 +227,16 @@ func Fill(ctx context.Context, cfg Config, m history.Meta) (*Result, error) {
 	if cfg.onAttempt != nil {
 		cfg.onAttempt(1)
 	}
-	res, err := restoreMeta(ctx, cfg, m, Latest())
+	res, _, err := restoreMeta(ctx, cfg, m, Latest())
 	if gone(err) {
 		return nil, fmt.Errorf("%w: an object of the version this writer confirmed is gone: %w", headcas.ErrTakenOver, err)
 	}
 	return res, err
 }
 
-// plan plans target from m (design 6.10 steps 2 to 4).
-func plan(ctx context.Context, cfg Config, m history.Meta, target Target) (history.Plan, error) {
+// plan plans target from m (design 6.10 steps 2 to 4). It adds to used
+// the level 0 files whose headers it reads.
+func plan(ctx context.Context, cfg Config, m history.Meta, target Target, used *[]read) (history.Plan, error) {
 	switch {
 	case target.txid > 0:
 		return m.Plan(target.txid)
@@ -162,6 +244,7 @@ func plan(ctx context.Context, cfg Config, m history.Meta, target Target) (histo
 		l := cfg.layout(m.Head.Replica)
 		return m.PlanTime(target.at, func(epoch, txid uint64) (int64, error) {
 			key := l.L0(epoch, txid)
+			*used = append(*used, read{epoch: epoch, txid: txid})
 			h, err := readHeader(ctx, cfg, key)
 			if err != nil {
 				return 0, err
@@ -191,9 +274,9 @@ func readHeader(ctx context.Context, cfg Config, key string) (lsr.Header, error)
 
 // job is a file of a plan.
 type job struct {
-	key  string
-	file *history.File // a file of the manifest, nil for a level 0 file
-	txid uint64        // of a level 0 file
+	key         string
+	file        *history.File // a file of the manifest, nil for a level 0 file
+	epoch, txid uint64        // of a level 0 file
 	// full says a level 0 file must be full: a full mark is before it.
 	full bool
 	path string // where it was downloaded
@@ -250,7 +333,7 @@ func jobs(l history.Layout, m history.Meta, p history.Plan) []*job {
 			out = append(out, &job{key: l.Key(f.Key()), file: &f})
 		case history.StepL0:
 			for t := s.From; t <= s.To; t++ {
-				out = append(out, &job{key: l.L0(s.Epoch, t), txid: t, full: full[t-1]})
+				out = append(out, &job{key: l.L0(s.Epoch, t), epoch: s.Epoch, txid: t, full: full[t-1]})
 			}
 		}
 		out[len(out)-1].end = s
@@ -266,14 +349,24 @@ func newName(cfg Config) string {
 }
 
 // restoreMeta restores target from the version m (design 6.10 steps 2 to
-// 7).
-func restoreMeta(ctx context.Context, cfg Config, m history.Meta, target Target) (_ *Result, err error) {
-	p, err := plan(ctx, cfg, m, target)
+// 7). It gives the files of m it read or began to read, also when it
+// fails.
+func restoreMeta(ctx context.Context, cfg Config, m history.Meta, target Target) (*Result, []read, error) {
+	var used []read
+	p, err := plan(ctx, cfg, m, target, &used)
 	if err != nil {
-		return nil, err
+		return nil, used, err
 	}
-	l := cfg.layout(m.Head.Replica)
-	js := jobs(l, m, p)
+	js := jobs(cfg.layout(m.Head.Replica), m, p)
+	for _, j := range js {
+		used = append(used, read{file: j.file, epoch: j.epoch, txid: j.txid})
+	}
+	res, err := restoreJobs(ctx, cfg, m, target, p, js)
+	return res, used, err
+}
+
+// restoreJobs restores target from js, the files of the plan p of m.
+func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target, p history.Plan, js []*job) (_ *Result, err error) {
 	base := newName(cfg)
 	dir := base + ".files"
 	if err := os.Mkdir(dir, 0o755); err != nil {

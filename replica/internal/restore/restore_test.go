@@ -6,6 +6,7 @@
 package restore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
 	"github.com/liustack/sqlite/replica/internal/testreplica"
 )
 
@@ -458,4 +460,121 @@ func TestConfig(t *testing.T) {
 	if _, err := Restore(context.Background(), Config{Store: e.store, Path: testPath}, Latest()); err == nil {
 		t.Error("restore with no Beside")
 	}
+}
+
+// twinFile is a file of TXIDs min to max from the state of TXID min-1 to
+// db, the header of the file of the builder there but for the pages: the
+// file a twin (a clone of the writer with its memory) made on a branch of
+// its own.
+func twinFile(e *env, min, max uint64, db testreplica.DB) []byte {
+	e.t.Helper()
+	pre := e.b.DB(min - 1)
+	h := lsr.Header{Replica: e.b.Replica(), MinTXID: min, MaxTXID: max, Pre: pre.State(), Pages: db.N(), PageSize: db.PageSize, Time: e.b.Time(max)}
+	raw, _, err := testreplica.Encode(h, db, testreplica.Diff(pre, db), db.State().Sum)
+	must(e.t, err)
+	return raw
+}
+
+// replace deletes the object at key and puts raw there, as a late PUT of
+// a twin does once the writer deleted the key.
+func (e *env) replace(key string, raw []byte) error {
+	ctx := context.Background()
+	if err := e.store.Delete(ctx, key); err != nil {
+		return err
+	}
+	_, err := e.store.PutObject(ctx, key, bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfNoneMatch: true})
+	return err
+}
+
+// TestTwinLatePut: a restore reads a version of the head, and before it
+// downloads a file of its plan, the writer takes the file off the lists
+// and deletes it, and a late PUT of a twin makes the key again with the
+// file of another branch. The restore reads the head again once it has
+// what it applies: the file is no longer named, so it plans again from
+// the new head. It never gives the other branch.
+func TestTwinLatePut(t *testing.T) {
+	t.Run("level 0 file", func(t *testing.T) {
+		d := syn(512, 3, 0)
+		e := newEnv(t, d).synthetic()
+		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12), with(d, 5, 13), with(d, 4, 14), with(d, 1, 15), with(d, 2, 16)))
+		key, _ := e.b.L0Key(4)
+		twin := twinFile(e, 4, 4, with(e.b.DB(3), 2, 999))
+		h := &hooked{Store: e.store}
+		e.cfg.Store = h
+		var once sync.Once
+		var hookErr error
+		h.onGet = func(k string) error {
+			if k == key {
+				once.Do(func() {
+					hookErr = errors.Join(e.b.Merge(history.L1, 2, 8), e.b.DropL0(1, 9), e.replace(key, twin))
+				})
+			}
+			return nil
+		}
+		res, err := Restore(context.Background(), e.cfg, AtTXID(4))
+		must(t, hookErr)
+		if err == nil {
+			e.holds(res, 4)
+			res.Remove()
+			t.Fatal("restored TXID 4 from a level 0 file the head no longer names")
+		}
+		var un *history.UnreachableError
+		if !errors.As(err, &un) || un.Target != 4 || un.Nearest != 1 {
+			t.Fatalf("TXID 4, now inside a merged file: %v", err)
+		}
+		if e.attempts != 2 {
+			t.Errorf("%d attempts, want 2", e.attempts)
+		}
+		e.clean()
+	})
+	t.Run("merged file", func(t *testing.T) {
+		d := syn(512, 3, 0)
+		e := newEnv(t, d).synthetic()
+		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12), with(d, 5, 13), with(d, 4, 14), with(d, 1, 15), with(d, 2, 16), with(d, 3, 17), with(d, 1, 18)))
+		must(t, e.b.Merge(history.L1, 2, 6))
+		must(t, e.b.DropL0(1, 7))
+		f := e.b.Meta().Manifest.Files[1]
+		key := e.b.Layout().Key(f.Key())
+		twin := twinFile(e, 2, 6, with(e.b.DB(6), 1, 999))
+		h := &hooked{Store: e.store}
+		e.cfg.Store = h
+		var once sync.Once
+		var hookErr error
+		h.onGet = func(k string) error {
+			if k == key {
+				once.Do(func() {
+					hookErr = errors.Join(e.b.Snapshot(10), e.b.Retain(10), e.replace(key, twin))
+				})
+			}
+			return nil
+		}
+		e.restore(Latest(), 10).Remove()
+		must(t, hookErr)
+		if e.attempts != 2 {
+			t.Errorf("%d attempts, want 2", e.attempts)
+		}
+		e.clean()
+	})
+	t.Run("one more read", func(t *testing.T) {
+		d := syn(512, 3, 0)
+		e := newEnv(t, d).synthetic()
+		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12)))
+		must(t, e.b.Merge(history.L1, 2, 3))
+		var mu sync.Mutex
+		reads := map[string]int{}
+		e.store.SetFault(func(q s3mem.Request) s3mem.Fault {
+			if q.Op == "GET" && !strings.HasSuffix(q.Key, ".lsr") {
+				mu.Lock()
+				reads[q.Key]++
+				mu.Unlock()
+			}
+			return s3mem.Fault{}
+		})
+		e.restore(AtTXID(3), 3).Remove()
+		r := e.b.Meta().Head.Manifest
+		if h, m := reads[e.b.Layout().Head()], reads[e.b.Layout().Manifest(r.Epoch, r.N)]; h != 2 || m != 1 {
+			t.Errorf("the head read %d times and the manifest %d, want 2 and 1", h, m)
+		}
+		e.clean()
+	})
 }
