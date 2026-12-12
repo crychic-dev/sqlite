@@ -11,17 +11,22 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/testrecord"
 	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
 // The kill helper replicates the database named in its environment to the
@@ -46,6 +51,21 @@ func killHelper(name, url string) int {
 		fmt.Println("error:", err)
 		return 1
 	}
+	// What held the helper goes to the test as it happens, so that it is
+	// there after the kill: the calls on the files of the database, the WAL
+	// and the staging that took over 5ms or are under way, those of SQLite
+	// and those of the capturer, the stalls of the process and the pauses of
+	// the collector (testrecord), and the requests to the store that took
+	// over 20ms.
+	var rec testrecord.Record
+	vfs.SetIOWatch(rec.IOWatch(filepath.Dir(name)))
+	capture.SetIOWatch(rec.IOWatch(filepath.Dir(name)))
+	rec.StartBeat()
+	rec.Send(os.Stdout)
+	api, _, err := Store{URL: url, AllowHTTP: true}.open()
+	if err != nil {
+		return fail(fmt.Errorf("the store: %w", err))
+	}
 	r, err := New(context.Background(), name, config{
 		URL:          url,
 		AllowHTTP:    true,
@@ -58,6 +78,7 @@ func killHelper(name, url string) int {
 			}
 			fmt.Fprintln(os.Stderr, "replica:", err)
 		},
+		api: timedStore{api, &rec},
 	})
 	if err != nil {
 		return fail(fmt.Errorf("start: %w", err))
@@ -86,6 +107,17 @@ func killHelper(name, url string) int {
 		})
 	}
 	fmt.Println("ready")
+	// Each TXID as it is confirmed: the head of the replica holds it.
+	go func() {
+		var last uint64
+		for {
+			if txid := r.Status().Latest.TXID; txid > last {
+				fmt.Println("confirmed", txid)
+				last = txid
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
 	errs := make(chan error)
 	for w := range 4 {
 		go func() {
@@ -151,12 +183,40 @@ func killHelper(name, url string) int {
 	return fail(<-errs)
 }
 
+// timedStore records in rec the requests to the store that took over 20ms:
+// the puts of the staged files and of the head, and the reads of the head.
+type timedStore struct {
+	storeAPI
+	rec *testrecord.Record
+}
+
+func (s timedStore) took(start time.Time, what, key string, err error) {
+	if d := time.Since(start); d > 20*time.Millisecond {
+		s.rec.Add(start, start.Add(d), "a %s of %s to the store took %s (%v)", what, path.Base(key), testrecord.MS(d), err)
+	}
+}
+
+func (s timedStore) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
+	start := time.Now()
+	etag, err := s.storeAPI.PutObject(ctx, key, body, size, opt)
+	s.took(start, "PUT", key, err)
+	return etag, err
+}
+
+func (s timedStore) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
+	start := time.Now()
+	b, etag, err := s.storeAPI.GetObject(ctx, key, limit)
+	s.took(start, "GET", key, err)
+	return b, etag, err
+}
+
 // TestKill kills a process that writes and replicates, many times. After
 // each kill the replica restores a database at a commit: whole, with every
 // transaction there entirely or not at all, never a transaction that did
-// not commit, and with the commits made well before the kill. The next
-// process goes on from the replica without a full copy. At the end the
-// replica restores the database exactly.
+// not commit, with every TXID the process saw confirmed, and with the
+// commits made well before the kill. The next process goes on from the
+// replica without a full copy. At the end the replica restores the database
+// exactly.
 func TestKill(t *testing.T) {
 	if testing.Short() {
 		t.Skip("kills processes")
@@ -175,7 +235,12 @@ func TestKill(t *testing.T) {
 	// A store far away (S3_TEST_ENDPOINT) may fall behind the files staged
 	// each 20 ms, which go up one at a time: the lag is logged, not checked.
 	remote := os.Getenv("S3_TEST_ENDPOINT") != ""
+	// What held the helpers, as they sent it (killHelper), and what held
+	// this process: its stalls and the pauses of its collector.
+	var helper, here testrecord.Record
+	here.Beat(t)
 	for round := range 10 {
+		began := time.Now()
 		cmd := exec.Command(exe, "-test.run=^$")
 		cmd.Env = append(os.Environ(), killEnvDB+"="+name, killEnvURL+"="+cfg.URL,
 			"AWS_ACCESS_KEY_ID="+cr.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+cr.SecretAccessKey, "AWS_SESSION_TOKEN=")
@@ -196,13 +261,17 @@ func TestKill(t *testing.T) {
 			defer close(lines)
 			r := bufio.NewScanner(stdout)
 			for r.Scan() {
-				lines <- r.Text()
+				if !helper.Receive(r.Text()) {
+					lines <- r.Text()
+				}
 			}
 		}()
 		if line := <-lines; line != "ready" {
 			cmd.Process.Kill()
 			cmd.Wait()
-			t.Fatalf("round %d: the helper said %q", round, line)
+			for range lines {
+			}
+			t.Fatalf("round %d: the helper said %q before it was ready, %v after it started. What held it:\n%s", round, line, time.Since(began), helper.During(began, time.Now()))
 		}
 		// Kill at a random time 2.5 to 4 seconds after the first commit
 		// reported, so that some commits must be in the replica: those
@@ -214,6 +283,7 @@ func TestKill(t *testing.T) {
 		first := time.After(time.Minute)
 		var commits []int
 		var times []time.Time
+		var confirmed uint64 // the last TXID the helper saw confirmed
 	read:
 		for {
 			select {
@@ -221,6 +291,14 @@ func TestKill(t *testing.T) {
 				if !ok {
 					cmd.Wait()
 					t.Fatalf("round %d: the helper stopped", round)
+				}
+				if s, ok := strings.CutPrefix(line, "confirmed "); ok {
+					if confirmed, err = strconv.ParseUint(s, 10, 64); err != nil {
+						cmd.Process.Kill()
+						cmd.Wait()
+						t.Fatalf("round %d: the helper said %q", round, line)
+					}
+					continue
 				}
 				k, err := strconv.Atoi(strings.TrimPrefix(line, "committed "))
 				if err != nil {
@@ -246,19 +324,40 @@ func TestKill(t *testing.T) {
 		cmd.Wait()
 		for range lines {
 		}
-		uploaded := 0
-		for i, at := range times {
-			if killed.Sub(at) > safe {
-				uploaded = commits[i]
-			}
-		}
 
 		out, txid := restoreTo(t, cfg, restoreAt{})
 		k := checkKill(t, out)
-		if k < uploaded && !remote {
-			t.Fatalf("round %d: the replica holds writer 0 to k=%d, k=%d was committed %v before the kill", round, k, uploaded, safe)
+		// Confirmed is confirmed, however slow the disk or the store.
+		if txid < confirmed {
+			t.Fatalf("round %d: the replica restores TXID %d, the helper saw TXID %d confirmed before the kill", round, txid, confirmed)
 		}
-		t.Logf("round %d: TXID %d, writer 0 at k=%d, %d commits reported, k=%d reported %v before the kill", round, txid, k, len(commits), uploaded, safe)
+		// A commit reported safe before the kill is in the replica, and one
+		// reported earlier by the time the disk held the helper since: the
+		// time its reads, writes and syncs over 5ms of the database, the WAL
+		// and the staged files were under way, which held its commits, its
+		// staging and its uploads alike. Nothing else gives time.
+		bound, uploaded := 0, 0
+		var upAt time.Time
+		for i, at := range times {
+			if killed.Sub(at) > safe {
+				bound = commits[i]
+			}
+			if io := helper.IODuring(at, killed); killed.Sub(at) > safe+io {
+				uploaded, upAt = commits[i], at
+			}
+		}
+		if k < bound && !remote {
+			// From the first commit the replica does not hold.
+			from := times[slices.IndexFunc(commits, func(c int) bool { return c > k })]
+			here.Pauses(began)
+			what := fmt.Sprintf("The reads, writes and syncs of the helper over 5ms ran for %v of the %v from the first commit the replica does not hold to the kill. What held the helper then:\n%s\nAnd this process:\n%s",
+				helper.IODuring(from, killed), killed.Sub(from), helper.During(from, killed), here.During(from, killed))
+			if k < uploaded {
+				t.Fatalf("round %d: the replica holds writer 0 to k=%d, k=%d was committed %v before the kill, and the disk held the helper %v of that time. %s", round, k, uploaded, killed.Sub(upAt), helper.IODuring(upAt, killed), what)
+			}
+			t.Logf("round %d: the disk held the helper: the replica holds writer 0 to k=%d, k=%d was committed %v before the kill. %s", round, k, bound, safe, what)
+		}
+		t.Logf("round %d: TXID %d, %d confirmed, writer 0 at k=%d, %d commits reported, k=%d reported %v before the kill", round, txid, confirmed, k, len(commits), bound, safe)
 	}
 	r := newReplica(t, name, cfg)
 	if n := r.c.FullCopies(); n != 0 {
