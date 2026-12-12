@@ -16,6 +16,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -448,7 +449,7 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 	}
 	n := r.n.Add(1)
 	key := layout.File(epoch, m.Level, m.Min, m.Max, n)
-	digest, err := r.putFile(ctx, key, name)
+	digest, err := r.putFile(ctx, key, capture.StagedFile{Header: h, Post: sum.Post, Size: sum.Size, Name: name})
 	if err != nil {
 		return history.File{}, err
 	}
@@ -533,7 +534,7 @@ func (r *replicator) snapshot(ctx context.Context, base history.Meta) (history.F
 	}
 	layout, epoch := r.com.Layout(), r.com.Epoch()
 	n := r.n.Add(1)
-	digest, err := r.putFile(ctx, layout.File(epoch, history.Snapshot, 1, txid, n), name)
+	digest, err := r.putFile(ctx, layout.File(epoch, history.Snapshot, 1, txid, n), capture.StagedFile{Header: h, Post: post, Size: st.Size(), Name: name})
 	if err != nil {
 		return history.File{}, err
 	}

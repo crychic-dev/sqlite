@@ -186,31 +186,37 @@ func NoLock(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
-// The lock files of the staging this process holds (HoldStaging).
+// The lock files of the staging this process holds (HoldStaging): each
+// open file, which the note keeps from the collector, so that a lock noted
+// as held is held, and what it is, to compare.
 var holding struct {
 	sync.Mutex
-	files []os.FileInfo
+	files []heldStaging
+}
+
+type heldStaging struct {
+	f  *os.File
+	st os.FileInfo
 }
 
 // HoldStaging notes that this process holds the lock of the staging whose
 // open lock file is f, until letGo: CheckpointGuard lets its checkpoints
-// through.
+// through. While noted, f stays open even when nothing else refers to it:
+// the collector would close it, and its lock would go with it.
 func HoldStaging(f *os.File) (letGo func(), err error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	holding.Lock()
-	holding.files = append(holding.files, st)
+	holding.files = append(holding.files, heldStaging{f, st})
 	holding.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			holding.Lock()
 			defer holding.Unlock()
-			if i := slices.Index(holding.files, st); i >= 0 {
-				holding.files = slices.Delete(holding.files, i, i+1)
-			}
+			holding.files = slices.DeleteFunc(holding.files, func(h heldStaging) bool { return h.f == f })
 		})
 	}, nil
 }
@@ -219,7 +225,7 @@ func HoldStaging(f *os.File) (letGo func(), err error) {
 func heldHere(st os.FileInfo) bool {
 	holding.Lock()
 	defer holding.Unlock()
-	return slices.ContainsFunc(holding.files, func(h os.FileInfo) bool { return os.SameFile(h, st) })
+	return slices.ContainsFunc(holding.files, func(h heldStaging) bool { return os.SameFile(h.st, st) })
 }
 
 // CheckpointGuard is vfs.CheckpointGuard: a checkpoint of the database db

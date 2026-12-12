@@ -8,7 +8,9 @@ package replhook_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite/internal/replhook"
 )
@@ -59,4 +61,38 @@ func TestLockFileReadable(t *testing.T) {
 	if _, err := os.ReadFile(shared); err != nil {
 		t.Fatalf("read while the lock is held shared: %v", err)
 	}
+}
+
+// The lock of a staging folder this process notes it holds (HoldStaging)
+// stays held while noted, also when nothing else keeps its open file from
+// the collector: the note is what this process really holds, for
+// CheckpointGuard.
+func TestHoldStagingKeepsFile(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "lock")
+	letGo := holdDropped(t, name)
+	for range 3 {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !replhook.HeldFile(name) {
+		t.Fatal("the lock went while noted as held")
+	}
+	letGo()
+}
+
+// holdDropped takes the lock of the lock file name, notes it held, and
+// keeps no reference to its open file.
+func holdDropped(t *testing.T, name string) func() {
+	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := replhook.LockExclusive(f); !ok || err != nil {
+		t.Fatalf("LockExclusive = %v, %v", ok, err)
+	}
+	letGo, err := replhook.HoldStaging(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return letGo
 }

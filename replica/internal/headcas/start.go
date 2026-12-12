@@ -148,6 +148,11 @@ type starter struct {
 	opt    Options
 	create Create
 	probed bool
+	// made says this start made the write that makes the head (newReplica),
+	// with the objects it names: not one a start before recorded, of this
+	// process or another, whose objects were counted by a capture that is
+	// gone.
+	made bool
 }
 
 // errAgain: a write of the head of a process of this disk before landed.
@@ -307,6 +312,7 @@ func (s *starter) newReplica(ctx context.Context) (*Started, []byte, string, err
 		return nil, nil, "", err
 	}
 	c.pending = []attempt{{raw: raw, meta: m}}
+	s.made = true
 	done, raw2, etag, err := s.sendCreate(ctx)
 	if done != nil {
 		done.NewReplica = ev
@@ -369,8 +375,6 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 // state file records it as the base at once.
 func (s *starter) created(etag string) (*Started, []byte, string, error) {
 	c := s.c
-	a := c.pending[0]
-	fresh := bytes.Equal(a.meta.Head.Writer.Process[:], c.cfg.Process[:])
 	c.confirm(0, etag)
 	h := c.base.Head
 	c.st.URL, c.st.Replica, c.st.Creating = c.cfg.URL, h.Replica, nil
@@ -379,9 +383,10 @@ func (s *starter) created(etag string) (*Started, []byte, string, error) {
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
 		return nil, nil, "", err
 	}
-	if !fresh {
-		// Made by a write a process before sent: its epoch and the count
-		// of its objects are not this process's. A restart.
+	if !s.made {
+		// Made by a write a start before sent, of this process or
+		// another: its epoch and the count of its objects are not this
+		// start's. A restart.
 		return nil, c.baseRaw, etag, nil
 	}
 	c.epoch = 1

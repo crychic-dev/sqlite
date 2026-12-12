@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -58,7 +59,7 @@ func TestReplicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.busy <- struct{}{}
-	_, err = r.putFile(context.Background(), r.com.Layout().L0(r.com.Epoch(), txid), f.Name)
+	_, err = r.putFile(context.Background(), r.com.Layout().L0(r.com.Epoch(), txid), f)
 	<-r.busy
 	if err != nil {
 		t.Fatalf("a second upload of TXID %d: %v", txid, err)
@@ -675,5 +676,103 @@ func TestHeadDeleted(t *testing.T) {
 	}
 	if got := keys(t, cfg); !slices.Equal(got, before) {
 		t.Fatalf("Start wrote %v", got)
+	}
+}
+
+// A staged file damaged on the local disk before its upload (one byte of
+// its pages changed, its header and trailer as they were) is never
+// uploaded: the database as it is goes up as a full copy in its place,
+// told as one (Status, EventFullCopy), Sync returns nil, and the replica
+// restores to the database. The damage hits the first file of a round, or
+// one after a good one.
+func TestDamagedStagedFile(t *testing.T) {
+	for _, before := range []int{0, 1} {
+		t.Run(fmt.Sprintf("%d good before", before), func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.manual = true // only Sync and Close upload
+			name := filepath.Join(t.TempDir(), "x.db")
+			r := newReplica(t, name, cfg)
+			db := openDB(t, name)
+			run(t, db, "CREATE TABLE t(x)")
+			syncNow(t, r)
+			ctx := context.Background()
+			for range before {
+				run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
+				if err := r.c.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
+			if err := r.c.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f, err := capture.ReadStaged(name, r.c.Durable())
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(f.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b[len(b)/2] ^= 0x10
+			if err := os.WriteFile(f.Name, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
+			if err := r.Sync(ctx); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+			if s := r.Status(); s.FullCopies != 1 || s.Err != nil {
+				t.Fatalf("%d full copies, error %v: want one full copy", s.FullCopies, s.Err)
+			}
+			sameAs(t, cfg, name)
+		})
+	}
+}
+
+// A replicator that was taken over keeps the lock of its staging folder
+// until the process ends (design 6.6), also once its database is closed
+// and nothing of it is left for the collector to keep.
+func TestTakenOverKeepsLock(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "a.db")
+	takenOverAndClosed(t, cfg, name)
+	for range 3 {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	lk, err := capture.TryLockStaging(name)
+	if err == nil {
+		lk.Unlock()
+		t.Fatal("the lock of the staging folder went with the replicator taken over")
+	}
+	if !errors.Is(err, capture.ErrStagedElsewhere) {
+		t.Fatal(err)
+	}
+}
+
+// takenOverAndClosed replicates the database name, has an empty database
+// take the replica over, and closes the first, keeping nothing of it.
+func takenOverAndClosed(t *testing.T, cfg config, name string) {
+	ctx := context.Background()
+	a, err := startReplica(ctx, name, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b, err := startReplica(ctx, filepath.Join(t.TempDir(), "b.db"), cfg.with(AlwaysTakeOver()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Sync after the takeover: %v, want ErrTakenOver", err)
+	}
+	if err := a.Close(); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Close: %v, want ErrTakenOver", err)
 	}
 }

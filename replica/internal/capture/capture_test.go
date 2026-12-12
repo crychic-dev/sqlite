@@ -424,6 +424,15 @@ func crashImage(t *testing.T, name string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A crash leaves the database file the file it was: the mark of a full
+	// copy, written for it, holds for the image.
+	if m, ok, err := readFullMark(copy); err != nil {
+		t.Fatal(err)
+	} else if ok {
+		if err := writeFullMark(copy, errors.New(m.why)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return copy
 }
 

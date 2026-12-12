@@ -210,7 +210,7 @@ func (r *replicator) create(ctx context.Context, l capture.Local, layout history
 	}
 	file := history.File{Epoch: 1, Level: history.Snapshot, Min: 1, Max: 1, N: r.n.Add(1), Full: true,
 		Pre: f.Header.Pre, Post: f.Post, Time: f.Header.Time, Made: r.sched.now().UnixMilli(), Size: f.Size}
-	if file.SHA256, err = r.putFile(ctx, layout.Key(file.Key()), f.Name); err != nil {
+	if file.SHA256, err = r.putFile(ctx, layout.Key(file.Key()), f); err != nil {
 		return history.Meta{}, err
 	}
 	man := history.Manifest{Format: history.Format, Replica: layout.Replica, Files: []history.File{file}}
@@ -267,7 +267,10 @@ func (r *replicator) fill(ctx context.Context, l capture.Local) (capture.Plan, e
 	base = r.com.Base()
 	end := base.Head.End
 	res, err := restore.Fill(ctx, r.restoreConfig(), base)
-	if err != nil {
+	if errors.Is(err, headcas.ErrTakenOver) {
+		// As when found while replicating: writes to the database stop.
+		return capture.Plan{}, r.halt(err)
+	} else if err != nil {
 		return capture.Plan{}, publicErr(err, r.name, r.store.URL)
 	}
 	r.restored = res

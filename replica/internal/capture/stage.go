@@ -287,6 +287,27 @@ type StagingLock struct {
 	unlock    func()   // lets the lock of the staging go, nil once it went
 	ready     func()   // lets the lock of the start go, nil once it went
 	readyLock *os.File // the ready lock, from Ready on
+	kept      bool     // Keep: held until the process ends, under kept
+}
+
+// kept holds the staging locks Keep keeps, until the process ends: the
+// collector would close their files, and the locks would go with them.
+var kept struct {
+	sync.Mutex
+	locks []*StagingLock
+}
+
+// Keep holds every lock of l until the process ends, whatever becomes of
+// what refers to l: Unlock does nothing from then on. A replication that
+// stopped keeps the lock of the staging, so that no other process of the
+// machine stages the database (design 6.6).
+func (l *StagingLock) Keep() {
+	kept.Lock()
+	defer kept.Unlock()
+	if !l.kept {
+		l.kept = true
+		kept.locks = append(kept.locks, l)
+	}
 }
 
 // Ready takes the ready lock, then lets go of the lock of the start: the
@@ -309,8 +330,14 @@ func (l *StagingLock) Ready() error {
 // Unlock lets every lock go: the ready lock first, the lock of the staging,
 // and the lock of the start last, so that the lock of the staging is never
 // held alone by a process that never was ready. It does nothing more when
-// called again.
+// called again, nor once Keep kept l.
 func (l *StagingLock) Unlock() {
+	kept.Lock()
+	k := l.kept
+	kept.Unlock()
+	if k {
+		return
+	}
 	if l.readyLock != nil {
 		l.readyLock.Close()
 		l.readyLock = nil
@@ -522,41 +549,95 @@ func DropFill(path string) error {
 
 // fullName is the file of the mark that the next stage of the database path
 // is a full copy: the WAL was lost as a checkpoint went on to copy frames
-// not staged into the database. It holds why, as text.
+// not staged into the database. It holds the identity of the database file
+// it was written for, and why.
 func fullName(path string) string { return filepath.Join(path+"-replica", "full") }
 
+// fileIdentity is what file a database file is, as the system knows it:
+// its device and inode, on windows its volume and file index, and its
+// birth time in nanoseconds since 1970, 0 when the file system keeps none.
+// A file moved or copied over the name is another file, one overwritten in
+// place is the same.
+type fileIdentity struct {
+	Dev, Ino uint64
+	Birth    int64
+}
+
+// same says a and b are one file. A birth time counts when both have one:
+// a new file can get the inode of one deleted.
+func (a fileIdentity) same(b fileIdentity) bool {
+	return a.Dev == b.Dev && a.Ino == b.Ino && (a.Birth == 0 || b.Birth == 0 || a.Birth == b.Birth)
+}
+
+// A fullMark is the mark of writeFullMark: the database file it was
+// written for, and why the next stage is a full copy.
+type fullMark struct {
+	file fileIdentity
+	why  string
+}
+
 // writeFullMark writes the mark that the next stage of the database path is a
-// full copy, for why, durably: a start that finds it stages a full copy,
-// whatever the staged files and the WAL say. Its content does not count, a
-// mark cut short is a mark.
+// full copy, for why, durably: a start that finds it, beside the same
+// database file, stages a full copy, whatever the staged files and the WAL
+// say. It is written whole under another name and then renamed: a mark
+// there is whole.
 func writeFullMark(path string, why error) error {
-	name := fullName(path)
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	id, err := identify(path)
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(why.Error())
+	name := fullName(path)
+	tmp := name + ".new"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(f, "file %d %d %d\n%s", id.Dev, id.Ino, id.Birth, why.Error())
 	if err == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		err = renameFS(tmp, name)
+	}
 	if err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return syncDir(filepath.Dir(name))
 }
 
-// readFullMark reads the mark of writeFullMark: ok is false when there is none.
-func readFullMark(path string) (why string, ok bool, err error) {
-	b, err := os.ReadFile(fullName(path))
+// readFullMark reads the mark of writeFullMark: ok is false when there is
+// none. A mark that does not read is an error: it is written whole, so
+// something else changed it.
+func readFullMark(path string) (m fullMark, ok bool, err error) {
+	name := fullName(path)
+	b, err := os.ReadFile(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
+		return fullMark{}, false, nil
 	} else if err != nil {
-		return "", false, err
+		return fullMark{}, false, err
 	}
-	return string(b), true, nil
+	line, why, found := strings.Cut(string(b), "\n")
+	if !found {
+		return fullMark{}, false, fmt.Errorf("capture: the mark of a full copy %s does not read: %q", name, b)
+	}
+	if _, err := fmt.Sscanf(line, "file %d %d %d", &m.file.Dev, &m.file.Ino, &m.file.Birth); err != nil {
+		return fullMark{}, false, fmt.Errorf("capture: the mark of a full copy %s does not read: %q: %w", name, line, err)
+	}
+	m.why = why
+	return m, true, nil
+}
+
+// of says the mark was written for the database file path, as it is now.
+func (m fullMark) of(path string) (bool, error) {
+	id, err := identify(path)
+	if err != nil {
+		return false, err
+	}
+	return m.file.same(id), nil
 }
 
 // dropFullMark removes the mark of writeFullMark, durably.

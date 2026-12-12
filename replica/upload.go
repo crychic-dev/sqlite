@@ -111,6 +111,10 @@ func (r *replicator) upload(ctx context.Context) error {
 // tried again, notConfirmedTries times in a row at most.
 func (r *replicator) uploadTo(ctx context.Context, t uint64) error {
 	for tries := 1; ; tries++ {
+		// Staging again after a damaged file (errRestaged) numbers on from
+		// where the replica goes on, with a full copy that holds all that
+		// was staged before: once it is confirmed, so is what t named.
+		t = min(t, r.c.Durable())
 		if r.confirmedEnd() >= t {
 			return nil
 		}
@@ -142,8 +146,14 @@ func (r *replicator) uploadAll(ctx context.Context, maint bool) (err error) {
 		return st
 	}
 	durable := r.c.Durable()
+	restaged := false
 	for err == nil && r.com.Base().Head.End.TXID < durable {
 		err = r.round(ctx, durable)
+		if errors.Is(err, errRestaged) && !restaged {
+			// A full copy took the place of a damaged file: it goes up
+			// now, once. A disk that damages that one too gets the error.
+			restaged, err, durable = true, nil, r.c.Durable()
+		}
 	}
 	if err == nil && maint && r.maintDue() {
 		_, err = r.commitFiles(ctx, nil)
@@ -207,9 +217,18 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 			return 0, fmt.Errorf("replica: the staged file %s goes on from the state %v, and the replica is at %v", f.Name, f.Header.Pre, h.End.State)
 		}
 		if _, ok := r.uploaded[t]; !ok {
-			if _, err := r.putFile(ctx, layout.L0(epoch, t), f.Name); err != nil {
-				if errors.Is(err, headcas.ErrTakenOver) {
+			if _, err := r.putFile(ctx, layout.L0(epoch, t), f); err != nil {
+				switch {
+				case errors.Is(err, headcas.ErrTakenOver):
 					return 0, r.halt(err)
+				case errors.Is(err, errDamaged) && r.c != nil:
+					// The files before it in this round are uploaded, and
+					// it goes on from the last: staging goes on from there.
+					at := capture.Point{TXID: h.End.TXID, State: h.End.State}
+					if derr := r.c.Damaged(ctx, at, err); derr != nil {
+						return 0, errors.Join(err, derr)
+					}
+					return 0, fmt.Errorf("%w: %w", errRestaged, err)
 				}
 				return 0, err
 			}
@@ -297,23 +316,62 @@ func cloneMeta(m history.Meta) history.Meta {
 	return m
 }
 
-// putFile puts the file name at key once (put), and gives its SHA-256.
-func (r *replicator) putFile(ctx context.Context, key, name string) (history.Digest, error) {
-	f, err := os.Open(name)
+// errDamaged is the error of a staged file whose bytes are not what was
+// staged (putFile): it is not uploaded.
+var errDamaged = errors.New("replica: a staged file is damaged")
+
+// errRestaged is the error of a round that found a staged file damaged and
+// had the capturer stage again from where it goes on (capture.Damaged):
+// the files staged after it are gone, and a full copy is in its place.
+var errRestaged = errors.New("replica: staged again after a damaged file")
+
+// putFile puts the staged file f at key once (put), and gives its SHA-256.
+// The pass that sums it for the upload also checks it against what was
+// staged: the SHA-256 its trailer holds of the bytes before it, and its
+// size, header and the state after it as they were listed (f). A file
+// that fails is never uploaded: errDamaged. The upload reads the file
+// again, and the store refuses bytes that changed since (the SHA-256 is
+// the payload hash of the request).
+func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFile) (history.Digest, error) {
+	file, err := os.Open(f.Name)
 	if err != nil {
 		return history.Digest{}, err
 	}
-	defer f.Close()
-	st, err := f.Stat()
+	defer file.Close()
+	st, err := file.Stat()
 	if err != nil {
 		return history.Digest{}, err
+	}
+	size := st.Size()
+	damaged := func(format string, args ...any) error {
+		return fmt.Errorf("%w: %s: %s", errDamaged, f.Name, fmt.Sprintf(format, args...))
+	}
+	if size != f.Size || size < lsr.HeaderSize+lsr.TrailerSize {
+		return history.Digest{}, damaged("%d bytes, %d staged", size, f.Size)
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, io.NewSectionReader(f, 0, st.Size())); err != nil {
+	body := size - sha256.Size
+	if _, err := io.Copy(h, io.NewSectionReader(file, 0, body)); err != nil {
 		return history.Digest{}, err
 	}
+	var inner, tail [sha256.Size]byte
+	h.Sum(inner[:0])
+	if _, err := file.ReadAt(tail[:], body); err != nil {
+		return history.Digest{}, err
+	}
+	h.Write(tail[:])
 	sum := history.Digest(h.Sum(nil))
-	return sum, r.put(ctx, key, f, st.Size(), sum)
+	if inner != tail {
+		return history.Digest{}, damaged("its trailer says SHA-256 %x, its bytes have %x", tail, inner)
+	}
+	hdr, post, err := lsr.ReadEnds(file, size)
+	if err != nil {
+		return history.Digest{}, damaged("%v", err)
+	}
+	if hdr != f.Header || post != f.Post {
+		return history.Digest{}, damaged("its header and end are not those staged")
+	}
+	return sum, r.put(ctx, key, file, size, sum)
 }
 
 // put puts size bytes of body, whose SHA-256 is sum, at key with
@@ -384,6 +442,7 @@ func (r *replicator) halt(why error) *StoppedError {
 	if err := replhook.Stop(r.name, st); err != nil {
 		r.report(fmt.Errorf("replica: stopping the writes to %s: %w", r.name, err))
 	}
+	r.lk.Keep()
 	var to *TakenOverError
 	taken := errors.As(pub, &to)
 	r.setStatus(func(s *State) {
