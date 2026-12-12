@@ -156,3 +156,29 @@ func TestGivesCopies(t *testing.T) {
 		}
 	}
 }
+
+// Late on a DELETE holds it: the object stays until Release.
+func TestLateDelete(t *testing.T) {
+	ctx := context.Background()
+	s := New()
+	s.PutObject(ctx, "k", strings.NewReader("a"), 1, s3.PutOptions{})
+	s.SetFault(func(r Request) Fault {
+		if r.Op == "DELETE" {
+			return Fault{Action: Late}
+		}
+		return Fault{}
+	})
+	if err := s.Delete(ctx, "k"); !errors.Is(err, s3.ErrNoAnswer) {
+		t.Fatalf("Delete: %v", err)
+	}
+	h := s.Held()
+	if _, _, ok := s.Object("k"); !ok || len(h) != 1 || h[0].Request().Op != "DELETE" {
+		t.Fatalf("the late DELETE: object there %v, %d held", ok, len(h))
+	}
+	if err := h[0].Release(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := s.Object("k"); ok || len(s.Held()) != 0 {
+		t.Error("the late DELETE did not land")
+	}
+}

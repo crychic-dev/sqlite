@@ -75,8 +75,9 @@ const (
 	Lose
 	// Drop answers nothing, and the request does nothing.
 	Drop
-	// Late answers nothing now, and holds the request: it lands when the
-	// test calls Release on it (Store.Held).
+	// Late answers nothing now, and holds a PUT or a DELETE: it lands when
+	// the test calls Release on it (Store.Held). A read is not held: it
+	// answers nothing.
 	Late
 )
 
@@ -188,9 +189,9 @@ func (s *Store) Held() []*Held {
 
 // Held is a request that lands late.
 type Held struct {
-	s   *Store
-	req Request
-	put func() error
+	s    *Store
+	req  Request
+	land func() error
 }
 
 // Request is the request held, its body a copy.
@@ -205,7 +206,7 @@ func (h *Held) Release() error {
 		return fmt.Errorf("s3mem: %s %s landed already", h.req.Op, h.req.Key)
 	}
 	h.s.held = slices.DeleteFunc(h.s.held, func(x *Held) bool { return x == h })
-	return h.put()
+	return h.land()
 }
 
 func errorOf(op, key string, status int, code string) error {
@@ -281,7 +282,7 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	switch f.Action {
 	case Late:
 		s.mu.Lock()
-		s.held = append(s.held, &Held{s: s, req: r.copy(), put: put})
+		s.held = append(s.held, &Held{s: s, req: r.copy(), land: put})
 		s.mu.Unlock()
 		return "", noAnswer("PUT", key)
 	case Lose:
@@ -370,11 +371,21 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	if f.Action == Drop {
+	del := func() error {
+		delete(s.objects, key)
+		return nil
+	}
+	switch f.Action {
+	case Drop:
+		return noAnswer("DELETE", key)
+	case Late:
+		s.mu.Lock()
+		s.held = append(s.held, &Held{s: s, req: Request{Op: "DELETE", Key: key}, land: del})
+		s.mu.Unlock()
 		return noAnswer("DELETE", key)
 	}
 	s.mu.Lock()
-	delete(s.objects, key)
+	del()
 	s.mu.Unlock()
 	if f.Action != Pass {
 		return noAnswer("DELETE", key)
