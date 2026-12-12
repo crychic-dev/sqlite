@@ -605,7 +605,7 @@ func TestManifestMoved(t *testing.T) {
 				}
 				return nil
 			}
-			e.restore(Latest(), 6).Remove()
+			e.restore(Latest(), 5).Remove()
 			must(t, hookErr)
 			if e.attempts != 2 {
 				t.Errorf("%d attempts, want 2", e.attempts)
@@ -627,14 +627,14 @@ func TestManifestMoved(t *testing.T) {
 	})
 }
 
-// moveManifest commits db and a merge, so that the head names a new
-// manifest, and deletes old, the manifest of the version before. With
+// moveManifest commits db and a snapshot of it, so that the head names a
+// new manifest, and deletes old, the manifest of the version before. With
 // late, a late PUT of a twin makes old again with other bytes.
 func (e *env) moveManifest(old string, late bool, db testreplica.DB) error {
-	if err := e.b.Commit(db, with(db, 2, 21)); err != nil {
+	if err := e.b.Commit(db); err != nil {
 		return err
 	}
-	if err := e.b.Merge(history.L1, 4, 5); err != nil {
+	if err := e.b.Snapshot(e.b.End()); err != nil {
 		return err
 	}
 	if err := e.store.Delete(context.Background(), old); err != nil {

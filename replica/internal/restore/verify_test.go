@@ -85,3 +85,64 @@ func TestVerify(t *testing.T) {
 		e.clean()
 	})
 }
+
+// TestVerifyManifestMoved: the writer moves on and deletes the manifest
+// Verify read, as Verify reads the head again after the restore, or as it
+// reads it for a file that is gone. Verify goes on from the new version.
+func TestVerifyManifestMoved(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// n is the read of the manifest that finds it gone.
+		n    int
+		drop bool
+	}{
+		{"after the restore", 2, false},
+		{"for a file gone", 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := verifyEnv(t)
+			h := &hooked{Store: e.store}
+			e.cfg.Store = h
+			r := e.b.Meta().Head.Manifest
+			old := e.b.Layout().Manifest(r.Epoch, r.N)
+			var mu sync.Mutex
+			var hookErr error
+			reads := 0
+			h.onObject = func(key string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if key == old {
+					if reads++; reads == tc.n {
+						hookErr = errors.Join(hookErr, e.moveManifest(old, false, with(e.b.DB(e.b.End()), 1, 30)))
+					}
+				}
+				return nil
+			}
+			if tc.drop {
+				var once sync.Once
+				h.onHead = func(string) error {
+					once.Do(func() {
+						mu.Lock()
+						defer mu.Unlock()
+						err := e.b.DropL0(1, 6)
+						if err == nil {
+							_, err = e.b.Sweep()
+						}
+						hookErr = errors.Join(hookErr, err)
+					})
+					return nil
+				}
+			}
+			v, err := Verify(context.Background(), e.cfg)
+			must(t, err)
+			must(t, hookErr)
+			if reads < tc.n {
+				t.Fatalf("the manifest read %d times", reads)
+			}
+			if v.Point.TXID != 8 || v.Checked+v.Skipped < 4 || (tc.drop && v.Skipped == 0) {
+				t.Errorf("verified %+v", v)
+			}
+			e.clean()
+		})
+	}
+}

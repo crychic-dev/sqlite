@@ -7,6 +7,7 @@ package restore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -30,6 +31,8 @@ type Verified struct {
 // must have its size, a level 0 file must be there (design 6.11). An
 // object that is gone fails Verify with ErrMissing unless the head, read
 // again, no longer names it.
+// A manifest gone or another as it is read, with the head moved on, makes
+// it read the head again and go on from the new version.
 func Verify(ctx context.Context, cfg Config) (*Verified, error) {
 	res, err := Restore(ctx, cfg, Latest())
 	if err != nil {
@@ -39,7 +42,7 @@ func Verify(ctx context.Context, cfg Config) (*Verified, error) {
 		return nil, err
 	}
 	v := &Verified{Point: res.Point, Read: len(res.read)}
-	m, err := readMeta(ctx, cfg)
+	m, err := readMetaSettled(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +118,7 @@ func look(ctx context.Context, cfg Config, key string, f *history.File, again *s
 	case gone(err):
 		again.Lock()
 		defer again.Unlock()
-		m, err := readMeta(ctx, cfg)
+		m, err := readMetaSettled(ctx, cfg)
 		if err != nil {
 			return false, err
 		}
@@ -146,4 +149,17 @@ func named(cfg Config, m history.Meta) map[string]*history.File {
 		}
 	}
 	return out
+}
+
+// readMetaSettled is readMeta, which reads the head again while it moves
+// on as its manifest is read (errMoved), maxAgain times at most.
+func readMetaSettled(ctx context.Context, cfg Config) (history.Meta, error) {
+	var err error
+	for range 1 + maxAgain {
+		var m history.Meta
+		if m, err = readMeta(ctx, cfg); !errors.Is(err, errMoved) {
+			return m, err
+		}
+	}
+	return history.Meta{}, fmt.Errorf("restore: the head moved on each of %d times its manifest was read: %w", 1+maxAgain, err)
 }
