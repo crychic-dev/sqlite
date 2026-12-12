@@ -30,6 +30,7 @@ import (
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/lsr"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
 )
 
 // openApp opens name as the docs do, with sqlite.Open, until the test ends.
@@ -869,6 +870,36 @@ func TestStartEmptyBoth(t *testing.T) {
 	if err != nil || p.TXID != 1 {
 		t.Fatalf("Sync: %+v %v", p, err)
 	}
+}
+
+// The write that makes the head of a new replica gets no answer and Start
+// gives up: Start again in the same process sends it again, it lands, and
+// Start goes on from it.
+func TestStartAgainAfterLostCreate(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("drops requests of the store in memory")
+	}
+	name := filepath.Join(t.TempDir(), "app.db")
+	db := openApp(t, name)
+	cfg.mem.SetFault(func(r s3mem.Request) s3mem.Fault {
+		if r.Op == "PUT" && strings.HasSuffix(r.Key, "/head") {
+			return s3mem.Fault{Action: s3mem.Drop}
+		}
+		return s3mem.Fault{}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := Start(ctx, db, cfg.store(), cfg.options()...); err == nil {
+		t.Fatal("Start with the write of its head dropped: no error")
+	}
+	cfg.mem.SetFault(nil)
+	startOn(t, db, cfg)
+	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	if _, err := Sync(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
 }
 
 // A store that cannot be reached fails Start, and nothing is replicated.

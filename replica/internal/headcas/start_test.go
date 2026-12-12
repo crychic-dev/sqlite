@@ -546,6 +546,37 @@ func TestStartCreateLostAnswer(t *testing.T) {
 	e.check()
 }
 
+// The request that makes the head gets no answer and the start gives up.
+// The next start of the same process sends the same bytes, which land: it
+// is a restart, as of another process, since the objects of the first
+// start were counted by a Capturer that is gone. A new epoch.
+func TestStartResendCreateSameProcess(t *testing.T) {
+	e := newEnv(t)
+	cfg := e.config("a")
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Drop} }))
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg0 := cfg
+	cfg0.Sleep = func(ctx context.Context, d time.Duration) error {
+		if d == probeGap {
+			return e.sleep(ctx, d)
+		}
+		cancel() // the caller gives up while it waits to send again
+		return context.Canceled
+	}
+	if _, err := Start(ctx, cfg0, local(1), Options{}, e.create); err == nil {
+		t.Fatal("Start with its head dropped: no error")
+	}
+	e.store.SetFault(nil)
+	s, err := e.startWith(cfg, local(1), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Mode != Resume || e.head().Epoch != 2 {
+		t.Fatalf("mode %v, epoch %d: want a restart in a new epoch", s.Mode, e.head().Epoch)
+	}
+	e.check()
+}
+
 // The request that makes the head is held, the process dies, the next
 // sends the same bytes. Whichever lands first makes the head, the other
 // gets 412, and both are the same version.
