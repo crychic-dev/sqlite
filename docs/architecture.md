@@ -228,28 +228,32 @@ Group commit pays off from about 16 concurrent writers up, most where commits wa
 
 ## Replication
 
-The `replica` package copies a database to S3-compatible storage as it changes. How to use it and what it guarantees are in [replication.md](replication.md). It has four parts:
+The `replica` package copies a database to S3-compatible storage as it changes. How to use it and what it guarantees are in [replication.md](replication.md). Its parts:
 
 | Package | Job |
 | --- | --- |
 | `internal/replhook` | What the driver exposes only to the replicator: a file attached for replication, its write lock, and a callback whenever a writer releases that lock |
-| `replica/internal/capture` | Copies each database change into a local staging folder as an LTX file and runs checkpoints |
+| `replica/internal/capture` | Copies each database change into a local staging folder as one data file of the replica and runs checkpoints |
+| `replica/internal/lsr` | The data file of the replica (`.lsr`): its pages, the state of the database before and after it, the SHA-256 of the file, and the merge of several files, checked page by page |
+| `replica/internal/history` | The head and the manifest of the replica, its keys, the plan of a restore from them alone, the checks of a new version of the head against the one before, and the plan of merges and of what leaves the replica |
+| `replica/internal/headcas` | Writes the head with a conditional write, decides at `Start` whether this machine writes the replica, and checks that the store keeps conditional writes |
+| `replica/internal/restore` | Restores a state of the replica into a file, checking every file, and compares a local database with the replica |
 | `replica/internal/s3` | The S3 client: SigV4, PUT, multipart upload, ranged GET, LIST, DELETE, conditional PUT. No dependencies |
-| `replica` | The API: uploads, compaction, snapshots, retention, restore |
+| `replica` | The API: start, uploads, merges, snapshots, retention, deletes, restore |
 
 **Capture inside the driver.** The replicator runs inside the driver, which owns every connection to the file, so it does not have to guess what other connections did from the WAL's salts and last page:
 
 - An attached file runs no automatic checkpoints, and PRAGMAs that checkpoint or leave WAL mode return an error.
-- The capturer reads new WAL frames up to the last commit frame, verifies salts and frame checksums as SQLite's recovery does, writes them as one LTX file, and syncs it before counting it as staged. Frames after the last commit are never read.
+- The capturer reads new WAL frames up to the last commit frame, verifies salts and frame checksums as SQLite's recovery does, writes them as one data file, and syncs it before counting it as staged. Frames after the last commit are never read.
 - Checkpoints run under the file's write lock after staging the WAL to its end, so no frame is copied into the database or overwritten before it is staged. Each time the WAL grows by 4000 frames, the writer releasing the lock stages and checkpoints, just as SQLite runs automatic checkpoints on the committing writer. Past that writer's `_wal_limit`, the checkpoint waits for readers, as [above](#a-limit-on-the-length-of-the-wal).
 - If the WAL changed in a way the driver did not make (other salts, a shorter WAL, or unseen frames), another process wrote to it. The capturer stages a full copy of the database and reports it.
 - A snapshot takes the write lock only to stage the WAL and open a read transaction, then reads the pages without stopping writers.
 
-**Upload from the staging folder.** Writes never wait for the store. Each LTX file uploads once with `If-None-Match: *`, so a second replicator gets 412 and stops instead of overwriting the first. At start, the replicator checks where the replica ends and continues only if the staged files continue from there. Staging has a limit: past it, staging stops while checkpoints go on, and a full copy follows once the store is back, so a down store does not make the disk or the WAL grow without end.
+**Upload from the staging folder, under one head.** Writes never wait for the store. A round uploads the files staged since the last round, each once with `If-None-Match: *` under a key of its epoch (the process that writes), then writes the head, `<path>/head`, with `If-Match` on the version this machine wrote last. The head is the one object ever written over, and the files it names are the whole history of the replica: a restore reads the head and those files, and lists nothing. When another machine wrote the head in between, the store refuses the write: this machine stops, and writes to the database in its process fail from then on. At start, the replicator reads the head, writes the replica only when this machine wrote that head last, the path is empty, or a token says so, and goes on only from a database that reaches where the head ends. Staging has a limit: past it, staging stops while checkpoints go on, and a full copy follows once the store is back, so a down store does not make the disk or the WAL grow without end.
 
-**The replica format.** The replica stores LTX files (github.com/superfly/ltx). LTX files carry whole-database checksums before and after each file, and this replicator turns them on, so a restore checks the database after every applied file, not only after the last.
+**The replica format.** The data files are of a format of the driver's own (`.lsr`): pages in order, each compressed with LZ4. The state of a database is the sum of a hash of each page with its number, the number of pages and the page size, so two pages swapped make another state. Each file holds the state before and after it and the SHA-256 of its bytes, a restore checks the state after every file it applies and ends at the state the head names, and a merge is checked page by page against the files it merges before the head names it.
 
-**Left out on purpose.** Client-side encryption. Storage other than S3. Synchronous replication, where a commit returns once it is in the store: because the driver already calls the replicator whenever a writer releases the lock, this can come later, paid once per group commit batch. A fence that keeps a second machine out: S3 has none, see [replication.md](replication.md#one-replicator-per-replica).
+**Left out on purpose.** Client-side encryption. Storage other than S3. Synchronous replication, where a commit returns once it is in the store: because the driver already calls the replicator whenever a writer releases the lock, this can come later, paid once per group commit batch.
 
 ## Queues
 
