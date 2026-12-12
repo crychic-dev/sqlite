@@ -32,13 +32,30 @@ const probeLeft = time.Hour
 
 // probe checks that the store keeps the conditional writes the head
 // needs (design 10.2), each step on a key of its own, the steps at once.
-// A step that fails gives ErrNoConditionalWrites with its name. It runs
-// before this machine writes anything to the bucket, and deletes its
-// objects after, and those a probe of this disk left an hour ago or more.
+// A step that fails gives ErrNoConditionalWrites with its name. A write of
+// a step that got no answer, or an answer that may pass (5xx), says
+// nothing of those rules: a store also closes connections that sat idle,
+// and a write sent on one as it closes gets no answer. The step then runs
+// again on a new key, where a write it sends cannot meet one of its own
+// that landed, up to probeTries times more. The probe runs before this
+// machine writes anything to the bucket, and deletes its objects after,
+// and those a probe of this disk left an hour ago or more.
 func (s *starter) probe(ctx context.Context) error {
 	c := s.c
 	random := newID()
-	key := func(step string) string { return history.ProbeKey(c.cfg.Path, c.st.Lineage, random, step) }
+	var mu sync.Mutex
+	var written []string
+	key := func(step string, try int) string {
+		r := random
+		if try > 0 {
+			r = newID()
+		}
+		k := history.ProbeKey(c.cfg.Path, c.st.Lineage, r, step)
+		mu.Lock()
+		written = append(written, k)
+		mu.Unlock()
+		return k
+	}
 	p := prober{c: c}
 	steps := []struct {
 		name string
@@ -54,15 +71,26 @@ func (s *starter) probe(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for i, st := range steps {
 		wg.Go(func() {
-			if err := st.run(ctx, key(st.name)); err != nil {
-				errs[i] = fmt.Errorf("the probe of the store, step %s: %w", st.name, err)
+			for try := 0; ; try++ {
+				err := st.run(ctx, key(st.name, try))
+				if err == nil {
+					return
+				}
+				if try == probeTries || !mayPass(err) || ctx.Err() != nil {
+					errs[i] = fmt.Errorf("the probe of the store, step %s: %w", st.name, err)
+					return
+				}
+				if err := c.cfg.Sleep(ctx, probeGap); err != nil {
+					errs[i] = fmt.Errorf("the probe of the store, step %s: %w", st.name, err)
+					return
+				}
 			}
 		})
 	}
 	wg.Wait()
-	for _, st := range steps {
+	for _, k := range written {
 		// Best effort: an object left is deleted by a later probe.
-		c.cfg.Store.Delete(ctx, key(st.name))
+		c.cfg.Store.Delete(ctx, k)
 	}
 	s.cleanProbes(ctx, random)
 	// The first step that failed, in the order of the steps.
@@ -73,6 +101,13 @@ func (s *starter) probe(ctx context.Context) error {
 	}
 	s.probed = true
 	return nil
+}
+
+// mayPass says whether a step that failed with err may pass on a new key:
+// no answer or a 5xx, not a broken rule, and not a store that kept
+// answering 429 (ErrSlowDown).
+func mayPass(err error) bool {
+	return s3.Retryable(err) && !errors.Is(err, ErrNoConditionalWrites) && !errors.Is(err, ErrSlowDown)
 }
 
 // cleanProbes deletes the objects of probes of this disk an hour old or

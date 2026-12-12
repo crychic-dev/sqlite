@@ -118,3 +118,40 @@ func TestProbeCleansItsOwn(t *testing.T) {
 		t.Errorf("probe keys %v, want %v", got, want)
 	}
 }
+
+// A write of a step that gets no answer, or an answer that may pass, says
+// nothing of the rules the store keeps: the step runs again on a new key,
+// and the probe passes and deletes every object it wrote. A store also
+// closes connections that sat idle, and a write sent on one as it closes
+// gets no answer.
+func TestProbeNoAnswer(t *testing.T) {
+	steps := []string{history.ProbePut, history.ProbeMultipart, history.ProbeMatchMissing, history.ProbeMatchRight, history.ProbeMatchWrong}
+	faults := []s3mem.Fault{
+		{Action: s3mem.Lose},
+		{Action: s3mem.Drop},
+		{Action: s3mem.Fail, Status: 503, Code: "ServiceUnavailable"},
+	}
+	for _, step := range steps {
+		for nth := 1; nth <= 2; nth++ {
+			for _, f := range faults {
+				e := newEnv(t)
+				n := 0
+				e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+					if r.Op == "PUT" && strings.HasSuffix(r.Key, "/"+step) {
+						if n++; n == nth {
+							return f
+						}
+					}
+					return s3mem.Fault{}
+				})
+				if _, err := e.start("a", local(1), Options{}); err != nil {
+					t.Errorf("%s, write %d, %+v: %v", step, nth, f, err)
+					continue
+				}
+				if got := e.keysUnder(testPath + "/probe/"); len(got) != 0 {
+					t.Errorf("%s, write %d, %+v: left %v", step, nth, f, got)
+				}
+			}
+		}
+	}
+}
