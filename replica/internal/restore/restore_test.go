@@ -10,6 +10,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -645,4 +647,24 @@ func (e *env) moveManifest(old string, late bool, db testreplica.DB) error {
 	}
 	_, err := e.store.PutObject(context.Background(), old, bytes.NewReader([]byte("{}")), 2, s3.PutOptions{IfNoneMatch: true})
 	return err
+}
+
+// TestBesideSymlink: the database to restore beside is at a path through
+// a symbolic link and "..", which the system resolves after the link,
+// not by the letters of the path. The files downloaded go where the
+// folder made for them is.
+func TestBesideSymlink(t *testing.T) {
+	d := syn(512, 3, 0)
+	e := newEnv(t, d).synthetic()
+	must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11)))
+	ab := filepath.Join(e.dir, "a", "b")
+	must(t, os.MkdirAll(ab, 0o755))
+	if err := os.Symlink(ab, filepath.Join(e.dir, "l")); err != nil {
+		t.Skipf("no symbolic link: %v", err)
+	}
+	e.cfg.Beside = e.dir + string(filepath.Separator) + "l" + string(filepath.Separator) + ".." + string(filepath.Separator) + "app.db"
+	must(t, e.restore(Latest(), 3).Remove())
+	if entries, err := os.ReadDir(filepath.Join(e.dir, "a")); err != nil || len(entries) != 1 {
+		t.Errorf("left in a: %v %v", entries, err)
+	}
 }

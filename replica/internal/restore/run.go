@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 
@@ -322,7 +321,9 @@ type job struct {
 	epoch, txid uint64        // of a level 0 file
 	// full says a level 0 file must be full: a full mark is before it.
 	full bool
-	path string // where it was downloaded
+	// dir and name are where it was downloaded.
+	dir  *os.Root
+	name string
 	// end is the step the file ends, nil when it does not end one.
 	end *history.Step
 }
@@ -416,6 +417,15 @@ func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target,
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	// The files downloaded are named in the folder opened once, as the
+	// system resolves its path: not by filepath.Join, which drops "x/.." by
+	// the letters of the path, another folder than the system's when x is
+	// a symbolic link.
+	files, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer files.Close()
 	name := base + ".restoring"
 	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
@@ -430,7 +440,7 @@ func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target,
 	// The files but the snapshot first: the writer deletes those soonest
 	// (step 5).
 	for i, j := range js[1:] {
-		j.path = filepath.Join(dir, fmt.Sprintf("%d.lsr", i))
+		j.dir, j.name = files, fmt.Sprintf("%d.lsr", i)
 	}
 	if err := download(ctx, cfg, m.Head.Replica, js[1:]); err != nil {
 		return nil, err
@@ -519,14 +529,14 @@ send:
 	return ctx.Err()
 }
 
-// fetch downloads the file of j into j.path and checks it whole.
+// fetch downloads the file of j into j.name in j.dir and checks it whole.
 func fetch(ctx context.Context, cfg Config, replica history.ID, j *job) error {
 	body, err := cfg.Store.Get(ctx, j.key, 0, -1)
 	if err != nil {
 		return fmt.Errorf("restore: %s: %w", j.key, err)
 	}
 	defer body.Close()
-	out, err := os.OpenFile(j.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	out, err := j.dir.OpenFile(j.name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
