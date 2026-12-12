@@ -817,3 +817,24 @@ func TestDeletesFail(t *testing.T) {
 	}
 	sameAs(t, m.cfg, m.name)
 }
+
+// A pass with no work of its own due leaves the staged files to the
+// uploads, which back off on their own while the store is down: it would
+// send them again at its own pace.
+func TestMaintainLeavesUploads(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	m.commit(0, time.Second)
+	run(t, m.r.db, "INSERT INTO t VALUES (1)")
+	if err := m.r.c.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	end := head(t, m.cfg).End.TXID
+	if m.r.c.Durable() <= end {
+		t.Fatalf("staged %d, the replica ends at %d", m.r.c.Durable(), end)
+	}
+	m.clock.Add(time.Second)
+	maintainNow(t, m.r)
+	if got := head(t, m.cfg).End.TXID; got != end {
+		t.Fatalf("a pass with nothing due uploaded up to %d", got)
+	}
+}

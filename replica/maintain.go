@@ -253,9 +253,11 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 	}
 	// The version that names what was made, and takes off the lists what
 	// is due: with the files staged meanwhile, or alone. A delete that
-	// failed does not hold it back.
+	// failed does not hold it back. With no work of its own, the staged
+	// files are left to the uploads, which back off on their own while
+	// the store is down.
 	errs = append(errs, r.held(ctx, func() error {
-		if r.com.Base().Head.End.TXID >= r.c.Durable() && !r.maintDue() {
+		if !r.maintDue() && !r.snapshotWaits() {
 			return nil
 		}
 		return r.uploadAll(ctx, true)
@@ -820,4 +822,13 @@ func (r *replicator) maintDue() bool {
 	base := r.com.Base()
 	_, changed, _ := r.maintChange(base, base)
 	return changed
+}
+
+// snapshotWaits says whether the queue holds a snapshot of a TXID after
+// the end of the replica: the files up to it go first. Under busy.
+func (r *replicator) snapshotWaits() bool {
+	end := r.com.Base().Head.End.TXID
+	return r.maint.off == nil && slices.ContainsFunc(r.maint.queue, func(f history.File) bool {
+		return f.Level == history.Snapshot && f.Max > end
+	})
 }
