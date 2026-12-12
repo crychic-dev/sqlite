@@ -369,10 +369,10 @@ func (p *planner) nearest() uint64 {
 // l0Time gives the time of the level 0 file of a TXID of a run, and is
 // called only for the TXIDs between the last file of the manifest staged
 // by t and the first one after. Times are those the writer staged at, in
-// milliseconds, not when SQLite committed. Between two files of the
-// manifest it takes the times of the level 0 files to grow with their TXIDs and
-// searches them by halves: with a clock that went back, the TXID it gives
-// is one staged by t whose next was staged after t.
+// milliseconds, not when SQLite committed. The writer never stamps a file
+// before the one before it (it holds the time when its clock went back),
+// so between two files of the manifest it searches the times of the level
+// 0 files by halves, and gives the last TXID staged by t.
 func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, error)) (Plan, error) {
 	if err := m.Validate(); err != nil {
 		return Plan{}, err

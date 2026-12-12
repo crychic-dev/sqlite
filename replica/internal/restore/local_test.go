@@ -7,6 +7,7 @@ package restore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -118,6 +119,17 @@ func TestCheckLocal(t *testing.T) {
 		must(t, e.b.Replace(key, raw))
 		r := check(e, local(e.b.DB(5), mine(e)))
 		if r.Remove || r.RestoreErr == nil || r.Fork == nil {
+			t.Errorf("%+v", r)
+		}
+	})
+	t.Run("manifest damaged", func(t *testing.T) {
+		// The head decodes: its end and the fork it gives hold.
+		e := build(t)
+		m := e.b.Meta().Head.Manifest
+		must(t, e.replace(e.b.Layout().Manifest(m.Epoch, m.N), []byte("{}")))
+		r := check(e, local(e.b.DB(5), mine(e)))
+		if r.Remove || r.Same || !errors.Is(r.RestoreErr, ErrBadFile) || r.End != e.b.Meta().Head.End ||
+			r.Fork == nil || *r.Fork != (headcas.Fork{TXID: 5, LowerBound: true}) {
 			t.Errorf("%+v", r)
 		}
 	})

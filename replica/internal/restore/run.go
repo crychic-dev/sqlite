@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 
@@ -75,35 +74,72 @@ func readMeta(ctx context.Context, cfg Config) (history.Meta, error) {
 	return readMetaOver(ctx, cfg, nil)
 }
 
+// errMoved is under the error of readMeta when the manifest the head
+// named was gone, or another, and the head read again is another version:
+// the writer moved on and deleted the old manifest, and a late PUT of a
+// twin may have made its key again. The caller reads the head again.
+var errMoved = errors.New("restore: the head moved on as its manifest was read")
+
 // readMetaOver is readMeta that takes the manifest of prev, a version read
 // before, when the head names the same one: then it reads the head alone.
+// When the manifest is gone or another than the head names, it reads the
+// head again: the error is under errMoved when that is another version.
+// An error after the head decoded comes with the head, without a manifest.
 func readMetaOver(ctx context.Context, cfg Config, prev *history.Meta) (history.Meta, error) {
+	h, err := readHead(ctx, cfg)
+	if err != nil {
+		return history.Meta{}, err
+	}
+	m := history.Meta{Head: h}
+	r := h.Manifest
+	if r == nil {
+		return m, nil
+	}
+	if prev != nil && prev.Head.Replica == h.Replica && prev.Head.Manifest != nil && *prev.Head.Manifest == *r {
+		m.Manifest = prev.Manifest
+		return m, nil
+	}
+	key := cfg.layout(h.Replica).Manifest(r.Epoch, r.N)
+	b, _, err := cfg.Store.GetObject(ctx, key, manifestLimit)
+	if err == nil {
+		if m.Manifest, err = history.DecodeManifest(b, r.SHA256); err == nil {
+			return m, nil
+		}
+		err = damaged(key, err)
+	} else {
+		err = fmt.Errorf("restore: %s: %w", key, err)
+	}
+	// The head decoded: m keeps it, for its end and its fork points
+	// (CheckLocal).
+	m = history.Meta{Head: h}
+	if !gone(err) && !errors.Is(err, history.ErrOtherManifest) {
+		return m, err
+	}
+	now, herr := readHead(ctx, cfg)
+	if herr != nil {
+		return m, errors.Join(err, herr)
+	}
+	if now.Replica != h.Replica || now.Version != h.Version {
+		return m, fmt.Errorf("%w (version %d, now %d): %w", errMoved, h.Version, now.Version, err)
+	}
+	return m, err
+}
+
+// readHead reads the head. No head is ErrNoReplica.
+func readHead(ctx context.Context, cfg Config) (history.Head, error) {
 	key := history.Layout{Path: cfg.Path}.Head()
 	raw, _, err := cfg.Store.GetObject(ctx, key, headLimit)
 	if gone(err) {
 		// Not wrapped: no head is not an object that went meanwhile.
-		return history.Meta{}, fmt.Errorf("%w: no %s", ErrNoReplica, key)
+		return history.Head{}, fmt.Errorf("%w: no %s", ErrNoReplica, key)
 	} else if err != nil {
-		return history.Meta{}, fmt.Errorf("restore: %s: %w", key, err)
+		return history.Head{}, fmt.Errorf("restore: %s: %w", key, err)
 	}
 	h, err := history.DecodeHead(raw)
 	if err != nil {
-		return history.Meta{}, damaged(key, err)
+		return history.Head{}, damaged(key, err)
 	}
-	m := history.Meta{Head: h}
-	if r := h.Manifest; r != nil && prev != nil && prev.Head.Replica == h.Replica && prev.Head.Manifest != nil && *prev.Head.Manifest == *r {
-		m.Manifest = prev.Manifest
-	} else if r != nil {
-		key := cfg.layout(h.Replica).Manifest(r.Epoch, r.N)
-		b, _, err := cfg.Store.GetObject(ctx, key, manifestLimit)
-		if err != nil {
-			return history.Meta{}, fmt.Errorf("restore: %s: %w", key, err)
-		}
-		if m.Manifest, err = history.DecodeManifest(b, r.SHA256); err != nil {
-			return history.Meta{}, damaged(key, err)
-		}
-	}
-	return m, nil
+	return h, nil
 }
 
 // Restore restores target from the head at cfg.Path (design 6.10): it
@@ -115,6 +151,9 @@ func readMetaOver(ctx context.Context, cfg Config, prev *history.Meta) (history.
 // twin (a clone of the writer with its memory) made it again with a file
 // of another branch, which no check of the file alone tells from the one
 // that was named.
+// So it does too when the manifest is gone or another than the head
+// names, and the head, read again, moved on: a late PUT may have made an
+// old manifest again.
 func Restore(ctx context.Context, cfg Config, target Target) (*Result, error) {
 	res, _, err := restoreAgain(ctx, cfg, target)
 	return res, err
@@ -140,7 +179,10 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 		} else {
 			read, err := readMeta(ctx, cfg)
 			if err != nil {
-				if !gone(err) {
+				if read.Head.Version != 0 {
+					m = read
+				}
+				if !gone(err) && !errors.Is(err, errMoved) {
 					return nil, m, err
 				}
 				last = err
@@ -163,7 +205,7 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 			if res != nil {
 				res.Remove()
 			}
-			if !gone(rerr) {
+			if !gone(rerr) && !errors.Is(rerr, errMoved) {
 				return nil, m, errors.Join(err, rerr)
 			}
 			last = rerr
@@ -279,7 +321,9 @@ type job struct {
 	epoch, txid uint64        // of a level 0 file
 	// full says a level 0 file must be full: a full mark is before it.
 	full bool
-	path string // where it was downloaded
+	// dir and name are where it was downloaded.
+	dir  *os.Root
+	name string
 	// end is the step the file ends, nil when it does not end one.
 	end *history.Step
 }
@@ -373,6 +417,15 @@ func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target,
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	// The files downloaded are named in the folder opened once, as the
+	// system resolves its path: not by filepath.Join, which drops "x/.." by
+	// the letters of the path, another folder than the system's when x is
+	// a symbolic link.
+	files, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer files.Close()
 	name := base + ".restoring"
 	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
@@ -387,7 +440,7 @@ func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target,
 	// The files but the snapshot first: the writer deletes those soonest
 	// (step 5).
 	for i, j := range js[1:] {
-		j.path = filepath.Join(dir, fmt.Sprintf("%d.lsr", i))
+		j.dir, j.name = files, fmt.Sprintf("%d.lsr", i)
 	}
 	if err := download(ctx, cfg, m.Head.Replica, js[1:]); err != nil {
 		return nil, err
@@ -476,14 +529,14 @@ send:
 	return ctx.Err()
 }
 
-// fetch downloads the file of j into j.path and checks it whole.
+// fetch downloads the file of j into j.name in j.dir and checks it whole.
 func fetch(ctx context.Context, cfg Config, replica history.ID, j *job) error {
 	body, err := cfg.Store.Get(ctx, j.key, 0, -1)
 	if err != nil {
 		return fmt.Errorf("restore: %s: %w", j.key, err)
 	}
 	defer body.Close()
-	out, err := os.OpenFile(j.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	out, err := j.dir.OpenFile(j.name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}

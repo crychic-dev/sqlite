@@ -406,7 +406,7 @@ A replica has one machine writing it, and the store enforces it. Each round of u
 
 ### Restoring to a time
 
-`At` picks a state by the time it was staged, by the clock of the machine that staged it: about one state a second in the last 30 minutes, fewer before ([What the store holds](#what-the-store-holds)). A staged state can miss the last second or so of commits made before that time. If that clock was wrong, restoring to a time may give a state before or after the time asked. Restoring by TXID or to the latest state ignores times.
+`At` picks a state by the time it was staged, by the clock of the machine that staged it: about one state a second in the last 30 minutes, fewer before ([What the store holds](#what-the-store-holds)). It gives the last state by that time that the replica can restore when the restore runs: the replica merges older states away as time passes, so the same time can give an earlier state later, even one earlier than a restore a moment before gave, when the files merged as it ran. The returned `Point` says which state it is: its TXID and its time. A staged state can miss the last second or so of commits made before that time. If that clock was wrong, restoring to a time may give a state before or after the time asked. When the clock goes back, the times of the states do not: a state takes the later of the clock and the time of the state before it (or, on a machine that takes over, the time of the replica's end). The times hold still until the clock passes them, and `At` gives the last state whose time is not after the time asked. Restoring by TXID or to the latest state ignores times.
 
 ### What is left out
 

@@ -10,6 +10,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -577,4 +579,92 @@ func TestTwinLatePut(t *testing.T) {
 		}
 		e.clean()
 	})
+}
+
+// TestManifestMoved: the manifest the head names is gone, or other bytes
+// than the head says, as a restore reads it: the writer wrote a new
+// version and deleted the old manifest, and a late PUT of a twin may have
+// made its key again. The restore reads the head again and goes on from
+// the new version. With the same head, the error stays.
+func TestManifestMoved(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(map[bool]string{false: "gone", true: "late PUT"}[late], func(t *testing.T) {
+			d := syn(512, 3, 0)
+			e := newEnv(t, d).synthetic()
+			must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12)))
+			must(t, e.b.Merge(history.L1, 2, 3))
+			r := e.b.Meta().Head.Manifest
+			old := e.b.Layout().Manifest(r.Epoch, r.N)
+			h := &hooked{Store: e.store}
+			e.cfg.Store = h
+			var once sync.Once
+			var hookErr error
+			h.onObject = func(key string) error {
+				if key == old {
+					once.Do(func() {
+						hookErr = e.moveManifest(old, late, with(d, 1, 20))
+					})
+				}
+				return nil
+			}
+			e.restore(Latest(), 5).Remove()
+			must(t, hookErr)
+			if e.attempts != 2 {
+				t.Errorf("%d attempts, want 2", e.attempts)
+			}
+			e.clean()
+		})
+	}
+	t.Run("same head", func(t *testing.T) {
+		d := syn(512, 3, 0)
+		e := newEnv(t, d).synthetic()
+		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11)))
+		must(t, e.b.Merge(history.L1, 2, 3))
+		r := e.b.Meta().Head.Manifest
+		must(t, e.replace(e.b.Layout().Manifest(r.Epoch, r.N), []byte("{}")))
+		if _, err := Restore(context.Background(), e.cfg, Latest()); !errors.Is(err, ErrBadFile) {
+			t.Fatalf("restore with the manifest damaged: %v", err)
+		}
+		e.clean()
+	})
+}
+
+// moveManifest commits db and a snapshot of it, so that the head names a
+// new manifest, and deletes old, the manifest of the version before. With
+// late, a late PUT of a twin makes old again with other bytes.
+func (e *env) moveManifest(old string, late bool, db testreplica.DB) error {
+	if err := e.b.Commit(db); err != nil {
+		return err
+	}
+	if err := e.b.Snapshot(e.b.End()); err != nil {
+		return err
+	}
+	if err := e.store.Delete(context.Background(), old); err != nil {
+		return err
+	}
+	if !late {
+		return nil
+	}
+	_, err := e.store.PutObject(context.Background(), old, bytes.NewReader([]byte("{}")), 2, s3.PutOptions{IfNoneMatch: true})
+	return err
+}
+
+// TestBesideSymlink: the database to restore beside is at a path through
+// a symbolic link and "..", which the system resolves after the link,
+// not by the letters of the path. The files downloaded go where the
+// folder made for them is.
+func TestBesideSymlink(t *testing.T) {
+	d := syn(512, 3, 0)
+	e := newEnv(t, d).synthetic()
+	must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11)))
+	ab := filepath.Join(e.dir, "a", "b")
+	must(t, os.MkdirAll(ab, 0o755))
+	if err := os.Symlink(ab, filepath.Join(e.dir, "l")); err != nil {
+		t.Skipf("no symbolic link: %v", err)
+	}
+	e.cfg.Beside = e.dir + string(filepath.Separator) + "l" + string(filepath.Separator) + ".." + string(filepath.Separator) + "app.db"
+	must(t, e.restore(Latest(), 3).Remove())
+	if entries, err := os.ReadDir(filepath.Join(e.dir, "a")); err != nil || len(entries) != 1 {
+		t.Errorf("left in a: %v %v", entries, err)
+	}
 }

@@ -48,7 +48,7 @@ func (a *applier) applyJob(ctx context.Context, cfg Config, replica history.ID, 
 		defer body.Close()
 		r = body
 	} else {
-		f, err := os.Open(j.path)
+		f, err := j.dir.Open(j.name)
 		if err != nil {
 			return err
 		}

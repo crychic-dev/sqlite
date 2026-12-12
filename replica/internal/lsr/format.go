@@ -38,6 +38,10 @@ import (
 // the length is then the page size. Without it the bytes are an LZ4 block
 // that holds the page.
 
+// MaxPages is the largest page count of a database of SQLite
+// (SQLITE_MAX_PAGE_COUNT).
+const MaxPages = 0xfffffffe
+
 // Sizes of the parts of a file.
 const (
 	HeaderSize  = 128
@@ -96,6 +100,9 @@ func (h Header) check() error {
 	}
 	if !ValidPageSize(h.PageSize) {
 		return corrupt("page size %d", h.PageSize)
+	}
+	if h.Pages > MaxPages || h.Pre.Pages > MaxPages {
+		return corrupt("page count %d before and %d after, past %d", h.Pre.Pages, h.Pages, MaxPages)
 	}
 	if !ValidPageSize(h.Pre.PageSize) {
 		return corrupt("page size %d before", h.Pre.PageSize)

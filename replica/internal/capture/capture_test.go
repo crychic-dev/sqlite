@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2143,5 +2144,65 @@ func TestCloseBusyMarksLost(t *testing.T) {
 	// again, and finds the mark.
 	if _, ok, err := readFullMark(name); !ok || err != nil {
 		t.Fatalf("no mark of the full copy: %v", err)
+	}
+}
+
+// The time in a staged file never goes back along the files: with a clock
+// that went back, it holds at the last time stamped until the clock passes
+// it, and a start does not stamp before Plan.Since, the time of the end of
+// the replica, nor before the last file it goes on from.
+func TestTimesNeverGoBack(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	var mu sync.Mutex
+	t0 := time.UnixMilli(1_700_000_000_000)
+	now := t0
+	set := func(d time.Duration) {
+		mu.Lock()
+		now = t0.Add(d)
+		mu.Unlock()
+	}
+	opt := testOptions(t)
+	opt.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	for i, d := range []time.Duration{1, 3, 2, 4} {
+		set(d * time.Millisecond)
+		run(t, db, "CREATE TABLE t"+strconv.Itoa(i)+"(x)")
+		step(t, c)
+	}
+	db.Close()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A start after the clock went back an hour goes on from the last file.
+	set(-time.Hour)
+	c = open(t, name, opt)
+	db = openApp(t, name)
+	run(t, db, "CREATE TABLE u(x)")
+	step(t, c)
+	db.Close()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// One whose replica ends later than this clock says.
+	opt.Start = func(Local) (Plan, error) { return Plan{How: GoOn, Since: t0.Add(time.Minute).UnixMilli()}, nil }
+	c = open(t, name, opt)
+	db = openApp(t, name)
+	run(t, db, "CREATE TABLE v(x)")
+	step(t, c)
+	files, err := stagedFiles(c.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, f := range files {
+		got = append(got, f.Header.Time-t0.UnixMilli())
+	}
+	if want := []int64{0, 1, 3, 3, 4, 4, 60000}; !slices.Equal(got, want) {
+		t.Fatalf("the times staged, in ms after the first: %v, want %v", got, want)
 	}
 }
