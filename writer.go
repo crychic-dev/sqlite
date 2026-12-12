@@ -172,14 +172,25 @@ type batchStats struct {
 	commitTime atomic.Int64
 }
 
-// A waiter is a writer that waits for the lock: ch is closed as the lock
-// goes to it. seq is its place in line (writeLock.seq).
+// A waiter is a writer that waits for the lock: ch is closed as its wait
+// ends, by the lock going to it or by the stop of the writes to the file.
+// seq is its place in line (writeLock.seq).
 type waiter struct {
 	ch  chan struct{}
 	seq uint64
-	// refused is set, before ch is closed, when the writes to the file
-	// stopped as it waited (writeLock.stop): the lock did not go to it.
-	refused *error
+	// end says how the wait ended, set under writeLock.mu before ch is
+	// closed and the waiter leaves the line.
+	end *waitEnd
+}
+
+// waitEnd is how the wait of a waiter ended: the lock went to it (handed),
+// or the writes to the file stopped (refused, writeLock.stop) and the lock
+// did not. A waiter whose own wait ended first, by its timeout or its
+// context, looks here under writeLock.mu: only one the lock went to may
+// give it back.
+type waitEnd struct {
+	handed  bool
+	refused error
 }
 
 // A request is one statement of the queue.
@@ -411,9 +422,9 @@ func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waite
 		return errBusy
 	}
 	ch := make(chan struct{})
-	var refused error
+	end := new(waitEnd)
 	l.seq++
-	l.waiters = append(l.waiters, waiter{ch, l.seq, &refused})
+	l.waiters = append(l.waiters, waiter{ch, l.seq, end})
 	l.mu.Unlock()
 	l.n.lockWaits.Add(1)
 	start := time.Now()
@@ -429,7 +440,7 @@ func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waite
 	var err error
 	select {
 	case <-ch:
-		return refused
+		return end.refused // written before ch was closed
 	case <-t.C:
 		err = errBusy
 	case <-ctx.Done():
@@ -443,7 +454,12 @@ func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waite
 			return err
 		}
 	}
-	return nil // handed the lock as the wait ended
+	// Out of line already: the lock went to it as the wait ended, or the
+	// writes stopped and the lock stayed where it was.
+	if end.handed {
+		return nil
+	}
+	return end.refused
 }
 
 // release gives the lock back from c, nil for the replicator. c first runs
@@ -555,9 +571,10 @@ func (l *writeLock) handOn() {
 	for {
 		switch {
 		case len(l.waiters) > 0 && (len(l.queue) == 0 || l.waiters[0].seq < l.queue[0].seq):
-			ch := l.waiters[0].ch
+			w := l.waiters[0]
 			l.waiters = l.waiters[1:]
-			close(ch) // the lock goes to it, still held
+			w.end.handed = true
+			close(w.ch) // the lock goes to it, still held
 		case len(l.queue) > 0:
 			r := l.queue[0]
 			l.queue = l.queue[1:]

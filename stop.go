@@ -97,7 +97,7 @@ func (l *writeLock) stop(err error) {
 	}
 	l.stopped.Store(&err)
 	for _, w := range l.waiters {
-		*w.refused = err
+		w.end.refused = err
 		close(w.ch)
 	}
 	l.waiters = nil
