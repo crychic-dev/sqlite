@@ -120,3 +120,39 @@ func TestRatePerKey(t *testing.T) {
 		t.Errorf("after a second: %v", err)
 	}
 }
+
+// What the store gives a test, its versions, the requests a fault sees
+// and the requests held, are copies: changing them leaves the store as it
+// was.
+func TestGivesCopies(t *testing.T) {
+	ctx := context.Background()
+	s := New()
+	var seen []Request
+	s.SetFault(func(r Request) Fault {
+		seen = append(seen, r)
+		if r.Op == "PUT" && r.Key == "late" {
+			return Fault{Action: Late}
+		}
+		return Fault{}
+	})
+	for _, key := range []string{"k", "late"} {
+		s.PutObject(ctx, key, strings.NewReader("a"), 1, s3.PutOptions{})
+	}
+	s.Versions("k")[0].Body[0] = 'b'
+	for _, r := range seen {
+		r.Body[0] = 'c'
+	}
+	h := s.Held()
+	h[0].Request().Body[0] = 'd'
+	if err := h[0].Release(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"k", "late"} {
+		if b, _, err := s.GetObject(ctx, key, 10); string(b) != "a" || err != nil {
+			t.Errorf("GetObject %s: %q %v", key, b, err)
+		}
+		if v := s.Versions(key); len(v) != 1 || string(v[0].Body) != "a" {
+			t.Errorf("versions of %s: %+v", key, v)
+		}
+	}
+}

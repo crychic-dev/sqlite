@@ -56,7 +56,7 @@ type Request struct {
 	N           int    // of all requests to the store, from 1
 	Op          string // PUT, GET, HEAD, LIST or DELETE
 	Key         string // the prefix of a LIST
-	Body        []byte
+	Body        []byte // a copy: changing it changes nothing in the store
 	IfMatch     string
 	IfNoneMatch bool
 	Multipart   bool
@@ -79,6 +79,12 @@ const (
 	// test calls Release on it (Store.Held).
 	Late
 )
+
+// copy is r with a body of its own, for a fault or a test to change.
+func (r Request) copy() Request {
+	r.Body = slices.Clone(r.Body)
+	return r
+}
 
 // Fault is what happens to one request.
 type Fault struct {
@@ -144,11 +150,15 @@ func (s *Store) SetNow(now func() time.Time) {
 	s.now = now
 }
 
-// Versions is every write key took, in order.
+// Versions is every write key took, in order, each body a copy.
 func (s *Store) Versions(key string) []Version {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.versions[key])
+	vs := slices.Clone(s.versions[key])
+	for i := range vs {
+		vs[i].Body = slices.Clone(vs[i].Body)
+	}
+	return vs
 }
 
 // Object is the object at key now.
@@ -183,8 +193,8 @@ type Held struct {
 	put func() error
 }
 
-// Request is the request held.
-func (h *Held) Request() Request { return h.req }
+// Request is the request held, its body a copy.
+func (h *Held) Request() Request { return h.req.copy() }
 
 // Release lands the request now, once, and gives the error the store would have
 // answered.
@@ -223,7 +233,7 @@ func (s *Store) enter(ctx context.Context, r Request) (Fault, error) {
 	r.N = s.n
 	f := Fault{}
 	if s.fault != nil {
-		f = s.fault(r)
+		f = s.fault(r.copy())
 	}
 	s.mu.Unlock()
 	if f.Delay > 0 {
@@ -271,7 +281,7 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	switch f.Action {
 	case Late:
 		s.mu.Lock()
-		s.held = append(s.held, &Held{s: s, req: r, put: put})
+		s.held = append(s.held, &Held{s: s, req: r.copy(), put: put})
 		s.mu.Unlock()
 		return "", noAnswer("PUT", key)
 	case Lose:
