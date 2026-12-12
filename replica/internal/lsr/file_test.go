@@ -676,3 +676,26 @@ func TestEmptyAfterSumsToZero(t *testing.T) {
 	}
 	checkRoundTrip(t, h, nil, Hash{})
 }
+
+// A page count past SQLite's largest, before or after, is refused as the
+// header is read, before anything is made for that many pages.
+func TestReadHeaderPageCount(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		h    Header
+	}{
+		{"after", Header{Full: true, Replica: testReplica, MinTXID: 1, MaxTXID: 1, Pre: Empty(512), Pages: MaxPages + 1, PageSize: 512}},
+		{"before", Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Sum: Hash{Lo: 1}, Pages: MaxPages + 1, PageSize: 512}, Pages: 3, PageSize: 512}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ReadHeader(bytes.NewReader(tc.h.marshal())); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "page count") {
+				t.Fatalf("ReadHeader of %d pages: %v", MaxPages+1, err)
+			}
+			ok := tc.h
+			ok.Pages, ok.Pre.Pages = min(ok.Pages, MaxPages), min(ok.Pre.Pages, MaxPages)
+			if _, err := ReadHeader(bytes.NewReader(ok.marshal())); err != nil {
+				t.Fatalf("ReadHeader of %d pages: %v", MaxPages, err)
+			}
+		})
+	}
+}
