@@ -195,6 +195,12 @@ func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag s
 		if err != nil {
 			return nil, nil, "", err
 		}
+		// The probe before the first write to the bucket, this one too: a
+		// store that no longer keeps If-None-Match would put it over a head
+		// another writer made meanwhile.
+		if err := s.probe(ctx); err != nil {
+			return nil, nil, "", err
+		}
 		c.layout = history.Layout{Path: c.cfg.Path, Replica: m.Head.Replica}
 		c.pending = []attempt{{raw: raw, meta: m}}
 		return s.sendCreate(ctx)

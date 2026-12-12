@@ -691,3 +691,41 @@ func TestStartCheckRefuses(t *testing.T) {
 		t.Errorf("keys %v, before %v", e.store.Keys(), before)
 	}
 }
+
+// afterNoHead is a store that runs then once, the first time a read of the
+// head finds none.
+type afterNoHead struct {
+	*s3mem.Store
+	then func()
+}
+
+func (s *afterNoHead) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
+	b, etag, err := s.Store.GetObject(ctx, key, limit)
+	if errors.Is(err, s3.ErrNotFound) && key == testPath+"/head" && s.then != nil {
+		then := s.then
+		s.then = nil
+		then()
+	}
+	return b, etag, err
+}
+
+// The write that makes the head is sent again only after the probe: a
+// store that stopped keeping If-None-Match since the first start fails it
+// before the write goes out, and the head another writer made meanwhile
+// stays as it was.
+func TestStartResendCreateProbesFirst(t *testing.T) {
+	e := newEnv(t)
+	crashBeforeCreate(t, e)
+	other := []byte("the head of another writer")
+	cfg := e.config("a")
+	cfg.Store = &afterNoHead{Store: e.store, then: func() {
+		e.put(testPath+"/head", other)
+		e.store.SetModes(s3mem.Modes{IgnoreIfNoneMatch: true})
+	}}
+	if _, err := Start(context.Background(), cfg, local(1), Options{}, e.create); !errors.Is(err, ErrNoConditionalWrites) {
+		t.Fatalf("Start: %v", err)
+	}
+	if v := e.store.Versions(testPath + "/head"); len(v) != 1 || !bytes.Equal(v[0].Body, other) {
+		t.Fatalf("the head was written %d times", len(v))
+	}
+}
