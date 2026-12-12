@@ -61,8 +61,7 @@ const (
 	plDeleteFail               // obj.key: the store refused it, or the delete broke
 	plAck                      // n: the commit of transaction n returned
 	plSynced                   // n: a Sync that started after the commit of n returned
-	plHead                     // data: the head state file has a new name, data
-	plHeadSynced               // data: and the folder of the head state file is synced
+	plHead                     // head: a change of the state file of the head, or of its folder
 )
 
 // plObject is an object of the replica. key is what follows the path of
@@ -77,7 +76,8 @@ type plEntry struct {
 	kind  plKind
 	db    vfs.Change
 	stage capture.Change
-	data  []byte // of the staged file, for capture.ChangeWritten, or of the head state file
+	head  headcas.FileChange
+	data  []byte // of the staged file, for capture.ChangeWritten
 	obj   *plObject
 	n     int
 }
@@ -109,9 +109,11 @@ func (e plEntry) String() string {
 	case plAck:
 		return fmt.Sprintf("commit %d returned", e.n)
 	case plHead:
-		return "head state file: renamed"
-	case plHeadSynced:
-		return "head state file: its folder synced"
+		s := fmt.Sprintf("head state: %s %s", plHeadNames[e.head.Kind], filepath.Base(e.head.Path))
+		if e.head.Kind == headcas.FileRename {
+			s += " to " + filepath.Base(e.head.To)
+		}
+		return s
 	}
 	return fmt.Sprintf("Sync returned, after commit %d", e.n)
 }
@@ -119,6 +121,7 @@ func (e plEntry) String() string {
 var (
 	plDBNames    = [...]string{"create", "write", "truncate", "sync", "sync the directory of", "delete"}
 	plStageNames = [...]string{"create", "wrote", "sync", "rename", "remove", "sync the folder"}
+	plHeadNames  = [...]string{"wrote", "sync", "rename", "sync the folder"}
 )
 
 // plLog is the log of a run.
@@ -168,15 +171,14 @@ func plRecord(t *testing.T, dir, stage, head string) (l *plLog, stop func()) {
 		}
 		l.add(e)
 	})
-	headcas.SetTrace(func(path string, data []byte, synced bool) {
-		if path != head {
-			return
+	headcas.SetTrace(func(c headcas.FileChange) {
+		at := c.Path
+		if c.Kind != headcas.FileDirSync {
+			at = filepath.Dir(at)
 		}
-		kind := plHead
-		if synced {
-			kind = plHeadSynced
+		if at == filepath.Dir(head) {
+			l.add(plEntry{kind: plHead, head: c})
 		}
-		l.add(plEntry{kind: kind, data: data})
 	})
 	stop = func() {
 		vfs.SetTrace(nil)
@@ -295,11 +297,10 @@ type plState struct {
 	store     map[string]*plObject
 	going     map[*plObject]bool // the uploads under way
 	leaving   map[string]int     // the deletes under way of each key
-	// head is the state file of the head as on the disk, and headNext the
-	// one with its name and no sync of the folder yet, or nil.
-	head, headNext []byte
-	acked          int // the last commit that returned, -1 for none
-	synced         int // the last commit a Sync returned after
+	// head is the folder of the state file of the head.
+	head   *powerloss.Disk
+	acked  int // the last commit that returned, -1 for none
+	synced int // the last commit a Sync returned after
 }
 
 // apply is entry seq of the log.
@@ -359,9 +360,23 @@ func (s *plState) apply(seq int, e plEntry) (err error) {
 	case plSynced:
 		s.synced = e.n
 	case plHead:
-		s.headNext = e.data
-	case plHeadSynced:
-		s.head, s.headNext = e.data, nil
+		name := filepath.Base(e.head.Path)
+		switch e.head.Kind {
+		case headcas.FileWritten:
+			s.head.Create(name)
+			if err = s.head.Truncate(seq, name, 0); err == nil {
+				err = s.head.Write(seq, name, 0, e.head.Data)
+			}
+		case headcas.FileSync:
+			err = s.head.Sync(name)
+		case headcas.FileRename:
+			err = s.head.Rename(name, filepath.Base(e.head.To))
+		case headcas.FileDirSync:
+			s.head.SyncDir()
+		}
+		if err != nil {
+			return fmt.Errorf("entry %d: %v: %w", seq, e, err)
+		}
 	}
 	return nil
 }
@@ -501,7 +516,7 @@ func TestPowerLoss(t *testing.T) {
 			// The run that is logged: the replicator starts on the database,
 			// which has no replica yet, and a program writes. The staged
 			// files go up in the background, and every few commits at a Sync.
-			start := &plState{stage: powerloss.Empty(), store: map[string]*plObject{}, going: map[*plObject]bool{}, leaving: map[string]int{}, acked: -1, synced: -1}
+			start := &plState{stage: powerloss.Empty(), head: powerloss.Empty(), store: map[string]*plObject{}, going: map[*plObject]bool{}, leaving: map[string]int{}, acked: -1, synced: -1}
 			if start.db, err = powerloss.Start(dir); err != nil {
 				t.Fatal(err)
 			}
@@ -679,14 +694,18 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 			t.Fatal(err)
 		}
 	}
-	// The state file of the head: the one before, or the one with its
-	// name and no sync of the folder after, of the replica at its new URL.
-	hb := s.head
-	if s.headNext != nil && arrived() {
-		hb = s.headNext
-	}
-	if hb != nil {
-		plHeadFile(t, headState(name), hb, cfg.URL)
+	// The folder of the state file of the head, with the state file of
+	// the replica at its new URL.
+	head := headState(name)
+	var headErr error
+	files := s.head.Crash(kind, true, rng)
+	for _, file := range slices.Sorted(maps.Keys(files)) {
+		at, b := filepath.Join(filepath.Dir(head), file), files[file]
+		if at == head {
+			headErr = plHeadFile(t, at, b, cfg.URL)
+		} else if err := os.WriteFile(at, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// POWERLOSS_KEEP names a directory that gets the files of the power
 	// loss that fails, as they were before they were opened.
@@ -695,6 +714,9 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 		if err := os.CopyFS(keep, os.DirFS(dir)); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if headErr != nil {
+		return 0, headErr
 	}
 
 	// The machine is gone: the replica alone restores a database at a
@@ -782,17 +804,20 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 	return copies, nil
 }
 
-// plHeadFile writes b as the state file of the head at path, for the
-// replica at url: a power loss gets a replica of its own, at a path of its
-// own.
-func plHeadFile(t *testing.T, path string, b []byte, url string) {
+// plHeadFile writes b as the state file of the head at path, and then the
+// state it holds for the replica at url: a power loss gets a replica of
+// its own, at a path of its own. The state file must read whole: SaveState
+// syncs it before it gives it its name.
+func plHeadFile(t *testing.T, path string, b []byte, url string) error {
 	t.Helper()
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	st, ok, err := headcas.LoadState(path)
-	if err != nil || !ok {
-		t.Fatalf("the state file of the head: %v", err)
+	if err != nil {
+		return fmt.Errorf("the state file of the head, %d bytes: %w", len(b), err)
+	} else if !ok {
+		t.Fatal("the state file of the head is not there")
 	}
 	if st.URL != "" {
 		st.URL = url
@@ -803,4 +828,5 @@ func plHeadFile(t *testing.T, path string, b []byte, url string) {
 	if err := headcas.SaveState(path, st); err != nil {
 		t.Fatal(err)
 	}
+	return nil
 }

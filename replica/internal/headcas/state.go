@@ -138,7 +138,8 @@ func SaveState(path string, s State) error {
 	}
 	_, err = f.Write(b)
 	if err == nil {
-		err = f.Sync()
+		tell(FileChange{Kind: FileWritten, Path: tmp, Data: b})
+		err = syncFile(f)
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -147,14 +148,24 @@ func SaveState(path string, s State) error {
 		err = rename(tmp, path)
 	}
 	if err == nil {
-		tell(path, b, false)
-		err = syncDir(filepath.Dir(path))
-	}
-	if err == nil {
-		tell(path, b, true)
+		tell(FileChange{Kind: FileRename, Path: tmp, To: path})
+		dir := filepath.Dir(path)
+		err = syncDir(dir)
+		if err == nil {
+			tell(FileChange{Kind: FileDirSync, Path: dir})
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("headcas: writing the state file: %w", err)
 	}
 	return nil
+}
+
+// syncFile syncs f, so that its bytes are on disk before its name is.
+func syncFile(f *os.File) error {
+	err := f.Sync()
+	if err == nil {
+		tell(FileChange{Kind: FileSync, Path: f.Name()})
+	}
+	return err
 }
