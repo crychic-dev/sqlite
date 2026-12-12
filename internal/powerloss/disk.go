@@ -40,15 +40,22 @@ type file struct {
 type Disk struct {
 	names  map[string]*file
 	synced map[string]*file
+	// loose are the names made, deleted, or renamed to or from where no
+	// file had them, since the directory was synced. A name that only had
+	// files renamed over the one it had is not loose: a power loss leaves
+	// it one of them, never none, as rename promises.
+	loose map[string]bool
 }
 
 // Empty is the disk of a directory with no file.
-func Empty() *Disk { return &Disk{names: map[string]*file{}, synced: map[string]*file{}} }
+func Empty() *Disk {
+	return &Disk{names: map[string]*file{}, synced: map[string]*file{}, loose: map[string]bool{}}
+}
 
 // Start is the disk before the program runs: the files of dir, all of them
 // synced. The directories in dir are left out.
 func Start(dir string) (*Disk, error) {
-	d := &Disk{names: map[string]*file{}}
+	d := &Disk{names: map[string]*file{}, loose: map[string]bool{}}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -90,6 +97,7 @@ func (d *Disk) file(name string) (*file, error) {
 func (d *Disk) Create(name string) {
 	if d.names[name] == nil {
 		d.names[name] = &file{}
+		d.loose[name] = true
 		d.named()
 	}
 }
@@ -129,7 +137,10 @@ func (d *Disk) Sync(name string) error {
 }
 
 // SyncDir syncs the directory: its names are on disk.
-func (d *Disk) SyncDir() { d.synced = maps.Clone(d.names) }
+func (d *Disk) SyncDir() {
+	d.synced = maps.Clone(d.names)
+	clear(d.loose)
+}
 
 // Delete deletes the file name.
 func (d *Disk) Delete(name string) error {
@@ -137,6 +148,7 @@ func (d *Disk) Delete(name string) error {
 		return err
 	}
 	delete(d.names, name)
+	d.loose[name] = true
 	d.named()
 	return nil
 }
@@ -147,8 +159,12 @@ func (d *Disk) Rename(from, to string) error {
 	if err != nil {
 		return err
 	}
+	if d.names[to] == nil {
+		d.loose[to] = true
+	}
 	d.names[to] = f
 	delete(d.names, from)
+	d.loose[from] = true
 	d.named()
 	return nil
 }
@@ -246,14 +262,14 @@ func (d *Disk) Crash(kind int, garbage bool, rng *rand.Rand) map[string][]byte {
 	for _, name := range names {
 		// A name that changed since the directory was synced has the file
 		// it had then, or the one it has now, or none when one was deleted
-		// and another made.
+		// and another made. A name with files renamed over it has one.
 		was, is := d.synced[name], d.names[name]
 		f := is
 		if was != is && kind != All {
 			f = was
 			if kind != None {
 				f = []*file{was, is, nil}[rng.IntN(3)]
-				if f == nil && (was == nil || is == nil) {
+				if f == nil && (was == nil || is == nil || !d.loose[name]) {
 					f = []*file{was, is}[rng.IntN(2)]
 				}
 			}
