@@ -8,6 +8,7 @@ package replica
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/s3"
 	"github.com/liustack/sqlite/replica/internal/s3mem"
@@ -836,5 +838,114 @@ func TestMaintainLeavesUploads(t *testing.T) {
 	maintainNow(t, m.r)
 	if got := head(t, m.cfg).End.TXID; got != end {
 		t.Fatalf("a pass with nothing due uploaded up to %d", got)
+	}
+}
+
+// Twins (design 9), cloned while a write of the head that appends a TXID
+// was out. That write lands. The first twin builds a manifest over the
+// version before it, uploads it, and finds the write it holds pending
+// landed: the manifest is named by no version it confirmed. The other, at
+// the same clock and with the same count of objects, builds the same
+// manifest over the version that landed: its PUT gets a 412 from an object
+// with its own SHA-256, which it takes for its own, and it names it in a
+// version it confirms. The first never deletes the manifest in its epoch,
+// so the head the other confirmed restores.
+func TestTwinNamesUnconfirmedManifest(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("holds a request in the store in memory")
+	}
+	ctx := context.Background()
+	m := newMaintained(t, cfg)
+	for i := range 3 {
+		m.commit(i, 20*time.Second)
+	}
+	// A level 0 file the merge of the next minute takes.
+	m.commit(3, time.Second)
+	cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
+		if q.Op == "PUT" && strings.HasSuffix(q.Key, "/head") {
+			return s3mem.Fault{Action: s3mem.Late}
+		}
+		return s3mem.Fault{}
+	})
+	run(t, m.r.db, "INSERT INTO t VALUES (1)")
+	if err := m.r.c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.r.upload(ctx); !errors.Is(err, headcas.ErrNotConfirmed) {
+		t.Fatalf("the round whose write of the head is held: %v", err)
+	}
+	held := cfg.mem.Held()
+	if len(held) != 1 {
+		t.Fatalf("%d requests held", len(held))
+	}
+	// The write lands. The first twin uploads its manifest, and every
+	// manifest after fails: it confirms no version of its own.
+	var manKey string
+	var manBody []byte
+	cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
+		if q.Op == "PUT" && strings.Contains(q.Key, "/m/") {
+			if manKey == "" {
+				manKey, manBody = q.Key, q.Body
+				return s3mem.Fault{}
+			}
+			return s3mem.Fault{Action: s3mem.Fail, Status: 500, Code: "InternalError"}
+		}
+		return s3mem.Fault{}
+	})
+	if err := held[0].Release(); err != nil {
+		t.Fatal(err)
+	}
+	m.clock.Add(time.Minute)
+	if _, err := m.r.maintain(ctx); err == nil {
+		t.Fatal("the pass with the manifests failing went through")
+	}
+	if manKey == "" {
+		t.Fatal("no manifest was built")
+	}
+	h := head(t, cfg)
+	_, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := history.Layout{Path: path, Replica: h.Replica}
+	raw, etag, ok := cfg.mem.Object(l.Head())
+	if !ok || !bytes.Equal(raw, held[0].Request().Body) {
+		t.Fatal("the head is not the write that was held")
+	}
+	// The other twin names the manifest in the next version.
+	k, err := l.Parse(manKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(manBody)
+	man, err := history.DecodeManifest(manBody, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := h
+	next.Version++
+	next.Prev = sha256.Sum256(raw)
+	next.Writer.Attempt = history.ID{7}
+	next.Manifest = &history.ManifestRef{Epoch: k.Epoch, N: k.N, SHA256: sum}
+	if err := (history.Meta{Head: next, Manifest: man}).Validate(); err != nil {
+		t.Fatalf("the version of the other twin: %v", err)
+	}
+	b, err := history.EncodeHead(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.mem.PutObject(ctx, l.Head(), bytes.NewReader(b), int64(len(b)), s3.PutOptions{IfMatch: etag}); err != nil {
+		t.Fatal(err)
+	}
+	// Past the grace, the first twin runs a pass.
+	m.clock.Add(11 * time.Minute)
+	_, err = m.r.maintain(ctx)
+	t.Logf("the pass of the first twin: %v", err)
+	if _, _, ok := cfg.mem.Object(manKey); !ok {
+		t.Fatalf("%s, which the head names, was deleted", manKey)
+	}
+	if got := sameAs(t, cfg, m.name); got != h.End.TXID {
+		t.Fatalf("the replica restores TXID %d, the head ends at %d", got, h.End.TXID)
 	}
 }

@@ -79,13 +79,6 @@ type maintenance struct {
 	// queue is the files uploaded and not named yet, which the next
 	// version names when it can.
 	queue []history.File
-	// void is the files taken out of the queue unnamed, and manifests the
-	// manifests uploaded for versions not confirmed yet. A version sent
-	// and not confirmed may still name them: once a version is confirmed,
-	// no other over the same base ever lands, and what it does not name
-	// is deleted.
-	void      []history.File
-	manifests []history.Key
 	// built is the manifest of the last version with maintenance not
 	// confirmed, for the next try of the same lists.
 	built *builtManifest
@@ -722,7 +715,6 @@ func (r *replicator) withMaintenance(ctx context.Context, base, next history.Met
 		return history.Meta{}, false, fmt.Errorf("%w: %w", headcas.ErrCheck, err)
 	}
 	k := history.Key{Kind: history.KeyManifest, Epoch: epoch, N: r.n.Add(1)}
-	r.maint.manifests = append(r.maint.manifests, k)
 	if err := r.putOnce(ctx, layout.Key(k), raw); err != nil {
 		return history.Meta{}, false, err
 	}
@@ -758,13 +750,13 @@ func cmpUint(a, b uint64) int {
 	return 0
 }
 
-// voidQueued takes fs out of the queue: they are never named. Under busy.
+// voidQueued takes fs out of the queue: they are never named. They are
+// not deleted in this epoch (see maintConfirmed). Under busy.
 func (r *replicator) voidQueued(fs []history.File) {
 	if len(fs) == 0 {
 		return
 	}
 	r.maint.queue = slices.DeleteFunc(r.maint.queue, func(f history.File) bool { return slices.Contains(fs, f) })
-	r.maint.void = append(r.maint.void, fs...)
 }
 
 // maintFailed stops the work on the replica until the next Start: a
@@ -778,8 +770,14 @@ func (r *replicator) maintFailed(err error) {
 }
 
 // maintConfirmed takes conf, a version confirmed, to the work on the
-// replica: the files it names leave the queue, what it took off the lists
-// and what no version will name is deleted the grace after. Under busy.
+// replica: the files it names leave the queue, and what it took off the
+// lists is deleted the grace after. What this epoch uploaded and no
+// version it confirmed named is never deleted in this epoch: a twin (a
+// clone of this process with its memory, design 9) counts objects as this
+// process does, can put the same bytes at the same key, take the 412 for
+// its own write, and name the key in a version it confirms. The sweep of a
+// later epoch deletes it, once the head it read does not name it. Under
+// busy.
 func (r *replicator) maintConfirmed(conf headcas.Confirmed) {
 	m := &r.maint
 	layout := r.com.Layout()
@@ -799,20 +797,7 @@ func (r *replicator) maintConfirmed(conf headcas.Confirmed) {
 	for _, k := range conf.Removed {
 		del(k)
 	}
-	for _, f := range m.void {
-		if !named[f.Key()] {
-			del(f.Key())
-		}
-	}
-	m.void = nil
-	if ref := conf.Meta.Head.Manifest; ref != nil {
-		for _, k := range m.manifests {
-			if k.Epoch != ref.Epoch || k.N != ref.N {
-				del(k)
-			}
-		}
-	}
-	m.manifests, m.built = nil, nil
+	m.built = nil
 }
 
 // maintDue says whether a version is due for the work on the replica
