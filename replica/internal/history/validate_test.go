@@ -90,6 +90,11 @@ func TestValidateRefuses(t *testing.T) {
 		{"host not UTF-8", func(m *Meta) { m.Head.Writer.Host = "a\xffb" }},
 		{"end 0", func(m *Meta) { m.Head.End.TXID = 0 }},
 		{"end page size", func(m *Meta) { m.Head.End.State.PageSize = 1000; m.Head.Runs[2].Post.PageSize = 1000 }},
+		{"empty end with a sum", func(m *Meta) {
+			m.Head.End.State = lsr.State{Sum: lsr.Hash{Lo: 5}, PageSize: 4096}
+			m.Head.Runs[2].Post = m.Head.End.State
+		}},
+		{"run of epoch 0", func(m *Meta) { m.Head.Runs[0].Epoch = 0 }},
 		{"no run", func(m *Meta) { m.Head.Runs = nil }},
 		{"runs out of order", func(m *Meta) { m.Head.Runs[0], m.Head.Runs[1] = m.Head.Runs[1], m.Head.Runs[0] }},
 		{"runs overlap", func(m *Meta) { m.Head.Runs[1].Lo = 50; m.Head.Runs[1].Pre = st(49) }},
@@ -127,6 +132,11 @@ func TestValidateRefuses(t *testing.T) {
 		{"snapshot not full", func(m *Meta) { m.Manifest.Files[0].Full = false }},
 		{"snapshot not from 1", func(m *Meta) { m.Manifest.Files[1].Min = 91; m.Manifest.Files[1].Pre = st(90) }},
 		{"snapshot not from empty", func(m *Meta) { m.Manifest.Files[1].Pre = lsr.Empty(1024) }},
+		{"merged file from 1 full from empty", func(m *Meta) {
+			f := file(1, L1, 1, 1, 9)
+			f.Full, f.Pre = true, lsr.Empty(4096)
+			m.Manifest.Files = append(m.Manifest.Files, f)
+		}},
 		{"merged file from 1", func(m *Meta) { m.Manifest.Files[2].Min = 1; m.Manifest.Files[2].Pre = st(0) }},
 		{"file twice", func(m *Meta) {
 			m.Manifest.Files = append(m.Manifest.Files, m.Manifest.Files[2])
@@ -152,5 +162,16 @@ func TestValidateRefuses(t *testing.T) {
 		if err := m.Validate(); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: %v, want ErrInvalid", c.name, err)
 		}
+	}
+}
+
+// A run may end at the largest TXID.
+func TestValidateLargestTXID(t *testing.T) {
+	m := example()
+	const top = ^uint64(0)
+	m.Head.Runs[0].Hi, m.Head.Runs[0].Post = top, st(top)
+	m.Head.End = Point{TXID: top, State: st(top), Time: 1}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

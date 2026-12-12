@@ -16,7 +16,11 @@ func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalid}, args...)...)
 }
 
-func validState(s lsr.State) bool { return lsr.ValidPageSize(s.PageSize) }
+// validState says s can be the state of a database: a page size of SQLite,
+// and the sum 0 when there is no page.
+func validState(s lsr.State) bool {
+	return lsr.ValidPageSize(s.PageSize) && (s.Pages > 0 || s.Sum == (lsr.Hash{}))
+}
 
 // Validate reports the first rule of a head on its own that h breaks.
 func (h Head) Validate() error {
@@ -58,7 +62,9 @@ func (h Head) validRuns() error {
 	}
 	for i, r := range h.Runs {
 		switch {
-		case r.Lo < 1 || r.Lo > r.Hi+1:
+		case r.Epoch < 1:
+			return invalid("run of epoch 0")
+		case r.Lo < 1 || r.Lo-1 > r.Hi: // not r.Hi+1, which wraps at the largest TXID
 			return invalid("run %d to %d", r.Lo, r.Hi)
 		case !validState(r.Pre) || !validState(r.Post):
 			return invalid("run of epoch %d in states %v and %v", r.Epoch, r.Pre, r.Post)
@@ -138,12 +144,12 @@ func (f File) validate() error {
 		return invalid("file %v of %d bytes", k, f.Size)
 	case !validState(f.Pre) || !validState(f.Post):
 		return invalid("file %v in states %v and %v", k, f.Pre, f.Post)
-	case f.Level == Snapshot && (!f.Full || f.Min != 1):
-		return invalid("snapshot %v not a full file from TXID 1", k)
+	case (f.Level == Snapshot) != (f.Min == 1):
+		// TXID 1 is the snapshot that begins a replica, and only a snapshot
+		// starts there.
+		return invalid("file %v: a snapshot, and only a snapshot, starts at TXID 1", k)
 	case f.Min == 1 && (!f.Full || f.Pre != lsr.Empty(f.Post.PageSize)):
-		// A file from TXID 1 starts from nothing: TXID 1 is the snapshot
-		// that begins a replica. This holds the merged files to it too.
-		return invalid("file %v from TXID 1 not full from the empty database", k)
+		return invalid("snapshot %v not full from the empty database", k)
 	case !f.Full && f.Pre.PageSize != f.Post.PageSize:
 		return invalid("file %v changes the page size and is not full", k)
 	}

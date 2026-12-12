@@ -157,6 +157,16 @@ func CheckFirst(m Meta) error {
 	if h.Version != 1 || h.Epoch != 1 || h.End.TXID != 1 {
 		return fmt.Errorf("%w: first version %d of epoch %d ends at %d", ErrNotNext, h.Version, h.Epoch, h.End.TXID)
 	}
+	// The snapshot of TXID 1, the one file, and the empty run of epoch 1
+	// after it, which names no level 0 file.
+	s := h.End.State
+	files := m.Manifest.Files
+	if len(files) != 1 || files[0].Level != Snapshot || files[0].Epoch != 1 || files[0].Max != 1 ||
+		h.Manifest.Epoch != 1 ||
+		!slices.Equal(h.Runs, []Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}}) ||
+		!slices.Equal(h.Marks, []Mark{{TXID: 1, State: s, Snapshot: true}}) {
+		return fmt.Errorf("%w: the first version names more than the snapshot of TXID 1: runs %v, marks %v, files %d", ErrNotNext, h.Runs, h.Marks, len(files))
+	}
 	return m.checkRestorable()
 }
 

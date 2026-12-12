@@ -426,6 +426,17 @@ func TestCheckFirst(t *testing.T) {
 			appendTo(m, 2)
 		},
 		"no snapshot": func(m *Meta) { m.Head.Manifest = nil; m.Manifest = Manifest{}; m.Head.Marks = nil },
+		"a level 0 file": func(m *Meta) {
+			m.Head.Runs[0] = Run{Epoch: 1, Lo: 1, Hi: 1, Pre: st(1), Post: st(1)}
+		},
+		"a merged file": func(m *Meta) {
+			f := file(1, L1, 1, 1, 5)
+			f.Full, f.Pre = true, lsr.Empty(4096)
+			m.Manifest.Files = append(m.Manifest.Files, f)
+			slices.SortFunc(m.Manifest.Files, compareFiles)
+		},
+		"another mark":          func(m *Meta) { m.Head.Marks[0].Full = true },
+		"a manifest of epoch 0": func(m *Meta) { m.Head.Manifest.Epoch = 0 },
 	}
 	for name, change := range cases {
 		c := m.clone()
