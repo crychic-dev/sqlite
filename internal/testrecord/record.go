@@ -13,10 +13,12 @@ package testrecord
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -31,9 +33,10 @@ type Record struct {
 	mu     sync.Mutex
 	events []event
 	runs   map[string]int // the last event of each run (AddRun)
-	// running holds the calls on files under way (IOWatch): a read, write,
-	// sync or truncate or not.
-	running map[call]bool
+	// running holds the calls on files under way (IOWatch), received the
+	// event of each call another process sent (Receive).
+	running  map[call]bool // a read, write, sync or truncate
+	received map[call]int
 }
 
 // A call is a call on a file, known by when it began and what it is.
@@ -51,7 +54,7 @@ type event struct {
 	longest, gap time.Duration
 	// io says it is a read, write, sync or truncate of a file that took
 	// over 5ms (IO): IODuring counts it. under says it had not returned
-	// when last heard of.
+	// when last heard of (Receive).
 	io, under bool
 }
 
@@ -135,7 +138,8 @@ func (r *Record) During(from, to time.Time) string {
 // truncate of the files that took over 5ms (IO) was under way: the time the
 // disk kept the process waiting, each moment counted once however many calls
 // ran then. A call that has not returned counts until now, once it ran over
-// 5ms. The closes, deletes and detaches from a wal-index IO records are not
+// 5ms, and one another process sent until it was last heard of (Receive).
+// The closes, deletes and detaches from a wal-index IO records are not
 // counted: the time of a close or a detach holds waits for locks of the
 // process, and in WAL mode a commit or a checkpoint deletes no file.
 func (r *Record) IODuring(from, to time.Time) time.Duration {
@@ -180,8 +184,13 @@ func MS(d time.Duration) string {
 // heartbeat: the collector stopped every goroutine, or a timer came late.
 // It runs until t ends.
 func (r *Record) Beat(t testing.TB) {
+	t.Cleanup(r.StartBeat())
+}
+
+// StartBeat is Beat until stop, for a process that runs no test.
+func (r *Record) StartBeat() (stop func()) {
 	step := ClockStep()
-	stop, stopped := make(chan struct{}), make(chan struct{})
+	done, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
 		read := func(f func() (time.Duration, error)) time.Duration {
@@ -194,7 +203,7 @@ func (r *Record) Beat(t testing.TB) {
 		waitAt, wait := last, read(procstat.Wait)
 		for {
 			select {
-			case <-stop:
+			case <-done:
 				return
 			case <-time.After(time.Millisecond):
 			}
@@ -224,10 +233,10 @@ func (r *Record) Beat(t testing.TB) {
 			last, cpu = now, used
 		}
 	}()
-	t.Cleanup(func() {
-		close(stop)
+	return func() {
+		close(done)
 		<-stopped
-	})
+	}
 }
 
 // ClockStep is how far apart readings of the clock of Go are at least: a
@@ -311,4 +320,113 @@ func (r *Record) addIO(dir, file string, op vfs.Op, start time.Time, took time.D
 	r.mu.Lock()
 	r.events = append(r.events, event{from: start, to: start.Add(took), what: callName(file, op), io: diskOp(op)})
 	r.mu.Unlock()
+}
+
+// sendPrefix begins each line of Send.
+const sendPrefix = "testrecord "
+
+// Send writes to w each 5ms what the record got since it last wrote: its
+// events, the pauses of the collector, and the calls on files under way
+// for over 5ms with the time they were still under way, one line each, for
+// Receive in another process. A process the test kills tells so what held
+// it up to 5ms before it died. stop writes once more, and returns once
+// Send writes no more. Each line is one Write, so that the lines other
+// goroutines write to the same os.File do not break it. A run (AddRun)
+// goes as it was when written.
+func (r *Record) Send(w io.Writer) (stop func()) {
+	sent, since := 0, time.Now()
+	send := func() {
+		now := time.Now()
+		var lines []string
+		line := func(e event) {
+			lines = append(lines, fmt.Sprintf("%s%d %d %d %d %s\n", sendPrefix, e.from.UnixNano(), e.to.UnixNano(), b2i(e.io), b2i(e.under), strings.ReplaceAll(e.what, "\n", " ")))
+		}
+		var s debug.GCStats
+		debug.ReadGCStats(&s)
+		for i, end := range s.PauseEnd {
+			if end.After(since) {
+				line(event{from: end.Add(-s.Pause[i]), to: end, what: "the collector stopped the process"})
+			}
+		}
+		if len(s.PauseEnd) > 0 && s.PauseEnd[0].After(since) {
+			since = s.PauseEnd[0] // the latest
+		}
+		r.mu.Lock()
+		for _, e := range r.events[sent:] {
+			line(e)
+		}
+		sent = len(r.events)
+		for c, disk := range r.running {
+			if now.Sub(c.start) > 5*time.Millisecond {
+				line(event{from: c.start, to: now, what: c.what, io: disk, under: true})
+			}
+		}
+		r.mu.Unlock()
+		for _, l := range lines {
+			w.Write([]byte(l))
+		}
+	}
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-done:
+				send()
+				return
+			case <-time.After(5 * time.Millisecond):
+				send()
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-stopped
+	}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// Receive adds what a line of Send says, and reports whether it was one.
+// A call sent under way and sent again is one event: until the time it
+// was last heard of, or until it returned.
+func (r *Record) Receive(line string) bool {
+	rest, ok := strings.CutPrefix(line, sendPrefix)
+	if !ok {
+		return false
+	}
+	f := strings.SplitN(rest, " ", 5)
+	if len(f) != 5 {
+		return false
+	}
+	var n [4]int64
+	for i := range n {
+		v, err := strconv.ParseInt(f[i], 10, 64)
+		if err != nil {
+			return false
+		}
+		n[i] = v
+	}
+	e := event{from: time.Unix(0, n[0]), to: time.Unix(0, n[1]), io: n[2] == 1, under: n[3] == 1, what: f[4]}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.received == nil {
+		r.received = map[call]int{}
+	}
+	k := call{e.from, e.what}
+	if i, ok := r.received[k]; ok {
+		// The end of a call wins over a report of it under way.
+		if old := &r.events[i]; !e.under || old.under && e.to.After(old.to) {
+			old.to, old.under = e.to, e.under
+		}
+		return true
+	}
+	r.received[k] = len(r.events)
+	r.events = append(r.events, e)
+	return true
 }

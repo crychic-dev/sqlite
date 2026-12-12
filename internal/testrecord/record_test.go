@@ -6,6 +6,7 @@
 package testrecord
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -60,5 +61,47 @@ func TestIODuringUnderWay(t *testing.T) {
 	}
 	if s := r.During(start, start.Add(time.Second)); strings.Contains(s, "under way") {
 		t.Errorf("During gives\n%s\nonce the read returned", s)
+	}
+}
+
+// What Send writes, Receive adds to the record of another process: the
+// events, the calls under way when sent, merged with their end once they
+// returned, and nothing from other lines.
+func TestSendReceive(t *testing.T) {
+	var a, b Record
+	ended, began := a.IOWatch("/d")
+	start := time.Now().Add(-time.Second)
+	a.Add(start, start.Add(20*time.Millisecond), "the heartbeat stalled")
+	ended("/d/a.db", vfs.OpSync, start.Add(10*time.Millisecond), 50*time.Millisecond)
+	read := start.Add(100 * time.Millisecond)
+	began("/d/a.db-wal", vfs.OpRead, read)
+	var out bytes.Buffer
+	a.Send(&out)() // the read is under way
+	ended("/d/a.db-wal", vfs.OpRead, read, 300*time.Millisecond)
+	a.Send(&out)() // it returned, and the other events go again
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if b.Receive("committed 3") {
+		t.Error("Receive took a line of another kind")
+	}
+	for _, l := range lines {
+		if !b.Receive(l) {
+			t.Fatalf("Receive refused %q", l)
+		}
+	}
+	if got, want := b.IODuring(start, start.Add(time.Second)), 350*time.Millisecond; got != want {
+		t.Errorf("IODuring %v, want %v", got, want)
+	}
+	want := "\t0.0ms to 20.0ms (20.0ms): the heartbeat stalled\n" +
+		"\t10.0ms to 60.0ms (50.0ms): sync of a.db\n" +
+		"\t100.0ms to 400.0ms (300.0ms): read of a.db-wal"
+	// A pause of the collector as Send ran may be there too.
+	var got []string
+	for _, l := range strings.Split(b.During(start, start.Add(time.Second)), "\n") {
+		if !strings.Contains(l, "the collector stopped") {
+			got = append(got, l)
+		}
+	}
+	if s := strings.Join(got, "\n"); s != want {
+		t.Errorf("During gives\n%s\nwant\n%s", s, want)
 	}
 }
