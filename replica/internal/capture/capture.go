@@ -2437,6 +2437,59 @@ func (c *Capturer) Done(txid uint64) error {
 	return nil
 }
 
+// Damaged stages again from at, where the replica goes on, once the staged
+// file of TXID at.TXID+1, which goes on from it, was found damaged as it
+// was read for its upload (why): the database as it is now is staged as a
+// full copy of that TXID in its place, and the staged files after it,
+// which went on from what it held, go. They were never uploaded: uploads
+// go in TXID order. The full copy is told (FullCopyError).
+//
+// The copy takes the name of the damaged file before the files after it
+// go: a crash in between leaves those files after a full copy they do not
+// go on from, and the next start fails with the database out of reach
+// (ErrDiverged), never with something staged that was not.
+func (c *Capturer) Damaged(ctx context.Context, at Point, why error) error {
+	if err := c.mu.LockCtx(ctx); err != nil {
+		return err
+	}
+	err := c.damaged(at, why)
+	later := c.later
+	c.later = nil
+	c.mu.Unlock()
+	for _, e := range later {
+		c.report(e)
+	}
+	return err
+}
+
+func (c *Capturer) damaged(at Point, why error) error {
+	if c.closed {
+		return errors.New("capture: closed")
+	}
+	if at.TXID >= c.txid {
+		return fmt.Errorf("capture: the staged file of TXID %d is damaged, and the last one staged is TXID %d", at.TXID+1, c.txid)
+	}
+	c.sizeMu.Lock()
+	keep := 0
+	for keep < len(c.pending) && c.pending[keep].txid <= at.TXID {
+		keep++
+	}
+	for _, p := range c.pending[keep:] {
+		c.pendingBytes.Add(-p.size)
+	}
+	c.pending = c.pending[:keep]
+	c.setOldest()
+	c.sizeMu.Unlock()
+	// Staging that stopped at the limit goes on: what made it stop goes.
+	c.full = false
+	c.stopped.Store(nil)
+	c.txid, c.state = at.TXID, at.State
+	if err := c.fullCopy(fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why)); err != nil {
+		return err
+	}
+	return dropStaged(c.dir, func(f StagedFile) bool { return f.Min() > at.TXID+1 })
+}
+
 // Unlock lets another process stage the database, after Close with
 // Options.Hold. It does nothing more when called again.
 func (c *Capturer) Unlock() {

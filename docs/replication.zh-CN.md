@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 83ed739aa407
+translatedFrom: a39a948536a2
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -143,6 +143,7 @@ err := replica.Start(ctx, db, store, replica.AlwaysTakeOver())
 - **数据库保持 WAL 模式，检查点由复制器来做。** 复制运行期间，`PRAGMA wal_checkpoint`、设置 `wal_autocheckpoint`、WAL 以外的 `journal_mode` 和 `locking_mode=EXCLUSIVE` 都会报错，`Start` 之前就打开的连接和之前准备好的语句也一样。WAL 每增长 4000 帧（4 KiB 页约 16 MB），复制器做一次检查点。WAL 超过 `_wal_limit`（默认 64 MiB）后，检查点最多等读者 100 ms，好让 WAL 从头开始，和驱动对没开复制的数据库做的一样（[architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)）。读事务还在用的帧会留着，所以一个永远不结束的读会让 WAL 变长。复制器自己从这一次读 WAL 到下一次读之间一直开着一个读事务，这样帧在暂存之前不会离开 WAL。WAL 超过 `_wal_limit`、要等读者时，等所有帧都写回库文件，它把这个读事务换成一个只读库文件的读事务，暂存停下期间也不开，所以它不会挡着 WAL 从头开始。做整库拷贝时复制器会像别的读者一样把整个库读一遍，这期间的写入会让 WAL 变长。
 - **别的程序做检查点也丢不了变化。** 别的进程（比如 sqlite3 命令行或别的程序）的写入会和别的一起暂存、上传。因为复制器开着那个读事务，它们做的检查点只能把复制器已经暂存的帧写回库文件，WAL 也只有在里面的内容全都暂存过时才能从头开始。所以在那边跑 `PRAGMA wal_checkpoint(TRUNCATE)` 或 `(RESTART)` 通常会报 busy。只有复制器刚把整个 WAL 写回库文件、之后还没有新的写入时它才会成功，这时什么都不会丢：WAL 里的每个变化都已经暂存过了。如果复制器还是发现 WAL 的变化有它没看到的，它会暂存一份整库，并报告出来（`EventFullCopy`）。数据不会丢，但整个文件得重新上传一次。即便这样，也不要让别的程序对复制中的库做检查点：在一种很少见的先后顺序下，别的进程的检查点可能让复制器暂存一个从没存在过的状态。
 - **WAL 或数据库同步失败要传一份整库。** 两种失败都会停掉 WAL，复制器只知道它停了。WAL 同步失败时，从 WAL 截掉的写入可能已经上传。数据库同步失败时什么都没截。不管哪种，WAL 恢复后复制器都会暂存一份整库，并报告出来（[architecture.zh-CN.md](architecture.zh-CN.md#wal-或数据库同步失败时)）。
+- **暂存文件在本机磁盘上坏了要传一份整库。** 每个暂存文件读出来上传时，都要和写它时算的校验和对一遍。对不上的从不上传：库现在的样子作为整库拷贝顶替它传上去，`OnEvent` 收到带原因的 `EventFullCopy`（`Status.FullCopies` 也会计数）。数据不会丢，但会改动文件字节的磁盘已经在坏了：换掉它。
 - **别的机器接手了副本**（见[被接手](#被接手)），或者副本的头对象没了，写入就永久停下：这个进程里对这个库的每次写都报 `replica.ErrStopped`，读照常。只有新进程才能再写。
 - **同一时刻只有一个进程上传同一个数据库文件**（见[几个进程](#同一台机器上的几个进程)），一个进程里每个文件也只能 `Start` 一次：同一进程里的第二次会失败。
 - **复制中的文件不能被 ATTACH。** 无论是从别的数据库的连接还是这个文件自己的连接，对它执行 `ATTACH` 都会失败，负责上传的进程和跟着它的进程里都是，因为通过 `ATTACH` 写入会绕过复制器。反过来，有连接 ATTACH 着这个文件时，`Start` 会失败。

@@ -207,7 +207,7 @@ func (r *replicator) create(ctx context.Context, l capture.Local, layout history
 	r.n++
 	file := history.File{Epoch: 1, Level: history.Snapshot, Min: 1, Max: 1, N: r.n, Full: true,
 		Pre: f.Header.Pre, Post: f.Post, Time: f.Header.Time, Made: time.Now().UnixMilli(), Size: f.Size}
-	if file.SHA256, err = r.putFile(ctx, layout.Key(file.Key()), f.Name); err != nil {
+	if file.SHA256, err = r.putFile(ctx, layout.Key(file.Key()), f); err != nil {
 		return history.Meta{}, err
 	}
 	man := history.Manifest{Format: history.Format, Replica: layout.Replica, Files: []history.File{file}}
