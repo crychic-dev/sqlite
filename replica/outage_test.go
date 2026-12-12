@@ -375,6 +375,44 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
+// The mark that the next stage is a full copy holds for the database file
+// it was written beside, not for another put in its place: with the mark
+// and the staged files kept, a database moved over the name fails Start
+// with ErrDiverged, and the replica stays as it was.
+func TestStartReplacedFileFullMark(t *testing.T) {
+	cfg, cnt, r, name := stopStaging(t, testConfig(t))
+	if cfg.mem != nil {
+		cnt.fail.Store(1)
+	} else {
+		cnt.fail.Store(3)
+	}
+	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("Close: %v, want ErrStagingFull", err)
+	}
+	if _, err := os.Stat(filepath.Join(name+"-replica", "full")); err != nil {
+		t.Fatalf("the mark of a full copy: %v", err)
+	}
+	before := head(t, cfg)
+
+	other := filepath.Join(t.TempDir(), "other.db")
+	setUp(t, other, "INSERT INTO t VALUES (99)")
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(name + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(other, name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(context.Background(), name, cfg); !errors.Is(err, ErrDiverged) {
+		t.Fatalf("Start on another database file: %v, want ErrDiverged", err)
+	}
+	if after := head(t, cfg); after.Version != before.Version || after.End != before.End {
+		t.Fatalf("the head went from version %d at TXID %d to version %d at TXID %d",
+			before.Version, before.End.TXID, after.Version, after.End.TXID)
+	}
+}
+
 // stopStaging gives a replicator whose staging stopped at the limit while
 // the store was down, with a row committed since, the store back up and the
 // database closed.

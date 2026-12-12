@@ -152,9 +152,9 @@ type Local struct {
 	State    lsr.State
 	// GoesOn says the database is where the last staged file ends, from
 	// its file and the frames of the WAL up to where that file stopped
-	// (Plan.GoOn stages the frames after). Lost says a mark says the WAL
-	// was lost after the last staged file: the next stage is a full copy,
-	// which goes on from it all the same.
+	// (Plan.GoOn stages the frames after). Lost says a mark, written for
+	// this database file, says the WAL was lost after the last staged file:
+	// the next stage is a full copy, which goes on from it all the same.
 	GoesOn, Lost bool
 	// Fill is the mark of a copy into the database (WriteFill), nil for
 	// none, and FillReached says the database is its state but for page 1.
@@ -519,13 +519,24 @@ func (c *Capturer) local() (Local, error) {
 	}
 	l.State = all.state
 	c.pinned1 = all
-	_, l.Lost, err = readFullMark(c.path)
+	mark, marked, err := readFullMark(c.path)
 	if err != nil {
 		return l, err
 	}
+	// A mark written for another file says nothing of this one, which
+	// was put in its place: neither the mark nor the WAL ties it to the
+	// staged files, so it reaches the replica by its content alone.
+	other := false
+	if marked {
+		same, err := mark.of(c.path)
+		if err != nil {
+			return l, err
+		}
+		l.Lost, other = same, !same
+	}
 	if last, ok, err := lastStaged(c.dir); err != nil {
 		return l, err
-	} else if ok && !l.Lost {
+	} else if ok && !l.Lost && !other {
 		if c.resuming, err = c.prepareResume(last, all); err != nil {
 			return l, err
 		}
@@ -892,11 +903,16 @@ func (c *Capturer) goOnFrom(p Plan) error {
 		c.note(c.stop())
 		return nil
 	case c.fullMarked:
-		why, _, err := readFullMark(c.path)
+		m, _, err := readFullMark(c.path)
 		if err != nil {
 			return err
 		}
-		return c.fullCopy(fmt.Errorf("the WAL was lost before the process ended: %s", why))
+		if same, err := m.of(c.path); err != nil {
+			return err
+		} else if !same {
+			return fmt.Errorf("%w: the database file is not the one the mark of a full copy was written for", ErrNotAt)
+		}
+		return c.fullCopy(fmt.Errorf("the WAL was lost before the process ended: %s", m.why))
 	case c.resuming == nil || c.resuming.last.Name != last.Name:
 		return fmt.Errorf("%w: the database is not where the staged file %s ends", ErrNotAt, last.Name)
 	}
