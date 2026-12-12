@@ -129,6 +129,7 @@ type options struct {
 	takeoverHook     func() error // set by tests: runs once a process that waited took the lock, before it opens the staging, and its error fails the takeover
 	planHook         func()       // set by tests: runs as the start decides how to go on, before it reads the head
 	closeHook        func()       // set by tests: runs as db.Close ends replication, once the capturer closed and before the last upload
+	boundHook        func()       // set by tests: runs once Start found the file of db, before db.Close is told to end what Start begins
 }
 
 // SyncInterval is the most time between a commit and its copy into the
@@ -436,15 +437,21 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if twice {
 		return nil, fmt.Errorf("replica: %s is replicated already, through another sql.DB: call replica.Start once for each database file", name)
 	}
-	n := &node{db: db, name: name, schema: schema, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{}),
-		events: newNotifier(o.onEvent, name)}
+	n := &node{db: db, name: name, schema: schema, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{})}
 	n.stop, n.cancel = context.WithCancel(context.Background())
+	if o.boundHook != nil {
+		o.boundHook()
+	}
 	// From here on db.Close ends Start, and what Start began: n.close waits
 	// for the setup to end, and undoes it.
 	unbind, ok := onClose(n.close)
 	if !ok {
 		return nil, fmt.Errorf("replica: %s: %w", name, errDBClosed)
 	}
+	// The goroutine of OnEvent starts only here, where every way on ends
+	// it: n.close, which reads it once the setup ended, or a failure of
+	// begin below.
+	n.events = newNotifier(o.onEvent, name)
 	n.mu.Lock()
 	n.unbind = unbind
 	n.mu.Unlock()

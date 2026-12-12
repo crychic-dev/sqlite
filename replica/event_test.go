@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -341,5 +342,35 @@ func TestEventWithNoLockHeld(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no EventUploadFailed for the state file")
+	}
+}
+
+// A db.Close that comes as Start begins, before Start tells it to end what
+// Start begins, fails Start and leaves no goroutine of OnEvent behind.
+func TestStartClosedLeavesNoNotifier(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "x.db")
+	db := openApp(t, name)
+	before := notifiers()
+	opts := append(cfg.options(), OnEvent(func(Event) {}), func(o *options) {
+		o.boundHook = func() { db.Close() }
+	})
+	if _, err := start(context.Background(), db, cfg.store(), opts); !errors.Is(err, errDBClosed) {
+		t.Fatalf("Start: %v, want errDBClosed", err)
+	}
+	if after := notifiers(); after != before {
+		t.Fatalf("%d goroutines of OnEvent before Start, %d after", before, after)
+	}
+}
+
+// notifiers is how many goroutines of OnEvent run (notifier.run).
+func notifiers() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "replica.(*notifier).run(")
+		}
+		buf = make([]byte, 2*len(buf))
 	}
 }
