@@ -264,7 +264,10 @@ func (r *replicator) fill(ctx context.Context, l capture.Local) (capture.Plan, e
 	base = r.com.Base()
 	end := base.Head.End
 	res, err := restore.Fill(ctx, r.restoreConfig(), base)
-	if err != nil {
+	if errors.Is(err, headcas.ErrTakenOver) {
+		// As when found while replicating: writes to the database stop.
+		return capture.Plan{}, r.halt(err)
+	} else if err != nil {
 		return capture.Plan{}, publicErr(err, r.name, r.store.URL)
 	}
 	r.restored = res

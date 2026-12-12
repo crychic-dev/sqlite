@@ -1717,3 +1717,38 @@ func TestRestoreNeverWritten(t *testing.T) {
 	syncNow(t, &testReplica{r, db})
 	sameAs(t, cfg, name)
 }
+
+// A restore into an empty database at Start that finds an object of the
+// version it restores gone has been taken over (the other writer deleted
+// it): Start fails with ErrTakenOver, and writes to the database stop in
+// this process, as when a takeover is found while replicating.
+func TestStartFillTakenOver(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("fails requests of the store in memory")
+	}
+	ctx := context.Background()
+	a := newReplica(t, filepath.Join(t.TempDir(), "a.db"), cfg)
+	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, a)
+	cfg.mem.SetFault(func(r s3mem.Request) s3mem.Fault {
+		if r.Op == "GET" && strings.Contains(r.Key, "/0/") && strings.HasSuffix(r.Key, ".lsr") {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 404, Code: "NoSuchKey"}
+		}
+		return s3mem.Fault{}
+	})
+	name := filepath.Join(t.TempDir(), "b.db")
+	db := openApp(t, name)
+	_, err := start(ctx, db, cfg.store(), append(cfg.options(), AlwaysTakeOver()))
+	if !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Start: %v, want ErrTakenOver", err)
+	}
+	cfg.mem.SetFault(nil)
+	if _, err := db.Exec("CREATE TABLE local(x)"); !errors.Is(err, ErrStopped) || !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("a write after Start found the takeover: %v, want ErrStopped", err)
+	}
+	if lk, err := capture.TryLockStaging(name); err == nil {
+		lk.Unlock()
+		t.Fatal("the lock of the staging folder went with the Start that found the takeover")
+	}
+}
