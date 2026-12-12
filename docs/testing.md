@@ -44,6 +44,7 @@ The `weekly` workflow runs checks that take too long for every push:
 - All fuzz cases on Windows.
 - Every fault point (`FAULT_POINTS=0`) on linux/amd64, linux/arm64 and windows/amd64.
 - `TestSoak` for 30 minutes under the race detector.
+- `TestModel` over 100 seeds of 400 steps, and the decoders of the replica (`FuzzDecode` of `replica/internal/lsr`, `FuzzDecodeHead` and `FuzzDecodeManifest` of `replica/internal/history`) fuzzed for 5 minutes each.
 - With LLVM 22.1.8 from the LLVM project's release (`scripts/llvm-get.sh`): `make check-gen`, `make test-gen` with `GEN_LLD` on linux/amd64, and `TestDiffC` on linux/amd64 and linux/arm64.
 
 Run `gh workflow run weekly.yml --ref <branch>` on a branch before merging a change to the generator, `engine/` or the Windows VFS.
