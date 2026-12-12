@@ -216,6 +216,8 @@ type request struct {
 	body      io.ReaderAt
 	off, size int64
 	hash      string
+	// once sends it one time, never again after an error.
+	once bool
 }
 
 // do sends r and gives the answer when it is a success. The caller closes
@@ -233,10 +235,11 @@ type request struct {
 // can go again: a body is read again from body, the requests other than
 // PUT and a multipart upload's completion change nothing when repeated,
 // and a repeated conditional PUT answers 412, which the replicator reads.
+// A request marked once goes one time only.
 func (c *Client) do(ctx context.Context, r request) (*http.Response, error) {
 	for try := 1; ; try++ {
 		resp, reused, err := c.send(ctx, r)
-		if err == nil || try == tries || ctx.Err() != nil || !again(err) {
+		if err == nil || r.once || try == tries || ctx.Err() != nil || !again(err) {
 			return resp, err
 		}
 		if errors.Is(err, ErrNoAnswer) && reused && try == 1 {

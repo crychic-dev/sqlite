@@ -415,3 +415,34 @@ func TestCreateBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// If-Match writes over the object of the ETag given, and only that one.
+func TestPutIfMatch(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	key := prefix + "head"
+	put := func(body, ifMatch string) (string, error) {
+		return c.PutObject(ctx, key, strings.NewReader(body), int64(len(body)), PutOptions{IfMatch: ifMatch, Once: true})
+	}
+	if _, err := put("v0", `"00000000000000000000000000000000"`); err == nil {
+		t.Fatal("If-Match on a key with no object: no error")
+	}
+	e1, err := c.PutObject(ctx, key, strings.NewReader("v1"), 2, PutOptions{IfNoneMatch: true})
+	if err != nil || e1 == "" {
+		t.Fatalf("first Put: ETag %q, %v", e1, err)
+	}
+	b, etag, err := c.GetObject(ctx, key, 100)
+	if err != nil || string(b) != "v1" || etag != e1 {
+		t.Fatalf("GetObject: %q %s %v, want v1 %s", b, etag, err, e1)
+	}
+	e2, err := put("v2", e1)
+	if err != nil || e2 == "" || e2 == e1 {
+		t.Fatalf("If-Match with the right ETag: ETag %q, %v", e2, err)
+	}
+	if _, err := put("v3", e1); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("If-Match with an old ETag: %v, want ErrPreconditionFailed", err)
+	}
+	if b, etag, err := c.GetObject(ctx, key, 100); err != nil || string(b) != "v2" || etag != e2 {
+		t.Errorf("after the refused Put: %q %s %v, want v2 %s", b, etag, err, e2)
+	}
+}
