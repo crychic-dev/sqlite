@@ -59,6 +59,9 @@ func (o restoreOptions) target() restore.Target {
 // made: the state may lack the commits of the last second or so before t.
 // The times never go back along the states (Point.Time), so the state is
 // the last whose time is not after t, also when that clock went back.
+// It is the last state the replica can restore when the restore runs,
+// which files merged meanwhile can make an earlier one: the Point returned
+// says which.
 func At(t time.Time) RestoreOption {
 	return func(o *restoreOptions) { o.at, o.n = t, o.n+1 }
 }
