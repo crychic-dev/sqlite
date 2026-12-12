@@ -5,7 +5,7 @@ read_when:
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
   - 改复制的 committed 回调、队列的信号，或写锁的交接
   - 被问到并发写入为什么会拿到 SQLITE_ABORT_ROLLBACK，或者合并提交保证什么
-translatedFrom: 651720e7ce22
+translatedFrom: adba4cf8bbb2
 ---
 
 # Go 里并发写 SQLite：合并提交
@@ -36,10 +36,16 @@ translatedFrom: 651720e7ce22
 
    这些检查对语句触发的每个触发器体同样有效：触发器里调用了 `last_insert_rowid()` 或读了 Go 表，语句就留在自己的连接上跑。合并的语句的 `RowsAffected()` 和 `LastInsertId()` 不算触发器写的行，和单独执行一样。
 
-   SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表会被漏掉。Go 虚表由 Go 模块的 `xBestIndex` 补报，SQLite 给每张要读的虚表做计划时都会调用它，重新准备时也一样。temp 库和 attach 进来的库在那里仍会漏掉，但用到它们的连接已经改过自己（第 6 条），永远不合并。只在那里出现的 pragma 表，驱动在 SQLite 为这条语句编译出的程序里找到它（程序要打开它），所以这条语句留在自己的连接上跑，`pragma_optimize` 也先等写锁。外部内容 FTS5 表读的 pragma 表仍会漏掉，因为 FTS5 要到语句执行时才去读它。pragma 表里，`pragma_data_version`（值是连接自己的）、`pragma_optimize`（它会写）和 `pragma_module_list`（连接列出它自己用过的 pragma 表）这时可能给出不同的结果。
+   SQLite 不为 `USING` 和 `NATURAL JOIN` 比较的列调用授权回调，只在那里出现的表会被漏掉。Go 虚表由 Go 模块的 `xBestIndex` 补报，SQLite 给每张要读的虚表做计划时都会调用它，重新准备时也一样。temp 库和 attach 进来的库在那里仍会漏掉，但用到它们的连接已经改过自己（第 6 条），永远不合并。只在那里出现的 pragma 表，驱动在 SQLite 为这条语句编译出的程序里找到它（程序要打开它），所以这条语句留在自己的连接上跑，`pragma_optimize` 也先等写锁。驱动只在自己准备语句时读这个程序，schema 变了之后 SQLite 重新准备时不读（第 4 条）。外部内容 FTS5 表读的 pragma 表仍会漏掉，因为 FTS5 要到语句执行时才去读它。pragma 表里，`pragma_data_version`（值是连接自己的）、`pragma_optimize`（它会写）和 `pragma_module_list`（连接列出它自己用过的 pragma 表）这时可能给出不同的结果。
 
    SQLite 在准备期间嵌套准备的语句（比如 R*Tree 第一次被连接用到时准备的影子表语句）也会经过这个回调。它们可以让外层语句不能合并，但永远不会让外层语句变成「写 main 库」。
 4. **schema 变了，语句可能变得不能合并。** SQLite 会在 `sqlite3_step` 开头重新准备它，这时它还什么都没做。如果这发生在替别人跑批的连接上，而语句已经不能合并，`goClassify` 让这次准备失败，语句回到调用方自己的连接执行并重新分类。拒绝如果落在准备期间嵌套准备的语句上（比如虚表连接时准备的语句），会记在外层语句的 Parse 上，让外层的准备也失败。不这样的话，虚表可能吞掉嵌套语句的错误继续执行（带辅助列的 R*Tree 就会），让被拒的语句真的跑起来。
+
+   SQLite 重新准备时 `goClassify` 照样在场，但驱动不会去读这时编译出的程序，不像它自己准备语句时那样（第 3 条）。这只影响 schema 变之前准备、变之后才执行的语句：连接留着的写（[query-cache.zh-CN.md](query-cache.zh-CN.md) 里的写缓存）、连接留着的查询，或者一个 `*sql.Stmt`。由此有两种情况：
+   - 合并的语句，新程序经由准备之后才建的视图或触发器，读了只在 `USING` 或 `NATURAL JOIN` 里出现的 pragma 表，这时不会被拒。它在批里跑，`pragma_data_version` 和 `pragma_module_list` 给出的是跑批那个连接的值。
+   - 驱动当作读来准备的语句，新程序以任何形式读了 `pragma_optimize`（比如视图改成了读它），会不拿写锁就跑 ANALYZE。进程里另一个连接正在写时，它报 `database is locked`，没人在写时，它不排队就直接写。`*sql.Stmt` 在关掉之前每次都这样跑。驱动留着的查询只这样跑一次，下一次查询会重新准备，并先等写锁（query-cache.zh-CN.md 第 7 条）。
+
+   SQLite 重新准备语句之后、执行之前，不会调用驱动的任何代码。要在那里检查，只有两条路。一条是在 `engine/os.c` 里抄一份 `sqlite3_step`，每条语句都要走它。另一条是用旧接口 `sqlite3_prepare`：要重新准备时它的 `sqlite3_step` 会直接失败，驱动可以自己去准备，但它对大多数错误只返回 `SQLITE_ERROR`，SQLite 也不会再按绑定到参数上的值重新做计划（比如 `LIKE ?`、部分索引）。为了视图里的 pragma 表，两条路都不值得。
 
 ## 二、哪些连接能互相代跑
 

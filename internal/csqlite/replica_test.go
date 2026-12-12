@@ -276,3 +276,73 @@ func TestBackupEmptySource(t *testing.T) {
 		t.Fatalf("%d rows, want 20", n)
 	}
 }
+
+// The locks the replicator keeps the frames it has not staged in the WAL
+// with (replica/internal/capture, holdAlone): a RESTART runs OnWALRestart
+// once it copied every frame, before it starts the WAL over. A read begun
+// then reads the database alone. It keeps neither that RESTART nor a writer
+// from starting the WAL over, and it keeps every checkpoint from copying a
+// frame written after it. A function that fails refuses the RESTART.
+func TestWALRestartReadAlone(t *testing.T) {
+	w, r, name := walDB(t)
+	ckpt := open(t, name)
+	beginRead(t, ckpt)
+	exec(t, ckpt, "ROLLBACK")
+	beginRead(t, r)
+	if alone, err := r.ReadsDatabaseAlone(); err != nil || alone {
+		t.Fatalf("a read of a WAL with frames not copied reads the database alone (%v)", err)
+	}
+	exec(t, r, "ROLLBACK")
+
+	calls := 0
+	var hookErr error
+	if err := ckpt.OnWALRestart(func() error {
+		if calls++; calls == 1 {
+			if err := r.Exec("BEGIN; SELECT count(*) FROM t"); err != nil {
+				hookErr = err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	log, done, err := ckpt.Checkpoint(CheckpointRestart)
+	if e := ckpt.OnWALRestart(nil); e != nil {
+		t.Fatal(e)
+	}
+	if err != nil || hookErr != nil || calls != 1 || log == 0 || done != log {
+		t.Fatalf("RESTART: %d of %d frames copied, %d calls, %v, %v", done, log, calls, err, hookErr)
+	}
+	if alone, err := r.ReadsDatabaseAlone(); err != nil || !alone {
+		t.Fatalf("a read begun once every frame was copied reads the WAL (%v)", err)
+	}
+
+	// A writer starts the WAL over beside it, and no checkpoint copies the
+	// frames it writes.
+	_, salt, _ := w.WALNow()
+	exec(t, w, "INSERT INTO t VALUES (1)")
+	frames, salt2, _ := w.WALNow()
+	if salt2 == salt || frames == 0 {
+		t.Fatalf("the writer did not start the WAL over: %d frames", frames)
+	}
+	if _, done, err := ckpt.Checkpoint(CheckpointTruncate); err == nil || done != 0 {
+		t.Fatalf("TRUNCATE beside a read of the database alone: %d frames copied, %v", done, err)
+	}
+	exec(t, r, "ROLLBACK")
+	if n, _, _ := w.WALNow(); n != frames {
+		t.Fatalf("%d frames, %d before the TRUNCATE", n, frames)
+	}
+
+	if err := ckpt.OnWALRestart(func() error { return errors.New("refused") }); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = ckpt.Checkpoint(CheckpointRestart)
+	ckpt.OnWALRestart(nil)
+	var e *Error
+	if !errors.As(err, &e) || e.ExtendedCode() != 10|20<<8 {
+		t.Fatalf("RESTART with a function that fails: %v, want SQLITE_IOERR_SHMLOCK", err)
+	}
+	if _, _, err := ckpt.Checkpoint(CheckpointTruncate); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -10,13 +10,18 @@
 // owner is gone and removes the directory.
 package minioleft
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+)
 
 // MkdirTemp removes what dead test processes left, then makes a data
 // directory for a store owned by this process.
 func MkdirTemp() (string, error) {
-	cleanStale(os.TempDir())
-	dir, err := os.MkdirTemp("", dirPrefix)
+	// Clean, so that the path minio gets is the one cleanStale builds.
+	parent := filepath.Clean(os.TempDir())
+	cleanStale(parent)
+	dir, err := os.MkdirTemp(parent, dirPrefix)
 	if err != nil {
 		return "", err
 	}

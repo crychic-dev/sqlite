@@ -113,7 +113,10 @@ func start() {
 		return
 	}
 	store.cmd = cmd
-	minioleft.Started(dir, cmd.Process.Pid)
+	if err := minioleft.Started(dir, cmd.Process.Pid); err != nil {
+		store.err = err
+		return
+	}
 	ep := "http://" + addr
 	for start := time.Now(); ; time.Sleep(100 * time.Millisecond) {
 		resp, err := http.Get(ep + "/minio/health/ready")

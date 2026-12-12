@@ -549,6 +549,7 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 	if r.restored != nil {
 		os.Remove(r.restored.tmp)
 	}
+	var pse *capture.PageSizeError
 	switch {
 	case errors.Is(err, replhook.ErrWritten):
 		return nil, errWrittenBefore(n.name)
@@ -556,6 +557,14 @@ func (n *node) lead(ctx context.Context, lk *capture.StagingLock) (*replicator, 
 		// The database is not where the replica ends, or was written to
 		// while the replica was restored for it.
 		return nil, r.diverged(err, capture.State{})
+	case errors.As(err, &pse):
+		// SQLite's backup cannot change the page size of a database in WAL
+		// mode, nor can anything else. A rebuild of the replica with the
+		// database's page size (VACUUM) would number anew the rows of a
+		// table with no INTEGER PRIMARY KEY and no index: not the state the
+		// replica holds. Capture found the database empty before it said so.
+		return nil, fmt.Errorf("replica: the replica has pages of %d bytes and the new database %s pages of %d, which a database in WAL mode cannot change: delete %s, %s-wal and %s-shm, which hold nothing, and open the database with _pragma=page_size(%d)",
+			pse.Fill, n.name, pse.Database, n.name, n.name, n.name, pse.Fill)
 	case err != nil:
 		return nil, err
 	}
@@ -1358,15 +1367,6 @@ func (r *replicator) fill(ctx context.Context, st capture.State) (capture.Plan, 
 		// The replica moved on since it was read: another process writes
 		// to it.
 		return capture.Plan{}, fmt.Errorf("%w: %s ended at TXID %s as Start began, and at TXID %s as it restored", ErrConflict, r.store.URL, r.end.txid, p.txid)
-	}
-	if p.pageSize != st.PageSize {
-		// SQLite's backup cannot change the page size of a database in WAL
-		// mode, nor can anything else. A rebuild of the replica with the
-		// database's page size (VACUUM) would number anew the rows of a
-		// table with no INTEGER PRIMARY KEY and no index: not the state the
-		// replica holds.
-		return capture.Plan{}, fmt.Errorf("replica: the replica has pages of %d bytes and the new database %s pages of %d, which a database in WAL mode cannot change: delete %s, %s-wal and %s-shm, which hold nothing, and open the database with _pragma=page_size(%d)",
-			p.pageSize, r.name, st.PageSize, r.name, r.name, r.name, p.pageSize)
 	}
 	if err := rollbackMode(p.tmp); err != nil {
 		return capture.Plan{}, err

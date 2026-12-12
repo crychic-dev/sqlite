@@ -13,9 +13,14 @@ import "fmt"
 // takes exclusive first, alone. The recovery of the wal-index takes it with
 // the slot after it. walWriteLock is WAL_WRITE_LOCK, which a writer holds
 // for its transaction, and a checkpoint other than PASSIVE after the first.
+// walReadLock0 is WAL_READ_LOCK(0), which a reader holds shared when it reads
+// the database file alone, none of the WAL, and walReaders the number of
+// read slots, WAL_NREADER.
 const (
 	walWriteLock = 0
 	walCkptLock  = 1
+	walReadLock0 = 3
+	walReaders   = 5
 )
 
 // SetOnWriteLock makes fn run each time this File takes WAL_WRITE_LOCK of
@@ -26,6 +31,35 @@ const (
 // was told it did not get. Only the goroutine that runs the C of the File's
 // connection may call it.
 func (f *File) SetOnWriteLock(fn func() error) { f.onWriteLock = fn }
+
+// SetOnRestart makes fn run each time this File asks for WAL_READ_LOCK(1) to
+// WAL_READ_LOCK(4) exclusive, before it does, until SetOnRestart(nil).
+// SQLite asks for them only to start the WAL over: a checkpoint RESTART or
+// TRUNCATE once it copied every frame into the database (walCheckpoint), and
+// a writer that finds every frame copied (walRestartLog). When fn returns an
+// error or panics, the lock is refused with SQLITE_IOERR_SHMLOCK. Only the
+// goroutine that runs the C of the File's connection may call it.
+func (f *File) SetOnRestart(fn func() error) { f.onRestart = fn }
+
+// restarting runs onRestart, with a panic as its error.
+func (f *File) restarting() (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("vfs: the function run before the WAL starts over panicked: %v", p)
+		}
+	}()
+	return f.onRestart()
+}
+
+// ReadsDatabaseAlone says whether the File holds WAL_READ_LOCK(0) shared: a
+// read transaction that reads the database file alone, none of the WAL,
+// begun when every frame of the WAL was copied into the database. While it
+// lasts, no checkpoint copies a frame (it takes WAL_READ_LOCK(0) exclusive
+// first), and the WAL starts over only while it holds no frame not copied.
+// Only the goroutine that runs the C of the File's connection may call it.
+func (f *File) ReadsDatabaseAlone() bool {
+	return f.shm != nil && f.shm.shared&(1<<walReadLock0) != 0
+}
 
 // writeLocked runs onWriteLock, with a panic as its error.
 func (f *File) writeLocked() (err error) {
@@ -49,8 +83,14 @@ var CheckpointGuard func(name string) (done func(), ok bool)
 
 // ShmLock locks or unlocks n slots of the wal-index from offset, as the
 // xShmLock of os_unix and os_win (shmLock), asks CheckpointGuard first for
-// the checkpoint lock, and runs onWriteLock once it took the write lock.
+// the checkpoint lock, runs onWriteLock once it took the write lock, and
+// onRestart before it asks to start the WAL over.
 func (f *File) ShmLock(offset, n, flags int) int {
+	if offset == walReadLock0+1 && n == walReaders-1 && flags == ShmLock|ShmExclusive && f.onRestart != nil {
+		if err := f.restarting(); err != nil {
+			return IOErrShmLock
+		}
+	}
 	if f.shm == nil || offset > walCkptLock || n != 1 {
 		return f.shmLock(offset, n, flags)
 	}

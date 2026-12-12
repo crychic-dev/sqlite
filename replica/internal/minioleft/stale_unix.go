@@ -61,7 +61,19 @@ func cleanStale(parent string) {
 			continue
 		}
 		if len(f) > 1 {
-			if pid, err := strconv.Atoi(f[1]); err == nil && pid > 0 && runsIn(pid, dir) {
+			pid, err := strconv.Atoi(f[1])
+			if err != nil || pid <= 0 {
+				continue
+			}
+			switch minioIn(pid, dir) {
+			case unknown:
+				// Removing the directory under a minio that may still run
+				// would make it fail in ways nobody asked for: leave both.
+				continue
+			case yes:
+				// The pid could end and be taken by another process between
+				// ps and the kill. Pids are not reused that fast, so this is
+				// left as it is.
 				syscall.Kill(pid, syscall.SIGKILL)
 			}
 		}
@@ -75,10 +87,34 @@ func running(pid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
-// runsIn reports whether pid is a process with dir in its arguments, which
-// is what minio has: its data directory. A pid another program took after
-// minio ended does not.
-func runsIn(pid int, dir string) bool {
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
-	return err == nil && strings.Contains(string(out), dir)
+type answer int
+
+const (
+	no answer = iota
+	yes
+	unknown
+)
+
+// ps is the command minioIn runs. Tests change it.
+var ps = "ps"
+
+// minioIn tells whether pid is the minio of dir: a process whose last
+// argument is dir, which is how a store starts minio (its data directory).
+// A pid another program took after minio ended is not, and neither is one
+// whose last argument only starts with dir. When ps fails on a process that
+// exists, the answer is unknown.
+func minioIn(pid int, dir string) answer {
+	// -ww: the whole command line, never cut to the width of a terminal.
+	out, err := exec.Command(ps, "-ww", "-p", strconv.Itoa(pid), "-o", "args=").Output()
+	line := strings.TrimRight(string(out), "\n")
+	if err != nil || line == "" {
+		if running(pid) {
+			return unknown
+		}
+		return no
+	}
+	if strings.HasSuffix(line, " "+dir) {
+		return yes
+	}
+	return no
 }

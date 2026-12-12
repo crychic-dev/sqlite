@@ -1063,8 +1063,7 @@ func TestStagingLimitLarge(t *testing.T) {
 // keeps no frame of the WAL. The other process truncates the WAL as the
 // step stages its frames: the WAL is lost, and the step stages a full copy
 // with no error. The capturer lets go of the read it keeps first, which
-// would keep the WAL from starting over, as in the moment after a RESTART
-// before it keeps another.
+// would keep the WAL from starting over, as it never does while it stages.
 func TestOtherProcessTruncatesAsStaged(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	runOutside(t, name, "CREATE TABLE t(x)")

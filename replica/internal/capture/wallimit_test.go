@@ -601,3 +601,157 @@ func TestWALLimitRestartStageFails(t *testing.T) {
 		t.Fatalf("the full copy was not for the failed staging: %v", reported)
 	}
 }
+
+// As TestWALLimitRestartStageFails, but the process dies after the RESTART
+// that copied the commit of another process, which it failed to stage, and
+// before the next step. The next start stages a full copy for that reason,
+// from the mark written before the RESTART went on, and drops the mark.
+// Without the mark, the check of the start (resume) found the database file
+// past the staged files, or went on from the frames still in the WAL: right
+// either way, but only as long as that check covers every case.
+func TestWALLimitRestartStageFailsCrash(t *testing.T) {
+	// The page of the commit not staged is in a frame staged, or in the
+	// database file alone, and another process starts the WAL over before
+	// the next start or not.
+	for _, onDisk := range []bool{false, true} {
+		for _, over := range []bool{false, true} {
+			t.Run(fmt.Sprintf("on disk %v, WAL over %v", onDisk, over), func(t *testing.T) {
+				testWALLimitRestartStageFailsCrash(t, onDisk, over)
+			})
+		}
+	}
+}
+
+func testWALLimitRestartStageFailsCrash(t *testing.T, onDisk, over bool) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	if onDisk {
+		runOutside(t, name, "CREATE TABLE u(x)")
+	}
+	opt := testOptions(t)
+	opt.CheckpointFrames = 1 << 20 // the limit alone
+	c := open(t, name, opt)
+	db, err := sql.Open("sqlite", "file:"+name+"?_wal_limit=262144")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	run(t, db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB)", "CREATE TABLE IF NOT EXISTS u(x)")
+	step(t, c)
+	dir := c.dir
+	failed := false
+	beforeRestart = func() {
+		if !failed {
+			runOutside(t, name, "INSERT INTO u VALUES ('other')")
+		}
+	}
+	stageLockedHook = func() {
+		if !failed {
+			failed = true
+			c.dir = filepath.Join(dir, "gone") // the staged file cannot be written
+		}
+	}
+	defer func() { beforeRestart, stageLockedHook = nil, nil }()
+	for k := 0; !failed && k < 100; k++ {
+		run(t, db, fmt.Sprintf("INSERT OR REPLACE INTO t VALUES (%d, randomblob(50000))", k%8))
+	}
+	beforeRestart, stageLockedHook = nil, nil
+	if !failed {
+		t.Fatal("no RESTART past the limit")
+	}
+	if c.walRestarts.Load() == 0 {
+		t.Fatal("the RESTART did not copy the WAL")
+	}
+	if _, err := os.Stat(fullName(name)); err != nil {
+		t.Fatalf("no mark of the full copy to come: %v", err)
+	}
+	crashed := crashImage(t, name)
+	if over {
+		runOutside(t, crashed, "INSERT INTO t VALUES (1000, 'after')")
+	}
+	c.mu.Lock()
+	c.dir = dir
+	c.mu.Unlock()
+
+	var reported []error
+	opt = testOptions(t)
+	opt.OnError = func(err error) { reported = append(reported, err) }
+	c = open(t, crashed, opt)
+	sameAs(t, c, crashed)
+	var full *FullCopyError
+	if n := c.FullCopies(); n != 1 || len(reported) != 1 || !errors.As(reported[0], &full) || !strings.Contains(full.Why.Error(), "RESTART") {
+		t.Fatalf("%d full copies after the crash, reported %v, want one for the failed staging", n, reported)
+	}
+	if _, err := os.Stat(fullName(crashed)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the mark is still there after the full copy: %v", err)
+	}
+}
+
+// As TestWALLimitRestartStageFails, but the mark of the full copy to come
+// cannot be written either: the RESTART fails before it copies a frame, and
+// the read kept stays, so that the commit of another process not staged
+// stays in the WAL. The next step stages a full copy all the same.
+func TestWALLimitRestartMarkFails(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.CheckpointFrames = 1 << 20 // the limit alone
+	c := open(t, name, opt)
+	db, err := sql.Open("sqlite", "file:"+name+"?_wal_limit=262144")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	run(t, db, "CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB)")
+	step(t, c)
+	// The mark cannot be written where a folder is.
+	if err := os.Mkdir(fullName(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := c.dir
+	restarts := c.walRestarts.Load()
+	failed := false
+	beforeRestart = func() {
+		if !failed {
+			runOutside(t, name, "INSERT INTO t VALUES (1000, 'other')")
+		}
+	}
+	stageLockedHook = func() {
+		if !failed {
+			failed = true
+			c.dir = filepath.Join(dir, "gone") // the staged file cannot be written
+		}
+	}
+	defer func() { beforeRestart, stageLockedHook = nil, nil }()
+	for k := 0; !failed && k < 100; k++ {
+		run(t, db, fmt.Sprintf("INSERT OR REPLACE INTO t VALUES (%d, randomblob(50000))", k%8))
+	}
+	beforeRestart, stageLockedHook = nil, nil
+	if !failed {
+		t.Fatal("no RESTART past the limit")
+	}
+	if n := c.walRestarts.Load() - restarts; n != 0 {
+		t.Fatalf("%d RESTARTs went through without the mark", n)
+	}
+	// Another process, which waits for no lock, cannot take the commit out
+	// of the WAL either.
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	// It checkpoints once it has read the database.
+	if err := beginRead(raw); err != nil {
+		t.Fatal(err)
+	}
+	raw.Exec("ROLLBACK")
+	if _, _, err := raw.Checkpoint(csqlite.CheckpointTruncate); !busy(err) {
+		t.Fatalf("TRUNCATE of another process beside the read kept: %v", err)
+	}
+	c.mu.Lock()
+	c.dir = dir
+	c.mu.Unlock()
+	step(t, c)
+	if n := c.FullCopies(); n != 1 {
+		t.Fatalf("%d full copies after staging failed, want 1", n)
+	}
+	sameAs(t, c, name)
+}

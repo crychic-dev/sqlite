@@ -776,6 +776,47 @@ func TestStartRestoreWriteDuringDownload(t *testing.T) {
 	}
 }
 
+// The same, when the replica has pages of another size: Start must not tell
+// the user the database holds nothing, as a write made it hold something.
+func TestStartRestorePageSizeWriteDuringDownload(t *testing.T) {
+	cfg := testConfig(t)
+	big := cfg
+	big.DSN = "_pragma=page_size(8192)"
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	r0 := newReplica(t, name0, big)
+	run(t, openDB(t, name0), "CREATE TABLE t(x)", "INSERT INTO t VALUES ('a')")
+	syncNow(t, r0)
+	if err := r0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(t.TempDir(), "app.db")
+	db := openApp(t, name)
+	hook := func(o *options) {
+		o.restoredHook = func() {
+			raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer raw.Close()
+			if err := raw.Exec("CREATE TABLE z(x)"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	_, err := start(context.Background(), db, cfg.store(), append(cfg.options(), hook))
+	if !errors.Is(err, ErrDiverged) {
+		t.Fatalf("Start: %v, want ErrDiverged", err)
+	}
+	if strings.Contains(err.Error(), "hold nothing") {
+		t.Fatalf("Start tells to delete a database that holds a write: %v", err)
+	}
+	var tables string
+	if err := db.QueryRow("SELECT group_concat(name) FROM sqlite_schema").Scan(&tables); err != nil || tables != "z" {
+		t.Fatalf("tables %q %v", tables, err)
+	}
+}
+
 // With both empty, the first Sync makes TXID 1.
 func TestStartEmptyBoth(t *testing.T) {
 	cfg := testConfig(t)

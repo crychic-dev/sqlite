@@ -8,6 +8,7 @@ package cdc
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -17,7 +18,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,8 +125,8 @@ func TestCommitOrNothing(t *testing.T) {
 // that holds it commits, and fails once the sync of that commit took the
 // busy timeout. Its row is not written, so it has no change. The test lets
 // such a write pass only when the record shows it: it waited the busy
-// timeout, and the files were in a call that took over 5ms, a sync mostly,
-// for all of that time less 200 ms at most.
+// timeout, and the files were in a read, write or sync that took over 5ms,
+// a sync mostly, for all of that time less 200 ms at most.
 func TestConcurrentWrites(t *testing.T) {
 	db, path := openDB(t)
 	q := watch(t, db, "orders")
@@ -155,7 +155,11 @@ func TestConcurrentWrites(t *testing.T) {
 		if to.Sub(from) > 100*time.Millisecond {
 			rec.Add(from, to, "a write took %s: %v", testrecord.MS(to.Sub(from)), err)
 		}
-		if e := (*sqlite.Error)(nil); errors.As(err, &e) && e.Code() == sqlite.BUSY {
+		// The driver gives plain SQLITE_BUSY when a write waited the busy
+		// timeout for the write lock. SQLite gives the same code and text when
+		// its own busy handler gives up, so the two cannot be told apart here:
+		// the record below decides. Any other BUSY fails the test.
+		if e := (*sqlite.Error)(nil); errors.As(err, &e) && e.ExtendedCode() == sqlite.BUSY {
 			mu.Lock()
 			locked = append(locked, lockedCall{from, to})
 			mu.Unlock()
@@ -164,12 +168,13 @@ func TestConcurrentWrites(t *testing.T) {
 		return false, err
 	}
 	begin, before := time.Now(), fileStats(t, path)
-	var wrote atomic.Int64
+	var wrote []int64 // the ids of the rows written, under mu
 	var wg sync.WaitGroup
 	for g := range 16 {
 		wg.Go(func() {
 			for i := range 50 {
-				busy, err := exec(`INSERT INTO orders (id, status) VALUES (?, 'new')`, g*1000+i)
+				id := int64(g*1000 + i)
+				busy, err := exec(`INSERT INTO orders (id, status) VALUES (?, 'new')`, id)
 				if busy {
 					continue // judged below, from the record
 				}
@@ -177,7 +182,9 @@ func TestConcurrentWrites(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				wrote.Add(1)
+				mu.Lock()
+				wrote = append(wrote, id)
+				mu.Unlock()
 				// The row is there: this one fails after it wrote the first.
 				if _, err := exec(`INSERT INTO orders (id, status) VALUES (?, 'dup'), (?, 'dup')`, g*1000+i+500, g*1000+i); err == nil {
 					t.Error("a second row with one id")
@@ -201,22 +208,28 @@ func TestConcurrentWrites(t *testing.T) {
 				slowDisk = append(slowDisk, l)
 				continue
 			}
-			t.Fatalf("a write got database is locked after %v, begun %v after the writes began. Calls on the files over 5ms ran for %v of that time. %s. What happened while it waited, from when it began:\n%s",
+			t.Fatalf("a write got database is locked after %v, begun %v after the writes began. Reads, writes and syncs of the files over 5ms ran for %v of that time. %s. What happened while it waited, from when it began:\n%s",
 				d, l.from.Sub(begin), rec.IODuring(l.from, l.to), stats, rec.During(l.from, l.to))
 		}
 		l := slowDisk[0]
-		t.Logf("%d writes got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, and calls on the files took all of that time less 200 ms at most. %s. The first began %v after the writes began, and while it waited:\n%s",
+		t.Logf("%d writes got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, and reads, writes and syncs of the files took all of that time less 200 ms at most. %s. The first began %v after the writes began, and while it waited:\n%s",
 			len(slowDisk), timeout, stats, l.from.Sub(begin), rec.During(l.from, l.to))
 	}
-	want := int(wrote.Load())
-	if n := pending(t, db, "orders"); n != want {
-		t.Fatalf("%d changes for %d rows", n, want)
+	slices.Sort(wrote)
+	// The rows are the writes that succeeded, no more: a write that got
+	// database is locked wrote nothing.
+	rows := rowIDs(t, db)
+	if !slices.Equal(rows, wrote) {
+		t.Fatalf("rows %v, the writes that succeeded %v", rows, wrote)
+	}
+	if n := pending(t, db, "orders"); n != len(wrote) {
+		t.Fatalf("%d changes for %d rows", n, len(wrote))
 	}
 	r := start(t, q, nil, queue.Workers(8))
-	got := ids(t, r.wait(t, want))
+	got := ids(t, r.wait(t, len(wrote)))
 	slices.Sort(got)
-	if len(slices.Compact(got)) != want {
-		t.Fatalf("%d rows among the changes, want %d", len(slices.Compact(got)), want)
+	if !slices.Equal(got, wrote) {
+		t.Fatalf("changes of rows %v, the rows %v", got, wrote)
 	}
 }
 
@@ -308,4 +321,26 @@ func TestValues(t *testing.T) {
 	if err := jsonUnmarshal([]byte(`{"k":"AAE="}`), &row); err == nil {
 		t.Error("a Blob decoded base64")
 	}
+}
+
+// rowIDs is the ids of the rows of orders, in order.
+func rowIDs(t *testing.T, db *sql.DB) []int64 {
+	t.Helper()
+	rs, err := db.Query(`SELECT id FROM orders ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rs.Close()
+	var out []int64
+	for rs.Next() {
+		var id int64
+		if err := rs.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, id)
+	}
+	if err := rs.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

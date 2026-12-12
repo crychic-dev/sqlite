@@ -6,12 +6,14 @@
 package capture
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // recoverIndex leaves the two copies of the header of the WAL index apart,
@@ -96,9 +98,9 @@ func TestHoldAgainstRecoveredIndex(t *testing.T) {
 	}
 }
 
-// letGo lets go of the read c keeps, as in the moment after a RESTART before
-// it keeps another: a checkpoint of another process can then take frames
-// not staged out of the WAL.
+// letGo lets go of the read c keeps, which it never does while it stages: a
+// checkpoint of another process can then take frames not staged out of the
+// WAL.
 func letGo(c *Capturer) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -138,4 +140,99 @@ func TestHoldAgainstOtherCheckpoint(t *testing.T) {
 		t.Fatalf("%d full copies", n)
 	}
 	sameAs(t, c, name)
+}
+
+// The read c keeps is kept across a RESTART past the WAL limit. Right after
+// the RESTART, before the next read, another process commits (A), its index
+// is rebuilt, which sets the count of commits back to 0, it checkpoints
+// TRUNCATE and commits again (B): A must not leave the WAL before it is
+// staged. Were it copied into the database and the WAL started over, the
+// capturer would find one commit counted and one in the WAL, and stage B
+// alone: a state with B and without A, which the database never was in.
+func TestHoldAcrossRestart(t *testing.T) {
+	// The WAL the RESTART copies is empty, or holds a commit: then the
+	// commit A starts it over.
+	for _, frames := range []bool{false, true} {
+		t.Run(fmt.Sprintf("frames %v", frames), func(t *testing.T) { testHoldAcrossRestart(t, frames) })
+	}
+}
+
+func testHoldAcrossRestart(t *testing.T, frames bool) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	runOutside(t, name, "CREATE TABLE a(x)", "CREATE TABLE b(x)", "INSERT INTO a VALUES ('A0')")
+	c := open(t, name, testOptions(t))
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if frames {
+		if err := raw.Exec("INSERT INTO a VALUES ('A1')"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The capturer stages where the count is 0, as after a rebuild of the
+	// index.
+	recoverIndex(t, raw, name)
+	step(t, c)
+	copies, restarts := c.FullCopies(), c.walRestarts.Load()
+
+	captures := restartWith(t, c, func() {
+		if err := raw.Exec("INSERT INTO a VALUES ('A')"); err != nil {
+			t.Fatal(err)
+		}
+		recoverIndex(t, raw, name)
+		n, _, err := raw.Checkpoint(csqlite.CheckpointTruncate)
+		if err == nil && n == 0 {
+			t.Error("the other process took A out of the WAL before it was staged")
+		} else if !busy(err) {
+			t.Errorf("checkpoint: %d frames left, %v", n, err)
+		}
+		if err := raw.Exec("INSERT INTO b VALUES ('B')"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if captures != 2 || c.walRestarts.Load() != restarts+1 {
+		t.Fatalf("no RESTART: %d captures after it started, %d restarts", captures, c.walRestarts.Load()-restarts)
+	}
+	step(t, c)
+	sameAs(t, c, name)
+	// The count does not match the commits in the WAL: a full copy, though
+	// nothing was missed.
+	if got := c.FullCopies() - copies; got != 1 {
+		t.Fatalf("%d full copies, want 1", got)
+	}
+}
+
+// restartWith checkpoints the WAL of c, past a limit of one byte, as a
+// writer that gives the driver's write lock back would: a RESTART follows.
+// between runs once the RESTART ended, before the next capture begins its
+// read. It returns the captures from the start of stageLocked on: 2 when
+// between ran.
+func restartWith(t *testing.T, c *Capturer, between func()) int {
+	t.Helper()
+	unlock, err := replhook.Lock(context.Background(), c.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// The capture of stageLocked is the first after its hook, the one
+	// checkpointHeld runs once the RESTART ended the second.
+	captures := -1
+	stageLockedHook = func() { captures = 0 }
+	captureHook = func(start bool) {
+		if !start || captures < 0 {
+			return
+		}
+		if captures++; captures == 2 {
+			between()
+		}
+	}
+	defer func() { stageLockedHook, captureHook = nil, nil }()
+	if err := c.checkpointHeld(1); err != nil {
+		t.Fatal(err)
+	}
+	return captures
 }

@@ -600,6 +600,53 @@ func DropFill(path string) error {
 	return syncDir(filepath.Dir(fillName(path)))
 }
 
+// fullName is the file of the mark that the next stage of the database path
+// is a full copy: the WAL was lost as a checkpoint went on to copy frames
+// not staged into the database. It holds why, as text.
+func fullName(path string) string { return filepath.Join(path+"-replica", "full") }
+
+// writeFullMark writes the mark that the next stage of the database path is a
+// full copy, for why, durably: a start that finds it stages a full copy,
+// whatever the staged files and the WAL say. Its content does not count, a
+// mark cut short is a mark.
+func writeFullMark(path string, why error) error {
+	name := fullName(path)
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(why.Error())
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(name))
+}
+
+// readFullMark reads the mark of writeFullMark: ok is false when there is none.
+func readFullMark(path string) (why string, ok bool, err error) {
+	b, err := os.ReadFile(fullName(path))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	} else if err != nil {
+		return "", false, err
+	}
+	return string(b), true, nil
+}
+
+// dropFullMark removes the mark of writeFullMark, durably.
+func dropFullMark(path string) error {
+	if err := os.Remove(fullName(path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return syncDir(filepath.Dir(fullName(path)))
+}
+
 // Staged are the staged files of the database path, in TXID order (their
 // headers and trailers, not checked), none when it has no staging folder.
 func Staged(path string) ([]StagedFile, error) {

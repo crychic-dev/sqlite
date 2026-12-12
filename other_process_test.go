@@ -169,8 +169,8 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 // holds it checkpoints, and gets database is locked once that took its
 // busy timeout. The test lets such a write pass only when the record shows
 // it: it waited its busy timeout for the lock of the process, and the files
-// were in a call that took over 5ms, a sync mostly, for all of that time
-// less 200 ms at most.
+// were in a read, write or sync that took over 5ms, a sync mostly, for all
+// of that time less 200 ms at most.
 //
 // Two processes that both write with no pause for long are not what the
 // driver is for (docs/database-is-locked.md): the WAL may then not start
@@ -270,7 +270,7 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	}
 	// A write that got database is locked passes when it waited the busy
 	// timeout for the write lock of the process, which the writer that
-	// held it spent in calls on the files that took over 5ms, for all of
+	// held it spent in reads, writes and syncs of the files that took over 5ms, for all of
 	// that time less 200 ms at most: the disk kept it out, not the driver.
 	var slowDisk []lockedCall
 	for _, l := range w.locks {
@@ -279,13 +279,13 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 			slowDisk = append(slowDisk, l)
 			continue
 		}
-		t.Errorf("a write of this process got database is locked after %v, begun %v after the steps of the other process began. It waited for the write lock of the process: %v. Calls on the files over 5ms ran for %v of that time. What happened while it waited:\n%s",
+		t.Errorf("a write of this process got database is locked after %v, begun %v after the steps of the other process began. It waited for the write lock of the process: %v. Reads, writes and syncs of the files over 5ms ran for %v of that time. What happened while it waited:\n%s",
 			d, l.from.Sub(start), l.queued, rec.IODuring(l.from, l.to), rec.During(l.from, l.to))
 		break
 	}
 	if len(slowDisk) > 0 {
 		l := slowDisk[0]
-		t.Logf("%d writes of this process got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, for the write lock of the process, and calls on the files kept the writer that held it for all of that time less 200 ms at most. The first began %v after the steps of the other process began, and while it waited:\n%s",
+		t.Logf("%d writes of this process got database is locked from a disk too slow for the writes: they waited the busy timeout, %v, for the write lock of the process, and reads, writes and syncs of the files kept the writer that held it for all of that time less 200 ms at most. The first began %v after the steps of the other process began, and while it waited:\n%s",
 			len(slowDisk), timeout, l.from.Sub(start), rec.During(l.from, l.to))
 	}
 	if d := time.Duration(w.slowest.Load()); d > ourLimit {

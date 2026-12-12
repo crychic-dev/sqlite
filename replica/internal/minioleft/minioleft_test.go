@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -31,11 +32,11 @@ type proc struct {
 	done chan struct{}
 }
 
-// sleeper starts a process that sleeps and has dir in its arguments, as
-// minio has its data directory.
-func sleeper(t *testing.T, dir string) *proc {
+// sleeper starts a process that sleeps with args as its last arguments, as
+// minio has its data directory last.
+func sleeper(t *testing.T, args ...string) *proc {
 	t.Helper()
-	c := exec.Command("sh", "-c", "sleep 20 & wait", "sh", dir)
+	c := exec.Command("sh", append([]string{"-c", "sleep 20 & wait", "sh"}, args...)...)
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +78,17 @@ func TestCleanStale(t *testing.T) {
 	other := sleeper(t, "/somewhere/else")
 	writePids(recycled, deadPid(t), other.pid)
 
+	// A dead owner whose pid now belongs to the minio of a directory whose
+	// name starts with this one's: that minio stays, the directory goes.
+	short := mkdir(t, parent, "12")
+	longer := sleeper(t, short+"3456")
+	writePids(short, deadPid(t), longer.pid)
+
+	// A minio with a command line longer than any terminal: still found.
+	wide := mkdir(t, parent, "wide")
+	wm := sleeper(t, strings.Repeat("x", 5000), wide)
+	writePids(wide, deadPid(t), wm.pid)
+
 	// A live owner: left alone, with its minio.
 	live := mkdir(t, parent, "live")
 	lm := sleeper(t, live)
@@ -91,7 +103,7 @@ func TestCleanStale(t *testing.T) {
 
 	cleanStale(parent)
 
-	for _, d := range []string{dead, recycled} {
+	for _, d := range []string{dead, recycled, short, wide} {
 		if _, err := os.Stat(d); !os.IsNotExist(err) {
 			t.Errorf("%s was not removed (%v)", d, err)
 		}
@@ -107,7 +119,40 @@ func TestCleanStale(t *testing.T) {
 	if !alive(other) {
 		t.Error("a process that is not minio was killed")
 	}
+	if alive(wm) {
+		t.Error("the minio with a long command line still runs")
+	}
+	if !alive(longer) {
+		t.Error("the minio of a directory that only starts with the name was killed")
+	}
 	if !alive(lm) {
 		t.Error("the minio of a live owner was killed")
+	}
+}
+
+// When ps cannot tell what a live pid runs, the directory and the process
+// stay: removing the data directory of a minio that runs would break it.
+func TestCleanStaleUnknown(t *testing.T) {
+	parent := t.TempDir()
+	d := mkdir(t, parent, "unknown")
+	m := sleeper(t, d)
+	writePids(d, deadPid(t), m.pid)
+	gone := mkdir(t, parent, "gone")
+	writePids(gone, deadPid(t), deadPid(t))
+
+	old := ps
+	ps = filepath.Join(parent, "no-ps")
+	defer func() { ps = old }()
+	cleanStale(parent)
+
+	if _, err := os.Stat(d); err != nil {
+		t.Errorf("%s was removed: %v", d, err)
+	}
+	if !alive(m) {
+		t.Error("a process ps could not tell was killed")
+	}
+	// A pid that runs nothing needs no ps.
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Errorf("%s was not removed (%v)", gone, err)
 	}
 }

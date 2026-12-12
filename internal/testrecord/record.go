@@ -40,7 +40,8 @@ type event struct {
 	// time between two of them.
 	n            int
 	longest, gap time.Duration
-	// io says it is a call on a file that took over 5ms (IO).
+	// io says it is a read, write, sync or truncate of a file that took
+	// over 5ms (IO): IODuring counts it.
 	io bool
 }
 
@@ -104,9 +105,12 @@ func (r *Record) During(from, to time.Time) string {
 	return b.String()
 }
 
-// IODuring is how much of the time from from to to a call on the files that
-// took over 5ms (IO), such as a sync, was under way: the time the disk kept
-// the process waiting, each moment counted once however many calls ran then.
+// IODuring is how much of the time from from to to a read, write, sync or
+// truncate of the files that took over 5ms (IO) was under way: the time the
+// disk kept the process waiting, each moment counted once however many calls
+// ran then. The closes, deletes and detaches from a wal-index IO records are
+// not counted: the time of a close or a detach holds waits for locks of the
+// process, and in WAL mode a commit or a checkpoint deletes no file.
 func (r *Record) IODuring(from, to time.Time) time.Duration {
 	r.mu.Lock()
 	var in []event
@@ -225,16 +229,25 @@ func (r *Record) Pauses(since time.Time) {
 	}
 }
 
-// IO records each read, write, sync and truncate of a file in dir that took
-// over 5ms, until t ends.
+// IO records each call on a file in dir that took over 5ms, until t ends:
+// reads, writes, syncs and truncates, closes, deletes, and detaches from a
+// wal-index.
 func (r *Record) IO(t testing.TB, dir string) {
-	names := map[vfs.Op]string{vfs.OpRead: "read", vfs.OpWrite: "write", vfs.OpSync: "sync", vfs.OpTruncate: "truncate", vfs.OpClose: "close", vfs.OpDelete: "delete", vfs.OpShmUnmap: "unmap"}
 	vfs.SetIOWatch(func(file string, op vfs.Op, start time.Time, took time.Duration) {
-		if took > 5*time.Millisecond && strings.HasPrefix(file, dir) {
-			r.mu.Lock()
-			r.events = append(r.events, event{from: start, to: start.Add(took), what: fmt.Sprintf("%s of %s", names[op], filepath.Base(file)), io: true})
-			r.mu.Unlock()
-		}
+		r.addIO(dir, file, op, start, took)
 	})
 	t.Cleanup(func() { vfs.SetIOWatch(nil) })
+}
+
+var opNames = map[vfs.Op]string{vfs.OpRead: "read", vfs.OpWrite: "write", vfs.OpSync: "sync", vfs.OpTruncate: "truncate", vfs.OpClose: "close", vfs.OpDelete: "delete", vfs.OpShmUnmap: "unmap"}
+
+// addIO records a call of IO.
+func (r *Record) addIO(dir, file string, op vfs.Op, start time.Time, took time.Duration) {
+	if took <= 5*time.Millisecond || !strings.HasPrefix(file, dir) {
+		return
+	}
+	disk := op == vfs.OpRead || op == vfs.OpWrite || op == vfs.OpSync || op == vfs.OpTruncate
+	r.mu.Lock()
+	r.events = append(r.events, event{from: start, to: start.Add(took), what: fmt.Sprintf("%s of %s", opNames[op], filepath.Base(file)), io: disk})
+	r.mu.Unlock()
 }

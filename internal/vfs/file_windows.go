@@ -47,6 +47,9 @@ type File struct {
 	exclDone func()
 	// onWriteLock runs once the File took WAL_WRITE_LOCK (SetOnWriteLock).
 	onWriteLock func() error
+	// onRestart runs before the File asks to start the WAL over
+	// (SetOnRestart).
+	onRestart func() error
 
 	// Space for the arguments of the calls made for every page and every
 	// lock, so that they do not allocate.

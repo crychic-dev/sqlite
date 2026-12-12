@@ -42,7 +42,8 @@ func cpuTime(t *testing.T) time.Duration {
 // only looked for messages, for less time than the bound in all, and the
 // process used more, is measured again, up to three times, or passes on a
 // runner whose system calls are slow (slowSyscalls) when the process ran
-// its own code for less than the bound and started no more goroutines than
+// its own code for less than the bound, the system ran its calls no longer
+// than it does there (maxSystem), and it started no more goroutines than
 // it does elsewhere. A second in which the Consume did more fails at once.
 // A failure tells where the process ran in one more second.
 func TestIdleCPU(t *testing.T) {
@@ -91,6 +92,7 @@ func TestIdleCPU(t *testing.T) {
 		// CPU it could use: it waits in sleep, and runs each other step on
 		// one goroutine.
 		var looks int
+		other := false // a step other than looking and sleeping
 		var ran time.Duration
 		var what []string
 		for _, s := range did {
@@ -101,7 +103,7 @@ func TestIdleCPU(t *testing.T) {
 				ran += s.d
 			case "sleep", "deadline":
 			default:
-				looks = -1
+				other = true
 			}
 		}
 		t.Logf("%v of CPU in %v. The process: %s. The Consume: %s", used, wall, rt.during(after), strings.Join(what, ", "))
@@ -109,12 +111,12 @@ func TestIdleCPU(t *testing.T) {
 			break
 		}
 		msg := fmt.Sprintf("an idle Consume used %v of CPU in %v, want less than 2%%", used, wall)
-		if looks < 0 || looks > 2 || ran > wall/50 {
+		if other || looks > 2 || ran > wall/50 {
 			t.Fatal(msg + profileSecond(t))
 		}
-		user, started := after.user-rt.user, after.created-rt.created
-		if slowSyscalls && user <= wall/50 && rt.created >= 0 && started <= maxStarted {
-			t.Logf("%s: the Consume only looked for messages, for %v in all, the process ran its own code for %v and started %d goroutines, and the rest is time the system took for its calls: passed on this runner", msg, ran, user, started)
+		user, sys, started := after.user-rt.user, after.sys-rt.sys, after.created-rt.created
+		if slowSyscalls && user <= wall/50 && sys <= wall*maxSystem/100 && rt.created >= 0 && started <= maxStarted {
+			t.Logf("%s: the Consume only looked for messages, for %v in all, the process ran its own code for %v and started %d goroutines, and the rest, %v, is time the system took for its calls: passed on this runner", msg, ran, user, started, sys)
 			break
 		}
 		if n == 3 {
@@ -231,8 +233,9 @@ func profileSecond(t *testing.T) string {
 // second uses 2 to 10ms on an M4 Mac and on linux, also beside a busy loop
 // for every core and more. There, a second over the bound passes when the
 // Consume only looked for messages, the process ran its own code for less
-// than the bound and started no more goroutines than maxStarted: it ran
-// no longer and woke no more often than elsewhere.
+// than the bound, the system ran its calls for no longer than maxSystem,
+// and it started no more goroutines than maxStarted: it ran no longer and
+// woke no more often than elsewhere.
 var slowSyscalls = runtime.GOOS == "darwin" && runtime.GOARCH == "amd64"
 
 // maxStarted is the most goroutines an idle second may start on a runner
@@ -242,3 +245,9 @@ var slowSyscalls = runtime.GOOS == "darwin" && runtime.GOARCH == "amd64"
 // read slot of the wal-index a millisecond after each read (vfs). A timer
 // that fires twice as often starts 20 more.
 const maxStarted = 35
+
+// maxSystem is the most system time an idle second may use on a runner with
+// slow system calls, in percent of the second: 60ms, 1.6 times the most
+// the Intel Mac runners of CI used in the seconds the test logged (16 to
+// 37ms). A second that spends 200ms in system calls fails.
+const maxSystem = 6
