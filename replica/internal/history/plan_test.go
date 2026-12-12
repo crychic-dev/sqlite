@@ -8,6 +8,8 @@ package history
 import (
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -39,6 +41,7 @@ func withFiles(m Meta, runs []Run, files ...File) Meta {
 	}
 	m.Manifest.Files = append(m.Manifest.Files, files...)
 	slices.SortFunc(m.Manifest.Files, compareFiles)
+	seal(&m)
 	return m
 }
 
@@ -142,6 +145,8 @@ func TestPlanRefuses(t *testing.T) {
 	late.Head.Marks[0] = Mark{TXID: 120, State: st(120), Snapshot: true}
 	late.Manifest.Files = slices.DeleteFunc(late.Manifest.Files, func(f File) bool { return f.Level == L1 })
 	late.Head.Runs[0] = Run{Epoch: 1, Lo: 121, Hi: 200, Pre: st(120), Post: st(200)}
+	seal(&split)
+	seal(&late)
 	cases := []struct {
 		name    string
 		m       Meta
@@ -258,5 +263,79 @@ func TestPlanTime(t *testing.T) {
 	failing := func(epoch, txid uint64) (int64, error) { return 0, errNo }
 	if _, err := ex.PlanTime(time.UnixMilli(150_500), failing); !errors.Is(err, errNo) {
 		t.Fatalf("the error of the time of a level 0 file: %v", err)
+	}
+}
+
+// A run of more level 0 files than an int counts: the search by halves
+// still finds the TXID of the time.
+func TestPlanTimeHugeRun(t *testing.T) {
+	m := example()
+	end := uint64(1)<<63 + 122
+	m.Head.Runs[0].Hi, m.Head.Runs[0].Post = end, st(end)
+	m.Head.End = Point{TXID: end, State: st(end), Time: math.MaxInt64}
+	seal(&m)
+	calls := 0
+	l0 := func(epoch, txid uint64) (int64, error) {
+		calls++
+		if txid > 1<<40 {
+			return math.MaxInt64, nil
+		}
+		return int64(txid) * 1000, nil
+	}
+	p, err := m.PlanTime(time.UnixMilli(150_500), l0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Target != 150 || calls == 0 || calls > 70 {
+		t.Fatalf("target %d after %d calls, want 150", p.Target, calls)
+	}
+}
+
+// many is a snapshot at 1, one run from 2 to 2n+1, and an L1 of one TXID at
+// each even TXID: a plan of about 2n steps.
+func many(n int) Meta {
+	m := example()
+	end := uint64(2*n + 1)
+	m.Manifest.Files = m.Manifest.Files[:1]
+	for k := 1; k <= n; k++ {
+		t := uint64(2 * k)
+		m.Manifest.Files = append(m.Manifest.Files, file(1, L1, t, t, uint64(k)))
+	}
+	m.Head.Runs[0].Hi, m.Head.Runs[0].Post = end, st(end)
+	m.Head.End = Point{TXID: end, State: st(end), Time: int64(end) * 1000}
+	seal(&m)
+	return m
+}
+
+// allocated is the bytes f allocates.
+func allocated(f func()) uint64 {
+	var a, b runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&a)
+	f()
+	runtime.ReadMemStats(&b)
+	return b.TotalAlloc - a.TotalAlloc
+}
+
+// The planner allocates in proportion to the manifest, not its square.
+func TestPlanAllocations(t *testing.T) {
+	var bytes [2]uint64
+	for i, n := range []int{1000, 8000} {
+		m := many(n)
+		var p Plan
+		var err error
+		bytes[i] = allocated(func() { p, err = m.Plan(m.Head.End.TXID) })
+		if err != nil || len(p.Steps) < n {
+			t.Fatalf("%d files: %d steps, %v", n, len(p.Steps), err)
+		}
+		if err := m.checkRestorable(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("1000 files: %d KiB, 8000 files: %d KiB", bytes[0]>>10, bytes[1]>>10)
+	// 8 times the files: about 8 times the bytes, 64 times if it grew as the
+	// square.
+	if bytes[1] > 20*bytes[0] || bytes[1] > 8000*16<<10 {
+		t.Fatalf("8 times the files allocate %d bytes, not about 8 times %d", bytes[1], bytes[0])
 	}
 }

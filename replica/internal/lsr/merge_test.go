@@ -187,38 +187,67 @@ func TestMergeFullChangesPageSize(t *testing.T) {
 }
 
 // Pages past a smaller page count are dropped, also when the count grows
-// again later, and the pages written after the growth are kept.
+// again later: the growth writes every page it adds, and those are kept.
 func TestMergeAcrossShrink(t *testing.T) {
 	for _, full := range []bool{false, true} {
 		m := newModel(512)
 		var files [][]byte
 		var before *model
+		var all []tpage
+		for pgno := uint32(1); pgno <= 10; pgno++ {
+			all = append(all, tpage{pgno, pg(512, byte(pgno))})
+		}
 		if full {
 			before = newModel(512)
-			files = append(files, m.commit(t, true, 10, tpage{1, pg(512, 1)}, tpage{2, pg(512, 2)}, tpage{3, pg(512, 3)}, tpage{4, pg(512, 4)},
-				tpage{5, pg(512, 5)}, tpage{6, pg(512, 6)}, tpage{7, pg(512, 7)}, tpage{8, pg(512, 8)}, tpage{9, pg(512, 9)}, tpage{10, pg(512, 10)}))
+			files = append(files, m.commit(t, true, 10, all...))
 		} else {
-			m.commit(t, true, 2, tpage{1, pg(512, 1)}, tpage{2, pg(512, 2)})
+			m.commit(t, true, 2, all[:2]...)
 			before = m.clone()
-			files = append(files, m.commit(t, false, 10, tpage{3, pg(512, 3)}, tpage{5, pg(512, 5)}, tpage{7, pg(512, 7)},
-				tpage{8, pg(512, 8)}, tpage{9, pg(512, 9)}, tpage{10, pg(512, 10)}))
+			files = append(files, m.commit(t, false, 10, all[2:]...))
 		}
 		files = append(files, m.commit(t, false, 6, tpage{1, pg(512, 11)}))
-		// A full file needs every page, so there the growth writes page 8.
-		// Elsewhere it does not, and the page 8 of the first file must not
-		// come back.
-		grow := []tpage{{7, pg(512, 17)}}
-		if full {
-			grow = append(grow, tpage{8, pg(512, 18)})
-		}
-		files = append(files, m.commit(t, false, 8, grow...))
+		files = append(files, m.commit(t, false, 8, tpage{7, pg(512, 17)}, tpage{8, pg(512, 18)}))
 		out := checkMerge(t, before, m, files...)
 		_, pages, _, _ := decode(out)
 		for _, p := range pages {
-			if p.pgno > 8 || p.pgno == 8 && !bytes.Equal(p.data, pg(512, 18)) {
+			if p.pgno > 8 || p.pgno >= 7 && !bytes.Equal(p.data, pg(512, byte(p.pgno+10))) {
 				t.Fatalf("full %v: page %d of the first file is in the merged file", full, p.pgno)
 			}
 		}
+	}
+}
+
+// A database that shrinks, then grows again: the merged file gives what the
+// files give one after the other. A growth that leaves out a page it adds
+// is not a file, and the merge refuses it: the page would come back from
+// before the shrink.
+func TestMergeShrinkThenGrow(t *testing.T) {
+	m := newModel(512)
+	m.commit(t, true, 3, tpage{1, pg(512, 1)}, tpage{2, pg(512, 2)}, tpage{3, pg(512, 3)})
+	before := m.clone()
+	a := m.commit(t, false, 1, tpage{1, pg(512, 11)})
+	afterA := m.clone()
+	b := m.commit(t, false, 3, tpage{2, pg(512, 12)}, tpage{3, pg(512, 13)})
+	out := checkMerge(t, before, m, a, b)
+	if _, pages, _, _ := decode(out); len(pages) != 3 || !bytes.Equal(pages[1].data, pg(512, 12)) {
+		t.Fatalf("merged pages %v", pages)
+	}
+
+	// b without its page 2, built byte by byte as the encoder refuses it.
+	hb, _, _, err := decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gap := afterA.clone()
+	gap.pages[3] = pg(512, 13)
+	gap.n = 3
+	bad := raw(hb.marshal(), []rec{plain(3, pg(512, 13))}, -1, gap.state().Sum)
+	if _, _, _, err := decode(bad); err == nil {
+		t.Fatal("decoded a growth without page 2")
+	}
+
+	if _, _, err := Merge(io.Discard, inputs(a, bad), nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("merged a growth without page 2: %v", err)
 	}
 }
 

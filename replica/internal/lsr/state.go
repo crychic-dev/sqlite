@@ -84,6 +84,10 @@ type State struct {
 // Empty is the state of a database with no page.
 func Empty(pageSize uint32) State { return State{PageSize: pageSize} }
 
+// valid says the sum of s can be the sum of its pages: a database of no
+// page sums to 0.
+func (s State) valid() bool { return s.Pages > 0 || s.Sum == (Hash{}) }
+
 func (s State) String() string {
 	return fmt.Sprintf("%v/%d/%d", s.Sum, s.Pages, s.PageSize)
 }

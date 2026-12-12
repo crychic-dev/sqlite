@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -63,12 +64,21 @@ var (
 	// ErrEpochChange: a new epoch that does more than begin: keep the end
 	// and the manifest, open an empty run, add a start mark.
 	ErrEpochChange = errors.New("history: a new epoch out of the rules")
+	// ErrNamedAgain: a key of a file or a manifest named again after a
+	// version took it off the lists (Rules.Dropped).
+	ErrNamedAgain = errors.New("history: a key taken off the lists named again")
+	// ErrRules: Rules without what the writer must give.
+	ErrRules = errors.New("history: the rules lack what the writer knows")
 	// ErrLatestSnapshot: the newest snapshot removed.
 	ErrLatestSnapshot = errors.New("history: the newest snapshot removed")
 	// ErrRetention: a snapshot removed while no newer kept snapshot is
 	// older than the retention, or a file removed that only retention
 	// could remove and that is not before the oldest snapshot.
 	ErrRetention = errors.New("history: removed inside the retention")
+	// ErrStranded: a file the version names, after its oldest snapshot,
+	// that no restore from a snapshot reaches: an L1 whose way in went,
+	// which would no longer restore the minutes it holds.
+	ErrStranded = errors.New("history: a named file no restore reaches")
 	// ErrL0Keep: level 0 files removed that no merged file made L0Keep
 	// ago holds.
 	ErrL0Keep = errors.New("history: level 0 files removed too early")
@@ -90,11 +100,27 @@ type Rules struct {
 	L1Keep time.Duration
 	// Retention: a snapshot goes once a newer one was made Retention ago.
 	Retention time.Duration
+
+	// What the writer knows of its own epoch, which the two versions do not
+	// say. CheckNext refuses Rules without Confirmed or Dropped (ErrRules),
+	// and a version whose end moved without the files it appends
+	// (ErrAppend), so that no check passes for want of them.
+
 	// Confirmed gives the state after the level 0 file of a TXID that this
 	// epoch uploaded and a confirmed version named, when the writer knows
-	// it. A snapshot can be named at such a TXID, and every state
-	// the next version says must agree with it. Nil knows nothing.
+	// it, and false when it does not. A snapshot or a merged file may end
+	// at such a TXID, and every state the next version says must agree
+	// with it.
 	Confirmed func(txid uint64) (lsr.State, bool)
+	// Dropped says a key of this epoch, of a file or a manifest, was taken
+	// off the lists by a version this writer confirmed. Such a key is never
+	// named again: its deletion is on its way. One epoch is one process,
+	// so the writer knows every key its epoch dropped, and a key of an
+	// older epoch is never new.
+	Dropped func(Key) bool
+	// Appended is the level 0 files next appends after the end of prev, in
+	// order, as the writer staged them: none when the end does not move.
+	Appended []Appended
 }
 
 // pair is two versions and what the checks share about them.
@@ -111,11 +137,15 @@ type pair struct {
 // CheckNext runs every check of the version next, to be written over prev,
 // and returns the first that fails. The writer runs it before each write
 // of the head. The checks are, in order: both versions valid, next follows
-// prev, one history (states, then the end), a new epoch, the runs, the
+// prev, one history (states, then the end), a new epoch, the files
+// appended, the runs, the
 // manifest and its files, the files maintenance takes away, the marks,
 // the level 0 files maintenance takes away, and that the version restores
 // from every snapshot last, as it costs the most.
 func CheckNext(prev, next Meta, r Rules) error {
+	if r.Confirmed == nil || r.Dropped == nil {
+		return fmt.Errorf("%w: Confirmed and Dropped are needed", ErrRules)
+	}
 	if err := prev.Validate(); err != nil {
 		return fmt.Errorf("the version before: %w", err)
 	}
@@ -137,8 +167,9 @@ func CheckNext(prev, next Meta, r Rules) error {
 		p.oldest = s[0].Max
 	}
 	for _, check := range []func() error{
-		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkRuns, p.checkManifest,
+		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkAppended, p.checkRuns, p.checkManifest,
 		p.checkFiles, p.checkRemovedFiles, p.checkMarks, p.checkRemovedL0, next.checkRestorable,
+		next.checkStranded,
 	} {
 		if err := check(); err != nil {
 			return err
@@ -156,6 +187,16 @@ func CheckFirst(m Meta) error {
 	h := m.Head
 	if h.Version != 1 || h.Epoch != 1 || h.End.TXID != 1 {
 		return fmt.Errorf("%w: first version %d of epoch %d ends at %d", ErrNotNext, h.Version, h.Epoch, h.End.TXID)
+	}
+	// The snapshot of TXID 1, the one file, and the empty run of epoch 1
+	// after it, which names no level 0 file.
+	s := h.End.State
+	files := m.Manifest.Files
+	if len(files) != 1 || files[0].Level != Snapshot || files[0].Epoch != 1 || files[0].Max != 1 ||
+		h.Manifest.Epoch != 1 ||
+		!slices.Equal(h.Runs, []Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}}) ||
+		!slices.Equal(h.Marks, []Mark{{TXID: 1, State: s, Snapshot: true}}) {
+		return fmt.Errorf("%w: the first version names more than the snapshot of TXID 1: runs %v, marks %v, files %d", ErrNotNext, h.Runs, h.Marks, len(files))
 	}
 	return m.checkRestorable()
 }
@@ -186,10 +227,8 @@ func (p *pair) checkStates() error {
 		if old, ok := p.prevKnown[t]; ok && old != s {
 			return fmt.Errorf("%w: TXID %d in state %v, before %v", ErrStateChanged, t, s, old)
 		}
-		if p.rules.Confirmed != nil {
-			if c, ok := p.rules.Confirmed(t); ok && c != s {
-				return fmt.Errorf("%w: TXID %d in state %v, the writer confirmed %v", ErrStateChanged, t, s, c)
-			}
+		if c, ok := p.rules.Confirmed(t); ok && c != s {
+			return fmt.Errorf("%w: TXID %d in state %v, the writer confirmed %v", ErrStateChanged, t, s, c)
 		}
 	}
 	return nil
@@ -347,6 +386,9 @@ func (p *pair) checkManifest() error {
 	if b.Epoch != p.next.Head.Epoch {
 		return fmt.Errorf("%w: a new manifest of epoch %d in epoch %d", ErrManifestReused, b.Epoch, p.next.Head.Epoch)
 	}
+	if k := (Key{Kind: KeyManifest, Epoch: b.Epoch, N: b.N}); p.rules.Dropped(k) {
+		return fmt.Errorf("%w: manifest %v", ErrNamedAgain, k)
+	}
 	return nil
 }
 
@@ -361,6 +403,9 @@ func (p *pair) checkFiles() error {
 		old, ok := before[f.Key()]
 		if ok && old != f {
 			return fmt.Errorf("%w: %v is %+v, before %+v", ErrFileChanged, f.Key(), f, old)
+		}
+		if !ok && p.rules.Dropped(f.Key()) {
+			return fmt.Errorf("%w: %v", ErrNamedAgain, f.Key())
 		}
 		if ok {
 			continue
@@ -391,7 +436,7 @@ func (p *pair) nameSnapshot(f File) error {
 		return fmt.Errorf("%w: snapshot %v after the end %d before", ErrNameSnapshot, f.Key(), a.End.TXID)
 	}
 	s, ok := p.prevKnown[f.Max]
-	if !ok && p.rules.Confirmed != nil {
+	if !ok {
 		s, ok = p.rules.Confirmed(f.Max)
 	}
 	if !ok {
@@ -406,7 +451,8 @@ func (p *pair) nameSnapshot(f File) error {
 // nameMerged: a new merged file is of this epoch, starts at a TXID whose
 // state the version before says, crosses none of its marks, and the
 // planner goes from its start to its end through files the version
-// before names: so it holds named files only, and they are all there.
+// before names: so it holds named files only, and they are all there. It
+// ends in a state the version before says or this epoch confirmed.
 // That its pages are theirs the merge checked page by page.
 func (p *pair) nameMerged(f File) error {
 	a, b := p.prev.Head, p.next.Head
@@ -435,8 +481,17 @@ func (p *pair) nameMerged(f File) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := pl.search(f.Min-1, f.Pre); !ok {
+	if i, ok := pl.at[f.Min-1]; !ok || !pl.known[i] || pl.state[i] != f.Pre || !pl.ok[i] {
 		return bad("holds files the version before does not name")
+	}
+	// Its post is a state the version before says, or one this epoch
+	// confirmed. checkStates holds it to both, so that no TXID gets another
+	// state than an older version gave it, even one the version before
+	// no longer says.
+	if _, ok := p.prevKnown[f.Max]; !ok {
+		if _, ok := p.rules.Confirmed(f.Max); !ok {
+			return bad("ends at %d, of no state the version before says or this epoch confirmed", f.Max)
+		}
 	}
 	return nil
 }
@@ -541,14 +596,17 @@ func (m Meta) checkRestorable() error {
 	if len(snaps) == 0 {
 		return fmt.Errorf("%w: no snapshot", ErrNotRestorable)
 	}
-	end := m.Head.End
+	// One planner for every snapshot: it knows from which TXIDs the end can
+	// be reached, and a plan that reaches the end ends in its state, which
+	// is the state the metadata gives the end.
+	p, err := m.planner(m.Head.End.TXID)
+	if err != nil {
+		return err
+	}
 	for _, s := range snaps {
-		plan, err := m.PlanFrom(s, end.TXID)
-		if err != nil {
-			return fmt.Errorf("%w: from the snapshot %v: %w", ErrNotRestorable, s.Key(), err)
-		}
-		if last := plan.Steps[len(plan.Steps)-1]; !last.PostKnown || last.Post != end.State {
-			return fmt.Errorf("%w: from the snapshot %v the plan ends in %v, the end in %v", ErrNotRestorable, s.Key(), last.Post, end.State)
+		if !p.ok[p.at[s.Max]] {
+			return fmt.Errorf("%w: from the snapshot %v: %w", ErrNotRestorable, s.Key(),
+				&UnreachableError{Target: m.Head.End.TXID, Nearest: p.nearest()})
 		}
 	}
 	return nil
@@ -561,12 +619,17 @@ type Appended struct {
 	Post   lsr.State
 }
 
-// CheckAppended checks the level 0 files next appends to prev, which the
-// writer has: one file for each TXID after the end of prev up to the end
+// checkAppended checks the level 0 files next appends to prev, which the
+// writer gives in Rules.Appended: one file for each TXID after the end of prev up to the end
 // of next, each of this replica, each from the state the one before left,
 // the first from the end of prev, the last to the end of next at its time,
-// and a full mark before each full file and no other.
-func CheckAppended(prev, next Head, files []Appended) error {
+// a full mark before each full file and no other, and each mark from the
+// end of prev to the end of next in the state the files give there.
+func (p *pair) checkAppended() error {
+	return checkAppended(p.prev.Head, p.next.Head, p.rules.Appended)
+}
+
+func checkAppended(prev, next Head, files []Appended) error {
 	if next.End.TXID < prev.End.TXID || uint64(len(files)) != next.End.TXID-prev.End.TXID {
 		return fmt.Errorf("%w: %d files from %d to %d", ErrAppend, len(files), prev.End.TXID, next.End.TXID)
 	}
@@ -587,11 +650,56 @@ func CheckAppended(prev, next Head, files []Appended) error {
 			return fmt.Errorf("%w: file %d from %v, the state before is %v", ErrAppend, t, h.Pre, state)
 		case h.Full != marks[t-1].Full:
 			return fmt.Errorf("%w: file %d full %v, with a full mark before it %v", ErrAppend, t, h.Full, marks[t-1].Full)
+		case marks[t-1] != (Mark{}) && marks[t-1].State != state:
+			return fmt.Errorf("%w: the mark at %d in state %v, the files give %v", ErrAppend, t-1, marks[t-1].State, state)
 		}
 		state = f.Post
 	}
 	if n := len(files); n > 0 && (state != next.End.State || files[n-1].Header.Time != next.End.Time) {
 		return fmt.Errorf("%w: the files end in %v at %d, the end is %v at %d", ErrAppend, state, files[n-1].Header.Time, next.End.State, next.End.Time)
+	}
+	return nil
+}
+
+// checkStranded: every file after the oldest snapshot, and every level 0
+// file after it, is on some restore from a snapshot. Taking an L1 away
+// while an L2 holds it can leave the next L1 with no way in, and its
+// minutes would no longer restore, though the end still does.
+func (m Meta) checkStranded() error {
+	snaps := m.snapshots()
+	if len(snaps) == 0 {
+		return nil // checkRestorable
+	}
+	oldest := snaps[0].Max
+	p, err := m.planner(m.Head.End.TXID)
+	if err != nil {
+		return err
+	}
+	reached, _ := p.reach()
+	// in says a node from lo to hi was reached.
+	in := func(lo, hi uint64) bool {
+		for i := sort.Search(len(p.nodes), func(i int) bool { return p.nodes[i] >= lo }); i < len(p.nodes) && p.nodes[i] <= hi; i++ {
+			if reached[i] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, f := range m.Manifest.Files {
+		if f.Level != Snapshot && f.Max > oldest && !in(f.Min-1, f.Min-1) {
+			return fmt.Errorf("%w: %v starts at %d, which no restore reaches", ErrStranded, f.Key(), f.Min-1)
+		}
+	}
+	for _, r := range m.Head.Runs {
+		if r.Empty() || r.Hi <= oldest {
+			continue
+		}
+		// The first level 0 file after the oldest snapshot is reached from
+		// a node of the run before it.
+		first := max(r.Lo, oldest+1)
+		if !in(r.Lo-1, first-1) {
+			return fmt.Errorf("%w: the level 0 file of TXID %d of epoch %d, which no restore reaches", ErrStranded, first, r.Epoch)
+		}
 	}
 	return nil
 }

@@ -23,7 +23,7 @@ func FuzzDecode(f *testing.F) {
 	b, _ = encode(f, mid, full, sumOf(512, full))
 	f.Add(b)
 	partial := Header{Replica: testReplica, MinTXID: 5, MaxTXID: 6, Pre: State{Pages: 4, PageSize: 512}, Pages: 6, PageSize: 512, FrameFrom: 1, FrameTo: 3}
-	b, _ = encode(f, partial, []tpage{{2, compressible(512, 2)}, {6, random(512, 6)}}, Hash{Lo: 5})
+	b, _ = encode(f, partial, []tpage{{2, compressible(512, 2)}, {5, compressible(512, 5)}, {6, random(512, 6)}}, Hash{Lo: 5})
 	f.Add(b)
 	f.Add(b[:HeaderSize])
 	f.Add([]byte(magic))

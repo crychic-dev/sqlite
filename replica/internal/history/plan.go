@@ -88,14 +88,31 @@ type Plan struct {
 }
 
 // planner finds a plan from what a version names, and nothing else.
+//
+// The TXIDs a plan may stop at are the nodes: those of known state and the
+// target. An edge goes from a node c to a node x by a file of the manifest
+// that starts at c+1 from the state of c and ends at x, or by the level 0
+// files of a run from c+1 to x, c and x inside the run. Edges only go
+// forward, so one pass from the target down says from which nodes the
+// target can be reached (ok), and a pass up from the start then never
+// takes an edge to a dead end. Both passes are linear in the nodes and the
+// files, but for a binary search to find a run, so the planner allocates
+// in proportion to the manifest.
 type planner struct {
 	m      Meta
 	target uint64
-	known  map[uint64]lsr.State
-	sorted []uint64          // the TXIDs of known, in order
-	starts map[uint64][]File // the files that are not snapshots, by Min
-	runs   []Run             // the runs that are not empty
-	dead   map[uint64]bool   // TXIDs from which the target cannot be reached
+	nodes  []uint64       // the nodes up to the target, in order
+	at     map[uint64]int // the index of each node
+	state  []lsr.State    // of each node, zero for the target when unknown
+	known  []bool         // the state of the node is known
+	starts map[uint64][]File
+	runs   []Run // the runs that are not empty, in order
+
+	ok      []bool // the target can be reached from the node
+	depart  []bool // a file that reaches the target starts at the node
+	nextOK  []int  // the first node after it with ok, len(nodes) if none
+	nextDep []int  // the first node after it with depart, len(nodes) if none
+	lastOK  []int  // the last node at or before it with ok, -1 if none
 }
 
 func (m Meta) planner(target uint64) (*planner, error) {
@@ -106,13 +123,26 @@ func (m Meta) planner(target uint64) (*planner, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &planner{m: m, target: target, known: known, starts: map[uint64][]File{}, dead: map[uint64]bool{}}
+	p := &planner{m: m, target: target, starts: map[uint64][]File{}}
 	for t := range known {
-		p.sorted = append(p.sorted, t)
+		if t <= target {
+			p.nodes = append(p.nodes, t)
+		}
 	}
-	slices.Sort(p.sorted)
+	if _, ok := known[target]; !ok {
+		p.nodes = append(p.nodes, target)
+	}
+	slices.Sort(p.nodes)
+	n := len(p.nodes)
+	p.at = make(map[uint64]int, n)
+	p.state = make([]lsr.State, n)
+	p.known = make([]bool, n)
+	for i, t := range p.nodes {
+		p.at[t] = i
+		p.state[i], p.known[i] = known[t]
+	}
 	for _, f := range m.Manifest.Files {
-		if f.Level != Snapshot {
+		if f.Level != Snapshot && f.Max <= target {
 			p.starts[f.Min] = append(p.starts[f.Min], f)
 		}
 	}
@@ -127,88 +157,104 @@ func (m Meta) planner(target uint64) (*planner, error) {
 			p.runs = append(p.runs, r)
 		}
 	}
+	p.solve()
 	return p, nil
 }
 
-// files are the files that apply at TXID c in state s and stop at or before
-// the target, the farthest first.
-func (p *planner) files(c uint64, s lsr.State) []File {
-	var out []File
-	for _, f := range p.starts[c+1] {
-		if f.Pre == s && f.Max <= p.target {
-			out = append(out, f)
+// file is the file a plan takes from node i: the first, in the order the
+// planner prefers, from the state of the node to a node that reaches the
+// target.
+func (p *planner) file(i int) (File, bool) {
+	if !p.known[i] {
+		return File{}, false
+	}
+	for _, f := range p.starts[p.nodes[i]+1] {
+		if f.Pre == p.state[i] && p.ok[p.at[f.Max]] {
+			return f, true
 		}
+	}
+	return File{}, false
+}
+
+// run is the run whose level 0 files go on from node i, entered at a TXID
+// of known state, and the last node its files reach: its end or the target.
+func (p *planner) run(i int) (Run, int, bool) {
+	c := p.nodes[i]
+	if !p.known[i] {
+		return Run{}, 0, false
+	}
+	// The first run that ends after c.
+	k := sort.Search(len(p.runs), func(k int) bool { return p.runs[k].Hi > c })
+	if k == len(p.runs) || p.runs[k].Lo-1 > c {
+		return Run{}, 0, false
+	}
+	r := p.runs[k]
+	last := sort.Search(len(p.nodes), func(j int) bool { return p.nodes[j] > min(r.Hi, p.target) }) - 1
+	return r, last, true
+}
+
+// solve fills ok, depart and the pointers, from the target down.
+func (p *planner) solve() {
+	n := len(p.nodes)
+	p.ok = make([]bool, n)
+	p.depart = make([]bool, n)
+	p.nextOK = make([]int, n)
+	p.nextDep = make([]int, n)
+	p.lastOK = make([]int, n)
+	nextOK, nextDep := n, n
+	for i := n - 1; i >= 0; i-- {
+		p.nextOK[i], p.nextDep[i] = nextOK, nextDep
+		switch {
+		case p.nodes[i] == p.target:
+			p.ok[i] = true
+		default:
+			if _, ok := p.file(i); ok {
+				p.ok[i], p.depart[i] = true, true
+			} else if _, last, ok := p.run(i); ok && nextOK <= last {
+				p.ok[i] = true
+			}
+		}
+		if p.ok[i] {
+			nextOK = i
+		}
+		if p.depart[i] {
+			nextDep = i
+		}
+	}
+	last := -1
+	for i := range n {
+		if p.ok[i] {
+			last = i
+		}
+		p.lastOK[i] = last
+	}
+}
+
+// steps are the steps from node i to the target, which ok says it reaches.
+func (p *planner) steps(i int) []Step {
+	var out []Step
+	for p.nodes[i] != p.target {
+		c, s := p.nodes[i], p.state[i]
+		if f, ok := p.file(i); ok {
+			out = append(out, Step{Kind: StepFile, File: f, From: f.Min, To: f.Max, Pre: f.Pre, Post: f.Post, PostKnown: true})
+			i = p.at[f.Max]
+			continue
+		}
+		r, last, _ := p.run(i)
+		// Leave the run where a file starts, so that as few level 0 files
+		// as can be are read, else at its last node, else as far as it
+		// reaches.
+		x := p.nextDep[i]
+		if x > last {
+			x = last
+			if !p.ok[x] {
+				x = p.lastOK[last]
+			}
+		}
+		out = append(out, Step{Kind: StepL0, Epoch: r.Epoch, From: c + 1, To: p.nodes[x], Pre: s, Post: p.state[x], PostKnown: p.known[x]})
+		i = x
 	}
 	return out
-}
-
-// run is the run whose level 0 files go on from TXID c, if c is a TXID of
-// known state s where it can be entered.
-func (p *planner) run(c uint64, s lsr.State) (Run, bool) {
-	if k, ok := p.known[c]; !ok || k != s {
-		return Run{}, false
-	}
-	for _, r := range p.runs {
-		if r.Lo-1 <= c && c < r.Hi {
-			return r, true
-		}
-	}
-	return Run{}, false
-}
-
-// exits are the TXIDs where a walk through the level 0 files of r from c
-// may stop: the target, or a TXID of known state, up to the end of r. First
-// those where a file starts (so that as few level 0 files as can be are
-// read), then the farthest, then the others, farthest first.
-func (p *planner) exits(r Run, c uint64) []uint64 {
-	last := min(r.Hi, p.target)
-	i := sort.Search(len(p.sorted), func(i int) bool { return p.sorted[i] > c })
-	j := sort.Search(len(p.sorted), func(i int) bool { return p.sorted[i] > last })
-	var starts, rest []uint64
-	for _, x := range p.sorted[i:j] {
-		if x != last && len(p.files(x, p.known[x])) > 0 {
-			starts = append(starts, x)
-		} else if x != last {
-			rest = append(rest, x)
-		}
-	}
-	slices.Reverse(rest)
-	out := starts
-	if _, ok := p.known[last]; ok || last == p.target {
-		out = append(out, last)
-	}
-	return append(out, rest...)
-}
-
-// search finds the steps from TXID c in state s to the target, trying the
-// steps in the order the planner prefers and going back from a dead end.
-func (p *planner) search(c uint64, s lsr.State) ([]Step, bool) {
-	if c == p.target {
-		return nil, true
-	}
-	if p.dead[c] {
-		return nil, false
-	}
-	for _, f := range p.files(c, s) {
-		if rest, ok := p.search(f.Max, f.Post); ok {
-			step := Step{Kind: StepFile, File: f, From: f.Min, To: f.Max, Pre: f.Pre, Post: f.Post, PostKnown: true}
-			return append([]Step{step}, rest...), true
-		}
-	}
-	if r, ok := p.run(c, s); ok {
-		for _, x := range p.exits(r, c) {
-			step := Step{Kind: StepL0, Epoch: r.Epoch, From: c + 1, To: x, Pre: s}
-			step.Post, step.PostKnown = p.known[x]
-			if x == p.target {
-				return []Step{step}, true
-			}
-			if rest, ok := p.search(x, step.Post); ok {
-				return append([]Step{step}, rest...), true
-			}
-		}
-	}
-	p.dead[c] = true
-	return nil, false
 }
 
 // snapshots are the snapshots of m, oldest first.
@@ -244,24 +290,24 @@ func (p *planner) from(s File) (Plan, error) {
 	case p.target < s.Max:
 		return Plan{}, &BeforeSnapshotError{Target: p.target, Oldest: s.Max}
 	}
-	rest, ok := p.search(s.Max, s.Post)
-	if !ok {
+	i := p.at[s.Max] // a snapshot has a mark
+	if !p.ok[i] {
 		return Plan{}, &UnreachableError{Target: p.target, Nearest: p.nearest()}
 	}
 	first := Step{Kind: StepFile, File: s, From: s.Min, To: s.Max, Pre: s.Pre, Post: s.Post, PostKnown: true}
-	return Plan{Target: p.target, Steps: append([]Step{first}, rest...)}, nil
+	return Plan{Target: p.target, Steps: append([]Step{first}, p.steps(i)...)}, nil
 }
 
 // Plan plans a restore of target from the metadata alone. It starts from
 // the newest snapshot at or before the target, and from an
 // older one when that one does not reach it.
 func (m Meta) Plan(target uint64) (Plan, error) {
+	if target > m.Head.End.TXID {
+		return Plan{}, fmt.Errorf("%w: TXID %d, the end is %d", ErrPastEnd, target, m.Head.End.TXID)
+	}
 	p, err := m.planner(target)
 	if err != nil {
 		return Plan{}, err
-	}
-	if target > m.Head.End.TXID {
-		return Plan{}, fmt.Errorf("%w: TXID %d, the end is %d", ErrPastEnd, target, m.Head.End.TXID)
 	}
 	snaps := m.snapshots()
 	var oldest uint64
@@ -272,52 +318,49 @@ func (m Meta) Plan(target uint64) (Plan, error) {
 		return Plan{}, &BeforeSnapshotError{Target: target, Oldest: oldest}
 	}
 	for i := len(snaps) - 1; i >= 0; i-- {
-		if snaps[i].Max <= target {
-			if plan, err := p.from(snaps[i]); err == nil {
-				return plan, nil
-			}
+		if snaps[i].Max <= target && p.ok[p.at[snaps[i].Max]] {
+			return p.from(snaps[i])
 		}
 	}
 	return Plan{}, &UnreachableError{Target: target, Nearest: p.nearest()}
 }
 
-// nearest is the largest TXID up to the target that the named files
-// restore: the TXIDs of known state reached from a snapshot, and from each
-// such TXID inside a run every TXID of the run up to the target.
-func (p *planner) nearest() uint64 {
-	type node struct {
-		c uint64
-		s lsr.State
-	}
-	var best uint64
-	seen := map[uint64]bool{}
-	var queue []node
+// reach says which nodes a plan reaches from the snapshots up to the
+// target, and the largest TXID it reaches: a node, or a TXID of a run past
+// a node reached inside it.
+func (p *planner) reach() ([]bool, uint64) {
+	reached := make([]bool, len(p.nodes))
 	for _, s := range p.m.snapshots() {
-		if s.Max <= p.target && !seen[s.Max] {
-			seen[s.Max] = true
-			queue = append(queue, node{s.Max, s.Post})
+		if s.Max <= p.target {
+			reached[p.at[s.Max]] = true
 		}
 	}
-	for len(queue) > 0 {
-		n := queue[0]
-		queue = queue[1:]
-		best = max(best, n.c)
-		for _, f := range p.files(n.c, n.s) {
-			if !seen[f.Max] {
-				seen[f.Max] = true
-				queue = append(queue, node{f.Max, f.Post})
+	var best, until uint64 // until: the level 0 files reached go up to it
+	for i, c := range p.nodes {
+		if c <= until {
+			reached[i] = true
+		}
+		if !reached[i] {
+			continue
+		}
+		best = max(best, c)
+		for _, f := range p.starts[c+1] {
+			if f.Pre == p.state[i] {
+				reached[p.at[f.Max]] = true
 			}
 		}
-		if r, ok := p.run(n.c, n.s); ok {
-			best = max(best, min(r.Hi, p.target))
-			for _, x := range p.exits(r, n.c) {
-				if s, ok := p.known[x]; ok && !seen[x] {
-					seen[x] = true
-					queue = append(queue, node{x, s})
-				}
-			}
+		if r, _, ok := p.run(i); ok {
+			until = max(until, min(r.Hi, p.target))
+			best = max(best, until)
 		}
 	}
+	return reached, best
+}
+
+// nearest is the largest TXID up to the target that the named files
+// restore.
+func (p *planner) nearest() uint64 {
+	_, best := p.reach()
 	return best
 }
 
@@ -383,26 +426,25 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 		}
 		panic("history: past the level 0 files")
 	}
-	var ferr error
-	// The first file staged after t.
-	first := sort.Search(int(n), func(i int) bool {
-		if ferr != nil {
-			return true
-		}
-		e, txid := at2(uint64(i))
+	// The first file staged after t, by halves in 64 bits: n may be more
+	// than an int holds.
+	first, end := uint64(0), n
+	for first < end {
+		mid := first + (end-first)/2
+		e, txid := at2(mid)
 		ms, err := l0Time(e, txid)
 		if err != nil {
-			ferr = err
-			return true
+			return Plan{}, err
 		}
-		return ms > at
-	})
-	if ferr != nil {
-		return Plan{}, ferr
+		if ms > at {
+			end = mid
+		} else {
+			first = mid + 1
+		}
 	}
 	target := lo
 	if first > 0 {
-		_, target = at2(uint64(first - 1))
+		_, target = at2(first - 1)
 	}
 	return m.Plan(target)
 }

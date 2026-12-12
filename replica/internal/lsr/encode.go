@@ -112,6 +112,9 @@ func (e *Encoder) Finish(sum Hash) (Summary, error) {
 	if err := e.rules.end(); err != nil {
 		return Summary{}, err
 	}
+	if !e.h.Post(sum).valid() {
+		return Summary{}, fmt.Errorf("lsr: state after %v: an empty database sums to 0", e.h.Post(sum))
+	}
 	if e.h.Full && sum != e.sum {
 		return Summary{}, fmt.Errorf("lsr: full file whose pages sum to %v, not %v", e.sum, sum)
 	}

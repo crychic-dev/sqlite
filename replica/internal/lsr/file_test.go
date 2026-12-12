@@ -177,7 +177,7 @@ func TestRoundTripFull(t *testing.T) {
 
 func TestRoundTripPartial(t *testing.T) {
 	for _, size := range []uint32{512, 65536} {
-		pre := State{Sum: Hash{Hi: 5, Lo: 6}, Pages: 40, PageSize: size}
+		pre := State{Sum: Hash{Hi: 5, Lo: 6}, Pages: 49, PageSize: size}
 		h := Header{
 			Replica: testReplica, MinTXID: 7, MaxTXID: 9, Pre: pre, Pages: 50, PageSize: size,
 			Time: -3, WALSalt: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, FrameFrom: 10, FrameTo: 22,
@@ -366,7 +366,7 @@ func TestDecodeRejects(t *testing.T) {
 	fh := full.marshal()
 	fullRecs := func() []rec { return []rec{plain(1, pg(1)), plain(2, pg(2)), plain(3, pg(3))} }
 	fullSum := sumOf(size, []tpage{{1, pg(1)}, {2, pg(2)}, {3, pg(3)}})
-	good := raw(ph, []rec{plain(2, pg(2)), plain(6, pg(6))}, -1, Hash{})
+	good := raw(ph, []rec{plain(2, pg(2)), plain(5, pg(5)), plain(6, pg(6))}, -1, Hash{})
 	lockHdr := (Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Pages: LockPage(size) + 1, PageSize: size}, Pages: LockPage(size) + 1, PageSize: size}).marshal()
 
 	// with changes a copy of a header and sets its CRC.
@@ -403,6 +403,8 @@ func TestDecodeRejects(t *testing.T) {
 		{"snapshot with pages before", raw(with(fh, put32(60, 1)), fullRecs(), -1, fullSum), "snapshot"},
 		{"snapshot with a sum before", raw(with(fh, put64(52, 1)), fullRecs(), -1, fullSum), "snapshot"},
 		{"snapshot of another page size before", raw(with(fh, put32(64, 1024)), fullRecs(), -1, fullSum), "snapshot"},
+		{"TXID 1 not full", raw(with(ph, put64(28, 1)), nil, -1, Hash{}), "TXID 1"},
+		{"empty before with a sum", raw(with(ph, func(b []byte) { put32(60, 0)(b); put32(68, 0)(b); put64(52, 1)(b) }), nil, -1, Hash{}), "empty"},
 		{"frames backwards", raw(with(ph, func(b []byte) { put32(92, 5)(b); put32(96, 4)(b) }), nil, -1, Hash{}), "frame"},
 		{"reserved first byte", raw(with(ph, func(b []byte) { b[100] = 1 }), nil, -1, Hash{}), "reserved"},
 		{"reserved last byte", raw(with(ph, func(b []byte) { b[123] = 0x80 }), nil, -1, Hash{}), "reserved"},
@@ -422,10 +424,13 @@ func TestDecodeRejects(t *testing.T) {
 		{"compressed page too short", raw(ph, []rec{short}, -1, Hash{}), "LZ4"},
 		{"cut in a record", good[:HeaderSize+20], "unexpected EOF"},
 
+		{"growth without a new page", raw(ph, []rec{plain(2, pg(2)), plain(6, pg(6))}, -1, Hash{}), "without page 5"},
+		{"growth without the last new page", raw(ph, []rec{plain(5, pg(5))}, -1, Hash{}), "without page 6"},
 		{"full missing a page", raw(fh, []rec{plain(1, pg(1)), plain(3, pg(3))}, -1, fullSum), "full"},
 		{"full missing the last page", raw(fh, []rec{plain(1, pg(1)), plain(2, pg(2))}, -1, fullSum), "full"},
 		{"full with another sum", raw(fh, fullRecs(), -1, fullSum.Add(Hash{Lo: 1})), "sum"},
 
+		{"empty after with a sum", raw(with(ph, put32(68, 0)), nil, -1, Hash{Lo: 1}), "empty"},
 		{"count too low", raw(ph, []rec{plain(2, pg(2))}, 0, Hash{}), "count"},
 		{"count too high", raw(ph, []rec{plain(2, pg(2))}, 2, Hash{}), "count"},
 		{"sha256", func() []byte { b := bytes.Clone(good); b[HeaderSize+20] ^= 1; return b }(), "SHA-256"},
@@ -549,6 +554,8 @@ func TestEncodeRejects(t *testing.T) {
 		"page size changes": func() Header { h := partial; h.Pre.PageSize = 1024; return h }(),
 		"snapshot pre":      func() Header { h := snapshotHeader(size, 1); h.Pre.Pages = 1; return h }(),
 		"frames":            func() Header { h := partial; h.FrameFrom = 3; return h }(),
+		"TXID 1 not full":   func() Header { h := partial; h.MinTXID = 1; return h }(),
+		"empty with a sum":  func() Header { h := partial; h.Pre = State{Sum: Hash{Lo: 1}, PageSize: size}; return h }(),
 	}
 	for name, h := range bad {
 		if _, err := NewEncoder(io.Discard, h); err == nil {
@@ -557,11 +564,12 @@ func TestEncodeRejects(t *testing.T) {
 	}
 
 	pageCases := map[string][]tpage{
-		"backwards":      {{3, pg}, {2, pg}},
-		"twice":          {{2, pg}, {2, pg}},
-		"page 0":         {{0, pg}},
-		"past the count": {{7, pg}},
-		"short page":     {{2, pg[:100]}},
+		"backwards":                 {{3, pg}, {2, pg}},
+		"twice":                     {{2, pg}, {2, pg}},
+		"page 0":                    {{0, pg}},
+		"past the count":            {{7, pg}},
+		"short page":                {{2, pg[:100]}},
+		"growth without a new page": {{2, pg}, {6, pg}},
 	}
 	for name, pages := range pageCases {
 		enc, err := NewEncoder(io.Discard, partial)
@@ -626,4 +634,45 @@ func (f *failAfter) Write(p []byte) (int, error) {
 	}
 	f.n -= len(p)
 	return len(p), nil
+}
+
+// A file that grows the database holds every page past the count it applies
+// to, up to its own count, but the lock page: SQLite writes each page it
+// adds to a database. So no page past the old end is left to the bytes an
+// older file had there.
+func TestGrowthHoldsEveryNewPage(t *testing.T) {
+	const size = 512
+	h := Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Pages: 4, PageSize: size}, Pages: 6, PageSize: size}
+	enc, err := NewEncoder(io.Discard, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.WritePage(5, compressible(size, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Finish(Hash{}); err == nil || !strings.Contains(err.Error(), "without page 6") {
+		t.Fatalf("Finish of a growth without its last page: %v", err)
+	}
+	// Across the lock page, which no file holds.
+	const big = 65536
+	lock := LockPage(big)
+	across := Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Pages: lock - 1, PageSize: big}, Pages: lock + 1, PageSize: big}
+	checkRoundTrip(t, across, []tpage{{lock + 1, compressible(big, 1)}}, Hash{})
+	// A shrink holds no page past its count.
+	shrink := Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Pages: 6, PageSize: size}, Pages: 2, PageSize: size}
+	checkRoundTrip(t, shrink, []tpage{{1, compressible(size, 1)}}, Hash{Lo: 3})
+}
+
+// A database of no page is in the state (0, 0, page size): a file that ends
+// with no page ends with the sum 0.
+func TestEmptyAfterSumsToZero(t *testing.T) {
+	h := Header{Replica: testReplica, MinTXID: 5, MaxTXID: 5, Pre: State{Sum: Hash{Lo: 4}, Pages: 3, PageSize: 512}, Pages: 0, PageSize: 512}
+	enc, err := NewEncoder(io.Discard, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Finish(Hash{Lo: 1}); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("Finish of an empty database with a sum: %v", err)
+	}
+	checkRoundTrip(t, h, nil, Hash{})
 }

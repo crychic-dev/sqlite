@@ -6,7 +6,9 @@
 package history
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"sort"
 	"unicode/utf8"
 
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -16,7 +18,11 @@ func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrInvalid}, args...)...)
 }
 
-func validState(s lsr.State) bool { return lsr.ValidPageSize(s.PageSize) }
+// validState says s can be the state of a database: a page size of SQLite,
+// and the sum 0 when there is no page.
+func validState(s lsr.State) bool {
+	return lsr.ValidPageSize(s.PageSize) && (s.Pages > 0 || s.Sum == (lsr.Hash{}))
+}
 
 // Validate reports the first rule of a head on its own that h breaks.
 func (h Head) Validate() error {
@@ -58,7 +64,9 @@ func (h Head) validRuns() error {
 	}
 	for i, r := range h.Runs {
 		switch {
-		case r.Lo < 1 || r.Lo > r.Hi+1:
+		case r.Epoch < 1:
+			return invalid("run of epoch 0")
+		case r.Lo < 1 || r.Lo-1 > r.Hi: // not r.Hi+1, which wraps at the largest TXID
 			return invalid("run %d to %d", r.Lo, r.Hi)
 		case !validState(r.Pre) || !validState(r.Post):
 			return invalid("run of epoch %d in states %v and %v", r.Epoch, r.Pre, r.Post)
@@ -138,12 +146,12 @@ func (f File) validate() error {
 		return invalid("file %v of %d bytes", k, f.Size)
 	case !validState(f.Pre) || !validState(f.Post):
 		return invalid("file %v in states %v and %v", k, f.Pre, f.Post)
-	case f.Level == Snapshot && (!f.Full || f.Min != 1):
-		return invalid("snapshot %v not a full file from TXID 1", k)
+	case (f.Level == Snapshot) != (f.Min == 1):
+		// TXID 1 is the snapshot that begins a replica, and only a snapshot
+		// starts there.
+		return invalid("file %v: a snapshot, and only a snapshot, starts at TXID 1", k)
 	case f.Min == 1 && (!f.Full || f.Pre != lsr.Empty(f.Post.PageSize)):
-		// A file from TXID 1 starts from nothing: TXID 1 is the snapshot
-		// that begins a replica. This holds the merged files to it too.
-		return invalid("file %v from TXID 1 not full from the empty database", k)
+		return invalid("snapshot %v not full from the empty database", k)
 	case !f.Full && f.Pre.PageSize != f.Post.PageSize:
 		return invalid("file %v changes the page size and is not full", k)
 	}
@@ -189,11 +197,10 @@ func (m Meta) Validate() error {
 			}
 			continue
 		}
-		// Merging never crosses a mark.
-		for _, k := range h.Marks {
-			if f.Min <= k.TXID && k.TXID < f.Max {
-				return invalid("file %v across the mark at %d", f.Key(), k.TXID)
-			}
+		// Merging never crosses a mark: the first mark at or after Min is at
+		// or after Max.
+		if i := sort.Search(len(h.Marks), func(i int) bool { return h.Marks[i].TXID >= f.Min }); i < len(h.Marks) && h.Marks[i].TXID < f.Max {
+			return invalid("file %v across the mark at %d", f.Key(), h.Marks[i].TXID)
 		}
 		if k, ok := marks[f.Min-1]; ok && k.Full && !f.Full {
 			return invalid("file %v after the full mark at %d is not full", f.Key(), k.TXID)
@@ -204,8 +211,22 @@ func (m Meta) Validate() error {
 			return invalid("snapshot mark at %d with no snapshot", k.TXID)
 		}
 	}
-	_, err := m.known()
-	return err
+	if _, err := m.known(); err != nil {
+		return err
+	}
+	// Last, as it encodes the manifest: the SHA-256 the head gives is that
+	// of these files, so that a restore, which reads the manifest and
+	// checks it, reads these.
+	if h.Manifest != nil {
+		b, err := encodeManifest(m.Manifest)
+		if err != nil {
+			return err
+		}
+		if sum := Digest(sha256.Sum256(b)); sum != h.Manifest.SHA256 {
+			return invalid("the head gives the manifest SHA-256 %v, the files are %v", h.Manifest.SHA256, sum)
+		}
+	}
+	return nil
 }
 
 // known is the TXIDs whose state the metadata says, and the state. Two
@@ -217,27 +238,29 @@ func (m Meta) known() (map[uint64]lsr.State, error) {
 	h := m.Head
 	k := map[uint64]lsr.State{}
 	var err error
-	add := func(txid uint64, s lsr.State, what string) {
+	// what says where the state comes from, for the error only: fmt would
+	// allocate for each TXID.
+	add := func(txid uint64, s lsr.State, what string, args ...any) {
 		if err != nil || txid == 0 {
 			return
 		}
 		if old, ok := k[txid]; ok && old != s {
-			err = invalid("TXID %d in state %v and, by %s, %v", txid, old, what, s)
+			err = invalid("TXID %d in state %v and, by %s, %v", txid, old, fmt.Sprintf(what, args...), s)
 			return
 		}
 		k[txid] = s
 	}
 	add(h.End.TXID, h.End.State, "the end")
 	for _, r := range h.Runs {
-		add(r.Lo-1, r.Pre, fmt.Sprintf("the pre of the run of epoch %d", r.Epoch))
-		add(r.Hi, r.Post, fmt.Sprintf("the post of the run of epoch %d", r.Epoch))
+		add(r.Lo-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
+		add(r.Hi, r.Post, "the post of the run of epoch %d", r.Epoch)
 	}
 	for _, x := range h.Marks {
 		add(x.TXID, x.State, "a mark")
 	}
 	for _, f := range m.Manifest.Files {
-		add(f.Min-1, f.Pre, fmt.Sprintf("the pre of file %v", f.Key()))
-		add(f.Max, f.Post, fmt.Sprintf("the post of file %v", f.Key()))
+		add(f.Min-1, f.Pre, "the pre of file %v", f.Key())
+		add(f.Max, f.Post, "the post of file %v", f.Key())
 	}
 	return k, err
 }
