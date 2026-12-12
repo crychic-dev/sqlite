@@ -60,7 +60,7 @@ func killHelper(name, url string) int {
 		},
 	})
 	if err != nil {
-		return fail(err)
+		return fail(fmt.Errorf("start: %w", err))
 	}
 	defer r.Close()
 	db, err := sql.Open("sqlite", "file:"+name+"?_pragma=cache_size(-64)")
@@ -70,11 +70,11 @@ func killHelper(name, url string) int {
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS t(w INTEGER, k INTEGER, pad BLOB);
 		CREATE INDEX IF NOT EXISTS tk ON t(w, k);
 		CREATE TABLE IF NOT EXISTS u(pad BLOB)`); err != nil {
-		return fail(err)
+		return fail(fmt.Errorf("making the tables: %w", err))
 	}
 	// The tables are in the replica before the first kill.
 	if err := r.Sync(context.Background()); err != nil {
-		return fail(err)
+		return fail(fmt.Errorf("first sync: %w", err))
 	}
 	if stall, err := time.ParseDuration(os.Getenv(killEnvStall)); err == nil {
 		until := time.Now().Add(stall)
