@@ -263,13 +263,14 @@ func ClockStep() time.Duration {
 }
 
 // Pauses records the pauses of the collector, which stop every goroutine:
-// the last 256 of them, so it is called as the test ends.
+// the last 256 of them, so it is called as the test ends. A pause under 1ms
+// is left out: it explains no bound, and the race detector makes many.
 func (r *Record) Pauses(since time.Time) {
 	var s debug.GCStats
 	s.PauseQuantiles = nil
 	debug.ReadGCStats(&s)
 	for i, end := range s.PauseEnd {
-		if end.Before(since) {
+		if end.Before(since) || s.Pause[i] < time.Millisecond {
 			continue
 		}
 		r.Add(end.Add(-s.Pause[i]), end, "the collector stopped the process")
@@ -339,13 +340,13 @@ func (r *Record) addIO(dir, file string, op vfs.Op, start time.Time, took time.D
 const sendPrefix = "testrecord "
 
 // Send writes to w each 5ms what the record got since it last wrote: its
-// events, the pauses of the collector, and the calls on files under way
-// for over 5ms with the time they were still under way, one line each, for
-// Receive in another process. A process the test kills tells so what held
-// it up to 5ms before it died. stop writes once more, and returns once
-// Send writes no more. Each line is one Write, so that the lines other
-// goroutines write to the same os.File do not break it. A run (AddRun)
-// goes as it was when written.
+// events, the pauses of the collector of 1ms or more (Pauses), and the
+// calls on files under way for over 5ms with the time they were still
+// under way, one line each, for Receive in another process. A process the
+// test kills tells so what held it up to 5ms before it died. stop writes
+// once more, and returns once Send writes no more. Each line is one Write,
+// so that the lines other goroutines write to the same os.File do not
+// break it. A run (AddRun) goes as it was when written.
 func (r *Record) Send(w io.Writer) (stop func()) {
 	sent, since := 0, time.Now()
 	send := func() {
@@ -357,7 +358,7 @@ func (r *Record) Send(w io.Writer) (stop func()) {
 		var s debug.GCStats
 		debug.ReadGCStats(&s)
 		for i, end := range s.PauseEnd {
-			if end.After(since) {
+			if end.After(since) && s.Pause[i] >= time.Millisecond {
 				line(event{from: end.Add(-s.Pause[i]), to: end, what: "the collector stopped the process"})
 			}
 		}
