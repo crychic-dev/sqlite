@@ -1,0 +1,453 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package headcas
+
+import (
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
+)
+
+func TestWrite(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	for end := uint64(2); end <= 10; end++ {
+		e.mustWrite(c, end)
+	}
+	if h := e.head(); h.Version != 10 || h.End.TXID != 10 || c.Base().Head.Version != 10 {
+		t.Fatalf("head version %d end %d", h.Version, h.End.TXID)
+	}
+	e.check()
+}
+
+// A version that fails the checks is not sent, and the writer goes on.
+func TestWriteCheckFails(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.mustWrite(c, 5)
+	bad := appended(c, 3) // the end goes back
+	if _, err := c.Write(context.Background(), bad, 3); !errors.Is(err, ErrCheck) || !errors.Is(err, history.ErrEndBack) {
+		t.Fatalf("Write: %v", err)
+	}
+	if len(e.store.Versions(testPath+"/head")) != 2 {
+		t.Fatal("a version that fails the checks was sent")
+	}
+	e.mustWrite(c, 6)
+	e.check()
+}
+
+// The answer lost, the write landed: confirmed by its bytes.
+func TestWriteLostAnswerLanded(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Lose} }))
+	e.mustWrite(c, 2)
+	e.store.SetFault(nil)
+	e.mustWrite(c, 3)
+	e.check()
+}
+
+// The answer lost, the write never landed: not confirmed, and the next
+// write goes over the same base.
+func TestWriteLostAnswerNotLanded(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Drop} }))
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("Write: %v", err)
+	}
+	e.store.SetFault(nil)
+	e.mustWrite(c, 3)
+	e.check()
+}
+
+// The head unread after a failed write: not confirmed. The write had
+// landed: the next write gets 412, reads it, and confirms the one before.
+func TestWriteUnknownThenEarlier(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		switch {
+		case r.Op == "PUT" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Lose}
+		case r.Op == "GET" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Fail, Status: 503}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("Write: %v", err)
+	}
+	e.store.SetFault(nil)
+	got, err := e.write(c, 3)
+	if err != nil || got.Intent != uint64(2) || got.Meta.Head.End.TXID != 2 {
+		t.Fatalf("Write: confirmed %v, %v", got.Intent, err)
+	}
+	e.mustWrite(c, 3)
+	e.check()
+}
+
+// A write held by the network lands after the writer moved on: 412, and
+// nothing changes.
+func TestWriteLateAfterMovingOn(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("Write: %v", err)
+	}
+	e.store.SetFault(nil)
+	e.mustWrite(c, 3)
+	held := e.store.Held()
+	if len(held) != 1 {
+		t.Fatalf("%d held", len(held))
+	}
+	if err := held[0].Release(); !errors.Is(err, s3.ErrPreconditionFailed) {
+		t.Fatalf("the late write: %v", err)
+	}
+	e.mustWrite(c, 4)
+	e.check()
+}
+
+// A write held by the network lands before the next: the next gets 412,
+// and the one before is confirmed.
+func TestWriteLateBeforeNext(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("Write: %v", err)
+	}
+	e.store.SetFault(nil)
+	if err := e.store.Held()[0].Release(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.write(c, 3)
+	if err != nil || got.Intent != uint64(2) {
+		t.Fatalf("Write: confirmed %v, %v", got.Intent, err)
+	}
+	e.mustWrite(c, 3)
+	e.check()
+}
+
+// 429: not confirmed, and the next write waits Hmin, which doubles up to
+// 8 seconds and goes back to 0 after a minute with no 429.
+func TestWrite429(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	slow := true
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		if slow {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 429, Code: "SlowDown"}
+		}
+		return s3mem.Fault{}
+	}))
+	var waits []time.Duration
+	for range 6 {
+		if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+			t.Fatalf("Write: %v", err)
+		}
+		waits = append(waits, c.Hmin())
+	}
+	if want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second, 8 * time.Second}; !slices.Equal(waits, want) {
+		t.Errorf("Hmin %v, want %v", waits, want)
+	}
+	slow = false
+	e.sleeps = nil
+	e.mustWrite(c, 2)
+	if !slices.Equal(e.sleeps, []time.Duration{8 * time.Second}) {
+		t.Errorf("slept %v before the write, want 8s", e.sleeps)
+	}
+	e.advance(time.Minute)
+	if c.Hmin() != 0 {
+		t.Errorf("Hmin %v a minute after the last 429", c.Hmin())
+	}
+	e.sleeps = nil
+	e.mustWrite(c, 3)
+	if len(e.sleeps) != 0 {
+		t.Errorf("slept %v", e.sleeps)
+	}
+	e.check()
+}
+
+// 412 to a write over the ETag the head still has, twice in a row: the
+// store does not keep conditional writes, and the writer stops.
+func TestWrite412Twice(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		return s3mem.Fault{Action: s3mem.Fail, Status: 412, Code: "PreconditionFailed"}
+	}))
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("first 412: %v", err)
+	}
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNoConditionalWrites) {
+		t.Fatalf("second 412: %v", err)
+	}
+	e.store.SetFault(nil)
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNoConditionalWrites) || !errors.Is(c.Err(), ErrNoConditionalWrites) {
+		t.Fatalf("after: %v", err)
+	}
+	if len(e.store.Versions(testPath+"/head")) != 1 {
+		t.Error("written after it stopped")
+	}
+}
+
+// One 412 and then a write that lands: the count starts again.
+func TestWrite412Once(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	n := 0
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		n++
+		if n%2 == 1 {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 412, Code: "PreconditionFailed"}
+		}
+		return s3mem.Fault{}
+	}))
+	for end := uint64(2); end <= 4; end++ {
+		if _, err := e.write(c, end); !errors.Is(err, ErrNotConfirmed) {
+			t.Fatalf("Write: %v", err)
+		}
+		e.mustWrite(c, end)
+	}
+	e.check()
+}
+
+// The head deleted: ErrHeadMissing, and the writer stops.
+func TestWriteHeadMissing(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.Delete(context.Background(), testPath+"/head")
+	if _, err := e.write(c, 2); !errors.Is(err, ErrHeadMissing) {
+		t.Fatalf("Write: %v", err)
+	}
+	if _, err := e.write(c, 2); !errors.Is(err, ErrHeadMissing) {
+		t.Fatalf("Write after: %v", err)
+	}
+}
+
+// cloneCommitter is a twin of c: a machine cloned with its memory, its
+// disk copied to the disk name.
+func cloneCommitter(t *testing.T, e *env, c *Committer, name string) *Committer {
+	t.Helper()
+	b, err := os.ReadFile(c.cfg.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := e.stateFile(name)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	twin := *c
+	twin.cfg.StateFile = path
+	twin.pending = slices.Clone(c.pending)
+	twin.st.Attempts = slices.Clone(c.st.Attempts)
+	return &twin
+}
+
+// Twins write different versions: one wins, the other stops with a fork
+// that is a lower bound.
+func TestWriteTwins(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 3)
+	e.mustWrite(a, 4)
+	b := cloneCommitter(t, e, a, "b")
+	e.mustWrite(a, 5)
+	_, err := e.write(b, 6)
+	var to *TakenOverError
+	if !errors.As(err, &to) || !to.Fork.LowerBound || to.Fork.TXID != 4 {
+		t.Fatalf("the twin: %v %+v", err, to)
+	}
+	e.mustWrite(a, 7)
+	e.check()
+}
+
+// Twins cloned while a write was out: both confirm it, and at the next
+// write one wins.
+func TestWriteTwinsInFlight(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
+	if _, err := e.write(a, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatal(err)
+	}
+	e.store.SetFault(nil)
+	b := cloneCommitter(t, e, a, "b")
+	if err := e.store.Held()[0].Release(); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*Committer{a, b} {
+		got, err := e.write(c, 3)
+		if c == a && (err != nil || got.Intent != uint64(2)) {
+			t.Fatalf("a: %v %v", got.Intent, err)
+		}
+		if c == b && (err != nil || got.Intent != uint64(2)) {
+			t.Fatalf("b: %v %v", got.Intent, err)
+		}
+	}
+	e.mustWrite(b, 3)
+	if _, err := e.write(a, 3); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("a: %v", err)
+	}
+	e.check()
+}
+
+// Two writers race: one runs, another takes it over with a token while it
+// writes. At most one of them writes each version, the history stays one
+// line, and the one taken over stops.
+func TestWriteRaceTakeOver(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	var wg sync.WaitGroup
+	var aerr error
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for end := uint64(2); ; end++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			time.Sleep(5 * time.Millisecond)
+			if _, err := e.write(a, end); err != nil {
+				if errors.Is(err, ErrNotConfirmed) {
+					end--
+					continue
+				}
+				aerr = err
+				return
+			}
+		}
+	}()
+	time.Sleep(10 * time.Millisecond)
+	var b *Committer
+	for b == nil {
+		_, err := e.start("b", local(0), Options{})
+		var ow *OtherWriterError
+		if !errors.As(err, &ow) {
+			t.Fatalf("Start b: %v", err)
+		}
+		s, err := e.start("b", local(0), Options{TakeOver: ow.Token})
+		if err == nil {
+			b = s.Committer
+		} else if !errors.Is(err, ErrOtherWriter) {
+			t.Fatalf("Start b with the token: %v", err)
+		}
+	}
+	wg.Wait()
+	close(stop)
+	if !errors.Is(aerr, ErrTakenOver) {
+		t.Fatalf("a stopped with %v", aerr)
+	}
+	e.mustWrite(b, b.Base().Head.End.TXID+1)
+	e.check()
+}
+
+// A crash after the state file recorded a write and before it went out:
+// the next start reads the head it based the write on, its own.
+func TestWriteCrashBeforeSend(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.mustWrite(c, 2)
+	c.cfg.beforeSend = func([]byte) error { return errCrash }
+	if _, err := e.write(c, 3); !errors.Is(err, errCrash) {
+		t.Fatalf("Write: %v", err)
+	}
+	st, _, _ := LoadState(e.stateFile("a"))
+	if len(st.Attempts) != 1 {
+		t.Fatalf("state %+v", st)
+	}
+	if s, err := e.start("a", local(3), Options{}); err != nil || s.Mode != Resume {
+		t.Fatalf("Start: %v", err)
+	}
+	e.check()
+}
+
+// The same, with the write landed and its answer lost by the crash: the
+// head is one the state file recorded, a restart.
+func TestWriteCrashAfterSend(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.mustWrite(c, 2)
+	// The process dies with its write out: no answer, and no read of the
+	// head after it.
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		switch {
+		case r.Op == "PUT" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Lose}
+		case r.Op == "GET" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Drop}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := c.Write(context.Background(), appended(c, 3), 3); err == nil {
+		t.Fatal("Write: no error")
+	}
+	e.store.SetFault(nil)
+	if e.head().End.TXID != 3 {
+		t.Fatal("the write did not land")
+	}
+	s, err := e.start("a", local(3), Options{})
+	if err != nil || s.Mode != Resume || s.TookOver {
+		t.Fatalf("Start: %v", err)
+	}
+	e.check()
+}
+
+// A writer taken over stops: every write after gives the same error, and
+// none goes out.
+func TestWriteStopsAfterTakenOver(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	var ow *OtherWriterError
+	if _, err := e.start("b", local(1), Options{}); !errors.As(err, &ow) {
+		t.Fatal(err)
+	}
+	e.mustStart("b", local(1), Options{TakeOver: ow.Token})
+	if _, err := e.write(a, 2); !errors.Is(err, ErrTakenOver) {
+		t.Fatal(err)
+	}
+	n := len(e.store.Versions(testPath + "/head"))
+	if _, err := e.write(a, 2); !errors.Is(err, ErrTakenOver) || len(e.store.Versions(testPath+"/head")) != n {
+		t.Fatalf("Write after: %v", err)
+	}
+	e.check()
+}
+
+func TestFork(t *testing.T) {
+	h := history.Head{Epoch: 5, Marks: []history.Mark{
+		{TXID: 10, Snapshot: true},
+		{TXID: 20, Start: history.Span{From: 2, To: 4}},
+		{TXID: 30, Start: history.Span{From: 4, To: 5}},
+	}}
+	for _, tc := range []struct {
+		epoch, end uint64
+		want       Fork
+	}{
+		{2, 15, Fork{TXID: 20}},
+		{3, 15, Fork{TXID: 20}},
+		{4, 25, Fork{TXID: 30}},
+		{5, 33, Fork{TXID: 33, LowerBound: true}},
+		{5, 8, Fork{BeforeOldest: true, Oldest: 10}},
+		{1, 8, Fork{BeforeOldest: true, Oldest: 10}},
+	} {
+		if got := forkOf(h, tc.epoch, tc.end); got != tc.want {
+			t.Errorf("epoch %d end %d: %+v, want %+v", tc.epoch, tc.end, got, tc.want)
+		}
+	}
+}

@@ -1,0 +1,498 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package headcas
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/lsr"
+	"github.com/liustack/sqlite/replica/internal/s3"
+)
+
+// Options are what a person gives Start.
+type Options struct {
+	// TakeOver is a token of OtherWriterError: this machine takes over
+	// the version of the head it was given for, and no other.
+	TakeOver string
+	// AcceptLocal is a token of DivergedError: the local database goes
+	// after the end of the version of the head it was given for, in the
+	// state it was given for.
+	AcceptLocal string
+	// AlwaysTakeOver takes over with no token when the local database is
+	// empty, for a machine that restores at each start.
+	AlwaysTakeOver bool
+}
+
+// Local is what Start needs to know of the local database.
+type Local struct {
+	// Empty says the database holds nothing.
+	Empty bool
+	// State, TXID and Time are where the local history ends, for
+	// DivergedError and its token.
+	State lsr.State
+	TXID  uint64
+	Time  int64
+	// Reaches says whether the local history gets to end: it has end.TXID
+	// in end.State, or the database is in end.State. For an empty
+	// database: the staged files after end follow it, or there are none.
+	Reaches func(end history.Point) bool
+}
+
+// Mode is what Start found to do after the head.
+type Mode int
+
+const (
+	// Created: a new replica, whose first version names the snapshot
+	// Create uploaded. Nothing else to upload.
+	Created Mode = iota + 1
+	// Resume: the database reaches the end. Upload what it has after it.
+	Resume
+	// Fill: the database is empty. Restore the end into it.
+	Fill
+	// Accept: the database does not reach the end, and a token accepts it
+	// as it is: it goes after the end as a full file.
+	Accept
+)
+
+func (m Mode) String() string {
+	switch m {
+	case Created:
+		return "created"
+	case Resume:
+		return "resume"
+	case Fill:
+		return "fill"
+	case Accept:
+		return "accept"
+	}
+	return fmt.Sprintf("Mode(%d)", int(m))
+}
+
+// Started is what Start did.
+type Started struct {
+	// Committer writes the versions of the new epoch, over the version
+	// that began it.
+	Committer *Committer
+	Mode      Mode
+	// TookOver says a token or AlwaysTakeOver took the replica over from
+	// another writer.
+	TookOver bool
+	// NewReplica, when not nil, says a new replica was made at this URL
+	// by a disk that wrote another one before.
+	NewReplica *NewReplica
+}
+
+// NewReplica is a new replica made by a disk that wrote another one.
+type NewReplica struct {
+	OldURL     string
+	OldReplica history.ID
+	OldEnd     uint64 // the end of the old replica this disk last knew
+	Replica    history.ID
+}
+
+// Create uploads the snapshot of TXID 1 of the local database to the
+// keys of epoch 1 of the layout, and the manifest that names it, and
+// gives the first version: its runs, marks, end and manifest. Start sets
+// the rest of the head.
+type Create func(ctx context.Context, l history.Layout) (history.Meta, error)
+
+// retryWait is the wait before a write of the head at start is sent again
+// after no answer.
+const retryWait = time.Second
+
+// Start decides whether this machine writes the replica at cfg.Path, and
+// begins its epoch (design 6.4). It writes nothing to the bucket when it
+// refuses: ErrOtherWriter, ErrDiverged, ErrHeadMissing. It goes on
+// sending a write that had no answer until ctx is done.
+func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create) (*Started, error) {
+	cfg.defaults()
+	st, ok, err := LoadState(cfg.StateFile)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		st = State{Lineage: newID()}
+		if err := SaveState(cfg.StateFile, st); err != nil {
+			return nil, err
+		}
+	}
+	s := &starter{c: &Committer{cfg: cfg, st: st}, local: l, opt: opt, create: create}
+	return s.run(ctx)
+}
+
+type starter struct {
+	c      *Committer
+	local  Local
+	opt    Options
+	create Create
+	probed bool
+}
+
+// errAgain: a write of the head of a process of this disk before landed.
+// The start reads the head again.
+var errAgain = errors.New("headcas: the head changed to a write of this disk")
+
+func (s *starter) run(ctx context.Context) (*Started, error) {
+	c := s.c
+	for {
+		raw, etag, err := c.cfg.Store.GetObject(ctx, c.cfg.Path+"/head", headLimit)
+		if errors.Is(err, s3.ErrNotFound) {
+			var done *Started
+			done, raw, etag, err = s.noHead(ctx)
+			if done != nil || err != nil {
+				return done, err
+			}
+		} else if err != nil {
+			return nil, err
+		}
+		done, err := s.decide(ctx, raw, etag)
+		if errors.Is(err, errAgain) {
+			continue
+		}
+		return done, err
+	}
+}
+
+// noHead is step 3 with no head at the path. It makes a replica, and gives
+// the head another writer made meanwhile, or the head this disk recorded
+// and sent again, for step 4.
+func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag string, err error) {
+	c, st := s.c, s.c.st
+	cr := st.Creating
+	switch {
+	case st.Base == nil && len(st.Attempts) == 1 && cr != nil && cr.URL == c.cfg.URL:
+		// A write that makes the head was sent, with no outcome known:
+		// the same bytes again, if what they name is still there.
+		raw := st.Attempts[0]
+		m, err := s.namedThere(ctx, raw)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		c.layout = history.Layout{Path: c.cfg.Path, Replica: m.Head.Replica}
+		c.pending = []attempt{{raw: raw, meta: m}}
+		return s.sendCreate(ctx)
+	case cr != nil && cr.URL == c.cfg.URL:
+		// A replica was being made here and no write of its head went
+		// out. Its objects stay: a machine started from an image of this
+		// disk may be making the same one. A new ID.
+		return s.newReplica(ctx)
+	}
+	// A write that makes a head at another URL is left as it is: the
+	// objects it names are there, not here.
+	var ids []string
+	var newest time.Time
+	for o, err := range c.cfg.Store.List(ctx, c.cfg.Path+"/", "") {
+		if err != nil {
+			return nil, nil, "", err
+		}
+		rest := strings.TrimPrefix(o.Key, c.cfg.Path+"/")
+		if strings.HasPrefix(rest, "probe/") {
+			continue
+		}
+		id, _, _ := strings.Cut(rest, "/")
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+		if o.LastModified.After(newest) {
+			newest = o.LastModified
+		}
+	}
+	if len(ids) > 0 || st.URL == c.cfg.URL && st.Replica != (history.ID{}) {
+		return nil, nil, "", &HeadMissingError{Replicas: ids, Newest: newest}
+	}
+	return s.newReplica(ctx)
+}
+
+// namedThere reads the manifest the first version raw names, and finds
+// each of its files: a path emptied since gives ErrHeadMissing.
+func (s *starter) namedThere(ctx context.Context, raw []byte) (history.Meta, error) {
+	h, err := history.DecodeHead(raw)
+	if err != nil {
+		return history.Meta{}, fmt.Errorf("headcas: the write of the head the state file recorded: %w", err)
+	}
+	l := history.Layout{Path: s.c.cfg.Path, Replica: h.Replica}
+	m, err := s.c.readManifest(ctx, l, h)
+	if errors.Is(err, s3.ErrNotFound) {
+		return history.Meta{}, fmt.Errorf("%w: the manifest of the head this machine sent is gone: %w", ErrHeadMissing, err)
+	} else if err != nil {
+		return history.Meta{}, err
+	}
+	for _, f := range m.Manifest.Files {
+		if _, err := s.c.cfg.Store.Head(ctx, l.Key(f.Key())); errors.Is(err, s3.ErrNotFound) {
+			return history.Meta{}, fmt.Errorf("%w: a file of the head this machine sent is gone: %w", ErrHeadMissing, err)
+		} else if err != nil {
+			return history.Meta{}, err
+		}
+	}
+	return m, nil
+}
+
+// readManifest is the meta of the head h: h and the manifest it names.
+func (c *Committer) readManifest(ctx context.Context, l history.Layout, h history.Head) (history.Meta, error) {
+	m := history.Meta{Head: h}
+	r := h.Manifest
+	if r == nil {
+		return m, nil
+	}
+	b, _, err := c.cfg.Store.GetObject(ctx, l.Manifest(r.Epoch, r.N), manifestLimit)
+	if err != nil {
+		return history.Meta{}, err
+	}
+	if m.Manifest, err = history.DecodeManifest(b, r.SHA256); err != nil {
+		return history.Meta{}, err
+	}
+	return m, nil
+}
+
+// newReplica makes a new replica at the empty path (step 3, a new
+// replica).
+func (s *starter) newReplica(ctx context.Context) (*Started, []byte, string, error) {
+	c := s.c
+	id := newID()
+	var ev *NewReplica
+	if c.st.Replica != (history.ID{}) {
+		ev = &NewReplica{OldURL: c.st.URL, OldReplica: c.st.Replica, OldEnd: c.st.End, Replica: id}
+	}
+	c.st.Creating = &Creating{URL: c.cfg.URL, Replica: id}
+	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
+		return nil, nil, "", err
+	}
+	if err := s.probe(ctx); err != nil {
+		return nil, nil, "", err
+	}
+	if c.cfg.beforeCreate != nil {
+		if err := c.cfg.beforeCreate(); err != nil {
+			return nil, nil, "", err
+		}
+	}
+	c.layout = history.Layout{Path: c.cfg.Path, Replica: id}
+	m, err := s.create(ctx, c.layout)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	h := &m.Head
+	h.Format, h.Replica, h.Version, h.Epoch, h.Prev = history.Format, id, 1, 1, history.Digest{}
+	h.Writer = c.writer()
+	if err := history.CheckFirst(m); err != nil {
+		return nil, nil, "", fmt.Errorf("%w: %w", ErrCheck, err)
+	}
+	raw, err := history.EncodeHead(*h)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("%w: %w", ErrCheck, err)
+	}
+	c.st.Base, c.st.Attempts = nil, [][]byte{raw}
+	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
+		return nil, nil, "", err
+	}
+	c.pending = []attempt{{raw: raw, meta: m}}
+	done, raw2, etag, err := s.sendCreate(ctx)
+	if done != nil {
+		done.NewReplica = ev
+	}
+	return done, raw2, etag, err
+}
+
+// sendCreate sends the write that makes the head, pending[0], with
+// If-None-Match, until it is known: made by it (a Started when this
+// process made it, the head for step 4 when a process before did), or
+// another head for step 4.
+func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, error) {
+	c := s.c
+	raw := c.pending[0].raw
+	for first := true; ; first = false {
+		if !first {
+			if err := c.cfg.Sleep(ctx, max(c.Hmin(), retryWait)); err != nil {
+				return nil, nil, "", err
+			}
+		}
+		if c.cfg.beforeSend != nil {
+			if err := c.cfg.beforeSend(raw); err != nil {
+				return nil, nil, "", err
+			}
+		}
+		etag, err := c.cfg.Store.PutObject(ctx, c.layout.Head(), bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfNoneMatch: true, Once: true})
+		c.lastSent = c.cfg.Now()
+		if err == nil {
+			return s.created(etag)
+		}
+		var e *s3.Error
+		if errors.As(err, &e) && e.StatusCode == 429 {
+			c.slowDown()
+		}
+		got, getag, gerr := c.cfg.Store.GetObject(ctx, c.layout.Head(), headLimit)
+		switch {
+		case errors.Is(gerr, s3.ErrNotFound), gerr != nil:
+			// Not made yet, or not known: the same bytes again.
+			if ctx.Err() != nil {
+				return nil, nil, "", fmt.Errorf("%w, and reading the head: %w", err, gerr)
+			}
+			continue
+		case bytes.Equal(got, raw):
+			return s.created(getag)
+		}
+		// Another writer made the head first. The write of this one can
+		// land only where the head is gone, and a head gone from a path
+		// that had one is ErrHeadMissing, not a reason to send this write
+		// again: the state file forgets it. Its objects stay.
+		c.st.Creating, c.st.Base, c.st.Attempts = nil, nil, nil
+		c.pending = nil
+		if err := SaveState(c.cfg.StateFile, c.st); err != nil {
+			return nil, nil, "", err
+		}
+		return nil, got, getag, nil
+	}
+}
+
+// created: the write that makes the head landed, with ETag etag. The
+// state file records it as the base at once.
+func (s *starter) created(etag string) (*Started, []byte, string, error) {
+	c := s.c
+	a := c.pending[0]
+	fresh := bytes.Equal(a.meta.Head.Writer.Process[:], c.cfg.Process[:])
+	c.confirm(0, etag)
+	h := c.base.Head
+	c.st.URL, c.st.Replica, c.st.Creating = c.cfg.URL, h.Replica, nil
+	c.st.Epoch, c.st.End = 1, h.End.TXID
+	c.st.Base, c.st.Attempts = &Base{Version: 1, SHA256: sha256.Sum256(c.baseRaw)}, nil
+	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
+		return nil, nil, "", err
+	}
+	if !fresh {
+		// Made by a write a process before sent: its epoch and the count
+		// of its objects are not this process's. A restart.
+		return nil, c.baseRaw, etag, nil
+	}
+	c.epoch = 1
+	return &Started{Committer: c, Mode: Created}, nil, "", nil
+}
+
+// decide is steps 4 to 6 over the head raw.
+func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started, error) {
+	c, st := s.c, s.c.st
+	h, err := history.DecodeHead(raw)
+	if err != nil {
+		return nil, fmt.Errorf("headcas: the head: %w", err)
+	}
+	sum := history.Digest(sha256.Sum256(raw))
+	atBase := st.Base != nil && st.Base.SHA256 == sum
+	restart := atBase || slices.ContainsFunc(st.Attempts, func(b []byte) bool { return bytes.Equal(b, raw) })
+	tookOver := false
+	if !restart {
+		switch {
+		case s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h):
+		case s.opt.AlwaysTakeOver && s.local.Empty:
+		default:
+			return nil, c.otherWriter(h)
+		}
+		tookOver = true
+	}
+	l := history.Layout{Path: c.cfg.Path, Replica: h.Replica}
+	m, err := c.readManifest(ctx, l, h)
+	if err != nil {
+		return nil, fmt.Errorf("headcas: the manifest of the head: %w", err)
+	}
+
+	mode := Resume
+	if s.local.Empty {
+		mode = Fill
+	}
+	if !s.local.Reaches(h.End) {
+		if s.opt.AcceptLocal == "" || s.opt.AcceptLocal != AcceptToken(h, s.local.State) {
+			return nil, &DivergedError{Token: AcceptToken(h, s.local.State), Local: s.local.TXID, LocalTime: s.local.Time,
+				LocalState: s.local.State, End: h.End}
+		}
+		mode = Accept
+	}
+
+	if !s.probed {
+		if err := s.probe(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	// Step 6: the new epoch.
+	c.layout = l
+	c.base, c.baseRaw, c.baseETag = m, raw, etag
+	c.pending, c.previous = nil, nil
+	if atBase {
+		c.previous = slices.Clone(st.Attempts)
+	}
+	if st.Replica != h.Replica || st.URL != c.cfg.URL {
+		c.st.URL, c.st.Replica, c.st.Epoch, c.st.End = c.cfg.URL, h.Replica, 0, 0
+	}
+	if cr := c.st.Creating; cr != nil && cr.URL == c.cfg.URL {
+		c.st.Creating = nil
+	}
+	c.epoch = h.Epoch + 1
+	next, err := newEpoch(m, c.epoch)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCheck, err)
+	}
+	for {
+		r, err := c.try(ctx, next, nil)
+		if err != nil {
+			return nil, err
+		}
+		switch r.kind {
+		case confirmed:
+			return &Started{Committer: c, Mode: mode, TookOver: tookOver}, nil
+		case previous:
+			// A write of a process before landed: the head is this disk's.
+			// Read it again and start over it.
+			return nil, errAgain
+		case other:
+			oh, err := history.DecodeHead(r.head)
+			if err != nil {
+				return nil, fmt.Errorf("headcas: the head: %w", err)
+			}
+			return nil, c.otherWriter(oh)
+		case missing:
+			return nil, ErrHeadMissing
+		case noConditional:
+			return nil, fmt.Errorf("%w: 412 twice to a write over the ETag the head has", ErrNoConditionalWrites)
+		}
+		if err := c.cfg.Sleep(ctx, max(c.Hmin(), retryWait)); err != nil {
+			return nil, fmt.Errorf("%w: %w", err, r.cause)
+		}
+	}
+}
+
+// otherWriter is ErrOtherWriter for the head h, with the fork when this
+// disk wrote the replica.
+func (c *Committer) otherWriter(h history.Head) error {
+	e := &OtherWriterError{Token: TakeOverToken(h), Replica: h.Replica, Version: h.Version,
+		Host: h.Writer.Host, PID: h.Writer.PID, End: h.End}
+	if st := c.st; st.Replica == h.Replica && st.Epoch > 0 {
+		f := forkOf(h, st.Epoch, st.End)
+		e.Fork = &f
+	}
+	return e
+}
+
+// newEpoch is the version after m that begins epoch: the same end and
+// manifest, the empty runs gone, an empty run of the epoch after the end,
+// and a start mark at the end.
+func newEpoch(m history.Meta, epoch uint64) (history.Meta, error) {
+	h := m.Head
+	next := m
+	next.Head.Epoch = epoch
+	runs := slices.DeleteFunc(slices.Clone(h.Runs), history.Run.Empty)
+	next.Head.Runs = append(runs, history.Run{Epoch: epoch, Lo: h.End.TXID + 1, Hi: h.End.TXID, Pre: h.End.State, Post: h.End.State})
+	marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Start: history.Span{From: h.Epoch, To: epoch}})
+	if err != nil {
+		return history.Meta{}, err
+	}
+	next.Head.Marks = marks
+	return next, nil
+}

@@ -1,0 +1,156 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package headcas
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/liustack/sqlite/replica/internal/history"
+)
+
+// State is what the staging folder of a database keeps of the head: who
+// this disk is, which replica it writes, and every write of the head it
+// sent and has not seen the outcome of. It is written to its file, and
+// that is on the disk, before each write of the head goes out, so that
+// the disk knows a head it sent after any crash.
+type State struct {
+	// Lineage is the random ID of the staging folder, made once.
+	Lineage history.ID
+	// URL and Replica are the replica this disk writes, or last wrote:
+	// zero for none.
+	URL     string
+	Replica history.ID
+	// Epoch and End are the epoch of the last version of the head of
+	// Replica this disk confirmed and its end, or an end before it: an
+	// end in the history in any case. Zero for none.
+	Epoch uint64
+	End   uint64
+	// Creating is a replica this disk began to make and whose first head
+	// it has not confirmed.
+	Creating *Creating
+	// Base is the version of the head the Attempts write over: nil when
+	// they make the head.
+	Base *Base
+	// Attempts are the writes of the head over Base sent so far, each
+	// byte for byte.
+	Attempts [][]byte
+}
+
+// Creating is a replica being made.
+type Creating struct {
+	URL     string
+	Replica history.ID
+}
+
+// Base is a version of the head, by its number and the SHA-256 of its
+// bytes.
+type Base struct {
+	Version uint64
+	SHA256  history.Digest
+}
+
+const stateFormat = 1
+
+type jsonState struct {
+	Format   int           `json:"format"`
+	Lineage  history.ID    `json:"lineage"`
+	URL      string        `json:"url,omitempty"`
+	Replica  *history.ID   `json:"replica,omitempty"`
+	Epoch    uint64        `json:"epoch,omitempty"`
+	End      uint64        `json:"end,omitempty"`
+	Creating *jsonCreating `json:"creating,omitempty"`
+	Base     *jsonBase     `json:"base,omitempty"`
+	// Attempts are bytes, which JSON keeps as base64, so they read back
+	// exactly.
+	Attempts [][]byte `json:"attempts,omitempty"`
+}
+
+type jsonCreating struct {
+	URL     string     `json:"url"`
+	Replica history.ID `json:"replica"`
+}
+
+type jsonBase struct {
+	Version uint64         `json:"version"`
+	SHA256  history.Digest `json:"sha256"`
+}
+
+// LoadState reads the state file at path. ok is false when there is
+// none. A file that does not read is an error: a new lineage in its place
+// would make this disk a stranger to its own replica.
+func LoadState(path string) (s State, ok bool, err error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return State{}, false, nil
+	} else if err != nil {
+		return State{}, false, err
+	}
+	var j jsonState
+	if err := json.Unmarshal(b, &j); err != nil {
+		return State{}, false, fmt.Errorf("headcas: the state file %s: %w", path, err)
+	}
+	if j.Format != stateFormat || j.Lineage == (history.ID{}) {
+		return State{}, false, fmt.Errorf("headcas: the state file %s: format %d, lineage %v", path, j.Format, j.Lineage)
+	}
+	s = State{Lineage: j.Lineage, URL: j.URL, Epoch: j.Epoch, End: j.End, Attempts: j.Attempts}
+	if j.Replica != nil {
+		s.Replica = *j.Replica
+	}
+	if c := j.Creating; c != nil {
+		s.Creating = &Creating{URL: c.URL, Replica: c.Replica}
+	}
+	if b := j.Base; b != nil {
+		s.Base = &Base{Version: b.Version, SHA256: b.SHA256}
+	}
+	return s, true, nil
+}
+
+// SaveState writes s as the state file at path: to a new file, which is
+// synced, renamed over the old one, and then the folder synced, so that
+// after a crash the file is s or the one before, whole.
+func SaveState(path string, s State) error {
+	j := jsonState{Format: stateFormat, Lineage: s.Lineage, URL: s.URL, Epoch: s.Epoch, End: s.End, Attempts: s.Attempts}
+	if s.Replica != (history.ID{}) {
+		r := s.Replica
+		j.Replica = &r
+	}
+	if c := s.Creating; c != nil {
+		j.Creating = &jsonCreating{URL: c.URL, Replica: c.Replica}
+	}
+	if b := s.Base; b != nil {
+		j.Base = &jsonBase{Version: b.Version, SHA256: b.SHA256}
+	}
+	b, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = rename(tmp, path)
+	}
+	if err == nil {
+		err = syncDir(filepath.Dir(path))
+	}
+	if err != nil {
+		return fmt.Errorf("headcas: writing the state file: %w", err)
+	}
+	return nil
+}

@@ -1,0 +1,120 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package headcas
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
+)
+
+// Each way a store breaks the rules fails the probe at its step, and the
+// start writes nothing of the replica.
+func TestProbeRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		modes s3mem.Modes
+		step  string
+	}{
+		{s3mem.Modes{IgnoreIfNoneMatch: true}, history.ProbePut},
+		{s3mem.Modes{IgnoreMultipartIfNoneMatch: true}, history.ProbeMultipart},
+		{s3mem.Modes{MatchMissingWrites: true}, history.ProbeMatchMissing},
+		{s3mem.Modes{IgnoreIfMatch: true}, history.ProbeMatchWrong},
+	} {
+		e := newEnv(t)
+		e.store.SetModes(tc.modes)
+		_, err := e.start("a", local(1), Options{})
+		if !errors.Is(err, ErrNoConditionalWrites) || !strings.Contains(err.Error(), tc.step) {
+			t.Errorf("%+v: %v, want the step %s", tc.modes, err, tc.step)
+		}
+		for _, k := range e.store.Keys() {
+			if !strings.HasPrefix(k, testPath+"/probe/") {
+				t.Errorf("%+v: %s written", tc.modes, k)
+			}
+		}
+	}
+}
+
+// A store as R2: 412 for If-Match on no object, one write of a key a
+// second. The probe passes, waiting between writes of one key.
+func TestProbeR2(t *testing.T) {
+	e := newEnv(t)
+	e.store.SetModes(s3mem.Modes{MatchMissing412: true, RatePerKey: time.Second})
+	if _, err := e.start("a", local(1), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	e.check()
+}
+
+// A probe that gets 429 more than three times at a step: the store is
+// slowing down, an error to try again, not ErrNoConditionalWrites.
+func TestProbe429(t *testing.T) {
+	e := newEnv(t)
+	n := 0
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		if r.Op == "PUT" && strings.HasSuffix(r.Key, "/"+history.ProbeMatchWrong) {
+			n++
+			return s3mem.Fault{Action: s3mem.Fail, Status: 429, Code: "SlowDown"}
+		}
+		return s3mem.Fault{}
+	})
+	_, err := e.start("a", local(1), Options{})
+	if !errors.Is(err, ErrSlowDown) || errors.Is(err, ErrNoConditionalWrites) || n != 4 {
+		t.Fatalf("Start: %v after %d tries", err, n)
+	}
+	// Twice is fine.
+	e = newEnv(t)
+	n = 0
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		if r.Op == "PUT" && strings.HasSuffix(r.Key, "/"+history.ProbeMatchWrong) && n < 2 {
+			n++
+			return s3mem.Fault{Action: s3mem.Fail, Status: 429, Code: "SlowDown"}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := e.start("a", local(1), Options{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The probe deletes the objects a crashed probe of this disk left an hour
+// ago or more, and nothing else under probe/.
+func TestProbeCleansItsOwn(t *testing.T) {
+	e := newEnv(t)
+	cfg := e.config("a")
+	// The disk has its lineage.
+	if _, err := Start(context.Background(), cfg, local(1), Options{}, e.create); err != nil {
+		t.Fatal(err)
+	}
+	st, _, _ := LoadState(cfg.StateFile)
+	own := history.ProbeKey(testPath, st.Lineage, newID(), history.ProbePut)
+	young := history.ProbeKey(testPath, st.Lineage, newID(), history.ProbeMatchRight)
+	keep := []string{
+		history.ProbeKey(testPath, newID(), newID(), history.ProbePut), // another disk's
+		testPath + "/probe/" + st.Lineage.String() + ".x/put",          // not a probe key
+		history.ProbeKey(testPath, st.Lineage, newID(), history.ProbePut) + "/more",
+		testPath + "/probe/" + st.Lineage.String() + "." + newID().String() + "/other-step",
+	}
+	for _, k := range append([]string{own}, keep...) {
+		e.put(k, []byte("x"))
+	}
+	e.advance(time.Hour)
+	e.put(young, []byte("x"))
+	if _, err := e.start("a", local(1), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	got := e.keysUnder(testPath + "/probe/")
+	want := append(slices.Clone(keep), young)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("probe keys %v, want %v", got, want)
+	}
+}
