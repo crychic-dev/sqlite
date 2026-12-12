@@ -514,3 +514,50 @@ func TestWriteDroppedNotNamedAgain(t *testing.T) {
 	e.mustWrite(c, 4)
 	e.check()
 }
+
+// Writes the store refused with an answer never land: the state file
+// keeps only the writes whose outcome is not known, and stays small
+// through a long run of 429.
+func TestWriteRefusedLeaveTheStateFile(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	var action s3mem.Action
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		return s3mem.Fault{Action: action, Status: 429, Code: "SlowDown"}
+	}))
+	// One write with no answer: it may land, it stays.
+	action = s3mem.Drop
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatal(err)
+	}
+	action = s3mem.Fail
+	for range 200 {
+		if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+			t.Fatal(err)
+		}
+	}
+	st, _, err := LoadState(e.stateFile("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The one with no answer, and the last one, recorded before it went.
+	if len(st.Attempts) != 2 || len(c.pending) != 1 {
+		t.Fatalf("%d writes in the state file, %d pending, after 200 answered 429", len(st.Attempts), len(c.pending))
+	}
+	if info, _ := os.Stat(e.stateFile("a")); info.Size() > 16<<10 {
+		t.Errorf("the state file is %d bytes", info.Size())
+	}
+	for _, status := range []int{400, 403, 404, 409, 412} {
+		action = s3mem.Fail
+		e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+			return s3mem.Fault{Action: action, Status: status}
+		}))
+		e.write(c, 2)
+		if len(c.pending) != 1 {
+			t.Errorf("%d: %d pending", status, len(c.pending))
+		}
+	}
+	e.store.SetFault(nil)
+	e.mustWrite(c, 2)
+	e.check()
+}

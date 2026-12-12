@@ -275,6 +275,12 @@ func (c *Committer) settle(ctx context.Context, putErr error) result {
 	if e := (*s3.Error)(nil); errors.As(putErr, &e) {
 		status = e.StatusCode
 	}
+	if status >= 400 && status < 500 {
+		// The store answered the write and refused it: it never lands.
+		// It leaves the writes pending, and the state file at the next
+		// write, which keeps only writes whose outcome is not known.
+		c.pending = c.pending[:len(c.pending)-1]
+	}
 	switch {
 	case errors.Is(err, s3.ErrNotFound):
 		return result{kind: missing, cause: putErr}
