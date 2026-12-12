@@ -189,6 +189,13 @@ var pollModes = []struct{ name, dsn string }{
 // fires it within 300ms: the driver's, and the sqlite3 shell's. What it
 // committed can be read once it fired. No read that finds nothing new
 // fires it.
+//
+// The poller fires at its first read after the commit
+// (TestPollFirstReadAfterCommit), and that read reads the file. While other
+// programs write the disk hard, the system can hold one read of the file
+// hundreds of milliseconds. So the 300ms may pass by the time reads of the
+// files of this process that took over 5ms ran in it (record), and a
+// signal later than that fails the test with what happened.
 func TestPollOtherProcess(t *testing.T) {
 	for _, m := range pollModes {
 		for _, kind := range peerKinds() {
@@ -201,6 +208,8 @@ func TestPollOtherProcess(t *testing.T) {
 					peer.up()
 				}
 				s, p := watched(t, db, path)
+				rec := recordPoll(t, p, path)
+				began := time.Now()
 				for i := range 5 {
 					// A read that met the lock of the commit before fired, and
 					// the next one that found the commit fired again: two reads
@@ -210,9 +219,21 @@ func TestPollOtherProcess(t *testing.T) {
 					if fired(ch, 3*pollEvery) {
 						t.Fatal("fired with no commit")
 					}
-					peer.do(fmt.Sprintf(`INSERT INTO t VALUES (%d)`, i))
-					if !fired(ch, 300*time.Millisecond) {
-						t.Fatalf("insert %d of the other process: no signal within 300ms", i)
+					start := time.Now()
+					out := peer.do(fmt.Sprintf(`INSERT INTO t VALUES (%d)`, i))
+					done := time.Now()
+					rec.Add(start, done, "INSERT %d of the other process", i)
+					if out != "" {
+						t.Fatalf("insert %d of the other process: %s", i, out)
+					}
+					if !fired(ch, 5*time.Second) {
+						rec.Pauses(began)
+						t.Fatalf("insert %d of the other process: no signal within 5s. What happened from 300ms before it:\n%s", i, rec.During(start.Add(-300*time.Millisecond), time.Now()))
+					}
+					took := time.Since(done)
+					if io := rec.IODuring(done, done.Add(took)); took-io > 300*time.Millisecond {
+						rec.Pauses(began)
+						t.Fatalf("insert %d of the other process: the signal fired %v after it. Reads of the files of this process over 5ms ran for %v of that time. What happened from 300ms before it:\n%s", i, took, io, rec.During(start.Add(-300*time.Millisecond), done.Add(took)))
 					}
 					if n := mCount(t, db, `SELECT count(*) FROM t`); n != i+1 {
 						t.Fatalf("%d rows once the signal fired, want %d", n, i+1)
