@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -726,5 +727,52 @@ func TestDamagedStagedFile(t *testing.T) {
 			}
 			sameAs(t, cfg, name)
 		})
+	}
+}
+
+// A replicator that was taken over keeps the lock of its staging folder
+// until the process ends (design 6.6), also once its database is closed
+// and nothing of it is left for the collector to keep.
+func TestTakenOverKeepsLock(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "a.db")
+	takenOverAndClosed(t, cfg, name)
+	for range 3 {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	lk, err := capture.TryLockStaging(name)
+	if err == nil {
+		lk.Unlock()
+		t.Fatal("the lock of the staging folder went with the replicator taken over")
+	}
+	if !errors.Is(err, capture.ErrStagedElsewhere) {
+		t.Fatal(err)
+	}
+}
+
+// takenOverAndClosed replicates the database name, has an empty database
+// take the replica over, and closes the first, keeping nothing of it.
+func takenOverAndClosed(t *testing.T, cfg config, name string) {
+	ctx := context.Background()
+	a, err := startReplica(ctx, name, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b, err := startReplica(ctx, filepath.Join(t.TempDir(), "b.db"), cfg.with(AlwaysTakeOver()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Sync after the takeover: %v, want ErrTakenOver", err)
+	}
+	if err := a.Close(); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Close: %v, want ErrTakenOver", err)
 	}
 }

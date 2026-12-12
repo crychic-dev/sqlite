@@ -415,6 +415,7 @@ func (r *replicator) halt(why error) *StoppedError {
 	if err := replhook.Stop(r.name, st); err != nil {
 		r.report(fmt.Errorf("replica: stopping the writes to %s: %w", r.name, err))
 	}
+	r.lk.Keep()
 	var to *TakenOverError
 	taken := errors.As(pub, &to)
 	r.setStatus(func(s *State) {

@@ -287,6 +287,27 @@ type StagingLock struct {
 	unlock    func()   // lets the lock of the staging go, nil once it went
 	ready     func()   // lets the lock of the start go, nil once it went
 	readyLock *os.File // the ready lock, from Ready on
+	kept      bool     // Keep: held until the process ends, under kept
+}
+
+// kept holds the staging locks Keep keeps, until the process ends: the
+// collector would close their files, and the locks would go with them.
+var kept struct {
+	sync.Mutex
+	locks []*StagingLock
+}
+
+// Keep holds every lock of l until the process ends, whatever becomes of
+// what refers to l: Unlock does nothing from then on. A replication that
+// stopped keeps the lock of the staging, so that no other process of the
+// machine stages the database (design 6.6).
+func (l *StagingLock) Keep() {
+	kept.Lock()
+	defer kept.Unlock()
+	if !l.kept {
+		l.kept = true
+		kept.locks = append(kept.locks, l)
+	}
 }
 
 // Ready takes the ready lock, then lets go of the lock of the start: the
@@ -309,8 +330,14 @@ func (l *StagingLock) Ready() error {
 // Unlock lets every lock go: the ready lock first, the lock of the staging,
 // and the lock of the start last, so that the lock of the staging is never
 // held alone by a process that never was ready. It does nothing more when
-// called again.
+// called again, nor once Keep kept l.
 func (l *StagingLock) Unlock() {
+	kept.Lock()
+	k := l.kept
+	kept.Unlock()
+	if k {
+		return
+	}
 	if l.readyLock != nil {
 		l.readyLock.Close()
 		l.readyLock = nil

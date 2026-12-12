@@ -235,6 +235,8 @@ type replicator struct {
 	name   string // the database, as SQLite names it
 	file   os.FileInfo
 	c      *capture.Capturer
+	// lk is the lock of the staging folder, which this process holds.
+	lk *capture.StagingLock
 	// schema gives a connection the functions and collations of db, for
 	// the check of a restore.
 	schema func(*csqlite.Conn) error
@@ -532,6 +534,7 @@ func (n *node) newReplicator() *replicator {
 // that takes over from another of the machine come here. lk goes with a
 // failure.
 func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
+	r.lk = lk
 	if err := r.writeState(phaseStarting); err != nil {
 		lk.Unlock()
 		return err
