@@ -23,7 +23,11 @@ check: vendor-check
 	# unless told. 20 minutes, as in CI.
 	FUZZDATA=$(FUZZDATA) SLT=$(SLT) go test -count=1 -timeout 20m ./...
 	SQLITE_TEST_TRACKSQL=1 go test -count=1 -timeout 20m .
-	FUZZDATA= SLT= go test -race -count=1 -timeout 20m . ./internal/vfs ./internal/csqlite ./replica/...
+	# Under -race the root package runs alone, then the others: in one go
+	# test with replica, the two shared the cores and the disk of a GCP
+	# machine and went past the 20 minutes.
+	FUZZDATA= SLT= go test -race -count=1 -timeout 20m .
+	FUZZDATA= SLT= go test -race -count=1 -timeout 20m ./internal/vfs ./internal/csqlite ./replica/...
 	cd bench && go vet -tags liustack ./... && go vet -tags turso ./... && go run ./cmd/benchrun docs -check && go test -count=1 ./positions
 
 # The C of engine/ as Go assembly, on a machine with LLVM 22.1.8: make gen,

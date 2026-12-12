@@ -30,7 +30,7 @@ It runs these steps in order:
 6. `scripts/docs-list.sh --check`: check that every doc has a summary and an audience, and each doc for users has a Chinese version matching the current English.
 7. `go test -count=1 ./...`
 8. The tests of the driver a second time with `SQLITE_TEST_TRACKSQL=1`, which turns `sqlite.TrackSQL` on for every test, so that the merge, cache, fault and power-loss tests show that counting per SQL text changes no result ([sql-stats.md](sql-stats.md)). CI runs it on every target.
-9. A test run under the race detector for the driver, the VFS, the C API and the replicator.
+9. The tests under the race detector: those of the driver alone first, so that they have the machine to themselves, then those of the VFS, the C API and the replicator together.
 10. In `bench/`: `go vet` with the tags `liustack` and `turso`, the check that the tables in the docs are what `bench/published` gives, and the tests of `bench/positions` (the layouts of [measuring.md](measuring.md) and their check after linking).
 
 With `SQLITE3` set to a sqlite3 shell, `TestInteropShell` has it write the same database as the driver at the same time. CI sets it on every target.
