@@ -127,15 +127,20 @@ type Options struct {
 	// taken by the caller, which Open uses instead of taking it: the
 	// capturer lets it go as it would its own, also when Open fails.
 	Locked *StagingLock
-	// Now is the clock of the times written in the staged files and the
-	// snapshots: when each was staged. Nil is the machine's.
+	// Now is the clock of the times written in the staged files: when each
+	// was staged. A snapshot has the time of its last TXID. Nil is the
+	// machine's.
 	Now func() time.Time
 }
 
-// A Point is a TXID and the state of the database there.
+// A Point is a TXID, the state of the database there, and when it was
+// staged.
 type Point struct {
 	TXID  uint64
 	State lsr.State
+	// Time is when the file of TXID was staged, the time in its header
+	// (Unix milliseconds).
+	Time int64
 }
 
 // Local is what Open finds once it attached and pinned the database, for
@@ -320,6 +325,7 @@ type Capturer struct {
 	// replica is the replica of the files staged (Plan.Replica).
 	replica [16]byte
 	txid    uint64     // of the last staged file
+	time    int64      // in the header of the last staged file, when it was staged
 	state   lsr.State  // of the database it leaves
 	sums    []lsr.Hash // the hash of each page there, of pgno-1, 0 for the lock page
 	hasher  *lsr.Hasher
@@ -567,7 +573,7 @@ func (c *Capturer) snapshotFirst(replica [16]byte) (StagedFile, error) {
 		return StagedFile{}, err
 	}
 	c.replica = replica
-	c.txid, c.state = 0, lsr.Empty(uint32(c.pageSize))
+	c.txid, c.state, c.time = 0, lsr.Empty(uint32(c.pageSize)), 0
 	if err := c.fullCopy(nil); err != nil {
 		return StagedFile{}, err
 	}
@@ -861,7 +867,7 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 		if err := c.dropFullMark(); err != nil {
 			return err
 		}
-		c.txid, c.state = p.At.TXID, p.At.State
+		c.txid, c.state, c.time = p.At.TXID, p.At.State, p.At.Time
 		return c.fullCopy(p.Why)
 	case At, Fill:
 		if err := dropStaged(c.dir, all); err != nil {
@@ -901,7 +907,7 @@ func (c *Capturer) goOnFrom(p Plan) error {
 	if !ok {
 		return errors.New("capture: no staged file of the replica to go on from")
 	}
-	c.txid, c.state = last.TXID(), last.Post
+	c.txid, c.state, c.time = last.TXID(), last.Post, last.Header.Time
 	switch {
 	case c.over():
 		// Staging stopped at the limit before: it stays stopped, and the
@@ -2000,7 +2006,7 @@ func (c *Capturer) stageFrames(wal *os.File, wh walHeader, last map[uint32]versi
 	for i, p := range pgnos {
 		c.sums[p-1] = hashes[i]
 	}
-	c.txid, c.state = h.MaxTXID, s.Post
+	c.txid, c.state, c.time = h.MaxTXID, s.Post, h.Time
 	c.gen, c.pos, c.cksum, c.change = at.Salt, at.MaxFrame, at.Checksum, at.Change
 	return err
 }
@@ -2066,6 +2072,7 @@ func (c *Capturer) fullCopy(why error) error {
 		defer c.setDurable(hdr.MaxTXID)
 	}
 	c.txid, c.state, c.sums = hdr.MaxTXID, s.Post, sums
+	c.time = hdr.Time
 	c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
 	c.lost = nil
 	if why != nil {
@@ -2215,6 +2222,7 @@ func (c *Capturer) resume(r *resumption) error {
 	defer c.goLong()()
 	h := r.db.wal
 	c.txid, c.state, c.sums = r.last.TXID(), r.last.Post, r.then
+	c.time = r.last.Header.Time
 	if len(r.since) > 0 {
 		if err := c.stageFrames(r.wal, r.wh, r.since, h, r.from); err != nil {
 			return err
@@ -2239,6 +2247,7 @@ func (c *Capturer) at(r Point, page1 []byte, d pinnedDB) (bool, error) {
 	h := d.wal
 	if d.state == r.State {
 		c.txid, c.state, c.sums = r.TXID, r.State, slices.Clone(d.sums)
+		c.time = r.Time
 		c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
 		return true, c.stagePages(nil, d.state.Pages, h)
 	}
@@ -2247,6 +2256,7 @@ func (c *Capturer) at(r Point, page1 []byte, d pinnedDB) (bool, error) {
 		return false, nil
 	}
 	c.txid, c.state, c.sums = r.TXID, r.State, slices.Clone(d.sums)
+	c.time = r.Time
 	c.sums[0] = then
 	c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
 	return true, c.stagePages(d.page1, d.state.Pages, h)
@@ -2280,7 +2290,7 @@ func (c *Capturer) stagePages(page1 []byte, size uint32, h csqlite.WALHeader) er
 	if page1 != nil {
 		c.sums[0] = hash
 	}
-	c.txid, c.state = hdr.MaxTXID, s.Post
+	c.txid, c.state, c.time = hdr.MaxTXID, s.Post, hdr.Time
 	return err
 }
 
@@ -2489,7 +2499,7 @@ func (c *Capturer) damaged(at Point, why error) error {
 	// Staging that stopped at the limit goes on: what made it stop goes.
 	c.full = false
 	c.stopped.Store(nil)
-	c.txid, c.state = at.TXID, at.State
+	c.txid, c.state, c.time = at.TXID, at.State, at.Time
 	if err := c.fullCopy(fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why)); err != nil {
 		return err
 	}

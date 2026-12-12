@@ -106,7 +106,7 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	r.setLatest(base)
 	end := base.Head.End
 	replica := [16]byte(base.Head.Replica)
-	at := capture.Point{TXID: end.TXID, State: end.State}
+	at := capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}
 	// A mark of a copy into the database is done with once the start
 	// goes on from anything.
 	r.dropFill = l.Fill != nil
@@ -288,7 +288,7 @@ func (r *replicator) fill(ctx context.Context, l capture.Local) (capture.Plan, e
 	// start succeeds.
 	r.dropFill = true
 	return capture.Plan{How: capture.Fill, Replica: [16]byte(base.Head.Replica), Fill: res.Name,
-		At: capture.Point{TXID: end.TXID, State: end.State}, Page1: page1, Uploaded: end.TXID}, nil
+		At: capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}, Page1: page1, Uploaded: end.TXID}, nil
 }
 
 // readPage1 is page 1 of the database file name, of pages of size bytes.

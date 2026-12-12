@@ -949,3 +949,52 @@ func TestTwinNamesUnconfirmedManifest(t *testing.T) {
 		t.Fatalf("the replica restores TXID %d, the head ends at %d", got, h.End.TXID)
 	}
 }
+
+// The time of a snapshot is when its last TXID was staged, not when it was
+// taken. A restore to a time after that TXID was staged and before the
+// snapshot was taken gives that TXID, also while no merged file ends
+// there: the merge of the pass that took the snapshot planned from the
+// version before it.
+func TestSnapshotTime(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Retention = time.Hour
+	ctx := context.Background()
+	m := newMaintained(t, cfg)
+	for i := range 11 {
+		m.commit(i, 5*time.Minute)
+	}
+	// 59 minutes 30 seconds on: a merge, then a level 0 file the merge of
+	// the next minute takes, then a TXID staged and not uploaded as the
+	// snapshot comes due.
+	m.clock.Add(4*time.Minute + 30*time.Second)
+	m.commit(11, 10*time.Second)
+	m.commit(12, 10*time.Second)
+	run(t, m.r.db, "INSERT INTO t VALUES (1)")
+	if err := m.r.c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	staged, txid := m.clock.Now(), m.r.c.Durable()
+	m.dumps[txid] = dump(t, m.name)
+	m.clock.Add(40 * time.Second)
+	m.maintain()
+	// The next TXID, before the next merge.
+	m.commit(13, time.Second)
+	v := meta(t, m.cfg)
+	if v.Head.End.TXID != txid+1 {
+		t.Fatalf("the replica ends at %d, not %d", v.Head.End.TXID, txid+1)
+	}
+	i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot && f.Max == txid })
+	if i < 0 {
+		t.Fatalf("no snapshot of TXID %d: %v", txid, v.Manifest.Files)
+	}
+	if slices.ContainsFunc(v.Manifest.Files, func(f history.File) bool { return f.Level != history.Snapshot && f.Max >= txid }) {
+		t.Fatalf("a merged file ends at TXID %d or after", txid)
+	}
+	if f := v.Manifest.Files[i]; f.Time != staged.UnixMilli() {
+		t.Errorf("the snapshot of TXID %d has the time %v after it was staged", txid, time.UnixMilli(f.Time).Sub(staged))
+	}
+	out, got := restoreTo(t, m.cfg, restoreAt{At: staged.Add(time.Second)})
+	if got != txid || dump(t, out) != m.dumps[txid] {
+		t.Fatalf("the restore of a second after TXID %d was staged gives TXID %d", txid, got)
+	}
+}

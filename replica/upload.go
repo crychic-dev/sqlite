@@ -224,7 +224,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 				case errors.Is(err, errDamaged) && r.c != nil:
 					// The files before it in this round are uploaded, and
 					// it goes on from the last: staging goes on from there.
-					at := capture.Point{TXID: h.End.TXID, State: h.End.State}
+					at := capture.Point{TXID: h.End.TXID, State: h.End.State, Time: h.End.Time}
 					if derr := r.c.Damaged(ctx, at, err); derr != nil {
 						return 0, errors.Join(err, derr)
 					}

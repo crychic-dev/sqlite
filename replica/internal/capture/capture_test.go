@@ -784,13 +784,17 @@ func TestStartPlans(t *testing.T) {
 
 	// At a state the database is not in.
 	other := lsr.State{Sum: lsr.Hash{Lo: 12345}, Pages: 3, PageSize: 4096}
-	opt.Start = func(Local) (Plan, error) { return Plan{How: At, Replica: replica, At: Point{10, other}}, nil }
+	opt.Start = func(Local) (Plan, error) {
+		return Plan{How: At, Replica: replica, At: Point{TXID: 10, State: other}}, nil
+	}
 	if _, err := Open(context.Background(), name, opt); !errors.Is(err, ErrNotAt) {
 		t.Fatalf("Open at another state: %v", err)
 	}
 
 	// A full copy after it.
-	opt.Start = func(Local) (Plan, error) { return Plan{How: Full, Replica: replica, At: Point{10, other}}, nil }
+	opt.Start = func(Local) (Plan, error) {
+		return Plan{How: Full, Replica: replica, At: Point{TXID: 10, State: other}}, nil
+	}
 	c = open(t, name, opt)
 	files, err := stagedFiles(c.Dir())
 	if err != nil {
@@ -808,7 +812,9 @@ func TestStartPlans(t *testing.T) {
 	}
 
 	// At the state the database is in: a file of no page says where.
-	opt.Start = func(Local) (Plan, error) { return Plan{How: At, Replica: replica, At: Point{20, state}}, nil }
+	opt.Start = func(Local) (Plan, error) {
+		return Plan{How: At, Replica: replica, At: Point{TXID: 20, State: state}}, nil
+	}
 	c = open(t, name, opt)
 	if files, err = stagedFiles(c.Dir()); err != nil {
 		t.Fatal(err)

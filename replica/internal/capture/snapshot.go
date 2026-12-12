@@ -21,7 +21,10 @@ import (
 func SnapshotDir(path string) string { return filepath.Join(path+"-replica", "snapshot") }
 
 // Snapshot writes a snapshot of the database, the full file of TXIDs 1 to
-// the last staged, of the replica of the staged files, into SnapshotDir, and returns its name and that TXID.
+// the last staged, of the replica of the staged files, into SnapshotDir,
+// and returns its name and that TXID. Its time is when that TXID was
+// staged, as for a staged file: a restore by time takes it for the time
+// of its last TXID.
 // Under the driver's write lock it stages the WAL to its end and opens a
 // read transaction on a connection of its own. The pages are read after
 // the lock, so that writers do not wait for them, and their state must be
@@ -34,10 +37,11 @@ func (c *Capturer) Snapshot(ctx context.Context) (snap string, _ uint64, err err
 		return "", 0, err
 	}
 	defer c.snapMu.Unlock()
-	txid, state, err := c.pin(ctx)
+	at, err := c.pin(ctx)
 	if err != nil {
 		return "", 0, err
 	}
+	txid, state := at.TXID, at.State
 	defer func() {
 		// A read transaction left open would keep checkpoints from
 		// resetting the WAL: the connection goes instead, and the snapshot.
@@ -61,7 +65,7 @@ func (c *Capturer) Snapshot(ctx context.Context) (snap string, _ uint64, err err
 	}
 	h := lsr.Header{
 		Full: true, Replica: c.replica, MinTXID: 1, MaxTXID: txid, Pre: lsr.Empty(uint32(c.pageSize)),
-		Pages: size, PageSize: uint32(c.pageSize), Time: c.opt.Now().UnixMilli(),
+		Pages: size, PageSize: uint32(c.pageSize), Time: at.Time,
 	}
 	lock := lsr.LockPage(h.PageSize)
 	page := make([]byte, c.pageSize)
@@ -120,20 +124,20 @@ func (c *Capturer) prepare(ctx context.Context) error {
 }
 
 // pin stages the WAL to its end under the driver's write lock and opens a
-// read transaction there on c.snap. It returns the TXID staged and the
-// state of the database there.
-func (c *Capturer) pin(ctx context.Context) (uint64, lsr.State, error) {
+// read transaction there on c.snap. It returns the TXID staged, the state
+// of the database there and when that TXID was staged.
+func (c *Capturer) pin(ctx context.Context) (Point, error) {
 	// The write lock comes before mu (Capturer.mu). Holding it, pin does
 	// not wait for mu, which a full copy may hold: the writers would wait
 	// as long. It gives the lock back and waits for mu without it.
 	var unlock func()
 	for {
 		if err := c.prepare(ctx); err != nil {
-			return 0, lsr.State{}, err
+			return Point{}, err
 		}
 		var err error
 		if unlock, err = replhook.Lock(ctx, c.path); err != nil {
-			return 0, lsr.State{}, err
+			return Point{}, err
 		}
 		if c.mu.TryLock() {
 			break
@@ -143,22 +147,22 @@ func (c *Capturer) pin(ctx context.Context) (uint64, lsr.State, error) {
 	defer unlock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return 0, lsr.State{}, errors.New("capture: closed")
+		return Point{}, errors.New("capture: closed")
 	}
 	if _, err := c.capture(); err != nil {
-		return 0, lsr.State{}, err
+		return Point{}, err
 	}
 	if c.lost != nil {
-		return 0, lsr.State{}, fmt.Errorf("capture: no snapshot until the WAL is followed again: %w", c.lost)
+		return Point{}, fmt.Errorf("capture: no snapshot until the WAL is followed again: %w", c.lost)
 	}
 	// The snapshot waits for the staged files up to it: their names are
 	// kept first.
 	if err := syncDir(c.dir); err != nil {
-		return 0, lsr.State{}, err
+		return Point{}, err
 	}
 	c.setDurable(c.txid)
 	if err := beginRead(c.snap); err != nil {
-		return 0, lsr.State{}, err
+		return Point{}, err
 	}
-	return c.txid, c.state, nil
+	return Point{TXID: c.txid, State: c.state, Time: c.time}, nil
 }
