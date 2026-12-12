@@ -183,7 +183,17 @@ func (c *Committer) takenOver(raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: the head now does not decode: %w", ErrTakenOver, err)
 	}
-	return &TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: ForkOf(h, c.epoch, c.confirmedEnd)}
+	return &TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: c.fork(h)}
+}
+
+// fork is the fork of this writer, read from the head h of a writer after
+// it.
+func (c *Committer) fork(h history.Head) Fork {
+	sent := make([]history.Head, len(c.pending))
+	for i, a := range c.pending {
+		sent[i] = a.meta.Head
+	}
+	return ForkOf(h, c.epoch, c.confirmedEnd, sent)
 }
 
 type resultKind int

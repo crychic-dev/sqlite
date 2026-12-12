@@ -468,6 +468,11 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	}
 	if st.Replica != h.Replica || st.URL != c.cfg.URL {
 		c.st.URL, c.st.Replica, c.st.Epoch, c.st.End = c.cfg.URL, h.Replica, 0, 0
+	} else if restart && !atBase {
+		// The head is a write a process of this disk sent: confirmed now,
+		// and the state file gets its end with the next write, which
+		// no longer keeps the write among the attempts.
+		c.st.Epoch, c.st.End = h.Epoch, h.End.TXID
 	}
 	if cr := c.st.Creating; cr != nil && cr.URL == c.cfg.URL {
 		c.st.Creating = nil
@@ -513,7 +518,7 @@ func (c *Committer) otherWriter(h history.Head) error {
 	e := &OtherWriterError{Token: TakeOverToken(h), Replica: h.Replica, Version: h.Version,
 		Host: h.Writer.Host, PID: h.Writer.PID, End: h.End}
 	if st := c.st; st.Replica == h.Replica && st.Epoch > 0 {
-		f := ForkOf(h, st.Epoch, st.End)
+		f := st.Fork(h)
 		e.Fork = &f
 	}
 	return e
