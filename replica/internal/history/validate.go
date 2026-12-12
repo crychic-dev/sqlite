@@ -8,6 +8,7 @@ package history
 import (
 	"crypto/sha256"
 	"fmt"
+	"sort"
 	"unicode/utf8"
 
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -196,11 +197,10 @@ func (m Meta) Validate() error {
 			}
 			continue
 		}
-		// Merging never crosses a mark.
-		for _, k := range h.Marks {
-			if f.Min <= k.TXID && k.TXID < f.Max {
-				return invalid("file %v across the mark at %d", f.Key(), k.TXID)
-			}
+		// Merging never crosses a mark: the first mark at or after Min is at
+		// or after Max.
+		if i := sort.Search(len(h.Marks), func(i int) bool { return h.Marks[i].TXID >= f.Min }); i < len(h.Marks) && h.Marks[i].TXID < f.Max {
+			return invalid("file %v across the mark at %d", f.Key(), h.Marks[i].TXID)
 		}
 		if k, ok := marks[f.Min-1]; ok && k.Full && !f.Full {
 			return invalid("file %v after the full mark at %d is not full", f.Key(), k.TXID)
@@ -238,27 +238,29 @@ func (m Meta) known() (map[uint64]lsr.State, error) {
 	h := m.Head
 	k := map[uint64]lsr.State{}
 	var err error
-	add := func(txid uint64, s lsr.State, what string) {
+	// what says where the state comes from, for the error only: fmt would
+	// allocate for each TXID.
+	add := func(txid uint64, s lsr.State, what string, args ...any) {
 		if err != nil || txid == 0 {
 			return
 		}
 		if old, ok := k[txid]; ok && old != s {
-			err = invalid("TXID %d in state %v and, by %s, %v", txid, old, what, s)
+			err = invalid("TXID %d in state %v and, by %s, %v", txid, old, fmt.Sprintf(what, args...), s)
 			return
 		}
 		k[txid] = s
 	}
 	add(h.End.TXID, h.End.State, "the end")
 	for _, r := range h.Runs {
-		add(r.Lo-1, r.Pre, fmt.Sprintf("the pre of the run of epoch %d", r.Epoch))
-		add(r.Hi, r.Post, fmt.Sprintf("the post of the run of epoch %d", r.Epoch))
+		add(r.Lo-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
+		add(r.Hi, r.Post, "the post of the run of epoch %d", r.Epoch)
 	}
 	for _, x := range h.Marks {
 		add(x.TXID, x.State, "a mark")
 	}
 	for _, f := range m.Manifest.Files {
-		add(f.Min-1, f.Pre, fmt.Sprintf("the pre of file %v", f.Key()))
-		add(f.Max, f.Post, fmt.Sprintf("the post of file %v", f.Key()))
+		add(f.Min-1, f.Pre, "the pre of file %v", f.Key())
+		add(f.Max, f.Post, "the post of file %v", f.Key())
 	}
 	return k, err
 }

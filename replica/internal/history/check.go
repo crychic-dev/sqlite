@@ -445,7 +445,7 @@ func (p *pair) nameMerged(f File) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := pl.search(f.Min-1, f.Pre); !ok {
+	if i, ok := pl.at[f.Min-1]; !ok || !pl.known[i] || pl.state[i] != f.Pre || !pl.ok[i] {
 		return bad("holds files the version before does not name")
 	}
 	return nil
@@ -551,14 +551,17 @@ func (m Meta) checkRestorable() error {
 	if len(snaps) == 0 {
 		return fmt.Errorf("%w: no snapshot", ErrNotRestorable)
 	}
-	end := m.Head.End
+	// One planner for every snapshot: it knows from which TXIDs the end can
+	// be reached, and a plan that reaches the end ends in its state, which
+	// is the state the metadata gives the end.
+	p, err := m.planner(m.Head.End.TXID)
+	if err != nil {
+		return err
+	}
 	for _, s := range snaps {
-		plan, err := m.PlanFrom(s, end.TXID)
-		if err != nil {
-			return fmt.Errorf("%w: from the snapshot %v: %w", ErrNotRestorable, s.Key(), err)
-		}
-		if last := plan.Steps[len(plan.Steps)-1]; !last.PostKnown || last.Post != end.State {
-			return fmt.Errorf("%w: from the snapshot %v the plan ends in %v, the end in %v", ErrNotRestorable, s.Key(), last.Post, end.State)
+		if !p.ok[p.at[s.Max]] {
+			return fmt.Errorf("%w: from the snapshot %v: %w", ErrNotRestorable, s.Key(),
+				&UnreachableError{Target: m.Head.End.TXID, Nearest: p.nearest()})
 		}
 	}
 	return nil

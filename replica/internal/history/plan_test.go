@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -287,5 +288,52 @@ func TestPlanTimeHugeRun(t *testing.T) {
 	}
 	if p.Target != 150 || calls == 0 || calls > 70 {
 		t.Fatalf("target %d after %d calls, want 150", p.Target, calls)
+	}
+}
+
+// many is a snapshot at 1, one run from 2 to 2n+1, and an L1 of one TXID at
+// each even TXID: a plan of about 2n steps.
+func many(n int) Meta {
+	m := example()
+	end := uint64(2*n + 1)
+	m.Manifest.Files = m.Manifest.Files[:1]
+	for k := 1; k <= n; k++ {
+		t := uint64(2 * k)
+		m.Manifest.Files = append(m.Manifest.Files, file(1, L1, t, t, uint64(k)))
+	}
+	m.Head.Runs[0].Hi, m.Head.Runs[0].Post = end, st(end)
+	m.Head.End = Point{TXID: end, State: st(end), Time: int64(end) * 1000}
+	seal(&m)
+	return m
+}
+
+// allocated is the bytes f allocates.
+func allocated(f func()) uint64 {
+	var a, b runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&a)
+	f()
+	runtime.ReadMemStats(&b)
+	return b.TotalAlloc - a.TotalAlloc
+}
+
+// The planner allocates in proportion to the manifest, not its square.
+func TestPlanAllocations(t *testing.T) {
+	var bytes [2]uint64
+	for i, n := range []int{2000, 8000} {
+		m := many(n)
+		var p Plan
+		var err error
+		bytes[i] = allocated(func() { p, err = m.Plan(m.Head.End.TXID) })
+		if err != nil || len(p.Steps) < n {
+			t.Fatalf("%d files: %d steps, %v", n, len(p.Steps), err)
+		}
+		if err := m.checkRestorable(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("2000 files: %d KiB, 8000 files: %d KiB", bytes[0]>>10, bytes[1]>>10)
+	if bytes[1] > 6*bytes[0] || bytes[1] > 8000*16<<10 {
+		t.Fatalf("4 times the files allocate %d bytes, not about 4 times %d", bytes[1], bytes[0])
 	}
 }
