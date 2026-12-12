@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -43,6 +44,9 @@ type Committer struct {
 	// 0 for none: a lower bound of the fork of a twin.
 	confirmedEnd   uint64
 	confirmedEpoch uint64
+	// dropped is the keys of files and manifests the versions this
+	// process confirmed took off the lists: never named again.
+	dropped map[history.Key]bool
 
 	hmin     time.Duration
 	last429  time.Time
@@ -58,11 +62,30 @@ type attempt struct {
 	intent any
 }
 
-// Confirmed is a write confirmed: the version, and the intent the caller
-// gave with it.
-type Confirmed struct {
-	Meta   history.Meta
+// Change is a version to write and what the writer knows of it that the
+// versions do not say, which its checks need (history.Rules).
+type Change struct {
+	// Next is the version. Write sets its version number, prev and
+	// writer.
+	Next history.Meta
+	// Appended is the level 0 files Next appends after the end of the
+	// base, as staged: none when the end does not move.
+	Appended []history.Appended
+	// Confirmed gives the state after the level 0 file of a TXID this
+	// epoch uploaded and a confirmed version named, false when not known.
+	// It must be given.
+	Confirmed func(txid uint64) (lsr.State, bool)
+	// Intent is given back when this write is confirmed.
 	Intent any
+}
+
+// Confirmed is a write confirmed: the version, the intent the caller gave
+// with it, and the keys it took off the lists of the version before
+// (R7 (i): they are deleted G after).
+type Confirmed struct {
+	Meta    history.Meta
+	Intent  any
+	Removed []history.Key
 }
 
 // Base is the confirmed version, which the next is written over. The
@@ -111,11 +134,10 @@ func (c *Committer) wait(ctx context.Context) error {
 	return c.cfg.Sleep(ctx, c.lastSent.Add(h).Sub(c.cfg.Now()))
 }
 
-// Write writes next over the confirmed version, as the version after it:
-// it sets the version number, prev and writer of next, and checks it
-// against the confirmed version with history.CheckNext first. intent is
-// given back with the write when it is confirmed. A write that waits for
-// Hmin first.
+// Write writes ch.Next over the confirmed version, as the version after
+// it: it sets the version number, prev and writer, and checks it against
+// the confirmed version with history.CheckNext first, with what ch gives
+// and the keys this epoch dropped. It waits for Hmin first.
 //
 // It gives the write confirmed, which can be an earlier write over the
 // same base that landed late: the caller compares the intent. Or:
@@ -124,14 +146,14 @@ func (c *Committer) wait(ctx context.Context) error {
 //   - ErrTakenOver, ErrHeadMissing, ErrNoConditionalWrites: the writer
 //     stopped, and every Write after gives the same error.
 //   - an error of the state file: nothing was sent.
-func (c *Committer) Write(ctx context.Context, next history.Meta, intent any) (Confirmed, error) {
+func (c *Committer) Write(ctx context.Context, ch Change) (Confirmed, error) {
 	if c.err != nil {
 		return Confirmed{}, c.err
 	}
 	if err := c.wait(ctx); err != nil {
 		return Confirmed{}, err
 	}
-	r, err := c.try(ctx, next, intent)
+	r, err := c.try(ctx, ch)
 	if err != nil {
 		return Confirmed{}, err
 	}
@@ -184,9 +206,10 @@ type result struct {
 	cause     error  // the answer of the write, or of the read
 }
 
-// try sends one write of next over the base and finds out what became of
-// it.
-func (c *Committer) try(ctx context.Context, next history.Meta, intent any) (result, error) {
+// try sends one write of ch.Next over the base and finds out what became
+// of it.
+func (c *Committer) try(ctx context.Context, ch Change) (result, error) {
+	next := ch.Next
 	h := &next.Head
 	if h.Epoch != c.epoch {
 		return result{}, fmt.Errorf("%w: a version of epoch %d from the writer of epoch %d", ErrCheck, h.Epoch, c.epoch)
@@ -194,14 +217,17 @@ func (c *Committer) try(ctx context.Context, next history.Meta, intent any) (res
 	h.Version = c.base.Head.Version + 1
 	h.Prev = sha256.Sum256(c.baseRaw)
 	h.Writer = c.writer()
-	if err := history.CheckNext(c.base, next, c.cfg.Rules()); err != nil {
+	l := c.cfg.Limits
+	rules := history.Rules{Now: c.cfg.Wall(), L0Keep: l.L0Keep, L1Keep: l.L1Keep, Retention: l.Retention,
+		Confirmed: ch.Confirmed, Dropped: func(k history.Key) bool { return c.dropped[k] }, Appended: ch.Appended}
+	if err := history.CheckNext(c.base, next, rules); err != nil {
 		return result{}, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
 	raw, err := history.EncodeHead(*h)
 	if err != nil {
 		return result{}, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
-	c.pending = append(c.pending, attempt{raw: raw, meta: next, intent: intent})
+	c.pending = append(c.pending, attempt{raw: raw, meta: next, intent: ch.Intent})
 	if err := c.record(); err != nil {
 		c.pending = c.pending[:len(c.pending)-1]
 		return result{}, err
@@ -240,14 +266,20 @@ func (c *Committer) record() error {
 // settle reads the head after a write that had no 200 (R5).
 func (c *Committer) settle(ctx context.Context, putErr error) result {
 	raw, etag, err := c.cfg.Store.GetObject(ctx, c.layout.Head(), headLimit)
+	if err == nil {
+		if i := slices.IndexFunc(c.pending, func(a attempt) bool { return bytes.Equal(a.raw, raw) }); i >= 0 {
+			return result{kind: confirmed, confirmed: c.confirm(i, etag)}
+		}
+	}
+	status := 0
+	if e := (*s3.Error)(nil); errors.As(putErr, &e) {
+		status = e.StatusCode
+	}
 	switch {
 	case errors.Is(err, s3.ErrNotFound):
 		return result{kind: missing, cause: putErr}
 	case err != nil:
 		return result{kind: unknown, cause: fmt.Errorf("%w, and reading the head: %w", putErr, err)}
-	}
-	if i := slices.IndexFunc(c.pending, func(a attempt) bool { return bytes.Equal(a.raw, raw) }); i >= 0 {
-		return result{kind: confirmed, confirmed: c.confirm(i, etag)}
 	}
 	if slices.ContainsFunc(c.previous, func(b []byte) bool { return bytes.Equal(b, raw) }) {
 		return result{kind: previous, head: raw, etag: etag, cause: putErr}
@@ -256,12 +288,6 @@ func (c *Committer) settle(ctx context.Context, putErr error) result {
 		return result{kind: other, head: raw, cause: putErr}
 	}
 	// The head is still the base: the write did not land, or has not yet.
-	// It stays pending.
-	var e *s3.Error
-	status := 0
-	if errors.As(putErr, &e) {
-		status = e.StatusCode
-	}
 	switch status {
 	case http.StatusPreconditionFailed:
 		if c.refused++; c.refused >= 2 {
@@ -277,12 +303,50 @@ func (c *Committer) settle(ctx context.Context, putErr error) result {
 
 // confirm makes the write pending[i], whose ETag is etag, the base: every
 // other write over the old base is void, and the state file records the
-// new base before the next write goes out.
+// new base before the next write goes out. What it took off the lists of
+// the base is dropped for good.
 func (c *Committer) confirm(i int, etag string) Confirmed {
 	a := c.pending[i]
+	removed := removedKeys(c.base, a.meta)
+	for _, k := range removed {
+		if k.Kind != history.KeyL0 {
+			c.dropped[k] = true
+		}
+	}
 	c.base, c.baseRaw, c.baseETag = a.meta, a.raw, etag
 	c.pending, c.previous = nil, nil
 	c.refused = 0
 	c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, a.meta.Head.Epoch
-	return Confirmed{Meta: a.meta, Intent: a.intent}
+	return Confirmed{Meta: a.meta, Intent: a.intent, Removed: removed}
+}
+
+// removedKeys is the keys prev names and next does not: its manifest,
+// files of its manifest, and level 0 files of its runs.
+func removedKeys(prev, next history.Meta) []history.Key {
+	var out []history.Key
+	if a, b := prev.Head.Manifest, next.Head.Manifest; a != nil && (b == nil || a.Epoch != b.Epoch || a.N != b.N) {
+		out = append(out, history.Key{Kind: history.KeyManifest, Epoch: a.Epoch, N: a.N})
+	}
+	kept := map[history.Key]bool{}
+	for _, f := range next.Manifest.Files {
+		kept[f.Key()] = true
+	}
+	for _, f := range prev.Manifest.Files {
+		if !kept[f.Key()] {
+			out = append(out, f.Key())
+		}
+	}
+	runs := map[uint64]history.Run{}
+	for _, r := range next.Head.Runs {
+		runs[r.Epoch] = r
+	}
+	for _, r := range prev.Head.Runs {
+		n, ok := runs[r.Epoch]
+		for t := r.Lo; t <= r.Hi; t++ {
+			if !ok || t < n.Lo || t > n.Hi {
+				out = append(out, history.Key{Kind: history.KeyL0, Epoch: r.Epoch, Min: t, Max: t})
+			}
+		}
+	}
+	return out
 }

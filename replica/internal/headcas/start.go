@@ -116,7 +116,9 @@ const retryWait = time.Second
 // refuses: ErrOtherWriter, ErrDiverged, ErrHeadMissing. It goes on
 // sending a write that had no answer until ctx is done.
 func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create) (*Started, error) {
-	cfg.defaults()
+	if err := cfg.defaults(); err != nil {
+		return nil, err
+	}
 	st, ok, err := LoadState(cfg.StateFile)
 	if err != nil {
 		return nil, err
@@ -127,7 +129,7 @@ func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create)
 			return nil, err
 		}
 	}
-	s := &starter{c: &Committer{cfg: cfg, st: st}, local: l, opt: opt, create: create}
+	s := &starter{c: &Committer{cfg: cfg, st: st, dropped: map[history.Key]bool{}}, local: l, opt: opt, create: create}
 	return s.run(ctx)
 }
 
@@ -409,8 +411,9 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	}
 	if !s.local.Reaches(h.End) {
 		if s.opt.AcceptLocal == "" || s.opt.AcceptLocal != AcceptToken(h, s.local.State) {
-			return nil, &DivergedError{Token: AcceptToken(h, s.local.State), Local: s.local.TXID, LocalTime: s.local.Time,
-				LocalState: s.local.State, End: h.End}
+			e := &DivergedError{Local: s.local.TXID, LocalTime: s.local.Time, LocalState: s.local.State, End: h.End}
+			e.Token = AcceptToken(h, s.local.State)
+			return nil, e
 		}
 		mode = Accept
 	}
@@ -440,7 +443,8 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		return nil, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
 	for {
-		r, err := c.try(ctx, next, nil)
+		// A new epoch appends nothing and has confirmed nothing yet.
+		r, err := c.try(ctx, Change{Next: next, Appended: []history.Appended{}, Confirmed: nothingConfirmed})
 		if err != nil {
 			return nil, err
 		}
@@ -496,3 +500,5 @@ func newEpoch(m history.Meta, epoch uint64) (history.Meta, error) {
 	next.Head.Marks = marks
 	return next, nil
 }
+
+func nothingConfirmed(uint64) (lsr.State, bool) { return lsr.State{}, false }

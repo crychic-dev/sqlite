@@ -37,7 +37,7 @@ func TestWriteCheckFails(t *testing.T) {
 	c := e.mustStart("a", local(1), Options{})
 	e.mustWrite(c, 5)
 	bad := appended(c, 3) // the end goes back
-	if _, err := c.Write(context.Background(), bad, 3); !errors.Is(err, ErrCheck) || !errors.Is(err, history.ErrEndBack) {
+	if _, err := c.Write(context.Background(), bad); !errors.Is(err, ErrCheck) || !errors.Is(err, history.ErrEndBack) {
 		t.Fatalf("Write: %v", err)
 	}
 	if len(e.store.Versions(testPath+"/head")) != 2 {
@@ -395,7 +395,7 @@ func TestWriteCrashAfterSend(t *testing.T) {
 		}
 		return s3mem.Fault{}
 	})
-	if _, err := c.Write(context.Background(), appended(c, 3), 3); err == nil {
+	if _, err := c.Write(context.Background(), appended(c, 3)); err == nil {
 		t.Fatal("Write: no error")
 	}
 	e.store.SetFault(nil)
@@ -450,4 +450,67 @@ func TestFork(t *testing.T) {
 			t.Errorf("epoch %d end %d: %+v, want %+v", tc.epoch, tc.end, got, tc.want)
 		}
 	}
+}
+
+// A change without what the writer knows of its epoch, or without the
+// files it appends, fails its checks: nothing goes out.
+func TestWriteNeedsWhatTheWriterKnows(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	ch := appended(c, 3)
+	ch.Confirmed = nil
+	if _, err := c.Write(context.Background(), ch); !errors.Is(err, ErrCheck) || !errors.Is(err, history.ErrRules) {
+		t.Fatalf("Write with no Confirmed: %v", err)
+	}
+	ch = appended(c, 3)
+	ch.Appended = nil
+	if _, err := c.Write(context.Background(), ch); !errors.Is(err, ErrCheck) || !errors.Is(err, history.ErrAppend) {
+		t.Fatalf("Write with no files appended: %v", err)
+	}
+	if len(e.store.Versions(testPath+"/head")) != 1 || c.Err() != nil {
+		t.Fatal("sent, or stopped")
+	}
+	e.mustWrite(c, 3)
+	e.check()
+}
+
+// newManifest names the files of the base of c in a new manifest n of
+// its epoch, uploaded.
+func newManifest(t *testing.T, e *env, c *Committer, n uint64) Change {
+	t.Helper()
+	ch := appended(c, c.Base().Head.End.TXID)
+	m := &ch.Next
+	b, sum, err := history.EncodeManifest(m.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := c.Layout().Manifest(c.Epoch(), n)
+	if _, _, ok := e.store.Object(key); !ok {
+		e.put(key, b)
+	}
+	m.Head.Manifest = &history.ManifestRef{Epoch: c.Epoch(), N: n, SHA256: sum}
+	return ch
+}
+
+// The writer keeps what its epoch took off the lists: a version that
+// names it again fails its checks. The confirmed write says what it took
+// off.
+func TestWriteDroppedNotNamedAgain(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.mustWrite(c, 3)
+	got, err := c.Write(context.Background(), newManifest(t, e, c, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.noteConfirmed(c.baseRaw)
+	old := history.Key{Kind: history.KeyManifest, Epoch: 1, N: 1}
+	if !slices.Contains(got.Removed, old) {
+		t.Fatalf("removed %v, want the manifest %v", got.Removed, old)
+	}
+	if _, err := c.Write(context.Background(), newManifest(t, e, c, 1)); !errors.Is(err, ErrCheck) || !errors.Is(err, history.ErrNamedAgain) {
+		t.Fatalf("Write naming the old manifest again: %v", err)
+	}
+	e.mustWrite(c, 4)
+	e.check()
 }

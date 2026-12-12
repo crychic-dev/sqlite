@@ -71,9 +71,12 @@ type Config struct {
 	Host    string
 	PID     int64
 	Started int64
-	// Rules are given to the checks of each version before it is
-	// written. Nil is the rules of the design with the wall clock.
-	Rules func() history.Rules
+	// Limits are how long the checks of each version keep files, and
+	// Wall the wall clock they judge by (nil is the machine's). What the
+	// writer knows of its epoch is not here: the Committer keeps what its
+	// epoch took off the lists, and each Change gives the rest.
+	Limits Limits
+	Wall   func() time.Time
 	// Now is the clock of Hmin, Sleep waits. Nil is the machine's.
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -85,11 +88,26 @@ type Config struct {
 	beforeCreate func() error
 }
 
-func (c *Config) defaults() {
-	if c.Rules == nil {
-		c.Rules = func() history.Rules {
-			return history.Rules{Now: time.Now(), L0Keep: 30 * time.Minute, L1Keep: 24 * time.Hour, Retention: 24 * time.Hour}
-		}
+// Limits are the times of history.Rules.
+type Limits struct {
+	// L0Keep and L1Keep: 0 is the 30 minutes and 24 hours of the design.
+	L0Keep, L1Keep time.Duration
+	// Retention must be given.
+	Retention time.Duration
+}
+
+func (c *Config) defaults() error {
+	if c.Limits.Retention <= 0 {
+		return errors.New("headcas: no retention")
+	}
+	if c.Limits.L0Keep == 0 {
+		c.Limits.L0Keep = 30 * time.Minute
+	}
+	if c.Limits.L1Keep == 0 {
+		c.Limits.L1Keep = 24 * time.Hour
+	}
+	if c.Wall == nil {
+		c.Wall = time.Now
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -97,6 +115,7 @@ func (c *Config) defaults() {
 	if c.Sleep == nil {
 		c.Sleep = sleep
 	}
+	return nil
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

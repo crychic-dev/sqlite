@@ -94,9 +94,7 @@ func (e *env) config(name string) Config {
 	return Config{
 		Store: e.store, Path: testPath, URL: testURL, StateFile: e.stateFile(name),
 		Process: newID(), Host: name, PID: 100, Started: e.clock().UnixMilli(),
-		Rules: func() history.Rules {
-			return history.Rules{Now: e.clock(), L0Keep: 30 * time.Minute, L1Keep: 24 * time.Hour, Retention: 24 * time.Hour}
-		},
+		Limits: Limits{Retention: 24 * time.Hour}, Wall: e.clock,
 		Now: e.clock, Sleep: e.sleep,
 	}
 }
@@ -193,20 +191,36 @@ func clone(m history.Meta) history.Meta {
 	return m
 }
 
-// appended is the version after the base of c that appends level 0 files
-// up to end.
-func appended(c *Committer, end uint64) history.Meta {
+// appended is the change after the base of c that appends level 0 files
+// up to end, with the files, in the made up states of st.
+func appended(c *Committer, end uint64) Change {
 	m := clone(c.Base())
+	from := m.Head.End.TXID
 	m.Head.End = history.Point{TXID: end, State: st(end), Time: int64(end) * 1000}
 	r := &m.Head.Runs[len(m.Head.Runs)-1]
 	r.Hi, r.Post = end, st(end)
-	return m
+	return Change{Next: m, Appended: l0s(m.Head.Replica, from, end), Confirmed: stConfirmed(end), Intent: end}
+}
+
+// l0s are the level 0 files after from up to end in the made up states.
+func l0s(replica history.ID, from, end uint64) []history.Appended {
+	out := []history.Appended{}
+	for t := from + 1; t <= end; t++ {
+		h := lsr.Header{Replica: replica, MinTXID: t, MaxTXID: t, Pre: st(t - 1), Pages: st(t).Pages, PageSize: 4096, Time: int64(t) * 1000}
+		out = append(out, history.Appended{Header: h, Post: st(t)})
+	}
+	return out
+}
+
+// stConfirmed knows the made up state of each TXID up to end.
+func stConfirmed(end uint64) func(uint64) (lsr.State, bool) {
+	return func(t uint64) (lsr.State, bool) { return st(t), t >= 1 && t <= end }
 }
 
 // write writes the version that appends up to end, and notes it when
 // confirmed.
 func (e *env) write(c *Committer, end uint64) (Confirmed, error) {
-	got, err := c.Write(context.Background(), appended(c, end), end)
+	got, err := c.Write(context.Background(), appended(c, end))
 	if err == nil {
 		e.noteConfirmed(c.baseRaw)
 	}
@@ -234,6 +248,10 @@ func (e *env) check() {
 	e.t.Helper()
 	versions := e.store.Versions(testPath + "/head")
 	var prev history.Meta
+	// gone is every key of a file or a manifest a version took off the
+	// lists: none is named again (Rules.Dropped, kept here over every
+	// writer, not by any one of them).
+	gone := map[history.Key]bool{}
 	for i, v := range versions {
 		h, err := history.DecodeHead(v.Body)
 		if err != nil {
@@ -251,6 +269,7 @@ func (e *env) check() {
 			}
 		}
 		if v.IfNoneMatch {
+			gone = map[history.Key]bool{}
 			if err := history.CheckFirst(m); err != nil {
 				e.t.Fatalf("version %d of the head, a first version: %v", i, err)
 			}
@@ -258,9 +277,17 @@ func (e *env) check() {
 			if i == 0 || v.IfMatch != versions[i-1].ETag {
 				e.t.Fatalf("version %d of the head written over %s, not over the version before", i, v.IfMatch)
 			}
-			rules := history.Rules{Now: e.clock(), L0Keep: 30 * time.Minute, L1Keep: 24 * time.Hour, Retention: 24 * time.Hour}
+			rules := history.Rules{Now: e.clock(), L0Keep: 30 * time.Minute, L1Keep: 24 * time.Hour, Retention: 24 * time.Hour,
+				Confirmed: func(uint64) (lsr.State, bool) { return lsr.State{}, false },
+				Dropped:   func(k history.Key) bool { return gone[k] },
+				Appended:  l0s(h.Replica, prev.Head.End.TXID, h.End.TXID)}
 			if err := history.CheckNext(prev, m, rules); err != nil {
 				e.t.Fatalf("version %d of the head after the one before: %v", i, err)
+			}
+			for _, k := range namedFiles(prev) {
+				if !slices.Contains(namedFiles(m), k) {
+					gone[k] = true
+				}
 			}
 		}
 		prev = m
@@ -319,4 +346,16 @@ func once(f func() error) func([]byte) error {
 		done = true
 		return f()
 	}
+}
+
+// namedFiles is the keys of the manifest and the files m names.
+func namedFiles(m history.Meta) []history.Key {
+	var out []history.Key
+	if r := m.Head.Manifest; r != nil {
+		out = append(out, history.Key{Kind: history.KeyManifest, Epoch: r.Epoch, N: r.N})
+	}
+	for _, f := range m.Manifest.Files {
+		out = append(out, f.Key())
+	}
+	return out
 }
