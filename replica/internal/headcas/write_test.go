@@ -652,3 +652,28 @@ func TestStartNoETag(t *testing.T) {
 	e.mustWrite(c, 3)
 	e.check()
 }
+
+// A 429 slows the writer down whatever the read of the head after it
+// gives: here none.
+func TestWrite429NoRead(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		switch {
+		case r.Op == "PUT" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Fail, Status: 429, Code: "SlowDown"}
+		case r.Op == "GET" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Fail, Status: 503, Code: "ServiceUnavailable"}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("Write: %v", err)
+	}
+	if c.Hmin() != time.Second {
+		t.Fatalf("Hmin %v after a 429, want 1s", c.Hmin())
+	}
+	e.store.SetFault(nil)
+	e.mustWrite(c, 2)
+	e.check()
+}

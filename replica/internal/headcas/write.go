@@ -269,15 +269,19 @@ func (c *Committer) record() error {
 
 // settle reads the head after a write that had no 200 (R5).
 func (c *Committer) settle(ctx context.Context, putErr error) result {
+	status := 0
+	if e := (*s3.Error)(nil); errors.As(putErr, &e) {
+		status = e.StatusCode
+	}
+	if status == http.StatusTooManyRequests {
+		// Whatever the read below gives.
+		c.slowDown()
+	}
 	raw, etag, err := c.getHead(ctx, c.layout.Head())
 	if err == nil {
 		if i := slices.IndexFunc(c.pending, func(a attempt) bool { return bytes.Equal(a.raw, raw) }); i >= 0 {
 			return result{kind: confirmed, confirmed: c.confirm(i, etag)}
 		}
-	}
-	status := 0
-	if e := (*s3.Error)(nil); errors.As(putErr, &e) {
-		status = e.StatusCode
 	}
 	if status >= 400 && status < 500 {
 		// The store answered the write and refused it: it never lands.
@@ -298,14 +302,11 @@ func (c *Committer) settle(ctx context.Context, putErr error) result {
 		return result{kind: other, head: raw, cause: putErr}
 	}
 	// The head is still the base: the write did not land, or has not yet.
-	switch status {
-	case http.StatusPreconditionFailed:
+	if status == http.StatusPreconditionFailed {
 		if c.refused++; c.refused >= 2 {
 			return result{kind: noConditional, cause: putErr}
 		}
 		return result{kind: notWritten, cause: putErr}
-	case http.StatusTooManyRequests:
-		c.slowDown()
 	}
 	c.refused = 0
 	return result{kind: notWritten, cause: putErr}
