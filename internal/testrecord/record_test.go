@@ -6,6 +6,7 @@
 package testrecord
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -35,5 +36,29 @@ func TestIODuring(t *testing.T) {
 	}
 	if got, want := r.IODuring(ms(150), ms(310)), 60*time.Millisecond; got != want {
 		t.Errorf("IODuring of a part %v, want %v", got, want)
+	}
+}
+
+// A call under way counts in IODuring until now once it ran over 5ms, and
+// once it returned, as it took.
+func TestIODuringUnderWay(t *testing.T) {
+	var r Record
+	ended, began := r.IOWatch("/d")
+	start := time.Now().Add(-100 * time.Millisecond)
+	began("/d/a.db-wal", vfs.OpRead, start)
+	began("/d/a.db", vfs.OpSync, time.Now()) // under way for less than 5ms
+	began("/e/b.db", vfs.OpSync, start)      // another directory
+	if got := r.IODuring(start, time.Now()); got < 100*time.Millisecond {
+		t.Errorf("IODuring %v with a read under way for 100ms", got)
+	}
+	if s := r.During(start, time.Now()); !strings.Contains(s, "read of a.db-wal, under way") || strings.Count(s, "\n") != 0 {
+		t.Errorf("During gives\n%s\nwant the read under way only", s)
+	}
+	ended("/d/a.db-wal", vfs.OpRead, start, 150*time.Millisecond)
+	if got, want := r.IODuring(start, start.Add(time.Second)), 150*time.Millisecond; got != want {
+		t.Errorf("IODuring %v once the read took %v", got, want)
+	}
+	if s := r.During(start, start.Add(time.Second)); strings.Contains(s, "under way") {
+		t.Errorf("During gives\n%s\nonce the read returned", s)
 	}
 }
