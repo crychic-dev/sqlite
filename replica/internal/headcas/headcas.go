@@ -283,12 +283,12 @@ func (f Fork) String() string {
 	return fmt.Sprintf("TXID %d", f.TXID)
 }
 
-// forkOf is the fork of a writer of epoch whose last confirmed end is
+// ForkOf is the fork of a writer of epoch whose last confirmed end is
 // end, read from the head h of the writer after it: the TXID of the start
 // mark that ended epoch, or end as a lower bound when h is of the same
 // epoch (a twin), and before the oldest snapshot when retention took the
 // mark away.
-func forkOf(h history.Head, epoch, end uint64) Fork {
+func ForkOf(h history.Head, epoch, end uint64) Fork {
 	var oldest uint64
 	for _, m := range h.Marks {
 		if m.Snapshot {

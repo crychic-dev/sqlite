@@ -183,7 +183,7 @@ func (c *Committer) takenOver(raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: the head now does not decode: %w", ErrTakenOver, err)
 	}
-	return &TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: forkOf(h, c.epoch, c.confirmedEnd)}
+	return &TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: ForkOf(h, c.epoch, c.confirmedEnd)}
 }
 
 type resultKind int

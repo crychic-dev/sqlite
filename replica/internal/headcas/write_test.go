@@ -446,7 +446,7 @@ func TestFork(t *testing.T) {
 		{5, 8, Fork{BeforeOldest: true, Oldest: 10}},
 		{1, 8, Fork{BeforeOldest: true, Oldest: 10}},
 	} {
-		if got := forkOf(h, tc.epoch, tc.end); got != tc.want {
+		if got := ForkOf(h, tc.epoch, tc.end); got != tc.want {
 			t.Errorf("epoch %d end %d: %+v, want %+v", tc.epoch, tc.end, got, tc.want)
 		}
 	}
