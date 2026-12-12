@@ -276,3 +276,17 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 	}
 	return time.UnixMilli(at), true
 }
+
+// StateAt is the state m says the database is in at txid, false when m
+// says none or does not hold together.
+func (m Meta) StateAt(txid uint64) (lsr.State, bool) {
+	known, err := m.known()
+	if err != nil {
+		return lsr.State{}, false
+	}
+	s, ok := known[txid]
+	return s, ok
+}
+
+// Snapshots are the snapshots m names, oldest first.
+func (m Meta) Snapshots() []File { return m.snapshots() }
