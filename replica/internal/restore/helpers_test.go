@@ -187,6 +187,9 @@ type hooked struct {
 	mu     sync.Mutex
 	onGet  func(key string) error
 	onHead func(key string) error
+	// onObject is called by GetObject, which reads the head and the
+	// manifests.
+	onObject func(key string) error
 }
 
 func (h *hooked) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
@@ -216,4 +219,16 @@ func (h *hooked) Head(ctx context.Context, key string) (s3.Info, error) {
 // notFound is the 404 of the store for key.
 func notFound(op, key string) error {
 	return &s3.Error{Op: op, Key: key, StatusCode: 404, Code: "NoSuchKey"}
+}
+
+func (h *hooked) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
+	h.mu.Lock()
+	f := h.onObject
+	h.mu.Unlock()
+	if f != nil {
+		if err := f(key); err != nil {
+			return nil, "", err
+		}
+	}
+	return h.Store.GetObject(ctx, key, limit)
 }

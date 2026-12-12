@@ -102,7 +102,7 @@ func encodeManifest(m Manifest) ([]byte, error) {
 // it takes only the bytes EncodeManifest gives.
 func DecodeManifest(b []byte, sum Digest) (Manifest, error) {
 	if got := Digest(sha256.Sum256(b)); got != sum {
-		return Manifest{}, fmt.Errorf("%w: manifest: SHA-256 %v, want %v", ErrCorrupt, got, sum)
+		return Manifest{}, fmt.Errorf("%w: %w: SHA-256 %v, want %v", ErrCorrupt, ErrOtherManifest, got, sum)
 	}
 	var j jsonManifest
 	if err := strictJSON(b, &j); err != nil {

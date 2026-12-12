@@ -25,6 +25,9 @@ var (
 	// not JSON of the format, not in the one byte form Encode gives, a sum
 	// or a SHA-256 that does not match, or a rule of Validate broken.
 	ErrCorrupt = errors.New("history: corrupt")
+	// ErrOtherManifest is under ErrCorrupt when a manifest is not the one the
+	// head names: its SHA-256 is another.
+	ErrOtherManifest = errors.New("history: not the manifest the head names")
 	// ErrInvalid is the error of a version that breaks a rule of Validate.
 	ErrInvalid = errors.New("history: invalid")
 )

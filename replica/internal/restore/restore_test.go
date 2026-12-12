@@ -578,3 +578,71 @@ func TestTwinLatePut(t *testing.T) {
 		e.clean()
 	})
 }
+
+// TestManifestMoved: the manifest the head names is gone, or other bytes
+// than the head says, as a restore reads it: the writer wrote a new
+// version and deleted the old manifest, and a late PUT of a twin may have
+// made its key again. The restore reads the head again and goes on from
+// the new version. With the same head, the error stays.
+func TestManifestMoved(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(map[bool]string{false: "gone", true: "late PUT"}[late], func(t *testing.T) {
+			d := syn(512, 3, 0)
+			e := newEnv(t, d).synthetic()
+			must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12)))
+			must(t, e.b.Merge(history.L1, 2, 3))
+			r := e.b.Meta().Head.Manifest
+			old := e.b.Layout().Manifest(r.Epoch, r.N)
+			h := &hooked{Store: e.store}
+			e.cfg.Store = h
+			var once sync.Once
+			var hookErr error
+			h.onObject = func(key string) error {
+				if key == old {
+					once.Do(func() {
+						hookErr = e.moveManifest(old, late, with(d, 1, 20))
+					})
+				}
+				return nil
+			}
+			e.restore(Latest(), 6).Remove()
+			must(t, hookErr)
+			if e.attempts != 2 {
+				t.Errorf("%d attempts, want 2", e.attempts)
+			}
+			e.clean()
+		})
+	}
+	t.Run("same head", func(t *testing.T) {
+		d := syn(512, 3, 0)
+		e := newEnv(t, d).synthetic()
+		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11)))
+		must(t, e.b.Merge(history.L1, 2, 3))
+		r := e.b.Meta().Head.Manifest
+		must(t, e.replace(e.b.Layout().Manifest(r.Epoch, r.N), []byte("{}")))
+		if _, err := Restore(context.Background(), e.cfg, Latest()); !errors.Is(err, ErrBadFile) {
+			t.Fatalf("restore with the manifest damaged: %v", err)
+		}
+		e.clean()
+	})
+}
+
+// moveManifest commits db and a merge, so that the head names a new
+// manifest, and deletes old, the manifest of the version before. With
+// late, a late PUT of a twin makes old again with other bytes.
+func (e *env) moveManifest(old string, late bool, db testreplica.DB) error {
+	if err := e.b.Commit(db, with(db, 2, 21)); err != nil {
+		return err
+	}
+	if err := e.b.Merge(history.L1, 4, 5); err != nil {
+		return err
+	}
+	if err := e.store.Delete(context.Background(), old); err != nil {
+		return err
+	}
+	if !late {
+		return nil
+	}
+	_, err := e.store.PutObject(context.Background(), old, bytes.NewReader([]byte("{}")), 2, s3.PutOptions{IfNoneMatch: true})
+	return err
+}
