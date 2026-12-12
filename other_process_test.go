@@ -114,6 +114,15 @@ func (w *writers) end(t *testing.T) {
 // IMMEDIATE slept as SQLite does, up to 100 ms at a time, and mostly woke
 // while a writer of this process held the lock again: it waited seconds,
 // and sometimes its whole busy timeout.
+//
+// A wait may pass 500 ms by the time reads, writes and syncs of the files
+// of this process that took over 5ms ran during it (record): a writer of
+// this process holds SQLite's lock while the disk keeps it. A wait past
+// that fails the test with what happened while it ran: the transactions of
+// the other process, the waits of the connections of this one in the busy
+// handler, the checkpoints of this process, the calls on the files over
+// 5ms, the pauses of the collector, and the times the goroutines of this
+// process did not run, with whether the system ran it then.
 func TestOtherProcessGetsTheLock(t *testing.T) {
 	path := mPath(t)
 	db, err := Open("file:" + path + "?" + normalSync)
@@ -125,14 +134,25 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 	mExec(t, db, `CREATE TABLE c(x INTEGER)`)
 	p := startPeerDSN(t, "driver", path, "file:"+path+"?"+normalSync)
 	p.want(`SELECT count(*) FROM c`, "0")
+	here := watchCheckpoints(fileReport(t, path).Path)
+	defer here.stop()
+	rec := &record{}
+	rec.Beat(t)
+	rec.IO(t, filepath.Dir(path))
+	here.recordTo(rec)
+	busy := recordBusy(t, db, 64, rec)
 
 	w := startWriters(db, 64)
 	time.Sleep(300 * time.Millisecond)
-	var waits []time.Duration
+	began := time.Now()
+	type wait struct{ from, to time.Time }
+	var waits []wait
 	for i := range 30 {
 		start := time.Now()
 		out := p.do(`BEGIN IMMEDIATE`)
-		waits = append(waits, time.Since(start))
+		end := time.Now()
+		rec.Add(start, end, "BEGIN IMMEDIATE %d of the other process", i)
+		waits = append(waits, wait{start, end})
 		if out != "" {
 			t.Errorf("transaction %d of the other process: BEGIN IMMEDIATE: %s", i, out)
 			continue
@@ -142,14 +162,25 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	w.end(t)
-	slices.Sort(waits)
+	busy.end()
+	rec.Pauses(began)
+	took := make([]time.Duration, len(waits))
+	for i, e := range waits {
+		took[i] = e.to.Sub(e.from)
+	}
+	slices.Sort(took)
 	t.Logf("the other process waited %v at the median, %v at most, for the write lock. This process wrote %d rows, got database is locked %d times, and its longest write took %v",
-		waits[len(waits)/2], waits[len(waits)-1], w.writes.Load(), w.locked.Load(), time.Duration(w.slowest.Load()))
+		took[len(took)/2], took[len(took)-1], w.writes.Load(), w.locked.Load(), time.Duration(w.slowest.Load()))
 	if n := w.locked.Load(); n > 0 {
 		t.Errorf("this process got database is locked %d times", n)
 	}
-	if longest := waits[len(waits)-1]; longest > 500*time.Millisecond {
-		t.Errorf("the other process waited %v for the write lock", longest)
+	for i, e := range waits {
+		d := e.to.Sub(e.from)
+		if io := rec.IODuring(e.from, e.to); d-io > 500*time.Millisecond {
+			t.Errorf("transaction %d of the other process waited %v for the write lock, begun %v after the first. Reads, writes and syncs of the files of this process over 5ms ran for %v of that time. What happened while it waited:\n%s",
+				i, d, e.from.Sub(began), io, rec.During(e.from, e.to))
+			break
+		}
 	}
 }
 
