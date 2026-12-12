@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -28,6 +29,9 @@ import (
 const (
 	killEnvDB  = "REPLICA_TEST_KILL_DB"
 	killEnvURL = "REPLICA_TEST_KILL_URL"
+	// killEnvStall, when set, is how long each sync of the WAL waits after
+	// the helper is ready, as a disk shared with busy programs can.
+	killEnvStall = "REPLICA_TEST_KILL_STALL"
 )
 
 // Writers 0 to 3 commit transactions of rowsPerTx rows, all with the same
@@ -71,6 +75,15 @@ func killHelper(name, url string) int {
 	// The tables are in the replica before the first kill.
 	if err := r.Sync(context.Background()); err != nil {
 		return fail(err)
+	}
+	if stall, err := time.ParseDuration(os.Getenv(killEnvStall)); err == nil {
+		until := time.Now().Add(stall)
+		vfs.SetFault(func(path string, op vfs.Op) int {
+			if op == vfs.OpSync && filepath.Base(path) == filepath.Base(name)+"-wal" {
+				time.Sleep(time.Until(until))
+			}
+			return vfs.OK
+		})
 	}
 	fmt.Println("ready")
 	errs := make(chan error)
@@ -165,6 +178,10 @@ func TestKill(t *testing.T) {
 		cmd := exec.Command(exe, "-test.run=^$")
 		cmd.Env = append(os.Environ(), killEnvDB+"="+name, killEnvURL+"="+cfg.URL,
 			"AWS_ACCESS_KEY_ID="+cr.AccessKeyID, "AWS_SECRET_ACCESS_KEY="+cr.SecretAccessKey, "AWS_SESSION_TOKEN=")
+		// In round 1 the commits wait for the disk the first 2.5 seconds.
+		if round == 1 {
+			cmd.Env = append(cmd.Env, killEnvStall+"=2.5s")
+		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -186,11 +203,14 @@ func TestKill(t *testing.T) {
 			cmd.Wait()
 			t.Fatalf("round %d: the helper said %q", round, line)
 		}
-		// Kill at a random time, after safe, so that some commits must be
-		// in the replica: those reported more than safe before the kill,
-		// SyncInterval and an upload ago.
+		// Kill at a random time 2.5 to 4 seconds after the first commit
+		// reported, so that some commits must be in the replica: those
+		// reported more than safe before the kill, SyncInterval and an
+		// upload ago. Not counted from ready: each commit syncs the WAL, and
+		// on a disk shared with busy programs the first one can take seconds.
 		const safe = 2 * time.Second
-		killAt := time.Now().Add(safe + time.Duration(500+rand.IntN(1500))*time.Millisecond)
+		var killAt <-chan time.Time
+		first := time.After(time.Minute)
 		var commits []int
 		var times []time.Time
 	read:
@@ -208,8 +228,16 @@ func TestKill(t *testing.T) {
 					t.Fatalf("round %d: the helper said %q", round, line)
 				}
 				commits, times = append(commits, k), append(times, time.Now())
-			case <-time.After(time.Until(killAt)):
+				if killAt == nil {
+					killAt = time.After(safe + time.Duration(500+rand.IntN(1500))*time.Millisecond)
+					first = nil
+				}
+			case <-killAt:
 				break read
+			case <-first:
+				cmd.Process.Kill()
+				cmd.Wait()
+				t.Fatalf("round %d: no commit reported in a minute", round)
 			}
 		}
 		cmd.Process.Kill()
@@ -226,9 +254,6 @@ func TestKill(t *testing.T) {
 
 		out, txid := restoreTo(t, cfg, restoreAt{})
 		k := checkKill(t, out)
-		if uploaded == 0 {
-			t.Fatalf("round %d: no commit reported %v before the kill", round, safe)
-		}
 		if k < uploaded && !remote {
 			t.Fatalf("round %d: the replica holds writer 0 to k=%d, k=%d was committed %v before the kill", round, k, uploaded, safe)
 		}
