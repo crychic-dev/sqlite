@@ -613,3 +613,28 @@ func TestStartRefusedWritesNothing(t *testing.T) {
 		t.Errorf("state file changed")
 	}
 }
+
+// An empty database is restored from the replica, never put after it:
+// AcceptLocal with one is refused, and a DivergedError of one has no
+// token.
+func TestStartAcceptEmpty(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.mustWrite(c, 5)
+	before := e.store.Keys()
+	empty := Local{Empty: true, State: st(0), Reaches: func(history.Point) bool { return false }}
+	_, err := e.start("a", empty, Options{})
+	var dv *DivergedError
+	if !errors.As(err, &dv) || dv.Token != "" || !strings.Contains(err.Error(), "restore") {
+		t.Fatalf("Start with an empty database and staged files that do not follow: %v", err)
+	}
+	for _, l := range []Local{empty, local(0)} {
+		_, err := e.start("a", l, Options{AcceptLocal: AcceptToken(e.head(), l.State)})
+		if !errors.Is(err, ErrAcceptEmpty) || !strings.Contains(err.Error(), "restore") {
+			t.Fatalf("AcceptLocal with an empty database: %v", err)
+		}
+	}
+	if !slices.Equal(e.store.Keys(), before) {
+		t.Errorf("keys %v, before %v", e.store.Keys(), before)
+	}
+}

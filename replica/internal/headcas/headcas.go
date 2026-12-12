@@ -155,6 +155,10 @@ var (
 	// replica, and no token accepted it. Nothing was written to the
 	// bucket.
 	ErrDiverged = errors.New("headcas: the database and the replica went different ways")
+	// ErrAcceptEmpty: AcceptLocal with an empty database. An empty database
+	// is restored from the replica, never put after it as its latest
+	// state.
+	ErrAcceptEmpty = errors.New("headcas: AcceptLocal with an empty database: an empty database is restored from the replica, start without the token to restore it")
 	// ErrHeadMissing: the head is gone from a path that had a replica.
 	ErrHeadMissing = errors.New("headcas: the head of the replica is missing")
 	// ErrTakenOver: another writer wrote the head over a version this
@@ -205,6 +209,7 @@ func (e *OtherWriterError) Unwrap() error { return ErrOtherWriter }
 // DivergedError is ErrDiverged with where each side is.
 type DivergedError struct {
 	// Token accepts the local database as it is (Options.AcceptLocal).
+	// An empty database has none: it is restored, never accepted.
 	Token      string
 	Local      uint64 // the last TXID of the local database
 	LocalTime  int64
@@ -213,6 +218,10 @@ type DivergedError struct {
 }
 
 func (e *DivergedError) Error() string {
+	if e.Token == "" {
+		return fmt.Sprintf("%v: the database is empty and its staged files do not follow the replica at TXID %d; an empty database is restored from the replica: remove the database with its staging folder and start again to restore it",
+			ErrDiverged, e.End.TXID)
+	}
 	return fmt.Sprintf("%v: the database is at TXID %d (time %d), the replica at TXID %d (time %d); to put the database after the replica, start with the token %s",
 		ErrDiverged, e.Local, e.LocalTime, e.End.TXID, e.End.Time, e.Token)
 }

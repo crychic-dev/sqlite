@@ -119,6 +119,9 @@ func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create)
 	if err := cfg.defaults(); err != nil {
 		return nil, err
 	}
+	if opt.AcceptLocal != "" && l.Empty {
+		return nil, ErrAcceptEmpty
+	}
 	st, ok, err := LoadState(cfg.StateFile)
 	if err != nil {
 		return nil, err
@@ -412,7 +415,9 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if !s.local.Reaches(h.End) {
 		if s.opt.AcceptLocal == "" || s.opt.AcceptLocal != AcceptToken(h, s.local.State) {
 			e := &DivergedError{Local: s.local.TXID, LocalTime: s.local.Time, LocalState: s.local.State, End: h.End}
-			e.Token = AcceptToken(h, s.local.State)
+			if !s.local.Empty {
+				e.Token = AcceptToken(h, s.local.State)
+			}
 			return nil, e
 		}
 		mode = Accept
