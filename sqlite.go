@@ -453,7 +453,7 @@ func (c *conn) setWAL(stmt string) error {
 	}
 	ms, _ := c.c.BusyTimeoutNow()
 	timeout := time.Duration(ms) * time.Millisecond
-	if err := c.wl.acquire(c.waitCtx, timeout); err != nil {
+	if err := c.wl.acquireWrite(c.waitCtx, timeout, nil); err != nil {
 		return err
 	}
 	defer c.wl.release(nil)

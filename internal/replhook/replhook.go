@@ -162,6 +162,20 @@ func HeldFile(name string) bool {
 // over.
 var Follow func(ctx context.Context, path string) (unfollow func(), err error)
 
+// Stop stops the writes of the program to the database file path in this
+// process, until the process ends: every statement that would take the
+// driver's write lock of the file gets err instead, before it runs, also
+// those that wait for the lock or sit in the queue of group commit as it
+// stops. A transaction that holds the lock then ends as it would. Reads
+// go on, and so do the replicator's own takes of the lock (Lock,
+// TryLock). Another database cannot ATTACH the file from then on. The
+// first err given stays.
+var Stop func(path string, err error) error
+
+// Stopped is the err of Stop for the database file path, nil when its
+// writes did not stop in this process.
+var Stopped func(path string) error
+
 // NoLock says err, of opening LockFile, means there is no lock file: no
 // process replicates the database. Any other error does not tell.
 func NoLock(err error) bool {

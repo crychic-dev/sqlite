@@ -155,6 +155,10 @@ type writeLock struct {
 	// writeLocks.
 	n     counters
 	conns []*conn
+	// stopped is why the writes of the program to the file stopped in this
+	// process (replhook.Stop), nil while they go on. It is set with l.mu
+	// held, and read without it.
+	stopped atomic.Pointer[error]
 }
 
 // batchStats counts what group commit does on one file, for the benchmarks
@@ -173,6 +177,9 @@ type batchStats struct {
 type waiter struct {
 	ch  chan struct{}
 	seq uint64
+	// refused is set, before ch is closed, when the writes to the file
+	// stopped as it waited (writeLock.stop): the lock did not go to it.
+	refused *error
 }
 
 // A request is one statement of the queue.
@@ -279,6 +286,9 @@ func dropSignal(ws weak.Pointer[queuehook.Signal]) {
 // asked for. writeLocks is held.
 func newWriteLock(file os.FileInfo, path string) *writeLock {
 	l := &writeLock{file: file, path: path, freed: make(chan struct{}, 1)}
+	if err := stoppedOf(path, file); err != nil {
+		l.stop(err)
+	}
 	if s := findSignal(file); s != nil {
 		l.signal.Store(s)
 		l.poll = newPoller(l, s)
@@ -401,8 +411,9 @@ func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waite
 		return errBusy
 	}
 	ch := make(chan struct{})
+	var refused error
 	l.seq++
-	l.waiters = append(l.waiters, waiter{ch, l.seq})
+	l.waiters = append(l.waiters, waiter{ch, l.seq, &refused})
 	l.mu.Unlock()
 	l.n.lockWaits.Add(1)
 	start := time.Now()
@@ -418,7 +429,7 @@ func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waite
 	var err error
 	select {
 	case <-ch:
-		return nil
+		return refused
 	case <-t.C:
 		err = errBusy
 	case <-ctx.Done():
@@ -639,6 +650,10 @@ func (l *writeLock) lead(c *conn, req *request) bool {
 // queue when not.
 func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.NamedValue) (*result, error) {
 	l.mu.Lock()
+	if err := l.stoppedErr(); err != nil {
+		l.mu.Unlock()
+		return nil, err
+	}
 	if !l.held {
 		l.held = true
 		l.mu.Unlock()
@@ -738,6 +753,12 @@ func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, er
 			c.endWrite()
 			return nil, err
 		}
+		if err := c.wl.stoppedErr(); err != nil {
+			// The writes stopped as it waited: nothing runs.
+			c.hold()
+			c.endWrite()
+			return nil, err
+		}
 		if !c.canMerge() || !c.wl.lead(c, req) {
 			if !c.c.AutoCommit() {
 				// The batch c led would not roll back (conn.abandon). req
@@ -816,7 +837,7 @@ func (c *conn) beginWrite(ctx context.Context, readOnly bool) error {
 	if c.c.InTx() {
 		timeout = 0
 	}
-	if err := c.wl.acquireFor(ctx, timeout, &c.waited); err != nil {
+	if err := c.wl.acquireWrite(ctx, timeout, &c.waited); err != nil {
 		return err
 	}
 	c.hold()

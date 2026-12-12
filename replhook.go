@@ -35,6 +35,8 @@ func init() {
 	replhook.Follow = follow
 	replhook.SchemaOf = schemaOf
 	replhook.SchemaFrom = schemaFrom
+	replhook.Stop = stopFile
+	replhook.Stopped = stoppedErr
 }
 
 // attachOpen is replhook.AttachOpen.
@@ -443,7 +445,10 @@ func (c *conn) syncAttached() error {
 		if err == nil {
 			writeLocks.Lock()
 			l := findWriteLock(file)
+			stop := stoppedOf(names[i], file)
 			switch {
+			case stop != nil:
+				err = fmt.Errorf("sqlite: the writes to %s stopped in this process: ATTACH cannot write to it", names[i])
 			case l != nil && (l.attached || l.follow):
 				// Also in a process that follows: writes through it would take
 				// no write lock of the file, and the attachment would keep the
