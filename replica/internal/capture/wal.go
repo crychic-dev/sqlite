@@ -35,6 +35,7 @@ var errNoWAL = errors.New("no WAL header")
 
 // readWALHeader reads and checks the header of the WAL r.
 func readWALHeader(r io.ReaderAt) (walHeader, error) {
+	r = reader(r)
 	var b [walHeaderSize]byte
 	if _, err := r.ReadAt(b[:], 0); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -111,6 +112,7 @@ var errFrame = errors.New("a frame of the WAL does not match its header or the f
 // its salts are the header's and its checksum carries on from the frame
 // before. It returns the checksum of frame to.
 func scanFrames(r io.ReaderAt, h walHeader, from, to uint32, cksum [2]uint32, fn func(*frame) error) ([2]uint32, error) {
+	r = reader(r)
 	if to <= from {
 		return cksum, nil
 	}
@@ -161,6 +163,7 @@ func checkFrame(h walHeader, prev [2]uint32, b []byte) error {
 // scanFrames. Another process can truncate the WAL under a read of SQLite
 // that takes its pages from the database (WAL_READ_LOCK(0)).
 func readFrame(r io.ReaderAt, h walHeader, n uint32, prev [2]uint32, buf []byte) ([]byte, error) {
+	r = reader(r)
 	if _, err := r.ReadAt(buf, frameOffset(n, h.pageSize)); errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("the WAL ends before frame %d: %w", n, errFrame)
 	} else if err != nil {

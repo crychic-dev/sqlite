@@ -116,7 +116,7 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 	}
 	tell(ChangeCreate, tmp, "")
 	err = func() error {
-		w := bufio.NewWriterSize(f, 1<<20)
+		w := bufio.NewWriterSize(writer(f), 1<<20)
 		enc, err := lsr.NewEncoder(w, h)
 		if err != nil {
 			return err
@@ -132,7 +132,7 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 			return err
 		}
 		tell(ChangeWritten, tmp, "")
-		if err := f.Sync(); err != nil {
+		if err := syncFile(f); err != nil {
 			return err
 		}
 		tell(ChangeSync, tmp, "")
@@ -160,6 +160,7 @@ var syncDir = syncDirFS
 
 // readFull reads len(p) bytes at off, an error when the file is shorter.
 func readFull(r io.ReaderAt, p []byte, off int64) error {
+	r = reader(r)
 	_, err := r.ReadAt(p, off)
 	if errors.Is(err, io.EOF) {
 		return io.ErrUnexpectedEOF

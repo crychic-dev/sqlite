@@ -6,8 +6,12 @@
 package capture
 
 import (
+	"io"
 	"os"
 	"sync/atomic"
+	"time"
+
+	"github.com/liustack/sqlite/internal/vfs"
 )
 
 // ChangeKind is what a Change did.
@@ -82,9 +86,100 @@ func rename(from, to string) error {
 
 // syncDirFS is syncDir: it syncs the folder dir.
 func syncDirFS(dir string) error {
+	if ioWatch.Load() != nil {
+		defer watchIO(dir, vfs.OpSync, beginIO(dir, vfs.OpSync))
+	}
 	err := fsyncDir(dir)
 	if err == nil {
 		tell(ChangeDirSync, dir, "")
 	}
 	return err
+}
+
+// ioWatch is what SetIOWatch set, nil when nothing is.
+var ioWatch atomic.Pointer[ioWatchers]
+
+type ioWatchers struct {
+	ended func(path string, op vfs.Op, start time.Time, took time.Duration)
+	began func(path string, op vfs.Op, start time.Time)
+}
+
+// SetIOWatch is vfs.SetIOWatch for the calls of the capturers on files
+// outside SQLite: the reads of the WAL and of the database file as they
+// stage, the writes and syncs of the staged files, and the syncs of their
+// folders. It is for tests that must tell a replica the disk held from
+// one the code held. A nil ended turns both off.
+func SetIOWatch(ended func(path string, op vfs.Op, start time.Time, took time.Duration), began func(path string, op vfs.Op, start time.Time)) {
+	if ended == nil {
+		ioWatch.Store(nil)
+		return
+	}
+	ioWatch.Store(&ioWatchers{ended, began})
+}
+
+// beginIO tells SetIOWatch's began of op on path, and gives the start
+// watchIO takes. Called as the argument of the deferred watchIO.
+func beginIO(path string, op vfs.Op) time.Time {
+	start := time.Now()
+	if p := ioWatch.Load(); p != nil && p.began != nil {
+		p.began(path, op, start)
+	}
+	return start
+}
+
+// watchIO tells SetIOWatch's ended of op on path, begun at start.
+func watchIO(path string, op vfs.Op, start time.Time) {
+	if p := ioWatch.Load(); p != nil {
+		p.ended(path, op, start, time.Since(start))
+	}
+}
+
+// nameOf is the name of the file r, "" when it is not one.
+func nameOf(r any) string {
+	if f, ok := r.(interface{ Name() string }); ok {
+		return f.Name()
+	}
+	return ""
+}
+
+// reader is r, or with SetIOWatch set a reader that tells it of each read.
+func reader(r io.ReaderAt) io.ReaderAt {
+	if ioWatch.Load() != nil {
+		return watchedReader{r, nameOf(r)}
+	}
+	return r
+}
+
+type watchedReader struct {
+	r    io.ReaderAt
+	name string
+}
+
+func (w watchedReader) ReadAt(p []byte, off int64) (int, error) {
+	defer watchIO(w.name, vfs.OpRead, beginIO(w.name, vfs.OpRead))
+	return w.r.ReadAt(p, off)
+}
+
+// syncFile is f.Sync, told to SetIOWatch.
+func syncFile(f *os.File) error {
+	if ioWatch.Load() != nil {
+		defer watchIO(f.Name(), vfs.OpSync, beginIO(f.Name(), vfs.OpSync))
+	}
+	return f.Sync()
+}
+
+// writer is what writes to f: f, or with SetIOWatch set a writer that
+// tells it of each write.
+func writer(f *os.File) io.Writer {
+	if ioWatch.Load() != nil {
+		return watchedFile{f}
+	}
+	return f
+}
+
+type watchedFile struct{ f *os.File }
+
+func (w watchedFile) Write(p []byte) (int, error) {
+	defer watchIO(w.f.Name(), vfs.OpWrite, beginIO(w.f.Name(), vfs.OpWrite))
+	return w.f.Write(p)
 }
