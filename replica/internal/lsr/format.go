@@ -103,8 +103,14 @@ func (h Header) check() error {
 	if !h.Full && h.Pre.PageSize != h.PageSize {
 		return corrupt("page size %d before and %d after in a file that is not full", h.Pre.PageSize, h.PageSize)
 	}
+	if !h.Full && h.MinTXID == 1 {
+		return corrupt("file from TXID 1 not full: TXID 1 is the snapshot a replica begins with")
+	}
 	if h.Full && h.MinTXID == 1 && h.Pre != Empty(h.PageSize) {
 		return corrupt("snapshot applies to %v, not the empty database", h.Pre)
+	}
+	if !h.Pre.valid() {
+		return corrupt("state before %v: an empty database sums to 0", h.Pre)
 	}
 	if h.FrameFrom > h.FrameTo {
 		return corrupt("WAL frames %d to %d", h.FrameFrom, h.FrameTo)

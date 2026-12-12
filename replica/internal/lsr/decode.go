@@ -195,6 +195,9 @@ func (d *Decoder) trailer(count uint32) error {
 	if err := d.rules.end(); err != nil {
 		return err
 	}
+	if !d.h.Post(sum).valid() {
+		return corrupt("state after %v: an empty database sums to 0", d.h.Post(sum))
+	}
 	if d.h.Full && sum != d.sum {
 		return corrupt("full file whose pages sum to %v, the trailer says %v", d.sum, sum)
 	}
