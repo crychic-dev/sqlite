@@ -418,8 +418,10 @@ func (r *replicator) takenOverAt(ctx context.Context, key string) error {
 	if derr != nil {
 		return err
 	}
+	// The writes of the head sent and not settled are the commit path's,
+	// not read here: without them the fork is at worst a lower bound.
 	return &headcas.TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch,
-		Fork: headcas.ForkOf(h, r.com.Epoch(), r.confirmedEnd())}
+		Fork: headcas.ForkOf(h, r.com.Epoch(), r.confirmedEnd(), nil)}
 }
 
 // halt stops replication for good, for why (design 6.6): writes to the

@@ -39,7 +39,8 @@ type State struct {
 	// they make the head.
 	Base *Base
 	// Attempts are the writes of the head over Base sent so far, each
-	// byte for byte.
+	// byte for byte, all of one replica: when Base is nil, writes that
+	// make the head of Creating. A new replica drops them.
 	Attempts [][]byte
 }
 

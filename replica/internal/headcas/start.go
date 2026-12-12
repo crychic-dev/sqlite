@@ -162,7 +162,7 @@ var errAgain = errors.New("headcas: the head changed to a write of this disk")
 func (s *starter) run(ctx context.Context) (*Started, error) {
 	c := s.c
 	for {
-		raw, etag, err := c.cfg.Store.GetObject(ctx, c.cfg.Path+"/head", headLimit)
+		raw, etag, err := c.getHead(ctx, history.Layout{Path: c.cfg.Path}.Head())
 		if errors.Is(err, s3.ErrNotFound) {
 			var done *Started
 			done, raw, etag, err = s.noHead(ctx)
@@ -193,6 +193,12 @@ func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag s
 		raw := st.Attempts[0]
 		m, err := s.namedThere(ctx, raw)
 		if err != nil {
+			return nil, nil, "", err
+		}
+		// The probe before the first write to the bucket, this one too: a
+		// store that no longer keeps If-None-Match would put it over a head
+		// another writer made meanwhile.
+		if err := s.probe(ctx); err != nil {
 			return nil, nil, "", err
 		}
 		c.layout = history.Layout{Path: c.cfg.Path, Replica: m.Head.Replica}
@@ -280,7 +286,9 @@ func (s *starter) newReplica(ctx context.Context) (*Started, []byte, string, err
 	if c.st.Replica != (history.ID{}) {
 		ev = &NewReplica{OldURL: c.st.URL, OldReplica: c.st.Replica, OldEnd: c.st.End, Replica: id}
 	}
-	c.st.Creating = &Creating{URL: c.cfg.URL, Replica: id}
+	// The attempts recorded are of another replica, or of another URL: they
+	// go in the same write, so that none is taken for a write of this one.
+	c.st.Creating, c.st.Attempts = &Creating{URL: c.cfg.URL, Replica: id}, nil
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
 		return nil, nil, "", err
 	}
@@ -340,6 +348,10 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 		}
 		etag, err := c.cfg.Store.PutObject(ctx, c.layout.Head(), bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfNoneMatch: true, Once: true})
 		c.lastSent = c.cfg.Now()
+		if err == nil && etag == "" {
+			// Made, with no ETag to write the next over: the read tells it.
+			err = errNoETag
+		}
 		if err == nil {
 			return s.created(etag)
 		}
@@ -347,8 +359,10 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 		if errors.As(err, &e) && e.StatusCode == 429 {
 			c.slowDown()
 		}
-		got, getag, gerr := c.cfg.Store.GetObject(ctx, c.layout.Head(), headLimit)
+		got, getag, gerr := c.getHead(ctx, c.layout.Head())
 		switch {
+		case errors.Is(gerr, errNoETag):
+			return nil, nil, "", gerr
 		case errors.Is(gerr, s3.ErrNotFound), gerr != nil:
 			// Not made yet, or not known: the same bytes again.
 			if ctx.Err() != nil {
@@ -454,6 +468,11 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	}
 	if st.Replica != h.Replica || st.URL != c.cfg.URL {
 		c.st.URL, c.st.Replica, c.st.Epoch, c.st.End = c.cfg.URL, h.Replica, 0, 0
+	} else if restart && !atBase {
+		// The head is a write a process of this disk sent: confirmed now,
+		// and the state file gets its end with the next write, which
+		// no longer keeps the write among the attempts.
+		c.st.Epoch, c.st.End = h.Epoch, h.End.TXID
 	}
 	if cr := c.st.Creating; cr != nil && cr.URL == c.cfg.URL {
 		c.st.Creating = nil
@@ -499,7 +518,7 @@ func (c *Committer) otherWriter(h history.Head) error {
 	e := &OtherWriterError{Token: TakeOverToken(h), Replica: h.Replica, Version: h.Version,
 		Host: h.Writer.Host, PID: h.Writer.PID, End: h.End}
 	if st := c.st; st.Replica == h.Replica && st.Epoch > 0 {
-		f := ForkOf(h, st.Epoch, st.End)
+		f := st.Fork(h)
 		e.Fork = &f
 	}
 	return e

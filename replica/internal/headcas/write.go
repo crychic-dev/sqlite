@@ -183,7 +183,17 @@ func (c *Committer) takenOver(raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: the head now does not decode: %w", ErrTakenOver, err)
 	}
-	return &TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: ForkOf(h, c.epoch, c.confirmedEnd)}
+	return &TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: c.fork(h)}
+}
+
+// fork is the fork of this writer, read from the head h of a writer after
+// it.
+func (c *Committer) fork(h history.Head) Fork {
+	sent := make([]history.Head, len(c.pending))
+	for i, a := range c.pending {
+		sent[i] = a.meta.Head
+	}
+	return ForkOf(h, c.epoch, c.confirmedEnd, sent)
 }
 
 type resultKind int
@@ -237,8 +247,12 @@ func (c *Committer) try(ctx context.Context, ch Change) (result, error) {
 			return result{}, err
 		}
 	}
-	etag, err := c.cfg.Store.PutObject(ctx, c.layout.Head(), bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfMatch: c.baseETag, Once: true})
+	etag, err := c.cfg.Store.PutObject(ctx, c.layout.Head(), bytes.NewReader(raw), int64(len(raw)), s3.PutOptions{IfMatch: new(c.baseETag), Once: true})
 	c.lastSent = c.cfg.Now()
+	if err == nil && etag == "" {
+		// Landed, with no ETag to write the next over: the read tells it.
+		err = errNoETag
+	}
 	if err == nil {
 		return result{kind: confirmed, confirmed: c.confirm(len(c.pending)-1, etag)}, nil
 	}
@@ -265,15 +279,19 @@ func (c *Committer) record() error {
 
 // settle reads the head after a write that had no 200 (R5).
 func (c *Committer) settle(ctx context.Context, putErr error) result {
-	raw, etag, err := c.cfg.Store.GetObject(ctx, c.layout.Head(), headLimit)
+	status := 0
+	if e := (*s3.Error)(nil); errors.As(putErr, &e) {
+		status = e.StatusCode
+	}
+	if status == http.StatusTooManyRequests {
+		// Whatever the read below gives.
+		c.slowDown()
+	}
+	raw, etag, err := c.getHead(ctx, c.layout.Head())
 	if err == nil {
 		if i := slices.IndexFunc(c.pending, func(a attempt) bool { return bytes.Equal(a.raw, raw) }); i >= 0 {
 			return result{kind: confirmed, confirmed: c.confirm(i, etag)}
 		}
-	}
-	status := 0
-	if e := (*s3.Error)(nil); errors.As(putErr, &e) {
-		status = e.StatusCode
 	}
 	if status >= 400 && status < 500 {
 		// The store answered the write and refused it: it never lands.
@@ -294,17 +312,24 @@ func (c *Committer) settle(ctx context.Context, putErr error) result {
 		return result{kind: other, head: raw, cause: putErr}
 	}
 	// The head is still the base: the write did not land, or has not yet.
-	switch status {
-	case http.StatusPreconditionFailed:
+	if status == http.StatusPreconditionFailed {
 		if c.refused++; c.refused >= 2 {
 			return result{kind: noConditional, cause: putErr}
 		}
 		return result{kind: notWritten, cause: putErr}
-	case http.StatusTooManyRequests:
-		c.slowDown()
 	}
 	c.refused = 0
 	return result{kind: notWritten, cause: putErr}
+}
+
+// getHead reads the head at key and its ETag: an answer with no ETag is
+// errNoETag.
+func (c *Committer) getHead(ctx context.Context, key string) ([]byte, string, error) {
+	raw, etag, err := c.cfg.Store.GetObject(ctx, key, headLimit)
+	if err == nil && etag == "" {
+		return nil, "", fmt.Errorf("%w: GET %s", errNoETag, key)
+	}
+	return raw, etag, err
 }
 
 // confirm makes the write pending[i], whose ETag is etag, the base: every
@@ -312,6 +337,9 @@ func (c *Committer) settle(ctx context.Context, putErr error) result {
 // new base before the next write goes out. What it took off the lists of
 // the base is dropped for good.
 func (c *Committer) confirm(i int, etag string) Confirmed {
+	if etag == "" {
+		panic("headcas: a base with no ETag")
+	}
 	a := c.pending[i]
 	removed := removedKeys(c.base, a.meta)
 	for _, k := range removed {

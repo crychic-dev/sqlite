@@ -93,7 +93,7 @@ func CheckLocal(ctx context.Context, cfg Config, local Local) (*Removal, error) 
 	}
 	r.Remove = r.Same && r.Unsent.To == 0
 	if st := local.State; !r.Remove && st != nil && st.Replica == h.Replica && st.Epoch > 0 {
-		f := headcas.ForkOf(h, st.Epoch, st.End)
+		f := st.Fork(h)
 		r.Fork = &f
 	}
 	return r, nil

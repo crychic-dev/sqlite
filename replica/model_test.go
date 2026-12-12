@@ -500,7 +500,7 @@ func (m *model) twin(mc *machine) string {
 	if err != nil {
 		m.t.Fatal(err)
 	}
-	if _, err := m.mem.PutObject(m.ctx, key, bytes.NewReader(b), int64(len(b)), s3.PutOptions{IfMatch: etag}); err != nil {
+	if _, err := m.mem.PutObject(m.ctx, key, bytes.NewReader(b), int64(len(b)), s3.PutOptions{IfMatch: new(etag)}); err != nil {
 		m.t.Fatal(err)
 	}
 	inc.twinned = true

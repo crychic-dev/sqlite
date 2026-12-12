@@ -56,7 +56,7 @@ type Request struct {
 	N           int    // of all requests to the store, from 1
 	Op          string // PUT, GET, HEAD, LIST or DELETE
 	Key         string // the prefix of a LIST
-	Body        []byte
+	Body        []byte // a copy: changing it changes nothing in the store
 	IfMatch     string
 	IfNoneMatch bool
 	Multipart   bool
@@ -75,10 +75,17 @@ const (
 	Lose
 	// Drop answers nothing, and the request does nothing.
 	Drop
-	// Late answers nothing now, and holds the request: it lands when the
-	// test calls Release on it (Store.Held).
+	// Late answers nothing now, and holds a PUT or a DELETE: it lands when
+	// the test calls Release on it (Store.Held). A read is not held: it
+	// answers nothing.
 	Late
 )
+
+// copy is r with a body of its own, for a fault or a test to change.
+func (r Request) copy() Request {
+	r.Body = slices.Clone(r.Body)
+	return r
+}
 
 // Fault is what happens to one request.
 type Fault struct {
@@ -144,11 +151,15 @@ func (s *Store) SetNow(now func() time.Time) {
 	s.now = now
 }
 
-// Versions is every write key took, in order.
+// Versions is every write key took, in order, each body a copy.
 func (s *Store) Versions(key string) []Version {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.versions[key])
+	vs := slices.Clone(s.versions[key])
+	for i := range vs {
+		vs[i].Body = slices.Clone(vs[i].Body)
+	}
+	return vs
 }
 
 // Object is the object at key now.
@@ -178,13 +189,13 @@ func (s *Store) Held() []*Held {
 
 // Held is a request that lands late.
 type Held struct {
-	s   *Store
-	req Request
-	put func() error
+	s    *Store
+	req  Request
+	land func() error
 }
 
-// Request is the request held.
-func (h *Held) Request() Request { return h.req }
+// Request is the request held, its body a copy.
+func (h *Held) Request() Request { return h.req.copy() }
 
 // Release lands the request now, once, and gives the error the store would have
 // answered.
@@ -195,7 +206,7 @@ func (h *Held) Release() error {
 		return fmt.Errorf("s3mem: %s %s landed already", h.req.Op, h.req.Key)
 	}
 	h.s.held = slices.DeleteFunc(h.s.held, func(x *Held) bool { return x == h })
-	return h.put()
+	return h.land()
 }
 
 func errorOf(op, key string, status int, code string) error {
@@ -223,7 +234,7 @@ func (s *Store) enter(ctx context.Context, r Request) (Fault, error) {
 	r.N = s.n
 	f := Fault{}
 	if s.fault != nil {
-		f = s.fault(r)
+		f = s.fault(r.copy())
 	}
 	s.mu.Unlock()
 	if f.Delay > 0 {
@@ -253,10 +264,13 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	if _, err := body.ReadAt(b, 0); err != nil && !(err == io.EOF && size == 0) {
 		return "", err
 	}
-	if opt.IfMatch != "" && opt.IfNoneMatch {
+	if opt.IfMatch != nil && opt.IfNoneMatch {
 		return "", fmt.Errorf("s3mem: PUT %s: both If-Match and If-None-Match", key)
 	}
-	r := Request{Op: "PUT", Key: key, Body: b, IfMatch: opt.IfMatch, IfNoneMatch: opt.IfNoneMatch, Multipart: opt.Multipart}
+	if opt.IfMatch != nil && *opt.IfMatch == "" {
+		return "", fmt.Errorf("s3mem: PUT %s: If-Match with no ETag", key)
+	}
+	r := Request{Op: "PUT", Key: key, Body: b, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Multipart: opt.Multipart}
 	f, err := s.enter(ctx, r)
 	if err != nil {
 		return "", err
@@ -271,7 +285,7 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	switch f.Action {
 	case Late:
 		s.mu.Lock()
-		s.held = append(s.held, &Held{s: s, req: r, put: put})
+		s.held = append(s.held, &Held{s: s, req: r.copy(), land: put})
 		s.mu.Unlock()
 		return "", noAnswer("PUT", key)
 	case Lose:
@@ -288,6 +302,14 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	return etag, nil
 }
 
+// ifMatch is the ETag of the If-Match of opt, empty for none.
+func ifMatch(opt s3.PutOptions) string {
+	if opt.IfMatch == nil {
+		return ""
+	}
+	return *opt.IfMatch
+}
+
 // put applies a PUT under s.mu.
 func (s *Store) put(key string, b []byte, meta map[string]string, opt s3.PutOptions) (string, error) {
 	now := s.now()
@@ -301,17 +323,17 @@ func (s *Store) put(key string, b []byte, meta map[string]string, opt s3.PutOpti
 	switch {
 	case opt.IfNoneMatch && exists && !m.IgnoreIfNoneMatch && !(opt.Multipart && m.IgnoreMultipartIfNoneMatch):
 		return "", errorOf("PUT", key, http.StatusPreconditionFailed, "PreconditionFailed")
-	case opt.IfMatch != "" && !exists && !m.MatchMissingWrites:
+	case opt.IfMatch != nil && !exists && !m.MatchMissingWrites:
 		if m.MatchMissing412 {
 			return "", errorOf("PUT", key, http.StatusPreconditionFailed, "PreconditionFailed")
 		}
 		return "", errorOf("PUT", key, http.StatusNotFound, "NoSuchKey")
-	case opt.IfMatch != "" && exists && old.etag != opt.IfMatch && !m.IgnoreIfMatch:
+	case opt.IfMatch != nil && exists && old.etag != *opt.IfMatch && !m.IgnoreIfMatch:
 		return "", errorOf("PUT", key, http.StatusPreconditionFailed, "PreconditionFailed")
 	}
 	etag := etagOf(b, opt.Multipart)
 	s.objects[key] = &object{body: b, etag: etag, meta: meta, modified: now}
-	s.versions[key] = append(s.versions[key], Version{Body: b, ETag: etag, IfMatch: opt.IfMatch, IfNoneMatch: opt.IfNoneMatch, Time: now})
+	s.versions[key] = append(s.versions[key], Version{Body: b, ETag: etag, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Time: now})
 	s.lastWrite[key] = now
 	return etag, nil
 }
@@ -360,11 +382,21 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	if f.Action == Drop {
+	del := func() error {
+		delete(s.objects, key)
+		return nil
+	}
+	switch f.Action {
+	case Drop:
+		return noAnswer("DELETE", key)
+	case Late:
+		s.mu.Lock()
+		s.held = append(s.held, &Held{s: s, req: Request{Op: "DELETE", Key: key}, land: del})
+		s.mu.Unlock()
 		return noAnswer("DELETE", key)
 	}
 	s.mu.Lock()
-	delete(s.objects, key)
+	del()
 	s.mu.Unlock()
 	if f.Action != Pass {
 		return noAnswer("DELETE", key)

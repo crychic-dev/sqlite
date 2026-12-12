@@ -8,6 +8,7 @@ package headcas
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"slices"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 	"github.com/liustack/sqlite/replica/internal/s3mem"
 )
@@ -432,22 +434,38 @@ func TestWriteStopsAfterTakenOver(t *testing.T) {
 func TestFork(t *testing.T) {
 	h := history.Head{Epoch: 5, Marks: []history.Mark{
 		{TXID: 10, Snapshot: true},
-		{TXID: 20, Start: history.Span{From: 2, To: 4}},
-		{TXID: 30, Start: history.Span{From: 4, To: 5}},
+		{TXID: 20, State: st(20), Start: history.Span{From: 2, To: 4}},
+		{TXID: 30, State: st(30), Start: history.Span{From: 4, To: 5}},
 	}}
+	sent := func(epoch, end uint64, s lsr.State) []history.Head {
+		return []history.Head{{Epoch: epoch, End: history.Point{TXID: end, State: s}}}
+	}
 	for _, tc := range []struct {
 		epoch, end uint64
+		sent       []history.Head
 		want       Fork
 	}{
-		{2, 15, Fork{TXID: 20}},
-		{3, 15, Fork{TXID: 20}},
-		{4, 25, Fork{TXID: 30}},
-		{5, 33, Fork{TXID: 33, LowerBound: true}},
-		{5, 8, Fork{BeforeOldest: true, Oldest: 10}},
-		{1, 8, Fork{BeforeOldest: true, Oldest: 10}},
+		// The mark at the end the writer confirmed, or at the end of a
+		// version it sent: exact.
+		{2, 20, nil, Fork{TXID: 20}},
+		{3, 20, nil, Fork{TXID: 20}},
+		{4, 25, sent(4, 30, st(30)), Fork{TXID: 30}},
+		{3, 15, append(sent(3, 17, st(17)), sent(3, 20, st(20))...), Fork{TXID: 20}},
+		// The mark after them: a lower bound.
+		{2, 15, nil, Fork{TXID: 15, LowerBound: true}},
+		{4, 25, sent(4, 28, st(28)), Fork{TXID: 25, LowerBound: true}},
+		{4, 25, sent(4, 30, elsewhere(30)), Fork{TXID: 25, LowerBound: true}},
+		{4, 25, sent(3, 30, st(30)), Fork{TXID: 25, LowerBound: true}},
+		{2, 8, nil, Fork{BeforeOldest: true, Oldest: 10}},
+		// No mark yet: a twin of the same epoch.
+		{5, 33, nil, Fork{TXID: 33, LowerBound: true}},
+		{5, 33, sent(5, 35, st(35)), Fork{TXID: 33, LowerBound: true}},
+		{5, 8, nil, Fork{BeforeOldest: true, Oldest: 10}},
+		// The mark gone with retention.
+		{1, 8, nil, Fork{BeforeOldest: true, Oldest: 10}},
 	} {
-		if got := ForkOf(h, tc.epoch, tc.end); got != tc.want {
-			t.Errorf("epoch %d end %d: %+v, want %+v", tc.epoch, tc.end, got, tc.want)
+		if got := ForkOf(h, tc.epoch, tc.end, tc.sent); got != tc.want {
+			t.Errorf("epoch %d end %d sent %v: %+v, want %+v", tc.epoch, tc.end, tc.sent, got, tc.want)
 		}
 	}
 }
@@ -559,5 +577,223 @@ func TestWriteRefusedLeaveTheStateFile(t *testing.T) {
 	}
 	e.store.SetFault(nil)
 	e.mustWrite(c, 2)
+	e.check()
+}
+
+// noETag is a store whose answers about the head carry no ETag: to a PUT
+// while put is set, to a GET while get is set.
+type noETag struct {
+	*s3mem.Store
+	put, get bool
+}
+
+func (s *noETag) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
+	etag, err := s.Store.PutObject(ctx, key, body, size, opt)
+	if s.put && key == testPath+"/head" {
+		etag = ""
+	}
+	return etag, err
+}
+
+func (s *noETag) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
+	b, etag, err := s.Store.GetObject(ctx, key, limit)
+	if s.get && key == testPath+"/head" {
+		etag = ""
+	}
+	return b, etag, err
+}
+
+// The answer to the write that makes the head has no ETag: the writer
+// reads the head for it, and its next write still goes over the ETag of
+// its base. Another writer took over meanwhile: the write is refused, and
+// the history of the other stays.
+func TestWriteNoETag(t *testing.T) {
+	e := newEnv(t)
+	store := &noETag{Store: e.store, put: true}
+	cfg := e.config("a")
+	cfg.Store = store
+	s, err := e.startWith(cfg, local(1), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := s.Committer
+	if a.baseETag == "" {
+		t.Fatal("the base has no ETag")
+	}
+	store.put = false
+	var ow *OtherWriterError
+	if _, err := e.start("b", local(1), Options{}); !errors.As(err, &ow) {
+		t.Fatal(err)
+	}
+	b := e.mustStart("b", local(1), Options{TakeOver: ow.Token})
+	e.mustWrite(b, 4)
+	if _, err := e.write(a, 2); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("a: %v", err)
+	}
+	if e.head().End.TXID != 4 {
+		t.Fatalf("the head ends at %d", e.head().End.TXID)
+	}
+	e.check()
+}
+
+// No ETag in the answers to writes and reads of the head: Start fails and
+// takes nothing as its base, and a write of a writer whose reads of the
+// head lost their ETag is not confirmed. Once the ETags are back, each
+// goes on.
+func TestStartNoETag(t *testing.T) {
+	e := newEnv(t)
+	store := &noETag{Store: e.store, put: true, get: true}
+	cfg := e.config("a")
+	cfg.Store = store
+	if _, err := e.startWith(cfg, local(1), Options{}); !errors.Is(err, errNoETag) {
+		t.Fatalf("Start: %v", err)
+	}
+	store.put, store.get = false, false
+	a, err := e.startWith(cfg, local(1), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := a.Committer
+	store.put, store.get = true, true
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) || !errors.Is(err, errNoETag) {
+		t.Fatalf("Write: %v", err)
+	}
+	if c.baseETag == "" {
+		t.Fatal("the base has no ETag")
+	}
+	// The write to 2 landed: the next confirms it by its bytes.
+	store.put, store.get = false, false
+	if got, err := e.write(c, 3); err != nil || got.Intent != uint64(2) {
+		t.Fatalf("Write: %v %v", got.Intent, err)
+	}
+	e.mustWrite(c, 3)
+	e.check()
+}
+
+// A 429 slows the writer down whatever the read of the head after it
+// gives: here none.
+func TestWrite429NoRead(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		switch {
+		case r.Op == "PUT" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Fail, Status: 429, Code: "SlowDown"}
+		case r.Op == "GET" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Fail, Status: 503, Code: "ServiceUnavailable"}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := e.write(c, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("Write: %v", err)
+	}
+	if c.Hmin() != time.Second {
+		t.Fatalf("Hmin %v after a 429, want 1s", c.Hmin())
+	}
+	e.store.SetFault(nil)
+	e.mustWrite(c, 2)
+	e.check()
+}
+
+// Twins part after TXID 4, the first writes to 7, and a third machine
+// takes over at 7. The other twin learns it at its next write: its fork
+// is 4 as a lower bound, since 5 to 7 in the replica are its twin's.
+func TestWriteTwinsThenTakeOver(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 4)
+	b := cloneCommitter(t, e, a, "b")
+	e.mustWrite(a, 7)
+	var ow *OtherWriterError
+	if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
+		t.Fatal(err)
+	}
+	e.mustStart("c", local(7), Options{TakeOver: ow.Token})
+	_, err := e.write(b, 5)
+	var to *TakenOverError
+	if !errors.As(err, &to) || to.Fork != (Fork{TXID: 4, LowerBound: true}) {
+		t.Fatalf("the twin: %v %+v", err, to)
+	}
+	// Its disk says the same when it starts again.
+	_, err = e.startWith(b.cfg, local(5), Options{})
+	if !errors.As(err, &ow) || ow.Fork == nil || *ow.Fork != (Fork{TXID: 4, LowerBound: true}) {
+		t.Fatalf("Start of the twin: %v %+v", err, ow)
+	}
+	e.check()
+}
+
+// No twin: the last write of a writer lands with no answer and no read
+// of the head after, and another machine takes over at its end and
+// writes on. The fork is that end, exact: the replica names the files of
+// the writer up to there, whichever version it learns it from.
+func TestForkWriteLandedUnseen(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 4)
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		switch {
+		case r.Op == "PUT" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Lose}
+		case r.Op == "GET" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Drop}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := e.write(a, 7); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("Write: %v", err)
+	}
+	e.store.SetFault(nil)
+	var ow *OtherWriterError
+	if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
+		t.Fatal(err)
+	}
+	c := e.mustStart("c", local(7), Options{TakeOver: ow.Token})
+	e.mustWrite(c, 8)
+	_, err := e.write(a, 9)
+	var to *TakenOverError
+	if !errors.As(err, &to) || to.Fork != (Fork{TXID: 7}) {
+		t.Fatalf("a: %v %+v", err, to)
+	}
+	_, err = e.startWith(a.cfg, local(9), Options{})
+	if !errors.As(err, &ow) || ow.Fork == nil || *ow.Fork != (Fork{TXID: 7}) {
+		t.Fatalf("Start of a: %v %+v", err, ow)
+	}
+	e.check()
+}
+
+// No twin: a process dies with its last write out, which lands. The next
+// process of the disk reads it as its own, and another machine takes over
+// at its end before the new epoch: the fork is that end, exact.
+func TestForkRestartLosesEpoch(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 4)
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		switch {
+		case r.Op == "PUT" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Lose}
+		case r.Op == "GET" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Drop}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := e.write(a, 7); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("Write: %v", err)
+	}
+	e.store.SetFault(nil)
+	cfg := e.config("a")
+	cfg.beforeSend = once(func() error {
+		var ow *OtherWriterError
+		if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
+			return err
+		}
+		_, err := e.start("c", local(7), Options{TakeOver: ow.Token})
+		return err
+	})
+	_, err := e.startWith(cfg, local(7), Options{})
+	var ow *OtherWriterError
+	if !errors.As(err, &ow) || ow.Fork == nil || *ow.Fork != (Fork{TXID: 7}) {
+		t.Fatalf("Start of a: %v %+v", err, ow)
+	}
 	e.check()
 }

@@ -691,3 +691,68 @@ func TestStartCheckRefuses(t *testing.T) {
 		t.Errorf("keys %v, before %v", e.store.Keys(), before)
 	}
 }
+
+// afterNoHead is a store that runs then once, the first time a read of the
+// head finds none.
+type afterNoHead struct {
+	*s3mem.Store
+	then func()
+}
+
+func (s *afterNoHead) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
+	b, etag, err := s.Store.GetObject(ctx, key, limit)
+	if errors.Is(err, s3.ErrNotFound) && key == testPath+"/head" && s.then != nil {
+		then := s.then
+		s.then = nil
+		then()
+	}
+	return b, etag, err
+}
+
+// The write that makes the head is sent again only after the probe: a
+// store that stopped keeping If-None-Match since the first start fails it
+// before the write goes out, and the head another writer made meanwhile
+// stays as it was.
+func TestStartResendCreateProbesFirst(t *testing.T) {
+	e := newEnv(t)
+	crashBeforeCreate(t, e)
+	other := []byte("the head of another writer")
+	cfg := e.config("a")
+	cfg.Store = &afterNoHead{Store: e.store, then: func() {
+		e.put(testPath+"/head", other)
+		e.store.SetModes(s3mem.Modes{IgnoreIfNoneMatch: true})
+	}}
+	if _, err := Start(context.Background(), cfg, local(1), Options{}, e.create); !errors.Is(err, ErrNoConditionalWrites) {
+		t.Fatalf("Start: %v", err)
+	}
+	if v := e.store.Versions(testPath + "/head"); len(v) != 1 || !bytes.Equal(v[0].Body, other) {
+		t.Fatalf("the head was written %d times", len(v))
+	}
+}
+
+// A write that makes the head is recorded at one URL, and the disk moves
+// to another before sending it, where a start dies before it uploads the
+// snapshot. The attempts of the first URL went with it: the next start at
+// the new URL makes its replica, and the head at the first URL is never
+// sent.
+func TestStartCreateMovedURL(t *testing.T) {
+	e := newEnv(t)
+	crashBeforeCreate(t, e)
+	cfg := e.config("a")
+	cfg.Path, cfg.URL = "bkt/db2", "s3://bkt/db2"
+	cfg.beforeCreate = func() error { return errCrash }
+	if _, err := Start(context.Background(), cfg, local(1), Options{}, e.create); !errors.Is(err, errCrash) {
+		t.Fatalf("Start: %v", err)
+	}
+	if st, _, _ := LoadState(cfg.StateFile); st.Base != nil || len(st.Attempts) != 0 {
+		t.Fatalf("the state file at the new URL keeps %d attempts of the old one", len(st.Attempts))
+	}
+	cfg.beforeCreate = nil
+	s, err := Start(context.Background(), cfg, local(1), Options{}, e.create)
+	if err != nil || s.Mode != Created {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, _, ok := e.store.Object(testPath + "/head"); ok {
+		t.Error("the head of the old URL was sent")
+	}
+}
