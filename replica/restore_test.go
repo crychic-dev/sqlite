@@ -199,3 +199,40 @@ func TestRestoreAtClockBack(t *testing.T) {
 		})
 	}
 }
+
+// A WAL or a journal that comes beside the target while the restore runs,
+// or as it places the database, fails the restore, and the database it
+// placed goes: SQLite would apply that WAL to it.
+func TestRestoreTargetWALLate(t *testing.T) {
+	cfg := testConfig(t)
+	writeHistory(t, cfg)
+	for _, when := range []string{"restored", "linked"} {
+		for _, suffix := range []string{"-wal", "-journal"} {
+			t.Run(when+suffix, func(t *testing.T) {
+				out := filepath.Join(t.TempDir(), "restored.db")
+				hook := func(o *restoreOptions) {
+					o.placing = func(step string) {
+						if step == when {
+							if err := os.WriteFile(out+suffix, []byte("keep"), 0o644); err != nil {
+								t.Error(err)
+							}
+						}
+					}
+				}
+				_, err := RestoreFile(context.Background(), out, cfg.store(), hook)
+				if err == nil {
+					t.Fatal("no error")
+				}
+				t.Log(err)
+				entries, _ := os.ReadDir(filepath.Dir(out))
+				var names []string
+				for _, e := range entries {
+					names = append(names, e.Name())
+				}
+				if fmt.Sprint(names) != "[restored.db"+suffix+"]" {
+					t.Fatalf("left %v", names)
+				}
+			})
+		}
+	}
+}

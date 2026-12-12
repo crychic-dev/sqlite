@@ -34,6 +34,10 @@ type restoreOptions struct {
 	// schema gives the connection of integrity_check the functions and
 	// collations of the program.
 	schema func(*csqlite.Conn) error
+	// placing, set by tests, runs as RestoreFile places the database: with
+	// "restored" once the restore is done, and "linked" once the database
+	// is at its name.
+	placing func(step string)
 }
 
 // target is the state o picks.
@@ -141,8 +145,22 @@ func RestoreFile(ctx context.Context, name string, store Store, opts ...RestoreO
 		return Point{}, restoreErr(err)
 	}
 	defer res.Remove()
+	if o.placing != nil {
+		o.placing("restored")
+	}
+	// A WAL or a journal may have come while the restore ran, and may come
+	// as the database is placed: SQLite would apply it to the database.
+	if err := restoreTarget(name); err != nil {
+		return Point{}, err
+	}
 	if err := os.Link(res.Name, name); err != nil {
 		return Point{}, fmt.Errorf("replica: placing the restored database: %w", err)
+	}
+	if o.placing != nil {
+		o.placing("linked")
+	}
+	if err := nothingAt(name+"-wal", name+"-journal"); err != nil {
+		return Point{}, unplace(name, res.Name, err)
 	}
 	return point(res.Point), nil
 }
@@ -183,8 +201,28 @@ func Verify(ctx context.Context, store Store, opts ...RestoreOption) (Point, err
 // its WAL (which SQLite would apply to the restored file) and its journal.
 // It lists all it finds.
 func restoreTarget(name string) error {
+	return nothingAt(name, name+"-wal", name+"-journal")
+}
+
+// unplace removes name, the restored database RestoreFile linked there,
+// after err: a file came beside it. It removes name only while it is still
+// the link to restored, the file of the restore.
+func unplace(name, restored string, err error) error {
+	placed, perr := os.Lstat(name)
+	ours, oerr := os.Stat(restored)
+	if perr != nil || oerr != nil || !os.SameFile(placed, ours) {
+		return fmt.Errorf("replica: a WAL or a journal came beside %s as the restored database was placed, and %s is no longer that database: it is left as it is (%w)", name, name, err)
+	}
+	if rerr := os.Remove(name); rerr != nil {
+		return fmt.Errorf("replica: a WAL or a journal came beside %s as the restored database was placed, and removing it failed: %w (%w)", name, rerr, err)
+	}
+	return fmt.Errorf("replica: a WAL or a journal came beside %s as the restored database was placed, and SQLite would apply it: the restored database is removed (%w)", name, err)
+}
+
+// nothingAt checks that no file is at any of names. It lists all it finds.
+func nothingAt(names ...string) error {
 	var there []string
-	for _, n := range []string{name, name + "-wal", name + "-journal"} {
+	for _, n := range names {
 		if _, err := os.Lstat(n); err == nil {
 			there = append(there, n)
 		} else if !errors.Is(err, fs.ErrNotExist) {
