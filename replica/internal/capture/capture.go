@@ -217,6 +217,10 @@ type Plan struct {
 	// Why is the reason of a Full plan, reported as a FullCopyError, nil for
 	// none (a local database accepted is no loss of the WAL).
 	Why error
+	// Since is the time of the end of the replica (Unix milliseconds): no
+	// file staged from now on has an earlier time, also when this
+	// machine's clock is behind the one that staged the end.
+	Since int64
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
@@ -326,6 +330,7 @@ type Capturer struct {
 	replica [16]byte
 	txid    uint64     // of the last staged file
 	time    int64      // in the header of the last staged file, when it was staged
+	since   int64      // Plan.Since: no file is staged with an earlier time
 	state   lsr.State  // of the database it leaves
 	sums    []lsr.Hash // the hash of each page there, of pgno-1, 0 for the lock page
 	hasher  *lsr.Hasher
@@ -851,6 +856,7 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	}
 	c.fullMarked = marked
 	c.replica = p.Replica
+	c.since = p.Since
 	all := func(StagedFile) bool { return true }
 	switch p.How {
 	case FromSnapshot:
@@ -2021,8 +2027,17 @@ func (c *Capturer) header(size uint32) lsr.Header {
 		Pre:      c.state,
 		Pages:    size,
 		PageSize: uint32(c.pageSize),
-		Time:     c.opt.Now().UnixMilli(),
+		Time:     c.stamp(),
 	}
+}
+
+// stamp is the time of the next staged file: now, or the time of the last
+// one or Plan.Since when the clock is behind them. The times never go back
+// along the files, so the last file staged by a time t is found by halves
+// (At): with a clock that went back, they hold at the last time until the
+// clock passes it.
+func (c *Capturer) stamp() int64 {
+	return max(c.opt.Now().UnixMilli(), c.time, c.since)
 }
 
 // fullCopy stages every page of the database as the next TXID, a full

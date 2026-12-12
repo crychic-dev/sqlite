@@ -181,7 +181,9 @@ type Point struct {
 	// and holds every commit since the one before.
 	TXID uint64
 	// Time is when the state was staged, by the clock of the machine that
-	// staged it.
+	// staged it. It never goes back along the TXIDs: when that clock went
+	// back, it holds at the time of the state before until the clock passes
+	// it.
 	Time time.Time
 }
 

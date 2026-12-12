@@ -117,14 +117,14 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	case headcas.Accept:
 		// A person accepted the database as it is: a full file after the
 		// end, and the TXIDs go on from there.
-		return capture.Plan{How: capture.Full, Replica: replica, At: at, Uploaded: end.TXID,
+		return capture.Plan{How: capture.Full, Replica: replica, At: at, Uploaded: end.TXID, Since: end.Time,
 			Why: errors.New("the database was put after the replica as it is (AcceptLocal)")}, nil
 	case headcas.Resume:
 		how, ok := reaches(l, base.Head.Replica, end)
 		if !ok {
 			return capture.Plan{}, fmt.Errorf("replica: the database of %s no longer reaches TXID %d of the replica it reached a moment before", r.name, end.TXID)
 		}
-		p := capture.Plan{How: capture.At, Replica: replica, At: at, Uploaded: end.TXID}
+		p := capture.Plan{How: capture.At, Replica: replica, At: at, Uploaded: end.TXID, Since: end.Time}
 		switch how {
 		case goOn:
 			p.How, p.At = capture.GoOn, capture.Point{}
@@ -288,7 +288,7 @@ func (r *replicator) fill(ctx context.Context, l capture.Local) (capture.Plan, e
 	// start succeeds.
 	r.dropFill = true
 	return capture.Plan{How: capture.Fill, Replica: [16]byte(base.Head.Replica), Fill: res.Name,
-		At: capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}, Page1: page1, Uploaded: end.TXID}, nil
+		At: capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}, Page1: page1, Uploaded: end.TXID, Since: end.Time}, nil
 }
 
 // readPage1 is page 1 of the database file name, of pages of size bytes.

@@ -53,6 +53,8 @@ func (o restoreOptions) target() restore.Target {
 // told apart), in the last 24 hours the last of a minute, before that the
 // last of an hour. The time is when a commit was staged, not when it was
 // made: the state may lack the commits of the last second or so before t.
+// The times never go back along the states (Point.Time), so the state is
+// the last whose time is not after t, also when that clock went back.
 func At(t time.Time) RestoreOption {
 	return func(o *restoreOptions) { o.at, o.n = t, o.n+1 }
 }
