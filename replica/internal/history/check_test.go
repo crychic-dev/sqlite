@@ -504,3 +504,41 @@ func TestCheckNextManifestDigest(t *testing.T) {
 		t.Fatalf("a manifest of another SHA-256: %v", err)
 	}
 }
+
+// layered is a snapshot at 1, L1 files of 2 to 120, 121 to 180 and 181 to
+// 200 made at the given times, an L2 of 2 to 200, and no level 0 file.
+func layered(made1, made2, made3 int64) Meta {
+	m := example()
+	f1, f2, f3 := file(1, L1, 2, 120, 2), file(1, L1, 121, 180, 3), file(1, L1, 181, 200, 4)
+	f1.Made, f2.Made, f3.Made = made1, made2, made3
+	m.Manifest.Files = []File{m.Manifest.Files[0], f1, file(1, L2, 2, 200, 5), f2, f3}
+	slices.SortFunc(m.Manifest.Files, compareFiles)
+	m.Head.Runs[0] = Run{Epoch: 1, Lo: 201, Hi: 200, Pre: st(200), Post: st(200)}
+	seal(&m)
+	return m
+}
+
+// An L1 goes only when the L1 files it leaves can still be reached: each
+// keeps the restores of its minutes for 24 hours.
+func TestCheckNextKeepsL1Reachable(t *testing.T) {
+	old, young := int64(1000), testNow.Add(-23*time.Hour).UnixMilli()
+	drop := func(m *Meta, maxes ...uint64) {
+		dropFiles(m, func(f File) bool { return f.Level != L1 || !slices.Contains(maxes, f.Max) })
+		seal(m)
+	}
+	prev := layered(old, young, young)
+	next := nextOf(t, prev)
+	drop(&next, 120)
+	if err := CheckNext(prev, next, testRules()); !errors.Is(err, ErrStranded) {
+		t.Fatalf("an L1 with no way in: %v", err)
+	}
+	if _, err := next.PlanTime(time.UnixMilli(180_000), func(e, txid uint64) (int64, error) { return int64(txid) * 1000, nil }); err == nil {
+		t.Fatal("the version the check refused restores the time of the L1 it strands")
+	}
+	prev = layered(old, old, old)
+	next = nextOf(t, prev)
+	drop(&next, 120, 180, 200)
+	if err := CheckNext(prev, next, testRules()); err != nil {
+		t.Fatalf("all the L1 under the L2: %v", err)
+	}
+}

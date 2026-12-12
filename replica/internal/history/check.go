@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -69,6 +70,10 @@ var (
 	// older than the retention, or a file removed that only retention
 	// could remove and that is not before the oldest snapshot.
 	ErrRetention = errors.New("history: removed inside the retention")
+	// ErrStranded: a file the version names, after its oldest snapshot,
+	// that no restore from a snapshot reaches: an L1 whose way in went,
+	// which would no longer restore the minutes it holds.
+	ErrStranded = errors.New("history: a named file no restore reaches")
 	// ErrL0Keep: level 0 files removed that no merged file made L0Keep
 	// ago holds.
 	ErrL0Keep = errors.New("history: level 0 files removed too early")
@@ -139,6 +144,7 @@ func CheckNext(prev, next Meta, r Rules) error {
 	for _, check := range []func() error{
 		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkRuns, p.checkManifest,
 		p.checkFiles, p.checkRemovedFiles, p.checkMarks, p.checkRemovedL0, next.checkRestorable,
+		next.checkStranded,
 	} {
 		if err := check(); err != nil {
 			return err
@@ -605,6 +611,49 @@ func CheckAppended(prev, next Head, files []Appended) error {
 	}
 	if n := len(files); n > 0 && (state != next.End.State || files[n-1].Header.Time != next.End.Time) {
 		return fmt.Errorf("%w: the files end in %v at %d, the end is %v at %d", ErrAppend, state, files[n-1].Header.Time, next.End.State, next.End.Time)
+	}
+	return nil
+}
+
+// checkStranded: every file after the oldest snapshot, and every level 0
+// file after it, is on some restore from a snapshot. Taking an L1 away
+// while an L2 holds it can leave the next L1 with no way in, and its
+// minutes would no longer restore, though the end still does.
+func (m Meta) checkStranded() error {
+	snaps := m.snapshots()
+	if len(snaps) == 0 {
+		return nil // checkRestorable
+	}
+	oldest := snaps[0].Max
+	p, err := m.planner(m.Head.End.TXID)
+	if err != nil {
+		return err
+	}
+	reached, _ := p.reach()
+	// in says a node from lo to hi was reached.
+	in := func(lo, hi uint64) bool {
+		for i := sort.Search(len(p.nodes), func(i int) bool { return p.nodes[i] >= lo }); i < len(p.nodes) && p.nodes[i] <= hi; i++ {
+			if reached[i] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, f := range m.Manifest.Files {
+		if f.Level != Snapshot && f.Max > oldest && !in(f.Min-1, f.Min-1) {
+			return fmt.Errorf("%w: %v starts at %d, which no restore reaches", ErrStranded, f.Key(), f.Min-1)
+		}
+	}
+	for _, r := range m.Head.Runs {
+		if r.Empty() || r.Hi <= oldest {
+			continue
+		}
+		// The first level 0 file after the oldest snapshot is reached from
+		// a node of the run before it.
+		first := max(r.Lo, oldest+1)
+		if !in(r.Lo-1, first-1) {
+			return fmt.Errorf("%w: the level 0 file of TXID %d of epoch %d, which no restore reaches", ErrStranded, first, r.Epoch)
+		}
 	}
 	return nil
 }
