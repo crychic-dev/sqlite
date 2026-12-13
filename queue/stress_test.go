@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/procstat"
+	"github.com/liustack/sqlite/internal/queuehook"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -1351,6 +1352,9 @@ type roundTrace struct {
 	// database that took over 10ms, as a stall of the heartbeat does (for
 	// a trial, the reads too).
 	syncs []stallRec
+	// polls are the ticks of the poller of the driver, for a trial
+	// (trial.pollTicks).
+	polls []queuehook.Tick
 }
 
 // A roundRec is a round of cleanup. due is when it was due to begin: the
@@ -1378,6 +1382,8 @@ type tickRec struct {
 // sync, that took from from to to: the disk held the commit that made it,
 // and every write of the database waited for it. Or, with round set, a
 // round of cleanup by round that was due at from and began at to (held).
+// Or, with poll set, a tick of the poller of the driver that was due at
+// from and ran at to (latePolls), poll telling whether it fired.
 type stallRec struct {
 	from, to time.Time
 	cpu      time.Duration
@@ -1386,6 +1392,7 @@ type stallRec struct {
 	waitSpan time.Duration
 	sync     string
 	round    string
+	poll     string
 }
 
 // noCPU says whether the process got no CPU in the stall: it used less
@@ -1409,7 +1416,8 @@ func (s stallRec) starving() bool {
 
 // starved gives the stalls in which the process could not run (starving),
 // the operations of the disk that held a commit of the database (syncs),
-// and the rounds of cleanup held before they began (held), in order, none
+// the rounds of cleanup held before they began (held) and the ticks of the
+// poller of the driver that ran late (latePolls), in order, none
 // overlapping: two that overlap are one.
 func (rt *roundTrace) starved() []stallRec {
 	rt.mu.Lock()
@@ -1422,6 +1430,7 @@ func (rt *roundTrace) starved() []stallRec {
 	}
 	out = append(out, rt.syncs...)
 	out = append(out, rt.held()...)
+	out = append(out, rt.latePolls()...)
 	slices.SortFunc(out, func(a, b stallRec) int { return a.from.Compare(b.from) })
 	var merged []stallRec
 	for _, s := range out {
@@ -1467,6 +1476,30 @@ func (rt *roundTrace) held() []stallRec {
 		if r.start.Sub(from) > 10*time.Millisecond+rt.step {
 			out = append(out, stallRec{from: from.Add(rt.step), to: r.start, cpu: -1, round: r.by})
 		}
+	}
+	return out
+}
+
+// latePolls gives the ticks of the poller of the driver (polls) that ran
+// over 10ms after they were due, each from when it was due to when it ran.
+// A commit of another process fires the signal at the first tick after it,
+// so a tick that ran late kept the commit from those that wait as long:
+// its timer waits for the P it is on, which a goroutine or the collector
+// can keep busy while the heartbeat runs on another (golang/go#45632). A
+// trace on a loaded Mac showed ticks 145ms and 223ms late. A tick that
+// does not know when it was due counts for nothing. As in a stall, a
+// reading of the clock may be a step late. rt.mu is held.
+func (rt *roundTrace) latePolls() []stallRec {
+	var out []stallRec
+	for _, k := range rt.polls {
+		if k.Due.IsZero() || k.Ran.Sub(k.Due) <= 10*time.Millisecond+rt.step {
+			continue
+		}
+		poll := "found nothing new"
+		if k.Fired {
+			poll = "fired"
+		}
+		out = append(out, stallRec{from: k.Due.Add(rt.step), to: k.Ran, cpu: -1, poll: poll})
 	}
 	return out
 }

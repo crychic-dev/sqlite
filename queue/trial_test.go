@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/queuehook"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -22,10 +24,12 @@ import (
 // runners, beside the tests of the other packages, one sync of a WAL took
 // up to 1.5s, and on a linux machine with the same load one write of it
 // took 280ms. So a trial keeps the reads, writes, syncs and truncates of
-// the files of its database that took over 10ms, and the times the process
-// could not run (roundTrace). A test runs again (trials) only when each of
-// its failures is explained by them, as late and holdEnded say. A failure
-// with no such cause fails the test at once, with what was recorded.
+// the files of its database that took over 10ms, the times the process
+// could not run (roundTrace), and for a test that waits for a commit of
+// another process, how late each tick of the poller of the driver ran
+// (pollTicks). A test runs again (trials) only when each of its failures
+// is explained by them, as late and holdEnded say. A failure with no such
+// cause fails the test at once, with what was recorded.
 type trial struct {
 	rt *roundTrace
 
@@ -93,10 +97,27 @@ func (tr *trial) watch(t *testing.T, db *sql.DB) {
 	})
 }
 
+// pollTicks has tr keep the ticks of the poller of the driver on the file
+// of q (queuehook.Ticks), for a test whose wait ends at one: a Consume or
+// a Follow that waits for a commit of another process. A tick that ran late
+// is then explained time, as a stall is (latePolls). before, when not nil,
+// runs as each tick begins (Ticks.Before). Call it before anyone
+// watches the signal of q, so that the first tick knows when it was due.
+func (tr *trial) pollTicks(t *testing.T, q *Queue, before func()) {
+	t.Helper()
+	q.sig.SetTicks(&queuehook.Ticks{Before: before, Done: func(k queuehook.Tick) {
+		tr.rt.mu.Lock()
+		tr.rt.polls = append(tr.rt.polls, k)
+		tr.rt.mu.Unlock()
+	}})
+	t.Cleanup(func() { q.sig.SetTicks(nil) })
+}
+
 // held gives how long, of the time from from to to, the disk held the
-// database or the process could not run, and what did. It also tells of
-// the stalls of the heartbeat in which the process ran, and of the calls
-// of tr, which it does not count.
+// database, the process could not run or a tick of the poller of the
+// driver ran late (pollTicks), and what did. It also tells of the stalls
+// of the heartbeat in which the process ran, and of the calls of tr, which
+// it does not count.
 func (tr *trial) held(from, to time.Time) (time.Duration, string) {
 	in := func(s stallRec) time.Duration {
 		a, b := s.from, s.to
@@ -118,6 +139,11 @@ func (tr *trial) held(from, to time.Time) (time.Duration, string) {
 	for _, s := range tr.rt.syncs {
 		if in(s) > 0 {
 			seen = append(seen, fmt.Sprintf("%s %v at %v", s.sync, s.to.Sub(s.from).Round(time.Millisecond), s.from.Sub(from).Round(time.Millisecond)))
+		}
+	}
+	for _, s := range tr.rt.latePolls() {
+		if in(s) > 0 {
+			seen = append(seen, fmt.Sprintf("a poll tick %v late at %v (it %s)", s.to.Sub(s.from).Round(time.Millisecond), s.from.Sub(from).Round(time.Millisecond), s.poll))
 		}
 	}
 	tr.mu.Lock()
@@ -148,10 +174,11 @@ func (tr *trial) held(from, to time.Time) (time.Duration, string) {
 }
 
 // late checks that what came from from to to, within lo to hi. Late by more
-// than hi, it is explained when the disk held the database or the process
-// could not run for as long as it was late, or longer, in that time: else
-// what came would have been in time. Early is never explained. It says
-// whether what came was out of the bounds.
+// than hi, it is explained when the disk held the database, the process
+// could not run or a tick of the poller ran late (pollTicks) for as long
+// as it was late, or longer, in that time: else what came would have been
+// in time. Early is never explained. It says whether what came was out of
+// the bounds.
 func (tr *trial) late(what string, from, to time.Time, lo, hi time.Duration) bool {
 	d := to.Sub(from)
 	if d >= lo && d <= hi {
@@ -163,7 +190,7 @@ func (tr *trial) late(what string, from, to time.Time, lo, hi time.Duration) boo
 		return true
 	}
 	lost, seen := tr.held(from, to)
-	tr.add(trialFail{fmt.Sprintf("%s: the disk held the database or the process could not run for %v of it: %s", msg, lost.Round(time.Millisecond), seen), lost >= d-hi})
+	tr.add(trialFail{fmt.Sprintf("%s: the disk held the database, the process could not run or a poll tick ran late for %v of it: %s", msg, lost.Round(time.Millisecond), seen), lost >= d-hi})
 	return true
 }
 
@@ -242,4 +269,69 @@ func (tr *trial) String() string {
 		out = append(out, fmt.Sprintf("\t%s (%s)", f.msg, mark))
 	}
 	return strings.Join(out, "\n")
+}
+
+// A tick of the poller of the driver that ran late explains a wait that
+// ends at it by as long as it was late, and by no more: a wait late by
+// just that much is explained, one late by a millisecond more is not, and
+// neither is one with no late tick in it. The trial keeps no heartbeat and
+// no record of the disk here, so that the tick alone explains.
+func TestTrialLateTick(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	rt := &roundTrace{step: clockStep()}
+	tr := &trial{rt: rt}
+	const held = 80 * time.Millisecond
+	var n atomic.Int32
+	tr.pollTicks(t, q, func() {
+		if n.Add(1) == 3 {
+			time.Sleep(held)
+		}
+	})
+	defer q.sig.Watch()()
+	var prev, k queuehook.Tick
+	for deadline := time.Now().Add(5 * time.Second); k.Ran.IsZero(); {
+		if time.Now().After(deadline) {
+			t.Fatal("no third tick of the poller in 5s")
+		}
+		time.Sleep(time.Millisecond)
+		rt.mu.Lock()
+		if len(rt.polls) >= 3 {
+			prev, k = rt.polls[1], rt.polls[2]
+		}
+		rt.mu.Unlock()
+	}
+	if k.Due.IsZero() || k.Ran.Sub(k.Due) < held {
+		t.Fatalf("the third tick: due %v, ran %v, want it at least %v late", k.Due, k.Ran, held)
+	}
+	// What counts is from a clock step after it was due to when it ran. The
+	// tick before ran before the third was set to be due: the wait from
+	// then to the third has the lateness of the third in it and nothing
+	// else.
+	late := k.Ran.Sub(k.Due.Add(rt.step))
+	from, to := prev.Ran, k.Ran
+	if !from.Before(k.Due) {
+		t.Fatalf("the tick before ran at %v, after the third was due at %v", from, k.Due)
+	}
+	lost, seen := tr.held(from, to)
+	if lost != late || !strings.Contains(seen, "a poll tick") {
+		t.Fatalf("held %v: %s, want the tick %v late", lost, seen, late)
+	}
+	d := to.Sub(from)
+	in := &trial{rt: rt}
+	in.late("came", from, to, 0, d-late)
+	if !in.failed() || !in.explained() {
+		t.Errorf("late by the lateness of the tick: %s, want it explained", in)
+	}
+	more := &trial{rt: rt}
+	more.late("came", from, to, 0, d-late-time.Millisecond)
+	if !more.failed() || more.explained() {
+		t.Errorf("late by a millisecond more than the tick: %s, want it not explained", more)
+	}
+	none := &trial{rt: rt}
+	none.late("came", from, k.Due, 0, k.Due.Sub(from)/2)
+	if !none.failed() || none.explained() {
+		t.Errorf("late with no late tick: %s, want it not explained", none)
+	}
+	t.Logf("%s\n%s\n%s", in, more, none)
 }
