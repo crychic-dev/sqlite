@@ -628,7 +628,7 @@ func steady(t *testing.T, what string, points []point, warm time.Time, window ti
 		if limit := int(p.came-from) + slack; p.rows > limit {
 			span := window.String()
 			if d := p.at.Sub(start); d > window {
-				span = fmt.Sprintf("%v (%v and %v the process could not run or the disk held a commit)", d, window, d-window)
+				span = fmt.Sprintf("%v (%v and %v the process could not run, the disk held a commit or a round did not begin)", d, window, d-window)
 			}
 			t.Errorf("%v in: %d %s, want at most %d, what came in the last %s and %d", p.at.Sub(points[0].at), p.rows, what, limit, span, slack)
 			return p.at
@@ -691,6 +691,40 @@ func TestWindowStart(t *testing.T) {
 	} {
 		if got := windowStart(at, 150*time.Millisecond, c.starved); !got.Equal(ms(c.want)) {
 			t.Errorf("%s: the window starts at %v, want %v", c.name, got.Sub(at), ms(c.want).Sub(at))
+		}
+	}
+}
+
+// A round held before it began counts from when it was due, or from when
+// the round before it ended if later, and only over 10ms and after a round
+// that did not fail.
+func TestRoundHeld(t *testing.T) {
+	t.Parallel()
+	at := time.Unix(1000, 0)
+	ms := func(n int) time.Time { return at.Add(time.Duration(n) * time.Millisecond) }
+	round := func(due, start, end int, err error) *roundRec {
+		return &roundRec{by: "consume", due: ms(due), start: ms(start), end: ms(end), err: err}
+	}
+	failed := errors.New("failed")
+	for _, c := range []struct {
+		name   string
+		rounds []*roundRec
+		want   [][2]int // from, to in ms from at
+	}{
+		{"on time", []*roundRec{round(0, 1, 5, nil), round(25, 26, 30, nil)}, nil},
+		{"10ms late", []*roundRec{round(0, 10, 15, nil)}, nil},
+		{"held", []*roundRec{round(0, 1, 5, nil), round(25, 225, 230, nil)}, [][2]int{{25, 225}}},
+		{"due while the round before ran", []*roundRec{round(0, 1, 40, nil), round(25, 90, 95, nil)}, [][2]int{{40, 90}}},
+		{"after a round that failed", []*roundRec{round(0, 1, 5, failed), round(25, 225, 230, nil)}, nil},
+		{"the first", []*roundRec{round(0, 50, 55, nil)}, [][2]int{{0, 50}}},
+	} {
+		rt := &roundTrace{rounds: c.rounds}
+		var got [][2]int
+		for _, s := range rt.held() {
+			got = append(got, [2]int{int(s.from.Sub(at) / time.Millisecond), int(s.to.Sub(at) / time.Millisecond)})
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: held %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -853,7 +887,7 @@ func TestKeysSteady(t *testing.T) {
 	// the window is longer by each time that happened within it, measured
 	// in this run, as for the dead messages (TestDeadCapped).
 	starved := rt.starved()
-	t.Logf("%d times the process could not run or the disk held a commit", len(starved))
+	t.Logf("%d times the process could not run, the disk held a commit or a round did not begin", len(starved))
 	if at := steady(t, "rows", points, points[0].at.Add(keep+2*every), keep+6*every, 50, starved); !at.IsZero() {
 		rt.log(t, points, at, "rows")
 	}
@@ -1082,7 +1116,7 @@ func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 	// A failure says how long a commit took, before the run and in it, and
 	// what each round of cleanup did.
 	starved := rt.starved()
-	t.Logf("a commit takes %v, and %d times the process could not run or the disk held a commit", commit, len(starved))
+	t.Logf("a commit takes %v, and %d times the process could not run, the disk held a commit or a round did not begin", commit, len(starved))
 	if at := steady(t, "rows of the stopped subscription", points, warm, stale+deadFor+6*every, 50, starved); !at.IsZero() {
 		rt.log(t, points, at, "rows of the stopped subscription")
 	}
@@ -1129,6 +1163,24 @@ func stoppedSubscription(t *testing.T, slowOp vfs.Op, slow time.Duration) {
 // with QUEUE_STRESS.
 func TestDeadCapped(t *testing.T) {
 	t.Parallel()
+	deadCapped(t, false)
+}
+
+// A round that took the cleaner and then did not run for a while, once
+// the run is warm, holds cleanup while the process runs and the disk is
+// fast. On CI a round of the Consume began 199ms after it was due so, and
+// traces of a starved process show why: its timer fired late, and the
+// collector parked it as it allocated in claim, until marking got a CPU.
+// The window is longer by the time from when the round was due to when it
+// began, as by a time the process could not run (held).
+func TestDeadCappedRoundHeld(t *testing.T) {
+	t.Parallel()
+	deadCapped(t, true)
+}
+
+// deadCapped runs the test, holding one round between its claim and its
+// begin, once the run is warm, if hold.
+func deadCapped(t *testing.T, hold bool) {
 	maxDead, every := 200, 25*time.Millisecond
 	if stress() {
 		maxDead = defaultLimits().maxDead
@@ -1148,6 +1200,26 @@ func TestDeadCapped(t *testing.T) {
 	}
 	commit := commitTime(t, db)
 	rt := traceRounds(t, db, q)
+	// armed: the next round, once a quarter of the messages came, is held
+	// after it took the cleaner and before it begins.
+	var armed, fired atomic.Bool
+	if hold {
+		// Twice the window as a commit makes it before the run (below):
+		// far more messages die in the hold than in the window.
+		held := 2 * max(6*every, every+12*commit)
+		begin := q.hook.begin
+		q.hook.begin = func(by string) {
+			if armed.Load() && fired.CompareAndSwap(false, true) {
+				time.Sleep(held)
+			}
+			begin(by)
+		}
+		defer func() {
+			if !fired.Load() {
+				t.Fatal("no round was held")
+			}
+		}()
+	}
 	consume(t, q, func(context.Context, *Message) error { return errors.New("always fails") }, MaxAttempts(1), Workers(8))
 	dead := func() int {
 		return look(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE dead_at IS NOT NULL`)
@@ -1177,7 +1249,10 @@ func TestDeadCapped(t *testing.T) {
 		points = append(points, p)
 		mu.Unlock()
 	})
-	for range n / 10 {
+	for i := range n / 10 {
+		if i == n/40 {
+			armed.Store(hold)
+		}
 		func() {
 			pubMu.Lock()
 			defer pubMu.Unlock()
@@ -1234,13 +1309,17 @@ func TestDeadCapped(t *testing.T) {
 	// not count, and with no stall the window is as above. Nor can cleanup
 	// write while the disk holds the commit or the checkpoint of another
 	// connection: the window is longer by each write, sync or truncate of
-	// the database that took over 10ms, measured as it happens too.
+	// the database that took over 10ms, measured as it happens too. And a
+	// round that was due may not begin while the process runs, its own
+	// goroutine held by a late timer or by the collector: the window is
+	// longer by each time from when a round was due to when it began, over
+	// 10ms (held).
 	starved := rt.starved()
 	var lost time.Duration
 	for _, s := range starved {
 		lost += s.to.Sub(s.from)
 	}
-	t.Logf("%d times the process could not run or the disk held a commit, %v in all", len(starved), lost)
+	t.Logf("%d times the process could not run, the disk held a commit or a round did not begin, %v in all", len(starved), lost)
 	if at := steady(t, "dead messages over maxDead", points, points[0].at, window, 10, starved); !at.IsZero() {
 		rt.log(t, points, at, "dead over maxDead")
 	}
@@ -1257,10 +1336,15 @@ func TestDeadCapped(t *testing.T) {
 type roundTrace struct {
 	every time.Duration
 	names map[string]string
+	// step is how far apart readings of the clock are at least (beat).
+	step time.Duration
 
 	mu     sync.Mutex
 	rounds []*roundRec
 	cur    *roundRec
+	// due is when the round a tick of the Consume started was due, until
+	// that round begins.
+	due    time.Time
 	ticks  []tickRec
 	stalls []stallRec
 	// syncs are the writes, syncs and truncates of the files of the
@@ -1269,12 +1353,15 @@ type roundTrace struct {
 	syncs []stallRec
 }
 
+// A roundRec is a round of cleanup. due is when it was due to begin: the
+// tick that started it, for a round of a Consume after its first, and
+// else when it took the cleaner (cleaner.claim).
 type roundRec struct {
-	by         string
-	start, end time.Time
-	dead       int
-	stmts      []string
-	err        error
+	by              string
+	due, start, end time.Time
+	dead            int
+	stmts           []string
+	err             error
 }
 
 type tickRec struct {
@@ -1289,7 +1376,8 @@ type tickRec struct {
 // system does not say: procstat.Wait). Or, with sync set, a write, sync or
 // truncate of a file of the database (for a trial, a read too), named in
 // sync, that took from from to to: the disk held the commit that made it,
-// and every write of the database waited for it.
+// and every write of the database waited for it. Or, with round set, a
+// round of cleanup by round that was due at from and began at to (held).
 type stallRec struct {
 	from, to time.Time
 	cpu      time.Duration
@@ -1297,6 +1385,7 @@ type stallRec struct {
 	wait     time.Duration
 	waitSpan time.Duration
 	sync     string
+	round    string
 }
 
 // noCPU says whether the process got no CPU in the stall: it used less
@@ -1319,8 +1408,8 @@ func (s stallRec) starving() bool {
 }
 
 // starved gives the stalls in which the process could not run (starving),
-// and the operations of the disk that held a commit of the database
-// (syncs), in order, none
+// the operations of the disk that held a commit of the database (syncs),
+// and the rounds of cleanup held before they began (held), in order, none
 // overlapping: two that overlap are one.
 func (rt *roundTrace) starved() []stallRec {
 	rt.mu.Lock()
@@ -1332,6 +1421,7 @@ func (rt *roundTrace) starved() []stallRec {
 		}
 	}
 	out = append(out, rt.syncs...)
+	out = append(out, rt.held()...)
 	slices.SortFunc(out, func(a, b stallRec) int { return a.from.Compare(b.from) })
 	var merged []stallRec
 	for _, s := range out {
@@ -1344,6 +1434,41 @@ func (rt *roundTrace) starved() []stallRec {
 		merged = append(merged, s)
 	}
 	return merged
+}
+
+// held gives the times, over 10ms, a round of cleanup was due and did not
+// begin: from when it was due, or from when the round before it ended if
+// that is later, to when it began. The queue waits for nothing in that
+// time: it receives a tick, takes the cleaner under a mutex held only for
+// that (cleaner.claim), and for a round of Publish starts a goroutine. So
+// the goroutine of the round did not run, and no heartbeat shows it: the
+// timer of a tick can fire late while the heartbeat runs on another
+// thread, and the collector parks a goroutine that allocates, as claim
+// does, until its marking gets a CPU. On CI a round of a Consume began
+// 199ms after it was due while the heartbeat ran. On a Mac that starved
+// the process, traces showed the timer of a tick firing 48ms late and the
+// collector parking claim for 39 to 57ms. None counts after a round that
+// failed: the Consume tells of its error before it waits for the next
+// tick. As in a stall, a reading of the clock may be a step late. rt.mu is
+// held.
+func (rt *roundTrace) held() []stallRec {
+	var out []stallRec
+	for i, r := range rt.rounds {
+		from := r.due
+		if i > 0 {
+			prev := rt.rounds[i-1]
+			if prev.err != nil {
+				continue
+			}
+			if prev.end.After(from) {
+				from = prev.end
+			}
+		}
+		if r.start.Sub(from) > 10*time.Millisecond+rt.step {
+			out = append(out, stallRec{from: from.Add(rt.step), to: r.start, cpu: -1, round: r.by})
+		}
+	}
+	return out
 }
 
 // beat runs the heartbeat of rt until t ends: it is due each 1ms, and a
@@ -1359,6 +1484,7 @@ func (rt *roundTrace) beat(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		step = clockStep()
 	}
+	rt.step = step
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -1517,10 +1643,25 @@ func traceRounds(t *testing.T, db *sql.DB, q *Queue) *roundTrace {
 		tick: func(due, got time.Time, started bool) {
 			rt.mu.Lock()
 			rt.ticks = append(rt.ticks, tickRec{due, got, started})
+			if started {
+				rt.due = due
+			}
 			rt.mu.Unlock()
 		},
 		begin: func(by string) {
 			r := &roundRec{by: by, start: time.Now(), dead: -1}
+			// The round took the cleaner, and none takes it again before
+			// the round ends. When it took it is a time of the wall clock:
+			// as one of the monotonic clock, that much before the start.
+			q.cl.mu.Lock()
+			claimed := q.cl.last
+			q.cl.mu.Unlock()
+			r.due = r.start.Add(-time.Duration(r.start.UnixNano() - claimed))
+			rt.mu.Lock()
+			if by == "consume" && !rt.due.IsZero() {
+				r.due, rt.due = rt.due, time.Time{}
+			}
+			rt.mu.Unlock()
 			db.QueryRow(`SELECT count(*) FROM ` + view(defaultTable) + ` WHERE dead_at IS NOT NULL`).Scan(&r.dead)
 			rt.mu.Lock()
 			rt.cur = r
@@ -1587,6 +1728,10 @@ func (rt *roundTrace) log(t *testing.T, points []point, failed time.Time, rows s
 	}
 	for _, s := range rt.syncs {
 		text := fmt.Sprintf("%s took %v (until %s): the disk held a commit of the database, the window is longer for it", s.sync, s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
+		lines = append(lines, line{s.from, text})
+	}
+	for _, s := range rt.held() {
+		text := fmt.Sprintf("a round by %s was due and did not begin for %v (until %s): its goroutine did not run, the window is longer for it", s.round, s.to.Sub(s.from).Round(10*time.Microsecond), ms(s.to))
 		lines = append(lines, line{s.from, text})
 	}
 	for _, s := range rt.stalls {
