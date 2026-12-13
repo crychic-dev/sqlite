@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 46ccba76e0de
+translatedFrom: 24e5c928117f
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -123,7 +123,9 @@ err := replica.Start(ctx, db, store, replica.AlwaysTakeOver())
 
 ## 库和副本走岔了时
 
-库既不在副本的末尾，也不是从那里接着往下走的，`Start` 就报 `replica.ErrDiverged`，什么都不写。这会发生在：程序停着时有人改了库（用 `sqlite3` 命令行或别的会做检查点的工具），库被替换或手工拷进来，从旧盘镜像起了机器，以及 `synchronous=NORMAL` 下断电或 WAL 同步失败剪掉了副本里已经有的提交。`*replica.DivergedError` 写明两边各在哪里，并带一个令牌。空库没有令牌：`Start` 对空库只会把副本恢复进去，错误会让你先跑 `RemoveLocal` 再启动。先把两边都看一眼，然后：
+库既不在副本的末尾，也不是从那里接着往下走的，`Start` 就报 `replica.ErrDiverged`，什么都不写。这会发生在：程序停着时有人改了库（用 `sqlite3` 命令行或别的会做检查点的工具），库被替换或手工拷进来，从旧盘镜像起了机器，以及 `synchronous=NORMAL` 下断电或 WAL 同步失败剪掉了副本里已经有的提交。`*replica.DivergedError` 写明两边各在哪里，并带一个令牌。空库没有令牌：`Start` 对空库只会把副本恢复进去，错误会让你先跑 `RemoveLocal` 再启动。
+
+哪边更全：库只是丢了提交时，比如断电或 WAL 同步失败之后，副本的 TXID 更大，库里还有的写它都有，而且更多，留副本。程序停着时手工做的改动不计入库的 TXID：这时库里有这个改动，副本没有。拿不准就留副本：库里有副本没有的东西时，`RemoveLocal` 把库挪到旁边，不删，之后还能读。然后：
 
 - **要本地的库**，带上令牌启动，令牌只给这一次：
 
@@ -136,6 +138,8 @@ err := replica.Start(ctx, db, store, replica.AlwaysTakeOver())
 - **要副本的**，照[从备份重来](#从备份重来)做。
 
 机器先得到 `ErrOtherWriter`、再得到 `ErrDiverged` 时，`TakeOver` 和 `AcceptLocal` 可以一起给。改数据通过程序本身，就不会碰到这种情况。
+
+在有人做出选择之前，库不会被复制。让程序带着这个错误退出，服务管理器会显示那一行，不要在没有备份的情况下接着跑。那一行写着两边各自的 TXID 和时间，还有令牌。
 
 ## 对你的程序有什么变化
 

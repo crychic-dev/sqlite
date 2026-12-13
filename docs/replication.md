@@ -123,7 +123,9 @@ A database that holds data is not taken over this way: it gets `ErrOtherWriter` 
 
 ## When the database and the replica went apart
 
-`Start` fails with `replica.ErrDiverged`, and writes nothing, when the database is not where the replica ends, nor goes on from there. It happens after the database was changed while the program was stopped (with the `sqlite3` shell or another tool that checkpointed), replaced or copied in by hand, when an old disk image is started, and after a power loss or a failed sync of the WAL with `synchronous=NORMAL` cut commits the replica already holds. The `*replica.DivergedError` says where each one is, and holds a token. An empty database gets no token: `Start` only ever restores the replica into it, and the error says to run `RemoveLocal` and start again. Look at both first, then:
+`Start` fails with `replica.ErrDiverged`, and writes nothing, when the database is not where the replica ends, nor goes on from there. It happens after the database was changed while the program was stopped (with the `sqlite3` shell or another tool that checkpointed), replaced or copied in by hand, when an old disk image is started, and after a power loss or a failed sync of the WAL with `synchronous=NORMAL` cut commits the replica already holds. The `*replica.DivergedError` says where each one is, and holds a token. An empty database gets no token: `Start` only ever restores the replica into it, and the error says to run `RemoveLocal` and start again.
+
+Which side holds more: when the database only lost commits, as after a power loss or a failed sync, the replica is at the later TXID and holds every write the database still has and more, so keep the replica. A change made by hand while the program was stopped does not count in the TXID of the database: then the database holds that change and the replica does not. When unsure, keep the replica: `RemoveLocal` moves aside a database the replica does not hold all of, so it can still be read. Then:
 
 - **To keep the local database**, start with the token, given once:
 
@@ -136,6 +138,8 @@ A database that holds data is not taken over this way: it gets `ErrOtherWriter` 
 - **To keep the replica**, [start over from the replica](#starting-over-from-the-replica).
 
 `TakeOver` and `AcceptLocal` can be given together, when a machine gets `ErrOtherWriter` and then `ErrDiverged`. Change data through the program itself, so that this never comes up.
+
+Until a person chooses, the database is not replicated. Let the program stop with the error, so that the service manager shows its line, rather than run without a backup. The line gives the TXID and time of each side and the token.
 
 ## What changes for your program
 
