@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
@@ -41,7 +42,9 @@ import (
 // LOST_RATE caps the inserts a second (0, the default, for as many as the
 // goroutines make), LOST_G sets the goroutines (64), LOST_PAD the bytes of
 // each row (100) and LOST_ROUNDS how many kills (3). Each round replicates
-// to a path of its own under LOST_URL.
+// to a path of its own under LOST_URL, and is killed LOST plus a random time
+// below one SyncInterval after it starts writing, so that kills land anywhere
+// in the beat of the staging (the seed and the time are in the result).
 func TestLostOnKill(t *testing.T) {
 	if os.Getenv("LOST_CHILD") != "" {
 		lostWrite(t)
@@ -55,11 +58,18 @@ func TestLostOnKill(t *testing.T) {
 	rounds := envInt(t, "LOST_ROUNDS", 3)
 	for round := range rounds {
 		url := roundURL(t, base, fmt.Sprintf("lost-%d-%d", time.Now().UnixNano(), round))
-		res := lostRound(t, url, run)
+		seed := uint64(time.Now().UnixNano()) + uint64(round)
+		extra := time.Duration(rand.New(rand.NewPCG(seed, 0)).Int64N(int64(lostSyncInterval)))
+		res := lostRound(t, url, run+extra)
+		res.Seed, res.ExtraMs = seed, float64(extra.Microseconds())/1e3
 		b, _ := json.Marshal(res)
 		t.Logf("lost-result %s", b)
 	}
 }
+
+// lostSyncInterval is the default SyncInterval of the replicator, the beat of
+// its staging: a kill lands at a random point of it.
+const lostSyncInterval = time.Second
 
 type lostResult struct {
 	Rate        int     `json:"rate"`
@@ -71,6 +81,8 @@ type lostResult struct {
 	DBBytes     int64   `json:"db_bytes"`
 	RestoreMs   float64 `json:"restore_ms"`
 	StatusBytes int64   `json:"pending_bytes_at_kill"`
+	Seed        uint64  `json:"seed"`
+	ExtraMs     float64 `json:"extra_wait_ms"`
 }
 
 func lostRound(t *testing.T, url string, run time.Duration) lostResult {
