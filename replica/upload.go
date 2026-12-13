@@ -316,7 +316,8 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 	confEnd := conf.Meta.Head.End.TXID
 	r.noteConfirmed(base.Head.End.TXID, conf.Meta)
 	r.setLatest(conf.Meta)
-	if confEnd > base.Head.End.TXID {
+	if confEnd > base.Head.End.TXID && r.maint.wakeOnEnd {
+		r.maint.wakeOnEnd = false
 		r.wakeMaint()
 	}
 	if r.c != nil {

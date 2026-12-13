@@ -131,6 +131,7 @@ type options struct {
 	closeHook        func()              // set by tests: runs as db.Close ends replication, once the capturer closed and before the last upload
 	schedule         func(*schedule)     // set by tests: changes when the work on the replica runs
 	maintHook        func(*history.Meta) // set by tests: changes each version the work on the replica changed, before its checks
+	passHook         func()              // set by tests: runs as each pass of the work on the replica begins
 	boundHook        func()              // set by tests: runs once Start found the file of db, before db.Close is told to end what Start begins
 }
 

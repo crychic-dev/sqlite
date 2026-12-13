@@ -998,3 +998,36 @@ func TestSnapshotTime(t *testing.T) {
 		t.Fatalf("the restore of a second after TXID %d was staged gives TXID %d", txid, got)
 	}
 }
+
+// A commit wakes the work on the replica only when the end moving can
+// make work due: none while the next merge and snapshot are only waiting
+// for their time.
+func TestCommitsWakeMaintenance(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.SyncInterval = time.Hour
+	var passes atomic.Int64
+	cfg.Options = append(cfg.Options, func(o *options) { o.passHook = func() { passes.Add(1) } })
+	cfg.schedule = func(s *schedule) {
+		s.l1, s.l2, s.snapshots = time.Hour, 24*time.Hour, 24*time.Hour
+	}
+	r := newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	// The first commits make a merge and a snapshot possible: the work on
+	// the replica looks again.
+	for deadline := time.Now().Add(10 * time.Second); passes.Load() < 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d passes after the first commit", passes.Load())
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	before := passes.Load()
+	for i := range 50 {
+		run(t, r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		syncNow(t, r)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := passes.Load() - before; n > 1 {
+		t.Fatalf("%d passes of the work on the replica for 50 commits", n)
+	}
+}

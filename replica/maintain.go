@@ -89,6 +89,9 @@ type maintenance struct {
 	deletes []deletion
 	// sweepAt is when the sweep of the orphans runs next (6.9 (ii)).
 	sweepAt time.Time
+	// wakeOnEnd says the work on the replica waits for the end to move:
+	// the next commit wakes it (wakeMaint).
+	wakeOnEnd bool
 }
 
 type deletion struct {
@@ -186,9 +189,19 @@ type maintView struct {
 	next    time.Time       // of the deletes and the sweep
 }
 
-func (r *replicator) view(ctx context.Context, now time.Time) (v maintView, err error) {
+// view reads what a pass of the work on the replica reads. With arm, it
+// also says whether the next commit wakes the work: when no merge into L1
+// is possible, or no snapshot due, until the end moves. Other work comes
+// due with time alone, or with the files the work made itself.
+func (r *replicator) view(ctx context.Context, now time.Time, arm bool) (v maintView, err error) {
 	err = r.held(ctx, func() error {
 		m := &r.maint
+		if arm {
+			base := r.com.Base()
+			snaps := base.Snapshots()
+			m.wakeOnEnd = base.MergeStart(history.L1) >= base.Head.End.TXID ||
+				len(snaps) > 0 && r.c.Durable() <= snaps[len(snaps)-1].Max
+		}
 		v = maintView{base: cloneMeta(r.com.Base()), queued: len(m.queue), off: m.off != nil, pending: map[string]bool{}}
 		for _, d := range m.deletes {
 			v.pending[d.key] = true
@@ -220,8 +233,11 @@ func earliest(a, b time.Time) time.Time {
 // what it made and takes off the lists what is due. It returns when work
 // is due next, zero when none is until the end moves.
 func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
+	if r.opt.passHook != nil {
+		r.opt.passHook()
+	}
 	now := r.sched.now()
-	v, err := r.view(ctx, now)
+	v, err := r.view(ctx, now, false)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -296,7 +312,7 @@ func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time)
 
 // nextDue is when work is due next, from what the replica holds now.
 func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, error) {
-	v, err := r.view(ctx, now)
+	v, err := r.view(ctx, now, true)
 	if err != nil {
 		return time.Time{}, err
 	}
