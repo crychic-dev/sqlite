@@ -2188,7 +2188,7 @@ func (c *Capturer) stageFrames(wal *os.File, wh walHeader, last map[uint32]versi
 	for p := size + 1; p <= old; p++ {
 		sum = sum.Sub(c.sums[p-1]) // the database got shorter
 	}
-	placed, s, err := stageFile(c.dir, c.mode, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		for i, p := range pgnos {
 			v := last[p]
 			data, err := readFrame(wal, wh, v.n, v.prev, c.frame)
@@ -2286,7 +2286,7 @@ func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
 	hdr.Full = true
 	hdr.WALSalt, hdr.FrameFrom, hdr.FrameTo = h.Salt, h.MaxFrame, h.MaxFrame
 	page := make([]byte, c.pageSize)
-	placed, s, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		var sum lsr.Hash
 		for p := uint32(1); p <= size; p++ {
 			if p == lock {
@@ -2574,7 +2574,7 @@ func (c *Capturer) stagePages(page1 []byte, size uint32, h csqlite.WALHeader) er
 		hash = c.hasher.Page(1, page1)
 		sum = sum.Sub(c.sums[0]).Add(hash)
 	}
-	placed, s, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		if page1 != nil {
 			return sum, put(1, page1)
 		}

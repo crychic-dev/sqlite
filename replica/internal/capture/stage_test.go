@@ -7,8 +7,11 @@ package capture
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -49,7 +52,7 @@ func BenchmarkStageSmall(b *testing.B) {
 	b.Run("write", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_, _, err := stageFile(stage, 0o600, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+			_, _, err := stageFile(stage, 0o600, true, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 				for pgno := uint32(1); pgno <= 3; pgno++ {
 					page[0] = byte(pgno)
 					if err := put(pgno, page); err != nil {
@@ -63,4 +66,46 @@ func BenchmarkStageSmall(b *testing.B) {
 			}
 		}
 	})
+}
+
+// A snapshot is uploaded and removed, and a start removes the folder of
+// the snapshots: it is not synced, nor its folder.
+func TestSnapshotNotSynced(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (randomblob(30000))")
+	var mu sync.Mutex
+	var syncs []string
+	SetTrace(func(e Change) {
+		if e.Kind == ChangeSync || e.Kind == ChangeDirSync {
+			mu.Lock()
+			syncs = append(syncs, e.Path)
+			mu.Unlock()
+		}
+	})
+	t.Cleanup(func() { SetTrace(nil) })
+	snap, _, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetTrace(nil)
+	if err := lsrVerify(snap); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range syncs {
+		if strings.HasPrefix(p, SnapshotDir(c.path)) {
+			t.Errorf("synced %s", p)
+		}
+	}
+}
+
+func lsrVerify(name string) error {
+	f, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, _, err = lsr.Verify(f)
+	return err
 }

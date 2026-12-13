@@ -105,9 +105,10 @@ func lastStaged(dir string) (f StagedFile, ok bool, err error) {
 // stageFile writes the file of header h into dir: pages calls put for each
 // page in order and returns the sum of the database after it. The file is
 // written to a temporary name, synced, given the time of h, renamed and its
-// folder synced. placed is true once it has its name, even when the folder
+// folder synced. Without durable it is not synced, nor its folder: a file
+// that a crash need not keep. placed is true once it has its name, even when the folder
 // then fails to sync: the TXID is taken, and another file must not get it.
-func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
+func stageFile(dir string, mode os.FileMode, durable bool, h lsr.Header, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
 	name := filepath.Join(dir, FileName(h.MinTXID, h.MaxTXID))
 	tmp := name + ".tmp"
 	// A file of that name left by a write that failed is written over.
@@ -138,6 +139,9 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 			return err
 		}
 		tell(ChangeWritten, tmp, "")
+		if !durable {
+			return nil
+		}
 		if err := syncFile(f); err != nil {
 			return err
 		}
@@ -157,6 +161,9 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 	if err != nil {
 		remove(tmp)
 		return false, sum, err
+	}
+	if !durable {
+		return true, sum, nil
 	}
 	return true, sum, syncDir(dir)
 }
