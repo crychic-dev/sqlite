@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/liustack/sqlite/internal/replhook"
 )
@@ -66,10 +67,12 @@ func TestLockFileReadable(t *testing.T) {
 // The lock of a staging folder this process notes it holds (HoldStaging)
 // stays held while noted, also when nothing else keeps its open file from
 // the collector: the note is what this process really holds, for
-// CheckpointGuard.
+// CheckpointGuard. Once let go, the file is closed as the holder closes it
+// (lockStaging of replica/internal/capture): windows removes no open file,
+// so the folder of the test could not go while it is open.
 func TestHoldStagingKeepsFile(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "lock")
-	letGo := holdDropped(t, name)
+	letGo, weakF := holdDropped(t, name)
 	for range 3 {
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)
@@ -77,12 +80,21 @@ func TestHoldStagingKeepsFile(t *testing.T) {
 	if !replhook.HeldFile(name) {
 		t.Fatal("the lock went while noted as held")
 	}
+	f := weakF.Value()
+	if f == nil {
+		t.Fatal("the open lock file was collected while noted as held")
+	}
 	letGo()
+	f.Close()
+	if replhook.HeldFile(name) {
+		t.Fatal("the lock stays once let go")
+	}
 }
 
 // holdDropped takes the lock of the lock file name, notes it held, and
-// keeps no reference to its open file.
-func holdDropped(t *testing.T, name string) func() {
+// keeps no reference to its open file: only a weak pointer, which gives it
+// while the note keeps it.
+func holdDropped(t *testing.T, name string) (func(), weak.Pointer[os.File]) {
 	f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -94,5 +106,5 @@ func holdDropped(t *testing.T, name string) func() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return letGo
+	return letGo, weak.Make(f)
 }
