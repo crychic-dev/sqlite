@@ -741,7 +741,12 @@ func (r *replicator) sweepOrphans(ctx context.Context, now time.Time) error {
 			break
 		}
 		k, err := layout.Parse(o.Key)
-		if err != nil || k.Epoch >= epoch || named[o.Key] || pending[o.Key] {
+		if err == nil && k.Epoch >= epoch {
+			// The epoch is in the key in 16 hex digits, and a list is in
+			// the order of the keys: no key after it is of an epoch before.
+			break
+		}
+		if err != nil || named[o.Key] || pending[o.Key] {
 			continue
 		}
 		errs = append(errs, r.client.Delete(ctx, o.Key))

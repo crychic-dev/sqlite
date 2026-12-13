@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1108,4 +1109,73 @@ func TestMergesReadLocal(t *testing.T) {
 		}
 	}
 	sameAs(t, m.cfg, m.name)
+}
+
+// listedStore remembers the keys each LIST gave the replicator.
+type listedStore struct {
+	storeAPI
+	mu     sync.Mutex
+	listed []string
+}
+
+func (s *listedStore) List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error] {
+	return func(yield func(s3.Object, error) bool) {
+		for o, err := range s.storeAPI.List(ctx, prefix, startAfter) {
+			if err == nil {
+				s.mu.Lock()
+				s.listed = append(s.listed, o.Key)
+				s.mu.Unlock()
+			}
+			if !yield(o, err) {
+				return
+			}
+		}
+	}
+}
+
+// The sweep of the orphans reads the keys of the epochs before this one,
+// and stops at the first key of this epoch: the keys are in the order of
+// their epochs.
+func TestOrphanSweepStopsAtEpoch(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("looks at what the store in memory lists")
+	}
+	ls := &listedStore{storeAPI: cfg.api}
+	cfg.api = ls
+	m := newMaintained(t, cfg)
+	for i := range 5 {
+		m.commit(i, time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	for i := range 20 {
+		m.commit(i, time.Second)
+	}
+	epoch := m.r.com.Epoch()
+	ls.mu.Lock()
+	ls.listed = nil
+	ls.mu.Unlock()
+	m.clock.Add(11 * time.Minute)
+	m.maintain()
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	l := m.r.com.Layout()
+	before, this := 0, 0
+	for _, k := range ls.listed {
+		key, err := l.Parse(k)
+		switch {
+		case err != nil:
+		case key.Epoch < epoch:
+			before++
+		default:
+			this++
+		}
+	}
+	t.Logf("listed %d keys of the epochs before %d, %d of it", before, epoch, this)
+	if before == 0 || this > 1 {
+		t.Fatalf("listed %d keys of the epochs before %d, %d of it", before, epoch, this)
+	}
 }
