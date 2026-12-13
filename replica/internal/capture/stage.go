@@ -117,7 +117,12 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 	}
 	tell(ChangeCreate, tmp, "")
 	err = func() error {
-		w := bufio.NewWriterSize(writer(f), 1<<20)
+		w := stageBufs.Get().(*bufio.Writer)
+		w.Reset(writer(f))
+		defer func() {
+			w.Reset(nil)
+			stageBufs.Put(w)
+		}()
 		enc, err := lsr.NewEncoder(w, h)
 		if err != nil {
 			return err
@@ -155,6 +160,10 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 	}
 	return true, sum, syncDir(dir)
 }
+
+// stageBufs are the buffers of 1 MiB stageFile writes through, so that
+// each small file does not make and clear one of its own.
+var stageBufs = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, 1<<20) }}
 
 // syncDir makes the names in dir durable. Tests make it fail.
 var syncDir = syncDirFS

@@ -62,7 +62,7 @@ func runOutside(t *testing.T, name string, queries ...string) {
 	}
 }
 
-func openApp(t *testing.T, name string) *sql.DB {
+func openApp(t testing.TB, name string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", name)
 	if err != nil {
@@ -72,7 +72,7 @@ func openApp(t *testing.T, name string) *sql.DB {
 	return db
 }
 
-func run(t *testing.T, db *sql.DB, queries ...string) {
+func run(t testing.TB, db *sql.DB, queries ...string) {
 	t.Helper()
 	for _, q := range queries {
 		if _, err := db.Exec(q); err != nil {

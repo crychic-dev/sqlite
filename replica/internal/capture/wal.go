@@ -118,7 +118,8 @@ func scanFrames(r io.ReaderAt, h walHeader, from, to uint32, cksum [2]uint32, fn
 	}
 	fs := frameSize(h.pageSize)
 	off := walHeaderSize + int64(from)*fs
-	br := bufio.NewReaderSize(io.NewSectionReader(r, off, int64(to-from)*fs), 1<<20)
+	n := int64(to-from) * fs
+	br := bufio.NewReaderSize(io.NewSectionReader(r, off, n), int(min(n, 1<<20)))
 	buf := make([]byte, fs)
 	f := &frame{data: buf[frameHeaderSize:]}
 	for n := from + 1; n <= to; n++ {
