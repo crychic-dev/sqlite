@@ -16,7 +16,7 @@ In WAL mode SQLite writes each change to the `-wal` file beside the database fir
 
 ## What the driver does
 
-- **Writes alone do not make it grow.** The driver checkpoints while it holds the write lock, each time the WAL has grown by `wal_autocheckpoint` pages (1000 by default), so with no reader on the WAL it starts over at that length however many goroutines write. A single transaction larger than that still writes all its pages to the WAL first. With 64 goroutines inserting for 30 s on linux/amd64 it stayed at 4 MiB, where the other drivers' grew to 3.47 to 5.69 GiB ([benchmarks](benchmarks.md#many-writers-at-once)).
+- **Writes alone do not make it grow.** The driver checkpoints while it holds the write lock, each time the WAL has grown by `wal_autocheckpoint` pages (1000 by default), so with no reader on the WAL it starts over at that length however many goroutines write. A single transaction larger than that still writes all its pages to the WAL first. With 64 goroutines inserting for 30 s on linux/amd64 it stayed at 4 MiB, where the other drivers' grew to 3.54 to 5.50 GiB ([benchmarks](benchmarks.md#many-writers-at-once)).
 - **Past 64 MiB it waits for readers.** Once the WAL is longer than `_wal_limit` (64 MiB by default), the connection that gives the write lock back waits up to 100 ms for the readers of the WAL to end, and the next writer starts it over. When they do not end in time, it tries again once the WAL has grown by another quarter of the limit. The details are in [architecture.md](architecture.md#a-limit-on-the-length-of-the-wal).
 
 ## When it still grows
