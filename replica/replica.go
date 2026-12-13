@@ -709,6 +709,11 @@ func (n *node) follow(ctx context.Context) error {
 // and at the lock, as it waits for the holder to be ready or to go.
 const readyPoll = 100 * time.Millisecond
 
+// takeoverPoll is how often a process that follows tries the lock of the
+// staging, for as long as it follows. A takeover comes at most this late
+// after the holder goes, and each try opens two files.
+const takeoverPoll = time.Second
+
 // wait waits for the lock of the staging while this process follows, and
 // takes over once it gets it, until db.Close. A takeover that fails lets
 // the lock go, and is tried again later. The takeover starts as a
@@ -717,7 +722,7 @@ const readyPoll = 100 * time.Millisecond
 // frames of this process too, which no one checkpointed.
 func (n *node) wait() {
 	defer close(n.waited)
-	every := readyPoll
+	every := takeoverPoll
 	for {
 		select {
 		case <-n.stop.Done():
