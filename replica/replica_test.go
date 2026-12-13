@@ -730,6 +730,52 @@ func TestDamagedStagedFile(t *testing.T) {
 	}
 }
 
+// A full copy in place of a damaged staged file that cannot be written
+// leaves staging where it was: the next upload finds the damaged file
+// again, and the commits after it reach the replica, the one in the
+// damaged file too.
+func TestDamagedStagedFileCopyFails(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.manual = true // only Sync and Close upload
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	db := openDB(t, name)
+	run(t, db, "CREATE TABLE a(x)", "CREATE TABLE b(x)")
+	syncNow(t, r)
+	ctx := context.Background()
+	run(t, db, "INSERT INTO a VALUES (1)")
+	if err := r.c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f, err := capture.ReadStaged(name, r.c.Durable())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(f.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)-1] ^= 1
+	if err := os.WriteFile(f.Name, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The full copy is written under this name first.
+	if err := os.Mkdir(f.Name+".tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(ctx); err == nil {
+		t.Fatal("Sync with the full copy failing returned nil")
+	}
+	if err := os.Remove(f.Name + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO b VALUES (2)")
+	if err := r.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	sameAs(t, cfg, name)
+}
+
 // A replicator that was taken over keeps the lock of its staging folder
 // until the process ends (design 6.6), also once its database is closed
 // and nothing of it is left for the collector to keep.

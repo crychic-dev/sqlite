@@ -2022,29 +2022,43 @@ func (c *Capturer) stageFrames(wal *os.File, wh walHeader, last map[uint32]versi
 // header is the header of the next staged file, for a database of size
 // pages.
 func (c *Capturer) header(size uint32) lsr.Header {
-	return lsr.Header{
-		Replica:  c.replica,
-		MinTXID:  c.txid + 1,
-		MaxTXID:  c.txid + 1,
-		Pre:      c.state,
-		Pages:    size,
-		PageSize: uint32(c.pageSize),
-		Time:     c.stamp(),
-	}
+	return c.headerAfter(c.last(), size)
 }
 
-// stamp is the time of the next staged file: now, or the time of the last
-// one or Plan.Since when the clock is behind them. The times never go back
-// along the files, so the last file staged by a time t is found by halves
-// (At): with a clock that went back, they hold at the last time until the
-// clock passes it.
-func (c *Capturer) stamp() int64 {
-	return max(c.opt.Now().UnixMilli(), c.time, c.since)
+// last is where the last staged file leaves the database.
+func (c *Capturer) last() Point {
+	return Point{TXID: c.txid, State: c.state, Time: c.time}
+}
+
+// headerAfter is the header of a staged file that goes on from p, for a
+// database of size pages. Its time is now, or the time of p or Plan.Since
+// when the clock is behind them. The times never go back along the files,
+// so the last file staged by a time t is found by halves (At): with a clock
+// that went back, they hold at the last time until the clock passes it.
+func (c *Capturer) headerAfter(p Point, size uint32) lsr.Header {
+	return lsr.Header{
+		Replica:  c.replica,
+		MinTXID:  p.TXID + 1,
+		MaxTXID:  p.TXID + 1,
+		Pre:      p.State,
+		Pages:    size,
+		PageSize: uint32(c.pageSize),
+		Time:     max(c.opt.Now().UnixMilli(), p.Time, c.since),
+	}
 }
 
 // fullCopy stages every page of the database as the next TXID, a full
 // file: a snapshot for TXID 1. why is the reason when the WAL was lost.
 func (c *Capturer) fullCopy(why error) error {
+	return c.fullCopyAfter(c.last(), why, nil)
+}
+
+// fullCopyAfter stages every page of the database as a full file that goes
+// on from from, as TXID from.TXID+1. Nothing of the capturer moves until
+// the file has its name: a copy that fails before leaves staging where it
+// was. Once it has, took runs first, when not nil, and then the capturer
+// goes on from the copy, even if it then returns an error.
+func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
 	defer c.goLong()()
 	if err := c.beginRead(); err != nil {
 		return err
@@ -2060,7 +2074,7 @@ func (c *Capturer) fullCopy(why error) error {
 	}
 	lock := lsr.LockPage(uint32(c.pageSize))
 	sums := make([]lsr.Hash, size)
-	hdr := c.header(size)
+	hdr := c.headerAfter(from, size)
 	hdr.Full = true
 	hdr.WALSalt, hdr.FrameFrom, hdr.FrameTo = h.Salt, h.MaxFrame, h.MaxFrame
 	page := make([]byte, c.pageSize)
@@ -2083,6 +2097,9 @@ func (c *Capturer) fullCopy(why error) error {
 	})
 	if !placed {
 		return err
+	}
+	if took != nil {
+		took()
 	}
 	c.addPending(hdr.MaxTXID, s.Size, true, hdr.Time)
 	if err == nil {
@@ -2475,7 +2492,8 @@ func (c *Capturer) Done(txid uint64) error {
 // was read for its upload (why): the database as it is now is staged as a
 // full copy of that TXID in its place, and the staged files after it,
 // which went on from what it held, go. They were never uploaded: uploads
-// go in TXID order. The full copy is told (FullCopyError).
+// go in TXID order. The full copy is told (FullCopyError). A copy that
+// cannot be written changes nothing: staging goes on after the files there.
 //
 // The copy takes the name of the damaged file before the files after it
 // go: a crash in between leaves those files after a full copy they do not
@@ -2502,25 +2520,34 @@ func (c *Capturer) damaged(at Point, why error) error {
 	if at.TXID >= c.txid {
 		return fmt.Errorf("capture: the staged file of TXID %d is damaged, and the last one staged is TXID %d", at.TXID+1, c.txid)
 	}
-	c.sizeMu.Lock()
-	keep := 0
-	for keep < len(c.pending) && c.pending[keep].txid <= at.TXID {
-		keep++
-	}
-	for _, p := range c.pending[keep:] {
-		c.pendingBytes.Add(-p.size)
-	}
-	c.pending = c.pending[:keep]
-	c.setOldest()
-	c.sizeMu.Unlock()
-	// Staging that stopped at the limit goes on: what made it stop goes.
-	c.full = false
-	c.stopped.Store(nil)
-	c.txid, c.state, c.time = at.TXID, at.State, at.Time
-	if err := c.fullCopy(fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why)); err != nil {
+	// Until the copy has the name of the damaged file, the capturer goes on
+	// from the files staged after it as before, the WAL position and the
+	// hash of each page theirs: a copy that fails changes nothing, and the
+	// next upload finds the damaged file again.
+	took := false
+	err := c.fullCopyAfter(at, fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why), func() {
+		took = true
+		c.sizeMu.Lock()
+		keep := 0
+		for keep < len(c.pending) && c.pending[keep].txid <= at.TXID {
+			keep++
+		}
+		for _, p := range c.pending[keep:] {
+			c.pendingBytes.Add(-p.size)
+		}
+		c.pending = c.pending[:keep]
+		c.setOldest()
+		c.sizeMu.Unlock()
+		// Staging that stopped at the limit goes on: what made it stop goes.
+		c.full = false
+		c.stopped.Store(nil)
+	})
+	if !took {
 		return err
 	}
-	return dropStaged(c.dir, func(f StagedFile) bool { return f.Min() > at.TXID+1 })
+	// The capturer goes on from the copy: the files after it go, also when
+	// the copy then failed (its name not synced).
+	return errors.Join(err, dropStaged(c.dir, func(f StagedFile) bool { return f.Min() > at.TXID+1 }))
 }
 
 // Unlock lets another process stage the database, after Close with

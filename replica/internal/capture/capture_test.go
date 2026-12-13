@@ -599,6 +599,46 @@ func TestSyncDirFails(t *testing.T) {
 	sameAs(t, c, name)
 }
 
+// A full copy in place of a damaged staged file goes on even when its
+// folder then fails to sync: the files staged after the damaged one go,
+// and the staged files rebuild the database.
+func TestDamagedSyncDirFails(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	for range 2 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	files, err := c.StagedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := files[len(files)-3]
+	at := Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}
+	fail := errors.New("no sync")
+	syncDir = func(string) error { return fail }
+	t.Cleanup(func() { syncDir = syncDirFS })
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); !errors.Is(err, fail) {
+		t.Fatalf("Damaged: %v", err)
+	}
+	syncDir = syncDirFS
+	if c.TXID() != at.TXID+1 {
+		t.Fatalf("TXID %d after the full copy of TXID %d", c.TXID(), at.TXID+1)
+	}
+	if files, err = c.StagedFiles(); err != nil {
+		t.Fatal(err)
+	}
+	if last := files[len(files)-1]; last.TXID() != at.TXID+1 || !last.Header.Full {
+		t.Fatalf("the last staged file is %s", last.Name)
+	}
+	run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+	step(t, c)
+	sameAs(t, c, name)
+}
+
 // A checkpoint that finds the WAL lost stages a full copy, and the next
 // one checkpoints. The connection that writes and checkpoints behind the
 // capturer's back is not the driver's, so nothing guards it but the read
