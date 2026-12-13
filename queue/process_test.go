@@ -577,7 +577,7 @@ func TestCrashingHandler(t *testing.T) {
 // 300ms, also with no poll of its own: while it waits, the driver looks for
 // commits of other processes each 100ms. Each message comes at another
 // moment between those looks. A time past its bound is explained by the
-// disk or a stall (trials).
+// disk, a stall or a look that ran late (trials, pollTicks).
 func TestOtherProcessWakes(t *testing.T) {
 	t.Parallel()
 	trials(t, func(t *testing.T, tr *trial) {
@@ -585,6 +585,7 @@ func TestOtherProcessWakes(t *testing.T) {
 		db := openPath(t, path)
 		tr.watch(t, db)
 		q := newQueue(t, db, "jobs")
+		tr.pollTicks(t, q, nil)
 		h := startHelper(t, "lines", path)
 		h.waitFor(t, "ready", 1)
 		got := make(chan time.Time, 1)
@@ -607,8 +608,9 @@ func TestOtherProcessWakes(t *testing.T) {
 }
 
 // A Follow that waits reads a message another process published within
-// 300ms, as a Consume does, and does not wait for its next read. The
-// helper's New gives no Retain, which leaves the one of the queue.
+// 300ms, as a Consume does, and does not wait for its next read, with the
+// same explanations. The helper's New gives no Retain, which leaves the
+// one of the queue.
 func TestOtherProcessWakesFollow(t *testing.T) {
 	t.Parallel()
 	trials(t, func(t *testing.T, tr *trial) {
@@ -616,6 +618,7 @@ func TestOtherProcessWakesFollow(t *testing.T) {
 		db := openPath(t, path)
 		tr.watch(t, db)
 		q := newQueue(t, db, "jobs", Retain(time.Hour), limited(func(l *limits) { l.poll = time.Hour }))
+		tr.pollTicks(t, q, nil)
 		pos, err := q.Last(t.Context())
 		if err != nil {
 			t.Fatal(err)

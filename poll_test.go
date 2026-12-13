@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -542,5 +543,78 @@ func BenchmarkPollRead(b *testing.B) {
 	}
 	for b.Loop() {
 		p.read()
+	}
+}
+
+// tellTicks sets t on s (queuehook.Signal.SetTicks), with before as its
+// Before, and gives the first n ticks told, once told. It fails the test
+// after 5 seconds.
+func tellTicks(t *testing.T, s *queuehook.Signal, n int, before func(), watch func()) []queuehook.Tick {
+	t.Helper()
+	ch := make(chan queuehook.Tick, n)
+	var sent atomic.Int32
+	s.SetTicks(&queuehook.Ticks{Before: before, Done: func(k queuehook.Tick) {
+		if sent.Add(1) <= int32(n) {
+			ch <- k
+		}
+	}})
+	defer s.SetTicks(nil)
+	watch()
+	var got []queuehook.Tick
+	for len(got) < n {
+		select {
+		case k := <-ch:
+			got = append(got, k)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d ticks told in 5s, want %d", len(got), n)
+		}
+	}
+	return got
+}
+
+// While a test watches the ticks of a poller (queuehook.Signal.SetTicks),
+// each tick tells when its timer was due, when it ran and whether it fired
+// the signal. The first fired: its read opened the connection. The others
+// found nothing new. A tick that Before held 50ms ran that much late, and
+// each tick is due pollEvery after the one before ran. Set while the timer
+// runs, the first tick told does not know when it was due.
+func TestPollTicks(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, path)
+	mExec(t, db, `CREATE TABLE t (x)`)
+	s := signalOf(t, db)
+	p := pollerOf(t, path)
+	const held = 50 * time.Millisecond
+	var n atomic.Int32
+	var stop func()
+	got := tellTicks(t, s, 5, func() {
+		if n.Add(1) == 3 {
+			time.Sleep(held)
+		}
+	}, func() { stop = s.Watch() })
+	for i, k := range got {
+		if k.Due.IsZero() || k.Ran.IsZero() {
+			t.Fatalf("tick %d: %+v, want when it was due and when it ran", i, k)
+		}
+		if k.Fired != (i == 0) {
+			t.Errorf("tick %d fired: %t, want only the first, whose read opened the connection", i, k.Fired)
+		}
+		if i > 0 && k.Due.Before(got[i-1].Ran.Add(pollEvery)) {
+			t.Errorf("tick %d due %v after the one before ran, want %v at least", i, k.Due.Sub(got[i-1].Ran), pollEvery)
+		}
+	}
+	if late := got[2].Ran.Sub(got[2].Due); late < held {
+		t.Errorf("the tick held %v ran %v late", held, late)
+	}
+	stop()
+	waitStopped(t, p)
+
+	// The timer runs before the ticks are set.
+	stop = s.Watch()
+	defer stop()
+	waitReads(t, p, p.reads.Load()+1)
+	got = tellTicks(t, s, 2, nil, func() {})
+	if !got[0].Due.IsZero() || got[1].Due.IsZero() {
+		t.Fatalf("set while the timer ran, due: %v, then %v, want not known, then known", got[0].Due, got[1].Due)
 	}
 }
