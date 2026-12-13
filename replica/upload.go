@@ -235,7 +235,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 	}
 	base := r.com.Base()
 	layout, epoch := r.com.Layout(), r.com.Epoch()
-	next := cloneMeta(base)
+	next := cloneHead(base)
 	h := &next.Head
 	appended := make([]history.Appended, 0, len(files))
 	for _, f := range files {
@@ -359,6 +359,19 @@ func (r *replicator) noteConfirmed(from uint64, m history.Meta) {
 func (r *replicator) confirmedState(txid uint64) (lsr.State, bool) {
 	s, ok := r.confirmed[txid]
 	return s, ok
+}
+
+// cloneHead is a copy of m whose head can change. It shares the files of
+// its manifest with m: no one changes those in place, a change goes to a
+// copy (cloneMeta).
+func cloneHead(m history.Meta) history.Meta {
+	m.Head.Runs = slices.Clone(m.Head.Runs)
+	m.Head.Marks = slices.Clone(m.Head.Marks)
+	if p := m.Head.Manifest; p != nil {
+		c := *p
+		m.Head.Manifest = &c
+	}
+	return m
 }
 
 // cloneMeta is a copy of m whose lists can change.

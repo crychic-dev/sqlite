@@ -388,8 +388,14 @@ func (s *sim) snapshot() {
 	s.write(next, nil)
 }
 
+// trim takes off the lists what is due. TrimAt must say it is due when it
+// is: a writer that sees nothing due by TrimAt does not trim.
 func (s *sim) trim() {
-	next, changed := s.m.Trim(s.rules(nil))
+	r := s.rules(nil)
+	next, changed := s.m.Trim(r)
+	if at, ok := s.m.TrimAt(r); changed && (!ok || r.Now.Before(at)) {
+		s.t.Fatalf("at %v: Trim takes something, TrimAt says %v %v", r.Now, at, ok)
+	}
 	if changed {
 		s.write(next, nil)
 	}

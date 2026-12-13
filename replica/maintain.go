@@ -624,6 +624,14 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 	if r.maint.off != nil {
 		return next, false, nil
 	}
+	rules := r.sched.rules(r.wall)
+	if len(r.maint.queue) == 0 {
+		// Most versions: nothing to name, and nothing due to come off the
+		// lists by TrimAt, which Trim never runs ahead of.
+		if at, ok := next.TrimAt(rules); !ok || rules.Now.Before(at) {
+			return next, false, nil
+		}
+	}
 	n := cloneMeta(next)
 	h := &n.Head
 	snaps := base.Snapshots()
@@ -677,7 +685,7 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 		n.Manifest.Files = append(n.Manifest.Files, f)
 		added = true
 	}
-	trimmed, cut := n.Trim(r.sched.rules(r.wall))
+	trimmed, cut := n.Trim(rules)
 	if !added && !cut {
 		return next, false, void
 	}

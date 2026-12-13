@@ -85,3 +85,22 @@ func BenchmarkCheckNext(b *testing.B) {
 	}
 	b.ReportMetric(float64(len(prev.Manifest.Files)), "files")
 }
+
+// What a writer runs on each version to know whether something is due to
+// come off the lists: Trim, or TrimAt first.
+func BenchmarkTrim(b *testing.B) {
+	s := steady(b)
+	r := s.rules(nil)
+	b.Run("Trim", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			s.m.Trim(r)
+		}
+	})
+	b.Run("TrimAt", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			s.m.TrimAt(r)
+		}
+	})
+}
