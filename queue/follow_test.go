@@ -434,6 +434,126 @@ func TestFollowGapAfterRestore(t *testing.T) {
 	}
 }
 
+// A position read past the state a copy restores, with the last ID given
+// a message of another queue, gives ErrGap once the queue gave that ID to
+// a message of its own that is then gone or was never kept: published
+// while the queue kept none, handled while it kept none, or deleted by
+// cleanup. The message the position saw last is still there.
+func TestFollowGapAfterRestoreIDReused(t *testing.T) {
+	const d = 100 * time.Millisecond
+	for _, c := range []struct {
+		name string
+		do   func(t *testing.T, db *sql.DB, q *Queue)
+	}{
+		{"published while not kept", func(t *testing.T, db *sql.DB, q *Queue) {
+			newQueue(t, db, "kept", Retain(0))
+			publish(t, q, "b")
+			newQueue(t, db, "kept", Retain(time.Hour))
+		}},
+		{"handled while not kept", func(t *testing.T, db *sql.DB, q *Queue) {
+			publish(t, q, "b")
+			newQueue(t, db, "kept", Retain(0))
+			if _, err := db.Exec(`DELETE FROM ` + deliveries + ` WHERE msg = 2`); err != nil {
+				t.Fatal(err)
+			}
+			newQueue(t, db, "kept", Retain(time.Hour))
+		}},
+		{"deleted by cleanup", func(t *testing.T, db *sql.DB, q *Queue) {
+			newQueue(t, db, "kept", Retain(d))
+			publish(t, q, "b")
+			if _, err := db.Exec(`DELETE FROM ` + deliveries + ` WHERE msg = 2`); err != nil {
+				t.Fatal(err)
+			}
+			publish(t, q, "c")
+			clean(t, q)
+			pastRetain(d)
+			clean(t, q)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db := openPath(t, filepath.Join(dir, "q.db"))
+			q := newQueue(t, db, "kept", Retain(time.Hour))
+			publish(t, q, "a")
+			if _, err := db.Exec(`VACUUM INTO ?`, filepath.Join(dir, "copy.db")); err != nil {
+				t.Fatal(err)
+			}
+			publish(t, newQueue(t, db, "other"), "o")
+			pos := last(t, q)
+			if pos.id != 1 || pos.w != 2 {
+				t.Fatalf("Last: %v, want the watermark at 2 and the message 1", pos)
+			}
+			db = openPath(t, filepath.Join(dir, "copy.db"))
+			q = newQueue(t, db, "kept")
+			c.do(t, db, q)
+			if lg := loggedOf(t, db, "kept"); lg[1][0] != 1 || lg[2][0] != 0 {
+				t.Fatalf("the messages of the queue: %v, want 1 logged and 2 gone or not logged", lg)
+			}
+			publish(t, q, "d")
+			if err := followErr(t, pos, q); !errors.Is(err, ErrGap) {
+				t.Fatalf("Follow: %v, want ErrGap", err)
+			}
+		})
+	}
+}
+
+// A position whose queue dropped messages after the last it saw, here as
+// the queue began to keep them, knows that drop: Follow from it hands over
+// what comes after, and gives ErrGap in a copy restored from before, where
+// the queue began to keep messages again at the same ID.
+func TestFollowFromDrop(t *testing.T) {
+	dir := t.TempDir()
+	db := openPath(t, filepath.Join(dir, "q.db"))
+	publish(t, newQueue(t, db, "other"), "o")
+	if _, err := db.Exec(`VACUUM INTO ?`, filepath.Join(dir, "copy.db")); err != nil {
+		t.Fatal(err)
+	}
+	q := newQueue(t, db, "kept", Retain(time.Hour))
+	pos := last(t, q)
+	if pos.id != 1 || pos.w != 1 {
+		t.Fatalf("Last: %v, want the watermark and the drop at 1", pos)
+	}
+	publish(t, q, "a")
+	if ms, _ := followN(t, pos, 1, q); !slices.Equal(followedBodies(ms), []string{"a"}) {
+		t.Fatalf("Follow: %v", followedBodies(ms))
+	}
+	db = openPath(t, filepath.Join(dir, "copy.db"))
+	q = newQueue(t, db, "kept", Retain(time.Hour))
+	publish(t, q, "b")
+	if err := followErr(t, pos, q); !errors.Is(err, ErrGap) {
+		t.Fatalf("Follow in the copy: %v, want ErrGap", err)
+	}
+}
+
+// A position read right after ResetPositions knows that drop: in a copy
+// restored from before, where ResetPositions ran too and moved the IDs to
+// the same place, Follow from it gives ErrGap.
+func TestFollowFromReset(t *testing.T) {
+	dir := t.TempDir()
+	db := openPath(t, filepath.Join(dir, "q.db"))
+	q := newQueue(t, db, "kept", Retain(time.Hour))
+	publish(t, newQueue(t, db, "other"), "o")
+	if _, err := db.Exec(`VACUUM INTO ?`, filepath.Join(dir, "copy.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResetPositions(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	pos := last(t, q)
+	db = openPath(t, filepath.Join(dir, "copy.db"))
+	q = newQueue(t, db, "kept")
+	if err := ResetPositions(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if now := last(t, q); now.w != pos.w || now.id != pos.id {
+		t.Fatalf("Last in the copy: %v, want the watermark and the drop of %v", now, pos)
+	}
+	publish(t, q, "b")
+	if err := followErr(t, pos, q); !errors.Is(err, ErrGap) {
+		t.Fatalf("Follow in the copy: %v, want ErrGap", err)
+	}
+}
+
 // A queue that stops keeping messages (Retain(0)) and keeps them again
 // gives ErrGap from a position read before: what was published and
 // handled meanwhile is gone, and moved no trimmed_to. While it keeps none,
@@ -659,6 +779,24 @@ func TestResetPositions(t *testing.T) {
 	}
 	if err := ResetPositions(t.Context(), db, Retain(time.Hour)); err == nil {
 		t.Fatal("ResetPositions took Retain")
+	}
+}
+
+// ResetPositions on a table of messages that never had one, with no row
+// in sqlite_sequence, still makes the positions read before give ErrGap.
+func TestResetPositionsNoMessage(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "kept", Retain(time.Hour))
+	old := last(t, q)
+	if err := ResetPositions(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	if now := last(t, q); now == old {
+		t.Fatalf("Last gives %v before and after ResetPositions", now)
+	}
+	publish(t, q, "a")
+	if err := followErr(t, old, q); !errors.Is(err, ErrGap) {
+		t.Fatalf("Follow from the position read before ResetPositions: %v, want ErrGap", err)
 	}
 }
 

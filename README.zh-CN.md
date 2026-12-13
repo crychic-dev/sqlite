@@ -1,4 +1,4 @@
-<!-- translatedFrom: 172b07c4d57c -->
+<!-- translatedFrom: e9732a41c9f0 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -47,58 +47,58 @@
 每次操作的耗时，越低越好，取 6 轮的中位数。每行最好的那个，95% 置信区间和别的驱动都不重叠时才加粗。全部用 WAL、`synchronous=NORMAL`，每个驱动的设置都核对过一致。
 
 <!-- bench:readme-linux-amd64 -->
-**linux/amd64**（AMD EPYC 7B13，Go 1.27.4，提交 `964ffa9`）：
+**linux/amd64**（AMD EPYC 7B13，Go 1.27.4，提交 `3c2a8c7`）：
 
 | 场景 | liustack/sqlite | [mattn](https://github.com/mattn/go-sqlite3)（cgo） | [modernc](https://gitlab.com/cznic/sqlite) | [ncruces](https://github.com/ncruces/go-sqlite3) |
 | :-- | --: | --: | --: | --: |
-| 插入一行 | **22.6 µs** | 23.6 µs | 26.7 µs | 24.6 µs |
-| 一个事务插入 1000 行 | **1.47 ms** | 1.63 ms | 2.17 ms | 1.86 ms |
-| 按主键读一行 | **3.83 µs** | 7.36 µs | 9.27 µs | 7.13 µs |
-| 读 10 万行 | **34.0 ms** | 80.0 ms | 74.9 ms | 54.7 ms |
-| 连表加分组 | 2.86 ms | 2.88 ms | 4.94 ms | 4.78 ms |
-| 查一个用户和他的 400 条评论 | **481 µs** | 886 µs | 1.13 ms | 828 µs |
-| 读 100 行 200 KB 的文本 | 9.22 ms | **8.34 ms** | 9.38 ms | 9.31 ms |
-| 按主键读，4 线程 | **1.65 µs** | 2.85 µs | 3.95 µs | 2.71 µs |
-| 8 个 goroutine 同时插入 | **10.9 µs** | 19.9 µs | 25.9 µs | 23.8 µs |
-| 64 个 goroutine 同时插入 | **3.56 µs** | 22.5 µs | 29.5 µs | 29.2 µs |
-| 64 个 goroutine 同时插入，`synchronous=FULL` | **32.5 µs** | 5.46 ms | 8.84 ms | 1.56 ms |
+| 插入一行 | 23.1 µs | **22.8 µs** | 25.9 µs | 23.8 µs |
+| 一个事务插入 1000 行 | **1.45 ms** | 1.60 ms | 2.15 ms | 1.81 ms |
+| 按主键读一行 | **3.77 µs** | 7.30 µs | 9.21 µs | 7.00 µs |
+| 读 10 万行 | **33.1 ms** | 77.2 ms | 74.1 ms | 54.1 ms |
+| 连表加分组 | 2.81 ms | 2.83 ms | 4.83 ms | 4.74 ms |
+| 查一个用户和他的 400 条评论 | **460 µs** | 862 µs | 1.09 ms | 817 µs |
+| 读 100 行 200 KB 的文本 | 8.91 ms | 8.16 ms | 9.05 ms | 9.04 ms |
+| 按主键读，4 线程 | **1.68 µs** | 2.54 µs | 3.82 µs | 2.63 µs |
+| 8 个 goroutine 同时插入 | **10.5 µs** | 21.4 µs | 26.2 µs | 23.6 µs |
+| 64 个 goroutine 同时插入 | **3.57 µs** | 22.4 µs | 30.3 µs | 28.8 µs |
+| 64 个 goroutine 同时插入，`synchronous=FULL` | **26.3 µs** | 4.33 ms | 6.44 ms | 1.33 ms |
 <!-- /bench:readme-linux-amd64 -->
 
 <!-- bench:readme-darwin-arm64 -->
-**darwin/arm64**（Apple M4，Go 1.27.2，提交 `006a452`）：
+**darwin/arm64**（Apple M4，Go 1.27.5，提交 `3c2a8c7`）：
 
 | 场景 | liustack/sqlite | [mattn](https://github.com/mattn/go-sqlite3)（cgo） | [modernc](https://gitlab.com/cznic/sqlite) | [ncruces](https://github.com/ncruces/go-sqlite3) |
 | :-- | --: | --: | --: | --: |
-| 插入一行 | 6.19 µs | 5.99 µs | 7.36 µs | 7.04 µs |
-| 一个事务插入 1000 行 | **481 µs** | 547 µs | 745 µs | 566 µs |
-| 按主键读一行 | **1.12 µs** | 1.93 µs | 2.79 µs | 2.03 µs |
-| 读 10 万行 | **13.9 ms** | 29.7 ms | 29.9 ms | 20.4 ms |
-| 连表加分组 | 1.26 ms | **1.13 ms** | 2.62 ms | 1.86 ms |
-| 查一个用户和他的 400 条评论 | **203 µs** | 366 µs | 555 µs | 342 µs |
-| 读 100 行 200 KB 的文本 | 3.50 ms | 3.38 ms | 3.87 ms | 3.63 ms |
-| 按主键读，10 线程 | **1.15 µs** | 1.49 µs | 1.74 µs | 2.28 µs |
-| 8 个 goroutine 同时插入 | **3.18 µs** | 6.67 µs | 8.18 µs | 40.2 µs |
-| 64 个 goroutine 同时插入 | **1.22 µs** | 9.82 µs | 3.41 ms | 80.5 µs |
+| 插入一行 | 6.11 µs | 5.89 µs | 7.22 µs | 6.94 µs |
+| 一个事务插入 1000 行 | **473 µs** | 546 µs | 731 µs | 560 µs |
+| 按主键读一行 | **1.10 µs** | 1.94 µs | 2.78 µs | 2.04 µs |
+| 读 10 万行 | **13.8 ms** | 29.5 ms | 29.7 ms | 20.4 ms |
+| 连表加分组 | 1.26 ms | **1.12 ms** | 2.61 ms | 1.84 ms |
+| 查一个用户和他的 400 条评论 | **203 µs** | 366 µs | 556 µs | 340 µs |
+| 读 100 行 200 KB 的文本 | 3.54 ms | **3.34 ms** | 3.76 ms | 3.61 ms |
+| 按主键读，10 线程 | **1.10 µs** | 1.47 µs | 1.70 µs | 2.32 µs |
+| 8 个 goroutine 同时插入 | **3.07 µs** | 6.67 µs | 7.85 µs | 40.5 µs |
+| 64 个 goroutine 同时插入 | **1.16 µs** | 9.48 µs | 4.83 ms | 80.7 µs |
 <!-- /bench:readme-darwin-arm64 -->
 
 和 C 写的 SQLite 在同一台机器上比：SQLite(C) 是直接调用 SQLite 的 C 程序，liustack/sqlite(直接调用) 不经过 `database/sql` 直接调驱动，两列 `database/sql` 像普通程序一样读写。多个写者同时写时更快，是因为驱动把它们的提交合成一次。
 
 <!-- bench:readme-through-linux-amd64 -->
-**linux/amd64**（AMD EPYC 7B13，Go 1.27.4，提交 `964ffa9`）：
+**linux/amd64**（AMD EPYC 7B13，Go 1.27.4，提交 `3c2a8c7`）：
 
 **吞吐量**：所有线程加起来每秒完成多少次读或写，文件是 WAL 模式、10 万行，越高越好：
 
 | 基准 | SQLite(C) | liustack/sqlite(直接调用) | liustack/sqlite(database/sql) | mattn(database/sql) |
 | :-- | --: | --: | --: | --: |
-| 1 个线程，每次按主键读一行 | 195k reads/s ±0% | **371k reads/s** ±2% | 289k reads/s ±2% | 104k reads/s ±2% |
-| 8 个线程，每次按主键读一行 | 1184k reads/s ±4% | **1308k reads/s** ±1% | 993k reads/s ±5% | 439k reads/s ±2% |
-| 64 个线程，每次按主键读一行 | 1145k reads/s ±7% | **1311k reads/s** ±3% | 947k reads/s ±2% | 442k reads/s ±2% |
-| 1 个线程，每次按主键读一行，整个文件在缓存里 | 244k reads/s ±1% | **755k reads/s** ±4% | 487k reads/s ±4% | 116k reads/s ±2% |
-| 8 个线程，每次按主键读一行，整个文件在缓存里 | 1576k reads/s ±4% | **2411k reads/s** ±3% | 1515k reads/s ±5% | 462k reads/s ±2% |
-| 64 个线程，每次按主键读一行，整个文件在缓存里 | 1411k reads/s ±7% | **2149k reads/s** ±2% | 1317k reads/s ±5% | 336k reads/s ±4% |
-| 8 个线程照上面读，同时另有 8 个线程在写 | 1010k reads/s ±4% | 1022k reads/s ±3% | 650k reads/s ±3% | 168k reads/s ±2% |
-| 8 个线程，每次插入一行，同时另有 8 个线程在读 | 2658 writes/s ±36% | 18123 writes/s ±20% | **28051 writes/s** ±7% | 15004 writes/s ±5% |
-| 64 个线程，每次插入一行，`synchronous=FULL` | 792 writes/s ±3% | 54854 writes/s ±4% | 54632 writes/s ±5% | 818 writes/s ±4% |
+| 1 个线程，每次按主键读一行 | 195k reads/s ±1% | **381k reads/s** ±3% | 290k reads/s ±2% | 104k reads/s ±2% |
+| 8 个线程，每次按主键读一行 | 1177k reads/s ±6% | **1310k reads/s** ±5% | 1006k reads/s ±4% | 447k reads/s ±6% |
+| 64 个线程，每次按主键读一行 | 1072k reads/s ±6% | **1327k reads/s** ±4% | 945k reads/s ±4% | 438k reads/s ±7% |
+| 1 个线程，每次按主键读一行，整个文件在缓存里 | 245k reads/s ±2% | **763k reads/s** ±6% | 487k reads/s ±6% | 117k reads/s ±3% |
+| 8 个线程，每次按主键读一行，整个文件在缓存里 | 1526k reads/s ±13% | **2463k reads/s** ±5% | 1501k reads/s ±7% | 466k reads/s ±9% |
+| 64 个线程，每次按主键读一行，整个文件在缓存里 | 1351k reads/s ±9% | **2153k reads/s** ±4% | 1286k reads/s ±5% | 328k reads/s ±6% |
+| 8 个线程照上面读，同时另有 8 个线程在写 | 1008k reads/s ±8% | 1015k reads/s ±7% | 657k reads/s ±3% | 167k reads/s ±2% |
+| 8 个线程，每次插入一行，同时另有 8 个线程在读 | 2399 writes/s ±25% | 19134 writes/s ±23% | **27809 writes/s** ±8% | 15404 writes/s ±5% |
+| 64 个线程，每次插入一行，`synchronous=FULL` | 863 writes/s ±3% | 59579 writes/s ±2% | 58820 writes/s ±4% | 886 writes/s ±7% |
 
 <!-- /bench:readme-through-linux-amd64 -->
 
@@ -146,17 +146,17 @@ db, err := sqlite.Open("app.db")
 什么情况下还会碰上，碰上了怎么办：见 [database is locked](docs/database-is-locked.zh-CN.md)。
 
 <!-- bench:readme-contention-linux-amd64 -->
-**linux/amd64**（AMD EPYC 7B13，Go 1.27.4，提交 `964ffa9`）：
+**linux/amd64**（AMD EPYC 7B13，Go 1.27.4，提交 `3c2a8c7`）：
 
 **最慢的一次写**（一个事务，或一条自动提交的语句），以及每项 30 秒里有多少次写报 `database is locked`：
 
 | 负载 | liustack/sqlite | [mattn](https://github.com/mattn/go-sqlite3) (cgo) | [modernc](https://gitlab.com/cznic/sqlite) | [ncruces](https://github.com/ncruces/go-sqlite3) |
 | :-- | --: | --: | --: | --: |
-| 64 个 goroutine 同时各插入一行 | 17.9 ms | 5.14 s | 2.73 s | 97.6 ms |
-| 事务，64 个 goroutine，`_txlock=immediate` | 24.5 ms | 4.83 s，2 次锁错误 | 3.83 s | 193 ms |
-| 事务，64 个 goroutine，immediate，每个事务里做 2 ms 的事 | 167 ms | 4.94 s，25 次锁错误 | 5.01 s，114 次锁错误 | 2.03 s |
-| 事务，64 个 goroutine，immediate，`synchronous=FULL` | 98.9 ms | 5.01 s，277 次锁错误 | 5.02 s，237 次锁错误 | 4.10 s |
-| 事务，256 个 goroutine，immediate，每个事务里做 1 ms 的事 | 318 ms | 5.01 s，269 次锁错误 | 5.04 s，211 次锁错误 | 4.64 s |
+| 64 个 goroutine 同时各插入一行 | 20.8 ms | 4.13 s | 2.83 s | 91.4 ms |
+| 事务，64 个 goroutine，`_txlock=immediate` | 18.8 ms | 4.83 s | 4.53 s | 157 ms |
+| 事务，64 个 goroutine，immediate，每个事务里做 2 ms 的事 | 163 ms | 5.01 s，80 次锁错误 | 5.01 s，132 次锁错误 | 1.79 s |
+| 事务，64 个 goroutine，immediate，`synchronous=FULL` | 93.9 ms | 5.01 s，251 次锁错误 | 5.01 s，235 次锁错误 | 3.49 s |
+| 事务，256 个 goroutine，immediate，每个事务里做 1 ms 的事 | 321 ms | 5.01 s，254 次锁错误 | 5.01 s，208 次锁错误 | 4.14 s，1 次锁错误 |
 
 <!-- /bench:readme-contention-linux-amd64 -->
 

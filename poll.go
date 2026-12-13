@@ -66,8 +66,11 @@ type poller struct {
 	stmt    *csqlite.Stmt
 	version int64
 	known   bool
-	// reads counts the reads, for the tests.
+	// reads counts the reads, for the tests. watch, when a test sets it,
+	// is told of each read as it ends: when it began and ended, the number
+	// it read, its error and whether it fires the signal.
 	reads atomic.Int64
+	watch atomic.Pointer[func(from, to time.Time, v int64, err error, fire bool)]
 }
 
 // newPoller is the poller of l, whose signal is s. writeLocks is held.
@@ -136,10 +139,12 @@ func (p *poller) read() {
 		}
 	}
 	p.reads.Add(1)
+	from := time.Now()
 	v, err := p.version1()
+	fire := true
 	switch {
 	case err == nil && p.known && v == p.version:
-		return
+		fire = false
 	case err == nil:
 		p.version, p.known = v, true
 	case errors.Is(err, errBusyRead):
@@ -147,7 +152,12 @@ func (p *poller) read() {
 		// A new connection, at the next read.
 		p.closeConn()
 	}
-	p.s.Fire()
+	if w := p.watch.Load(); w != nil {
+		(*w)(from, time.Now(), v, err, fire)
+	}
+	if fire {
+		p.s.Fire()
+	}
 }
 
 // errBusyRead is under the error of a read that met SQLITE_BUSY.

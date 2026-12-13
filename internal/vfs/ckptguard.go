@@ -7,7 +7,10 @@
 
 package vfs
 
-import "fmt"
+import (
+	"fmt"
+	"runtime"
+)
 
 // walCkptLock is WAL_CKPT_LOCK, the slot of the wal-index every checkpoint
 // takes exclusive first, alone. The recovery of the wal-index takes it with
@@ -43,12 +46,15 @@ func (f *File) SetOnRestart(fn func() error) { f.onRestart = fn }
 
 // restarting runs onRestart, with a panic as its error.
 func (f *File) restarting() (err error) {
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("vfs: the function run before the WAL starts over panicked: %v", p)
+		if !returned {
+			err = fmt.Errorf("vfs: the function run before the WAL starts over panicked: %v", panicked(recover()))
 		}
 	}()
-	return f.onRestart()
+	err = f.onRestart()
+	returned = true
+	return err
 }
 
 // ReadsDatabaseAlone says whether the File holds WAL_READ_LOCK(0) shared: a
@@ -63,12 +69,27 @@ func (f *File) ReadsDatabaseAlone() bool {
 
 // writeLocked runs onWriteLock, with a panic as its error.
 func (f *File) writeLocked() (err error) {
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("vfs: the function run as the write lock of the WAL was taken panicked: %v", p)
+		if !returned {
+			err = fmt.Errorf("vfs: the function run as the write lock of the WAL was taken panicked: %v", panicked(recover()))
 		}
 	}()
-	return f.onWriteLock()
+	err = f.onWriteLock()
+	returned = true
+	return err
+}
+
+// panicked gives what a function that did not return panicked with, as
+// recover gave it: for a panic(nil) that recover gives as nil
+// (GODEBUG=panicnil=1), the *runtime.PanicNilError it is by default. The
+// functions run here tell a panic by a flag set once the function returned,
+// never by what recover gives.
+func panicked(p any) any {
+	if p == nil {
+		return new(runtime.PanicNilError)
+	}
+	return p
 }
 
 // CheckpointGuard, when set, is asked before a connection takes the

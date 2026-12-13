@@ -565,7 +565,7 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 	publish(t, p, "c", Dedup("k"))
 	// As a handler of the default subscription would leave them: one
 	// taken and tried before, one dead and tried twice by a handler of
-	// dead messages, one dead and held for one. And a key kept after its
+	// dead messages, one dead and held for one, which stays held. And a key kept after its
 	// message was handled.
 	add(t, db, delivery{queue: "orders", state: stateTaken, runAt: 9999999999999, attempt: 3, token: 42, body: []byte("taken"), err: "failed", publishedAt: 1})
 	freeKey(t, db, "orders", "done", time.Now())
@@ -616,11 +616,11 @@ func TestSubscriptionsTakeOver(t *testing.T) {
 		}
 		for _, b := range dead {
 			r := from(sub, rs, b)
-			if r.state != stateDead || r.attempt != b.attempt || r.err != b.err || !slices.Equal(r.body, b.body) || r.publishedAt != b.publishedAt {
+			if r.state != b.state || r.attempt != b.attempt || r.err != b.err || !slices.Equal(r.body, b.body) || r.publishedAt != b.publishedAt {
 				t.Fatalf("%s: %+v, from %+v", sub, r, b)
 			}
 			// It keeps when it died and its takes as a dead message, and
-			// one held comes due as its hold ends.
+			// one held stays held until its hold ends.
 			var d deadRow
 			if err := db.QueryRow(`SELECT state, attempt, dead_attempt, run_at, dead_at, coalesce(error, '') FROM `+deliveries+` WHERE msg = ? AND sub = ?`, r.id, sub).
 				Scan(&d.state, &d.attempt, &d.deadAttempt, &d.runAt, &d.deadAt, &d.err); err != nil {
@@ -685,6 +685,38 @@ func TestSubscriptionsTakeOverHeld(t *testing.T) {
 			case <-time.After(200 * time.Millisecond):
 			}
 		})
+	}
+}
+
+// A dead message that a ConsumeDead of the default subscription runs as
+// the queue gets its first subscription stays held there until its hold
+// ends: Requeue of that subscription skips it, so that no Consume runs it
+// while the handler of the default subscription may still run it.
+func TestSubscriptionsTakeOverDeadHeldRequeue(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "orders")
+	id := insertDead(t, db, "orders", "", time.Now(), "x", "")
+	started, end := make(chan int64, 2), make(chan struct{})
+	free := sync.OnceFunc(func() { close(end) })
+	h := func(ctx context.Context, m *Message) error {
+		started <- m.ID
+		<-end
+		return nil
+	}
+	consumeDead(t, q, h)
+	t.Cleanup(free) // before Consume is stopped
+	recv(t, started, "the handler of the default subscription runs")
+	subscribe(t, newQueue(t, db, "orders"), "a")
+	a := subOf(t, q, "a")
+	if n, err := a.Requeue(t.Context(), []int64{id}); err != nil || n != 0 {
+		t.Fatalf("Requeue of a: %d, %v, want 0: the message is held for the handler of the default subscription", n, err)
+	}
+	consume(t, a, h)
+	t.Cleanup(free)
+	select {
+	case id := <-started:
+		t.Fatalf("a runs message %d while the default subscription runs it", id)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -250,6 +251,18 @@ func syncUp(path string) error {
 			return nil
 		}
 	}
+}
+
+// panicked gives what a function that did not return panicked with, as
+// recover gave it: for a panic(nil) that recover gives as nil
+// (GODEBUG=panicnil=1), the *runtime.PanicNilError it is by default. A
+// panic is told by a flag set once the function returned, never by what
+// recover gives.
+func panicked(p any) any {
+	if p == nil {
+		return new(runtime.PanicNilError)
+	}
+	return p
 }
 
 // ErrStagedElsewhere is the error of TryLockStaging, and under the error

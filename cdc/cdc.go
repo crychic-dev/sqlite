@@ -30,7 +30,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/liustack/sqlite/internal/queuecdc"
@@ -130,44 +129,67 @@ func (e *stoppingError) Error() string { return "cdc: the table is stopping" }
 
 // install does the work of Watch with cfg.
 func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error) {
-	db, table := w.db, w.table
-	s, err := loadState(ctx, db, w.low, table)
+	db := w.db
+	s, err := w.load(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if s.rec != nil && s.rec.stopping.Valid {
 		return nil, &stoppingError{s.rec.stopping.Int64}
 	}
-	if s.tbl == nil {
-		return nil, w.gone(ctx, s)
+	if s.bad != nil {
+		return nil, s.bad
 	}
-	if err := cfg.resolve(s.tbl); err != nil {
-		return nil, err
+	if s.tbl == nil {
+		return nil, w.gone(s)
 	}
 	want, err := wanted(w.low, s.tbl, &cfg)
 	if err != nil {
 		return nil, err
 	}
-	// Before the triggers: they write to the table of the queues.
 	qc := &queuecdc.Config{Check: w.check, Retain: retain, DeadFor: deadFor, Every: checkEvery}
+	if s.matches(want, &cfg) {
+		w.gen = s.rec.gen
+	} else if err := w.make(ctx, cfg, qc); err != nil {
+		return nil, err
+	}
+	qc.Gen = w.gen
+	// The tables and the row of the queue are there: New writes nothing.
 	q, err := queue.New(ctx, db, queueName(w.low), queuecdc.Option(qc).(queue.Option))
 	if err != nil {
 		return nil, fmt.Errorf("cdc: %w", err)
 	}
-	if s.matches(want, &cfg) {
-		w.gen = s.rec.gen
-		qc.Gen = w.gen
-		return q, nil
+	return q, nil
+}
+
+// make makes the triggers of cfg and writes the record, in one
+// transaction with the tables and the row of the queue, which the triggers
+// write: a Watch that fails changes nothing. It sets the gen of w.
+func (w *watcher) make(ctx context.Context, cfg config, qc *queuecdc.Config) error {
+	if err := queuecdc.Ready(ctx, w.db); err != nil {
+		return fmt.Errorf("cdc: %w", err)
 	}
-	err = w.write(ctx, func(tx *sql.Tx, s *state) error {
+	err := func() error {
+		tx, err := begin(ctx, w.db)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		// Before the record is read: it is read with the row of the queue.
+		if err := queuecdc.SetUp(ctx, tx, queueName(w.low), qc); err != nil {
+			return fmt.Errorf("cdc: %w", err)
+		}
+		s, err := readState(ctx, tx, w.low, w.table)
+		if err != nil {
+			return err
+		}
 		switch {
 		case s.rec != nil && s.rec.stopping.Valid:
 			return &stoppingError{s.rec.stopping.Int64}
+		case s.bad != nil:
+			return s.bad
 		case s.tbl == nil:
 			return errNoTable
-		}
-		if err := cfg.resolve(s.tbl); err != nil {
-			return err
 		}
 		if err := install(ctx, tx, w.low, s, &cfg, false); err != nil {
 			return err
@@ -177,56 +199,44 @@ func (w *watcher) install(ctx context.Context, cfg config) (*queue.Queue, error)
 			return err
 		}
 		w.gen = rec.gen
-		return nil
-	})
+		return tx.Commit()
+	}()
 	if errors.Is(err, errNoTable) {
-		s, err = loadState(ctx, db, w.low, table)
-		if err == nil {
-			err = w.gone(ctx, s)
+		var s *state
+		if s, err = w.load(ctx); err == nil {
+			err = w.gone(s)
 		}
 	}
+	return err
+}
+
+// load gives how the table stands, once the triggers of the package that
+// a table renamed took with it are dropped (dropMoved): of this table or
+// of another, they write the changes of a table to the queue of another
+// for as long as they are there.
+func (w *watcher) load(ctx context.Context) (*state, error) {
+	s, err := loadState(ctx, w.db, w.low, w.table)
+	if err != nil || len(s.moved) == 0 {
+		return s, err
+	}
+	err = w.write(ctx, func(tx *sql.Tx, s *state) error { return dropMoved(ctx, tx, s.moved) })
 	if err != nil {
 		return nil, err
 	}
-	qc.Gen = w.gen
-	return q, nil
+	return loadState(ctx, w.db, w.low, w.table)
 }
 
 // gone gives the error of a table that is not there, s being how it
-// stands. The triggers named for it on another table, which was renamed
-// from it, are dropped: they would write changes of that table under this
-// name, for ever. With none, the table is only not there for now, as in
-// a migration between its DROP TABLE and its CREATE TABLE (absent).
-// absent is the error of a table that is not there and was not renamed:
-// Consume and Follow wait for it, and make its triggers again once it is
-// back, with a Missed message before them.
-func (w *watcher) absent() error {
+// stands. When its triggers were found on other tables (dropMoved), it
+// may have been renamed, and its watch ended (renamedError). Else it is
+// only not there for now, as in a migration between its DROP TABLE and
+// its CREATE TABLE: Consume and Follow wait for it, and make its triggers
+// again once it is back, with a Missed message before them.
+func (w *watcher) gone(s *state) error {
+	if s.rec != nil && len(s.rec.renamed) > 0 {
+		return renamedError(w.table, s.rec.renamed)
+	}
 	return &queuecdc.Absent{Err: fmt.Errorf("cdc: table %q: %w in the main database: changes are watched again once it is made again", w.table, errNoTable)}
-}
-
-func (w *watcher) gone(ctx context.Context, s *state) error {
-	if len(s.elsewhere(w.low)) == 0 {
-		return w.absent()
-	}
-	var to []string
-	err := w.write(ctx, func(tx *sql.Tx, s *state) error {
-		to = s.elsewhere(w.low)
-		for _, t := range s.trigs {
-			if slices.Contains(triggerNames(w.low), t.name) && lower(t.table) != w.low {
-				if _, err := tx.ExecContext(ctx, `DROP TRIGGER main.`+ident(t.name)); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if len(to) == 0 {
-		return w.absent()
-	}
-	return renamedError(w.table, to)
 }
 
 // write runs f in a transaction that holds the write lock, with how the
@@ -264,15 +274,17 @@ func (w *watcher) check(ctx context.Context) error {
 }
 
 func (w *watcher) repair(ctx context.Context) error {
-	s, err := loadState(ctx, w.db, w.low, w.table)
+	s, err := w.load(ctx)
 	if err != nil {
 		return err
 	}
 	switch {
 	case !w.mine(s.rec):
 		return w.stopped()
+	case s.bad != nil:
+		return s.bad
 	case s.tbl == nil:
-		return w.gone(ctx, s)
+		return w.gone(s)
 	}
 	want, err := wanted(w.low, s.tbl, &s.rec.cfg)
 	if err != nil {
@@ -285,14 +297,16 @@ func (w *watcher) repair(ctx context.Context) error {
 		switch {
 		case !w.mine(s.rec):
 			return w.stopped()
+		case s.bad != nil:
+			return s.bad
 		case s.tbl == nil:
 			return errNoTable
 		}
 		return install(ctx, tx, w.low, s, &s.rec.cfg, true)
 	})
 	if errors.Is(err, errNoTable) {
-		if s, err = loadState(ctx, w.db, w.low, w.table); err == nil {
-			err = w.gone(ctx, s)
+		if s, err = w.load(ctx); err == nil {
+			err = w.gone(s)
 		}
 	}
 	return err

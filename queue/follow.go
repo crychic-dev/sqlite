@@ -33,14 +33,14 @@ type reader struct {
 	// The statements, each run in the read transaction of a batch:
 	//
 	//   - state gives, for each queue in JSON array ?4, how long it keeps
-	//     messages, trimmed_to, the largest ID the table of messages, named
-	//     ?1, ever gave, its gen, and whether it has a logged message with an ID
-	//     above ?2 and up to ?3.
+	//     messages, trimmed_to and trim_nonce, the largest ID the table of
+	//     messages, named ?1, ever gave, its gen, and whether it has a
+	//     logged message with an ID above ?2 and up to ?3.
 	//   - anchor gives the queue, nonce and logged of message ?1.
 	//   - last gives, for each queue in JSON array ?2, how long it keeps
-	//     messages, trimmed_to, the largest ID the table of messages, named
-	//     ?1, ever gave, its gen, and the ID and nonce of its newest logged
-	//     message.
+	//     messages, trimmed_to and trim_nonce, the largest ID the table of
+	//     messages, named ?1, ever gave, its gen, and the ID and nonce of
+	//     its newest logged message.
 	//   - messages gives the logged messages of the queues, ?3 and after,
 	//     with IDs above ?1, up to ?2 of them, by ID. Each queue is read
 	//     in its index in the order of IDs, and SQLite merges them as it
@@ -89,10 +89,10 @@ func readerOf(qs []*Queue) (*reader, error) {
 	}
 	return &reader{
 		qs: qs, q: q, table: table, names: string(list), group: groupOf(strings.ToLower(table), names),
-		state: `SELECT s.queue, s.retain, s.trimmed_to, ` + seq + `, s.gen,
+		state: `SELECT s.queue, s.retain, s.trimmed_to, s.trim_nonce, ` + seq + `, s.gen,
 			EXISTS (SELECT 1 FROM ` + m + ` WHERE queue = s.queue AND logged AND id > ?2 AND id <= ?3)` + in + `?4))`,
 		anchor: `SELECT queue, nonce, logged FROM ` + m + ` WHERE id = ?1`,
-		last: `SELECT s.queue, s.retain, s.trimmed_to, ` + seq + `, s.gen,
+		last: `SELECT s.queue, s.retain, s.trimmed_to, s.trim_nonce, ` + seq + `, s.gen,
 			(SELECT id FROM ` + m + ` WHERE queue = s.queue AND logged ORDER BY id DESC LIMIT 1),
 			(SELECT nonce FROM ` + m + ` WHERE queue = s.queue AND logged ORDER BY id DESC LIMIT 1)` + in + `?2))`,
 		messages: strings.Join(arms, ` UNION ALL `) + ` ORDER BY id LIMIT ?2`,
@@ -107,7 +107,7 @@ func errNotKept(name string) error {
 
 // queueState is how a queue stands in the read of a batch.
 type queueState struct {
-	retain, trimmedTo, seq int64
+	retain, trimmedTo, trimNonce, seq int64
 	// gen is the generation of the watch of the table of a queue of
 	// package cdc, 0 for the others.
 	gen int64
@@ -134,7 +134,7 @@ func (r *reader) states(ctx context.Context, tx *sql.Tx, query string, args ...a
 		var name string
 		var s queueState
 		var id, nonce sql.NullInt64
-		dest := []any{&name, &s.retain, &s.trimmedTo, &s.seq, &s.gen}
+		dest := []any{&name, &s.retain, &s.trimmedTo, &s.trimNonce, &s.seq, &s.gen}
 		if query == r.state {
 			dest = append(dest, &s.below)
 		} else {
@@ -213,8 +213,14 @@ func Last(ctx context.Context, qs ...*Queue) (Pos, error) {
 		if s.trimmedTo > s.seq {
 			return Pos{}, fmt.Errorf("queue: queue %q has deleted messages up to ID %d, past the largest ID the table gave, %d: a program changed sqlite_sequence", name, s.trimmedTo, s.seq)
 		}
-		if s.id > p.id {
-			p.id, p.nonce = s.id, s.nonce
+		// What the position saw last of the queue: its newest message, or
+		// where it last dropped messages, when that is after it.
+		id, nonce := s.id, s.nonce
+		if s.trimmedTo > id {
+			id, nonce = s.trimmedTo, s.trimNonce
+		}
+		if id > p.id {
+			p.id, p.nonce = id, nonce
 		}
 	}
 	return p, tx.Commit()
@@ -363,6 +369,11 @@ func (r *reader) batch(ctx context.Context, pos Pos) (ms []*Message, next Pos, f
 			return nil, Pos{}, false, fmt.Errorf("%w: the position is at ID %d, and the table of messages gave IDs up to %d: the database went back to an earlier state", ErrGap, pos.w, s.seq)
 		case s.below:
 			return nil, Pos{}, false, fmt.Errorf("%w: queue %q has a message with an ID up to %d that the position did not see: the database is not the one it was read from", ErrGap, name, pos.w)
+		case s.trimmedTo > pos.id:
+			// The position saw no message of the queue after pos.id up to
+			// its watermark, and no drop: one gave such an ID to a message
+			// of the queue that is gone or never kept.
+			return nil, Pos{}, false, fmt.Errorf("%w: queue %q dropped messages up to ID %d, which the position did not see: the database is not the one it was read from", ErrGap, name, s.trimmedTo)
 		}
 	}
 	if pos.id > 0 {
@@ -370,11 +381,18 @@ func (r *reader) batch(ctx context.Context, pos Pos) (ms []*Message, next Pos, f
 		var nonce int64
 		var logged bool
 		err := tx.QueryRowContext(ctx, r.anchor, pos.id).Scan(&queue, &nonce, &logged)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && (!logged || nonce != pos.nonce || !r.has(queue)) {
-			return nil, Pos{}, false, fmt.Errorf("%w: message %d, the last the position saw, is gone or another", ErrGap, pos.id)
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, Pos{}, false, err
+		}
+		if err != nil || !logged || nonce != pos.nonce || !r.has(queue) {
+			// Not the message: the drop of a queue, or nothing.
+			drop := false
+			for _, s := range states {
+				drop = drop || s.trimmedTo == pos.id && s.trimNonce == pos.nonce
+			}
+			if !drop {
+				return nil, Pos{}, false, fmt.Errorf("%w: message %d, the last the position saw, is gone or another", ErrGap, pos.id)
+			}
 		}
 	}
 	args := []any{pos.w, r.q.lim.batch}
@@ -446,9 +464,9 @@ func (r *reader) has(name string) bool {
 // A table that is not there has no position, and nothing to reset.
 //
 // It moves the largest ID the table of messages gave on by one, with no
-// message, and marks the messages of each queue deleted up to it, in one
-// transaction. A Follow that waits in the process is woken, and returns
-// ErrGap.
+// message, and marks the messages of each queue deleted up to it, with a
+// new trim_nonce, in one transaction. A Follow that waits in the process
+// is woken, and returns ErrGap.
 func ResetPositions(ctx context.Context, db *sql.DB, opts ...Option) error {
 	c := config{table: defaultTable}
 	for _, o := range opts {
@@ -471,13 +489,17 @@ func ResetPositions(ctx context.Context, db *sql.DB, opts ...Option) error {
 		return err
 	}
 	// A table of messages that never had one has no row in
-	// sqlite_sequence: no position was past an ID, and all read from the
-	// start.
+	// sqlite_sequence yet, and its positions are at 0: the row is made at
+	// 0, so that they too are below the ID it moves to.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.sqlite_sequence (name, seq) SELECT ?1, 0
+		WHERE NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE)`, c.table); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE main.sqlite_sequence SET seq = seq + 1 WHERE name = ?1 COLLATE NOCASE`, c.table); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE main.`+c.table+`_queues
-		SET trimmed_to = max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE), 0))`,
+		SET trimmed_to = max(trimmed_to, coalesce((SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE), 0)), trim_nonce = random()`,
 		c.table, queuehook.Wake{}); err != nil {
 		return err
 	}

@@ -116,24 +116,22 @@ func (c *config) normalize() error {
 	if strings.TrimSpace(c.When) == "" {
 		c.When = ""
 	}
+	c.UpdateOf, c.Columns = names(c.UpdateOf), names(c.Columns)
 	return nil
 }
 
-// resolve names the columns of the options as t has them, each once:
-// UpdateOf, and Columns but for those of the primary key, which each change
-// carries anyway. So the same options in other words are the same.
-func (c *config) resolve(t *table) error {
-	of, err := updateOf(t, c)
-	if err != nil {
-		return err
+// names gives the names of columns in lower case, each once, in the order
+// given: SQLite tells apart no two names of columns that differ only in
+// the case of ASCII letters. They stay as given otherwise, and each Watch,
+// and each check that makes the triggers again, finds them in the table
+// as it is then: a column of Columns that is in the primary key now is
+// carried once it is no longer.
+func names(cols []string) []string {
+	var out []string
+	for _, c := range cols {
+		if c = lower(c); !slices.Contains(out, c) {
+			out = append(out, c)
+		}
 	}
-	cols, err := columns(t, c)
-	if err != nil {
-		return err
-	}
-	c.UpdateOf, c.Columns = of, cols[len(t.key):]
-	if len(c.Columns) == 0 {
-		c.Columns = nil
-	}
-	return nil
+	return out
 }

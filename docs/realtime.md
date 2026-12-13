@@ -22,6 +22,17 @@ This is realtime like PocketBase's, inside your own Go program. The [`cdc`](cdc.
 
 The library gives the changes and the position of each in the order of the commits. The rest is the app's: the hub that fans them out, the format of an event, who may see which row, and what a browser gets when it comes back. The example below is one way to write those rules, and the library ships no hub.
 
+## Keep the page, the cache and the index consistent with the table
+
+The table is the only truth. A change is a hint that the table moved: it says, fast, which row to look at. It does not replace reading the table, because a change can come twice, out of order for a subscription, late, or not at all to a client that was away longer than the queue keeps changes. So everything on this page pushes for speed and reads the table for correctness:
+
+- **On the first connection and after a drop,** read the current state from the table, then apply the changes on top of it ([When the browser comes back](#when-the-browser-comes-back)).
+- **When the order of two changes matters,** read the row again by its key instead of trusting the values a change carries.
+- **On `queue.ErrGap` or `cdc.ErrChangesLost`,** throw away what was built from changes and build it again from the table: the browser reloads, the index or the cache is filled again.
+- **For data kept outside the database** (a search index, a cache, a copy in another service), compare it with the table now and then, for example each night, and fix what differs. That catches what nothing else does: a bug in a handler, a copy changed by hand, a write the other system lost.
+
+Push alone gives a page that is fast and sometimes wrong. Reads alone give one that is right and slow. Both give one that is right and fast.
+
 ## What you can build when you subscribe to changes
 
 Each line says what to use. All of them read the row again by its key when they need more than the change holds, because a change may come twice and in no set order ([What it guarantees](cdc.md#what-it-guarantees)).

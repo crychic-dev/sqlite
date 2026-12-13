@@ -15,6 +15,8 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -615,6 +617,41 @@ func TestConsumePanic(t *testing.T) {
 	})
 	if e := rowOf(t, db, 2).err.String; len(e) > 4096 || len(e) < 4090 || !utf8.ValidString(e) || !strings.HasPrefix(e, "panic: éé") {
 		t.Fatalf("the error of a big panic: %d bytes, valid UTF-8 %v, want 4 KiB at most", len(e), utf8.ValidString(e))
+	}
+}
+
+// panicNilEnv, set, says the test binary runs TestConsumePanicNil with
+// GODEBUG=panicnil=1.
+const panicNilEnv = "QUEUE_TEST_PANICNIL"
+
+// A handler that panics with nil fails, also where recover gives nil for
+// it (GODEBUG=panicnil=1): it is a panic, never a handled message. The
+// test runs itself again in a process of its own with that setting.
+func TestConsumePanicNil(t *testing.T) {
+	if os.Getenv(panicNilEnv) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestConsumePanicNil$", "-test.count=1", "-test.v")
+		cmd.Env = append(os.Environ(), "GODEBUG=panicnil=1", panicNilEnv+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("with GODEBUG=panicnil=1: %v\n%s", err, out)
+		}
+	}
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "x")
+	consume(t, q, func(context.Context, *Message) error { panic(nil) }, MaxAttempts(1))
+	eventually(t, 5*time.Second, "the message is dead", func() bool {
+		return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = 1 AND state = 3`) == 1 ||
+			count(t, db, `SELECT count(*) FROM `+defaultTable+` WHERE id = 1`) == 0
+	})
+	if n := count(t, db, `SELECT count(*) FROM `+view(defaultTable)+` WHERE id = 1 AND state = 3`); n != 1 {
+		t.Fatalf("the message that panicked with nil is not dead: it was taken as handled")
+	}
+	if r := rowOf(t, db, 1); !strings.HasPrefix(r.err.String, "panic: ") {
+		t.Fatalf("the error of a panic with nil: %q, want the panic", r.err.String)
 	}
 }
 

@@ -5,7 +5,7 @@ read_when:
   - 被问到驱动或复制为什么不自己做故障转移
   - 设计会写、拷贝或备份数据的功能，要决定哪些东西可以拿去换
   - 被问到驱动和 CAP、BASE、最终一致性或高可用是什么关系
-translatedFrom: 5b174e9cecad
+translatedFrom: afdeb0eb821b
 ---
 
 # 理念：数据保持一致，其他都可以取舍
@@ -73,6 +73,7 @@ translatedFrom: 5b174e9cecad
 - **补偿。** saga 撤销一个已经提交的步骤，靠的是再做一个抵消它的新步骤，而不是回到过去（[Garcia-Molina 和 Salem 1987](https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf)）。Brewer 举的例子是银行：断网时 ATM 照样能用，银行保证正确靠的不是一致性，而是对账和补偿。这里的数据库只往前走：要改正一个错误，就读备份里之前某个时候的数据，把改正作为新的写写回去（[看之前某个时候的数据](replication.zh-CN.md#看之前某个时候的数据)）。
 - **日志才是真相。** Helland 说：会计不用橡皮擦，账本只追加不修改，数据库只是它日志的一份缓存（[Immutability Changes Everything](https://www.cidrdb.org/cidr2015/Papers/CIDR15_Paper16.pdf)）。备份就是这样一份日志：每个文件只写一次，之后不再改，所以恢复出来的只能是数据库真有过的状态。
 - **在两端检查。** Saltzer、Reed 和 Clark 说：一次传输对不对，只有传输的两端能确认，中间的网络再可靠也只是少重试几次（[1984](https://web.mit.edu/Saltzer/www/publications/endtoend/endtoend.pdf)）。恢复时，每个文件的校验和都由恢复自己来查，不信存储，`replica.Verify` 则检查备份能不能恢复（[确认备份能恢复](replication.zh-CN.md#确认备份能恢复)）。
+- **推送求快，读表求对。** 道理同上，推给浏览器或另一个系统里副本的改动，只是省了一次读，并不能让副本变对：改动可能来两次，可能来晚，也可能到不了离开过的客户端。副本对，是因为它会回到表里重读：第一次连上时，出现缺口之后，以及放在数据库外面的副本隔一段时间对一次账。什么时候该读，[realtime](realtime.zh-CN.md#让页面缓存和索引跟表保持一致) 和 [cdc](cdc.zh-CN.md#保证什么) 两篇文档里写了。
 
 ### 出了问题的时候
 

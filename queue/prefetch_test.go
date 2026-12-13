@@ -250,6 +250,45 @@ func TestPrefetchShutdown(t *testing.T) {
 	}
 }
 
+// A handler that ends the ctx of Consume and returns starts no handler of
+// a message taken ahead: once ctx ends, it goes back, the take not
+// counted. Run a few times, as the handler returns right after it ends
+// ctx.
+func TestPrefetchShutdownFromHandler(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	for round := range 5 {
+		publish(t, q, "a")
+		publish(t, q, "b")
+		var r *running
+		ready := make(chan struct{})
+		started := make(chan string, 2)
+		r = consume(t, q, func(ctx context.Context, m *Message) error {
+			started <- string(m.Body)
+			if string(m.Body) == "a" {
+				<-ready
+				r.cancel()
+			}
+			return nil
+		}, Workers(1), Prefetch(1))
+		recv(t, started, "a handler runs")
+		eventually(t, 5*time.Second, "b taken ahead", func() bool { return len(heldBodies(t, q)) == 2 })
+		close(ready)
+		if err := r.wait(t, 5*time.Second); err != nil {
+			t.Fatalf("Consume: %v", err)
+		}
+		if len(started) != 0 {
+			t.Fatalf("round %d: the handler of %q started once ctx ended", round, <-started)
+		}
+		if got := column(t, db, `SELECT CAST(body AS TEXT) FROM `+view(defaultTable)+` WHERE state = ? AND attempt = 0`, stateWaiting); !slices.Equal(got, []string{"b"}) {
+			t.Fatalf("round %d: waiting once Consume returned: %q, want b, never taken", round, got)
+		}
+		if _, err := db.Exec(`DELETE FROM ` + deliveries); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // When ctx ends, many messages taken ahead go back at once, with one
 // write. Prefetch takes at most 1000.
 func TestPrefetchShutdownMany(t *testing.T) {

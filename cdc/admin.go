@@ -143,8 +143,8 @@ var stopHook func()
 
 // Watched is a table watched, as List gives it.
 type Watched struct {
-	// Table is the name of the table, as the schema had it at the last
-	// Watch.
+	// Table is the name of the table, as the schema had it when Watch or
+	// the check of its queue last made its triggers.
 	Table string
 	// Since is when the table was first watched, since its last Unwatch.
 	Since time.Time
