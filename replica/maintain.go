@@ -474,16 +474,15 @@ func opener(name string) func() (io.ReadCloser, error) {
 	return func() (io.ReadCloser, error) { return os.Open(name) }
 }
 
-// mergeInto merges in into the new file name, synced.
+// mergeInto merges in into the new file name. It is not synced: it is
+// uploaded and removed, the folder is removed before the next merge, and
+// the upload checks it against the SHA-256 the merge computed.
 func mergeInto(name string, in []lsr.Input, marks []uint64) (lsr.Header, lsr.Summary, error) {
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return lsr.Header{}, lsr.Summary{}, err
 	}
 	h, sum, err := lsr.Merge(f, in, marks)
-	if err == nil {
-		err = f.Sync()
-	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
