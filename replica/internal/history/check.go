@@ -193,6 +193,10 @@ func CheckNext(prev, next Meta, r Rules) error {
 // CheckFirst checks the first version of a replica: version
 // 1, epoch 1, the end at the snapshot of TXID 1, and it restores (checkRestorable).
 func CheckFirst(m Meta) error {
+	known, err := m.validate()
+	if err != nil {
+		return err
+	}
 	h := m.Head
 	if h.Version != 1 || h.Epoch != 1 || h.End.TXID != 1 {
 		return fmt.Errorf("%w: first version %d of epoch %d ends at %d", ErrNotNext, h.Version, h.Epoch, h.End.TXID)
@@ -206,10 +210,6 @@ func CheckFirst(m Meta) error {
 		!slices.Equal(h.Runs, []Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}}) ||
 		!slices.Equal(h.Marks, []Mark{{TXID: 1, State: s, Snapshot: true}}) {
 		return fmt.Errorf("%w: the first version names more than the snapshot of TXID 1: runs %v, marks %v, files %d", ErrNotNext, h.Runs, h.Marks, len(files))
-	}
-	known, err := m.validate()
-	if err != nil {
-		return err
 	}
 	return m.checkRestorable(func() *planner { return m.plannerOf(known, m.Head.End.TXID) })
 }
