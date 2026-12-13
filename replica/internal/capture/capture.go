@@ -3,19 +3,22 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-// Package capture copies each change of a database in WAL mode into LTX
-// files in a local staging folder, from which the replicator uploads them,
-// and runs the database's checkpoints, so that no frame is checkpointed
-// before it is copied.
+// Package capture copies each change of a database in WAL mode into files
+// of the replica's format (.lsr, package lsr) in a local staging folder,
+// from which the replicator uploads them, and runs the database's
+// checkpoints, so that no frame is checkpointed before it is copied. It
+// keeps the state of the database as it stages (lsr.State: the hash of
+// each page, their sum, the page count and the page size), and each file
+// says the state it applies to and the state it leaves.
 //
 // Every Interval the capturer opens a read transaction and reads the
 // WAL header SQLite sees in it: the generation of the WAL (its salts), its
 // last committed frame (mxFrame) and a count of the commits made (iChange,
 // one more for each commit of any process, kept when the WAL starts over).
 // It reads the frames after the last one it staged up to that frame,
-// checks each as SQLite's recovery does, and stages the pages as one LTX
-// file of the next TXID, synced before it counts. A frame after mxFrame,
-// of a transaction that has not committed, is never read.
+// checks each as SQLite's recovery does, and stages the pages as one file
+// of the next TXID, synced before it counts. A frame after mxFrame, of a
+// transaction that has not committed, is never read.
 //
 // It keeps that read transaction open until the next one has staged the WAL
 // to its end (keep): while it is open, no checkpoint of any process copies a
@@ -56,21 +59,24 @@
 // Open attaches the database as the driver may have it open already: under
 // the driver's write lock, every commit of this process is before the
 // attach or after it, and the capturer pins the database as it is then
-// with a read transaction. The last staged file says where in the WAL
-// staging stopped and the checksum of the database there. The capturer
-// reads the database pinned, works out its checksum at that point, and goes
-// on from there only if it is the same. Otherwise it stages a full copy.
-// The commits after the attach are in the WAL after the pinned state: no
-// one checkpoints but the capturer, which waits for the start to end, and a
+// with a read transaction. It reads the database pinned and its state, and
+// tells Options.Start what it found (Local): the staged files, whether the
+// database holds nothing, and whether it goes on from the last staged file,
+// whose header says where in the WAL staging stopped. Start says how to go
+// on (Plan), as the replicator decides it with the replica. The commits
+// after the attach are in the WAL after the pinned state: no one
+// checkpoints but the capturer, which waits for the start to end, and a
 // statement that started before the attach, which the count of commits
 // finds (a full copy follows then).
 package capture
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,13 +85,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/superfly/ltx"
-
 	// The driver fills in replhook.
 	_ "github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/internal/vfs"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
 // Options are the options of Open.
@@ -96,16 +101,13 @@ type Options struct {
 	// capturer checkpoints it. Default 4000 (about 16 MB of 4 KiB pages): at 1000, as
 	// SQLite's automatic checkpoints, a write costs about a tenth more.
 	CheckpointFrames uint32
-	// Limit is the most bytes of level 0 files staged and not uploaded yet
-	// (see Done): past it, staging stops until they are uploaded, and a full
-	// copy of the database follows them. Checkpoints go on, so the WAL
-	// stays bounded. The last full copy, which staging goes on from, does
-	// not count, and the step that passes the limit stages no more after
-	// that one read of the WAL. 0 is no limit.
+	// Limit is the most bytes of staged files not uploaded yet (see Done):
+	// past it, staging stops until they are uploaded, and a full copy of
+	// the database follows them. Checkpoints go on, so the WAL stays
+	// bounded. The last full copy, which staging goes on from, does not
+	// count, and the step that passes the limit stages no more after that
+	// one read of the WAL. 0 is no limit.
 	Limit int64
-	// Uploaded is the last TXID uploaded when Open runs. Plan.Uploaded
-	// moves it on.
-	Uploaded ltx.TXID
 	// OnError, if set, gets the errors of the reads made in the background,
 	// and an error under ErrFullCopy for each full copy staged because the
 	// WAL could not be followed. Open, Close and the goroutine of the
@@ -114,10 +116,11 @@ type Options struct {
 	// that goroutine, nor wait for a write to the database: the caller of
 	// Close may hold the write lock.
 	OnError func(error)
-	// Start, if set, is called once Open has the database and the lock of
-	// its staging, before it attaches the database, with what Open found.
-	// An error stops Open. The Plan says how Open goes on.
-	Start func(State) (Plan, error)
+	// Start is called once Open has attached the database and pinned it,
+	// with what Open found. An error stops Open. The Plan says how Open goes
+	// on. Nil stages for no replica (standalone), as the tests of the
+	// capturer alone do.
+	Start func(Local) (Plan, error)
 	// Hold keeps the staging folder locked after Close, until Unlock, so
 	// that the caller can upload what Close staged, and call Done, before
 	// another process stages the database.
@@ -126,69 +129,101 @@ type Options struct {
 	// taken by the caller, which Open uses instead of taking it: the
 	// capturer lets it go as it would its own, also when Open fails.
 	Locked *StagingLock
+	// Now is the clock of the times written in the staged files: when each
+	// was staged. A snapshot has the time of its last TXID. Nil is the
+	// machine's.
+	Now func() time.Time
 }
 
-// A StagedFile is a staged LTX file, of one TXID.
-type StagedFile struct {
-	Min, TXID ltx.TXID     // the first and last TXID it holds: one but after a restore
-	Pre, Post ltx.Checksum // the checksums of the database before and after it
-	Time      time.Time    // when it was staged, as its header says
+// A Point is a TXID, the state of the database there, and when it was
+// staged.
+type Point struct {
+	TXID  uint64
+	State lsr.State
+	// Time is when the file of TXID was staged, the time in its header
+	// (Unix milliseconds).
+	Time int64
 }
 
-// A Restart starts the staged files over: a full copy of the database as
-// TXID+1, whose pre-apply checksum is Post (a snapshot for TXID 0).
-type Restart struct {
-	TXID ltx.TXID
-	Post ltx.Checksum
-}
-
-// State is what Open finds before it attaches the database, for
+// Local is what Open finds once it attached and pinned the database, for
 // Options.Start.
-type State struct {
+type Local struct {
 	// Staged are the staged files in TXID order (their headers and
-	// trailers, not checked).
+	// trailers), of any replica.
 	Staged []StagedFile
 	// Empty says the database is new: a page or none, nothing in
 	// sqlite_schema and a schema cookie of 0 (no change of the schema ever
 	// came), read with the WAL. user_version, application_id and the frames
 	// that wrote them do not count: a Fill brings its own.
 	Empty bool
-	// Tables says sqlite_schema holds a table.
-	Tables bool
-	// PageSize is the page size of the database.
+	// PageSize is the page size of the database, and State its state as it
+	// is pinned, with the WAL.
 	PageSize int
+	State    lsr.State
+	// GoesOn says the database is where the last staged file ends, from
+	// its file and the frames of the WAL up to where that file stopped
+	// (Plan.GoOn stages the frames after). Lost says a mark, written for
+	// this database file, says the WAL was lost after the last staged file,
+	// and the WAL did not lose frames staged (walCut): the next
+	// stage is a full copy, which goes on from it all the same.
+	GoesOn, Lost bool
+	// Fill is the mark of a copy into the database (WriteFill), nil for
+	// none, and FillReached says the database is its state but for page 1.
+	Fill        *FillMark
+	FillReached bool
+	// Snapshot drops every staged file and stages the database, as it is
+	// pinned, as TXID 1 of replica: a full file from the empty database.
+	// Plan.FromSnapshot goes on from it.
+	Snapshot func(replica [16]byte) (StagedFile, error)
 }
 
-// A Plan says how Open goes on. The zero Plan goes on from the staged
-// files, or stages a full copy as the first TXID when there are none.
+// How a Plan goes on.
+type How int
+
+const (
+	// GoOn goes on from the last staged file, of Plan.Replica: it stages
+	// the frames of the WAL after it, or a full copy after it when the WAL
+	// was lost (Local.Lost). The staged files of other replicas go.
+	GoOn How = iota + 1
+	// At goes on from Plan.At, where the database is (or is but for page
+	// 1, with Plan.Page1, as after a Fill), else Open fails with ErrNotAt.
+	// Every staged file goes, and a file of no page, or of page 1, is
+	// staged as At.TXID+1, which says where in the WAL staging goes on.
+	At
+	// Full stages the database as a full file after Plan.At: a local
+	// database accepted after the end of the replica. Every staged file
+	// goes.
+	Full
+	// Fill copies the database Plan.Fill, in rollback journal mode, into
+	// the database (SQLite's backup, one transaction), under the driver's
+	// write lock, once it finds the database still empty (else
+	// ErrNotEmpty). The page sizes must be the same. Fill is the state
+	// Plan.At, whose page 1 is Plan.Page1. Before the copy, Open writes a
+	// mark with that state and Page1 (WriteFill), which the caller drops
+	// once Open returned: after a crash, the next Open finds it
+	// (Local.Fill). It then goes on as At does. Every staged file goes.
+	Fill
+	// FromSnapshot goes on from the snapshot Local.Snapshot staged.
+	FromSnapshot
+)
+
+// A Plan says how Open goes on.
 type Plan struct {
-	// Fill, when not "", is a database file in rollback journal mode that
-	// Open copies into the database (SQLite's backup, one transaction), with
-	// the driver's write lock held, once it finds the database still empty
-	// (else ErrNotEmpty). The page sizes must be the same. Fill is the
-	// state At (whose page 1 is Page1), or the one Restart stages after.
-	// Before the copy, Open writes a mark with that state and Page1
-	// (WriteFill), which the caller drops once Open returned: after a
-	// crash, the next Open goes on from the mark (At with AtCopy, and
-	// Page1).
-	Fill string
-	// Restart, when set, drops the staged files and stages a full copy.
-	Restart *Restart
-	// At, when set, goes on from TXID At.TXID with no copy, when the
-	// database's checksum is At.Post: the staged files up to it go. Else
-	// Open stages a full copy as At.TXID+1 when AtCopy, an error under
-	// ErrFullCopy is reported, and the staged files go, and it fails with
-	// an error under ErrNotAt when not.
-	At     *Restart
-	AtCopy bool
-	// Page1, when not nil, is page 1 of At. A database that is At but for
-	// page 1, as after a Fill (SQLite gives the copy the schema cookie and
-	// the change counter of the database it copies into), goes on from At
-	// with its page 1 staged as the next TXID.
-	Page1 []byte
-	// Uploaded, when above 0, is the last TXID uploaded now, past
-	// Options.Uploaded.
-	Uploaded ltx.TXID
+	How How
+	// Replica is the replica the files staged from now on are of.
+	Replica [16]byte
+	At      Point
+	Fill    string
+	Page1   []byte
+	// Uploaded is the last TXID uploaded, which Done takes from there.
+	Uploaded uint64
+	// Why is the reason of a Full plan, reported as a FullCopyError, nil for
+	// none (a local database accepted is no loss of the WAL).
+	Why error
+	// Since is the time of the end of the replica (Unix milliseconds): no
+	// file staged from now on has an earlier time, also when this
+	// machine's clock is behind the one that staged the end.
+	Since int64
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
@@ -217,17 +252,48 @@ var ErrFullCopy = errors.New("capture: staged a full copy of the database")
 
 // A FullCopyError is the error reported for a full copy, under
 // ErrFullCopy: the TXID and the time of the copy, and why it was staged.
+// Cut, when not nil, is the commits a failed sync of the WAL cut that were
+// staged, and Why then is nil when the cut is all there is to say.
 type FullCopyError struct {
-	TXID ltx.TXID
+	TXID uint64
 	Time time.Time
 	Why  error
+	Cut  *CutError
 }
 
 func (e *FullCopyError) Error() string {
-	return fmt.Sprintf("%v (TXID %s): %v", ErrFullCopy, e.TXID, e.Why)
+	switch {
+	case e.Cut == nil:
+		return fmt.Sprintf("%v (TXID %d): %v", ErrFullCopy, e.TXID, e.Why)
+	case e.Why == nil:
+		return fmt.Sprintf("%v (TXID %d): %v", ErrFullCopy, e.TXID, e.Cut)
+	}
+	return fmt.Sprintf("%v (TXID %d): %v, and %v", ErrFullCopy, e.TXID, e.Why, e.Cut)
 }
 
-func (e *FullCopyError) Unwrap() []error { return []error{ErrFullCopy, e.Why} }
+func (e *FullCopyError) Unwrap() []error {
+	errs := []error{ErrFullCopy}
+	if e.Why != nil {
+		errs = append(errs, e.Why)
+	}
+	if e.Cut != nil {
+		errs = append(errs, e.Cut)
+	}
+	return errs
+}
+
+// A CutError is why a full copy follows when a failed sync of the WAL cut
+// commits that were staged (internal/vfs cuts the WAL at the first byte
+// written since its last good sync, which synchronous=NORMAL allows): the
+// database lost the commits of TXID From to To, and the staged files hold
+// them. The full copy goes after them, as the database is.
+type CutError struct {
+	From, To Point
+}
+
+func (e *CutError) Error() string {
+	return fmt.Sprintf("a failed sync of the WAL cut the commits of TXID %d to %d, which were staged: the database lost them", e.From.TXID, e.To.TXID)
+}
 
 // ErrStagingFull is under the error reported when staging stops at
 // Options.Limit, and the error of Sync while it is stopped.
@@ -292,12 +358,35 @@ type Capturer struct {
 	// fullMarked says the mark that the next stage is a full copy is
 	// written (writeFullMark): the next full copy drops it.
 	fullMarked bool
+	// cutCheck says a failed sync stopped the WAL: until the cuts of the WAL
+	// are checked and the WAL opens again, nothing is staged, checkpointed
+	// or marked (checkCuts). cuts are those taken and not checked yet.
+	// cutLost, when not nil, is the commits a cut took that were staged:
+	// the next full copy names them.
+	cutCheck bool
+	cuts     []vfs.WALCut
+	cutLost  *CutError
+	// ends is where each TXID staged from the WAL generation endsGen
+	// ends in it, in order, so that a cut tells which commits it took. A
+	// generation holds at most a few thousand commits unless a read keeps
+	// it from starting over, and then the WAL grows by a page or more for
+	// each of these few bytes.
+	ends    []walEnd
+	endsGen [8]byte
 
-	pageSize   int
-	txid       ltx.TXID       // of the last staged file
-	post       ltx.Checksum   // the checksum of the database it leaves
-	sums       []ltx.Checksum // the checksum of each page there, of pgno-1, 0 for the lock page
-	summer     *pageSummer
+	pageSize int
+	// replica is the replica of the files staged (Plan.Replica).
+	replica [16]byte
+	txid    uint64     // of the last staged file
+	time    int64      // in the header of the last staged file, when it was staged
+	since   int64      // Plan.Since: no file is staged with an earlier time
+	state   lsr.State  // of the database it leaves
+	sums    []lsr.Hash // the hash of each page there, of pgno-1, 0 for the lock page
+	hasher  *lsr.Hasher
+	// resuming is what Open found of the last staged file, for GoOn.
+	resuming *resumption
+	// pinned1 is the database as the start read it pinned.
+	pinned1    pinnedDB
 	frame      []byte
 	commitPage []byte // the page of the last commit frame scanned (capture)
 	fullCopies int
@@ -336,7 +425,7 @@ type Capturer struct {
 	staged  chan struct{} // gets a value when durable moves
 
 	sizeMu  sync.Mutex
-	acked   ltx.TXID     // the last TXID uploaded
+	acked   uint64       // the last TXID uploaded
 	pending []stagedSize // the files staged after acked, in TXID order
 	// pendingBytes is the size of pending, written with sizeMu held and
 	// read without it (Pending): a writer holds sizeMu as it commits, and
@@ -359,6 +448,9 @@ func Open(ctx context.Context, name string, opt Options) (*Capturer, error) {
 	if opt.CheckpointFrames == 0 {
 		opt.CheckpointFrames = 4000
 	}
+	if opt.Now == nil {
+		opt.Now = time.Now
+	}
 	conn, err := openConn(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenURI|csqlite.OpenNoMutex)
 	if err != nil {
 		if opt.Locked != nil {
@@ -366,7 +458,7 @@ func Open(ctx context.Context, name string, opt Options) (*Capturer, error) {
 		}
 		return nil, err
 	}
-	c := &Capturer{opt: opt, conn: conn, summer: newPageSummer(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1)}
+	c := &Capturer{opt: opt, conn: conn, hasher: lsr.NewHasher(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1)}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	// A write of the driver after Attach waits for the capturer to be open.
 	c.mu.Lock()
@@ -443,50 +535,24 @@ func (c *Capturer) open(ctx context.Context) error {
 	if err := os.RemoveAll(SnapshotDir(c.path)); err != nil {
 		return err
 	}
-	// Nor is what a compaction killed on the way left, which may take the
-	// room staging needs.
-	if err := dropCompactions(c.path); err != nil {
-		return err
-	}
-	var plan Plan
-	if c.opt.Start != nil {
-		files, err := stagedFiles(c.dir)
-		if err != nil {
-			return err
-		}
-		empty, err := c.empty()
-		if err != nil {
-			return err
-		}
-		tables, err := c.tables()
-		if err != nil {
-			return err
-		}
-		if plan, err = c.opt.Start(State{Staged: files, Empty: empty, Tables: tables, PageSize: c.pageSize}); err != nil {
-			return err
-		}
-		if plan.Uploaded > c.opt.Uploaded {
-			c.opt.Uploaded = plan.Uploaded
-		}
-	}
-	// Before anything is staged, for the limit.
-	if err := c.countPending(); err != nil {
-		return err
-	}
 	// A writer of the driver does not wait for the start (committed).
 	defer c.goLong()()
-	c.detach, err = replhook.AttachOpen(ctx, c.path, c.committed, func() error {
-		if plan.Fill != "" {
-			if err := c.fill(plan); err != nil {
-				return err
-			}
-		}
-		return c.pinStart()
-	})
+	c.detach, err = replhook.AttachOpen(ctx, c.path, c.committed, c.pinStart)
 	if err != nil {
 		return err
 	}
-	err = c.start(plan)
+	local, err := c.local()
+	if err != nil {
+		return err
+	}
+	start := c.opt.Start
+	if start == nil {
+		start = standalone
+	}
+	plan, err := start(local)
+	if err == nil {
+		err = c.start(ctx, plan)
+	}
 	// The read of the start, which staged the database to its end, is kept.
 	c.started = err == nil
 	c.unpin()
@@ -499,7 +565,142 @@ func (c *Capturer) open(ctx context.Context) error {
 		return err
 	}
 	c.setDurable(c.txid)
-	return c.countPending()
+	return c.countPending(plan.Uploaded)
+}
+
+// local is what the start found, for Options.Start, read in the read
+// transaction the start pinned.
+func (c *Capturer) local() (Local, error) {
+	l := Local{PageSize: c.pageSize}
+	var err error
+	if l.Staged, err = stagedFiles(c.dir); err != nil {
+		return l, err
+	}
+	if l.Empty, err = c.empty(); err != nil {
+		return l, err
+	}
+	all, err := c.readAll()
+	if err != nil {
+		return l, err
+	}
+	l.State = all.state
+	c.pinned1 = all
+	mark, marked, err := readFullMark(c.path)
+	if err != nil {
+		return l, err
+	}
+	// A mark written for another file says nothing of this one, which
+	// was put in its place: neither the mark nor the WAL ties it to the
+	// staged files, so it reaches the replica by its content alone.
+	other := false
+	if marked {
+		same, err := mark.of(c.path)
+		if err != nil {
+			return l, err
+		}
+		l.Lost, other = same, !same
+	}
+	last, ok, err := lastStaged(c.dir)
+	switch {
+	case err != nil:
+		return l, err
+	case ok && l.Lost:
+		// The mark says the WAL was lost after the last staged file, not
+		// that the database holds what that file staged: with
+		// synchronous=NORMAL a power loss takes the frames written since
+		// the WAL was last synced, staged or not, and so does the cut after
+		// a failed sync.
+		cut, err := c.walCut(mark.at)
+		if err != nil {
+			return l, err
+		}
+		l.Lost = !cut
+	case ok && !other:
+		if c.resuming, err = c.prepareResume(last, all); err != nil {
+			return l, err
+		}
+		l.GoesOn = c.resuming != nil
+	}
+	if m, ok, err := ReadFill(c.path); err != nil {
+		return l, err
+	} else if ok {
+		l.Fill = &m
+		_, l.FillReached = all.butPage1(c, m.State, m.Page1)
+	}
+	l.Snapshot = c.snapshotFirst
+	return l, nil
+}
+
+// snapshotFirst is Local.Snapshot.
+func (c *Capturer) snapshotFirst(replica [16]byte) (StagedFile, error) {
+	if err := dropStaged(c.dir, func(StagedFile) bool { return true }); err != nil {
+		return StagedFile{}, err
+	}
+	if err := c.dropFullMark(); err != nil {
+		return StagedFile{}, err
+	}
+	c.replica = replica
+	c.txid, c.state, c.time = 0, lsr.Empty(uint32(c.pageSize)), 0
+	if err := c.fullCopy(nil); err != nil {
+		return StagedFile{}, err
+	}
+	return readStaged(filepath.Join(c.dir, FileName(1, 1)))
+}
+
+// pinnedDB is the database as a read transaction sees it: the hash of each
+// page, its state, and its page 1.
+type pinnedDB struct {
+	sums  []lsr.Hash
+	state lsr.State
+	page1 []byte
+	wal   csqlite.WALHeader
+}
+
+// readAll reads the whole database, in the read transaction of the
+// capturer (the start's, pinned).
+func (c *Capturer) readAll() (pinnedDB, error) {
+	if err := c.beginRead(); err != nil {
+		return pinnedDB{}, err
+	}
+	defer c.endRead()
+	var d pinnedDB
+	var err error
+	if d.wal, err = c.conn.WALHeader(); err != nil {
+		return d, err
+	}
+	size, err := c.conn.PageCount()
+	if err != nil {
+		return d, err
+	}
+	lock := lsr.LockPage(uint32(c.pageSize))
+	d.sums = make([]lsr.Hash, size)
+	var sum lsr.Hash
+	page := make([]byte, c.pageSize)
+	for p := uint32(1); p <= size; p++ {
+		if p == lock {
+			continue
+		}
+		if err := c.conn.ReadPage(p, page); err != nil {
+			return d, err
+		}
+		if p == 1 {
+			d.page1 = slices.Clone(page)
+		}
+		d.sums[p-1] = c.hasher.Page(p, page)
+		sum = sum.Add(d.sums[p-1])
+	}
+	d.state = lsr.State{Sum: sum, Pages: size, PageSize: uint32(c.pageSize)}
+	return d, nil
+}
+
+// butPage1 says whether d is the state s but for page 1, which is page1 in
+// s, and gives the hash of page1.
+func (d pinnedDB) butPage1(c *Capturer, s lsr.State, page1 []byte) (lsr.Hash, bool) {
+	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize {
+		return lsr.Hash{}, false
+	}
+	then := c.hasher.Page(1, page1)
+	return then, d.state.Sum.Sub(d.sums[0]).Add(then) == s.Sum
 }
 
 // goLong says a long operation holds mu, until the function it returns.
@@ -585,34 +786,28 @@ func emptyIn(conn *csqlite.Conn) (bool, error) {
 	return err == nil && v == "0", err
 }
 
-// tables says sqlite_schema holds a table (State.Tables).
-func (c *Capturer) tables() (bool, error) {
-	if err := c.beginRead(); err != nil {
-		return false, err
-	}
-	defer c.endRead()
-	s, _, err := c.conn.Prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1")
+// fill copies the database p.Fill into the database, which must be empty
+// (Plan.Fill), under the driver's write lock, and pins the database copied
+// before it lets the lock go: no write of this process comes in between.
+// The start's read is not pinned.
+func (c *Capturer) fill(ctx context.Context, p Plan) error {
+	unlock, err := replhook.Lock(ctx, c.path)
 	if err != nil {
-		return false, err
+		return err
 	}
-	defer s.Finalize()
-	return s.Step()
+	defer unlock()
+	if err := c.copyIn(p); err != nil {
+		return err
+	}
+	return c.pinStart()
 }
 
-// fill copies the database p.Fill into the database, which must be empty
-// (Plan.Fill). Call it holding the driver's write lock.
-func (c *Capturer) fill(p Plan) error {
+// copyIn is the copy of fill, under the driver's write lock.
+func (c *Capturer) copyIn(p Plan) error {
 	if empty, err := c.empty(); err != nil {
 		return err
 	} else if !empty {
 		return ErrNotEmpty
-	}
-	state := p.At
-	if state == nil {
-		state = p.Restart
-	}
-	if state == nil {
-		return errors.New("capture: a Fill without its state")
 	}
 	src, err := csqlite.Open(p.Fill, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
 	if err != nil {
@@ -630,7 +825,7 @@ func (c *Capturer) fill(p Plan) error {
 	} else if n != c.pageSize {
 		return &PageSizeError{Fill: n, Database: c.pageSize}
 	}
-	if err := WriteFill(c.path, FillMark{TXID: state.TXID, Post: state.Post, Page1: p.Page1}); err != nil {
+	if err := WriteFill(c.path, FillMark{Replica: p.Replica, TXID: p.At.TXID, State: p.At.State, Page1: p.Page1}); err != nil {
 		return err
 	}
 	if fillWindow != nil {
@@ -711,62 +906,97 @@ func (c *Capturer) release(hold bool) {
 	}
 }
 
-// start goes on as p says: from the staged files, or with a full copy.
-func (c *Capturer) start(p Plan) error {
-	// The WAL was lost before the last process ended, after a checkpoint
-	// that copied frames not staged (stageLocked): the staged files and the
-	// WAL no longer tell where the database is.
-	why, marked, err := readFullMark(c.path)
+// start goes on as p says.
+func (c *Capturer) start(ctx context.Context, p Plan) error {
+	// Before anything is staged, for the limit.
+	if err := c.countPending(p.Uploaded); err != nil {
+		return err
+	}
+	_, marked, err := readFullMark(c.path)
 	if err != nil {
 		return err
 	}
 	c.fullMarked = marked
-	switch {
-	case p.At != nil:
-		ok, err := c.at(*p.At, p.Page1)
-		switch {
-		case err != nil:
+	c.replica = p.Replica
+	c.since = p.Since
+	all := func(StagedFile) bool { return true }
+	switch p.How {
+	case FromSnapshot:
+		if c.txid != 1 {
+			return errors.New("capture: no snapshot staged to go on from")
+		}
+		return nil
+	case GoOn:
+		return c.goOnFrom(p)
+	case Full:
+		if err := dropStaged(c.dir, all); err != nil {
 			return err
-		case ok:
-			// The whole database is the state At.
-			if err := c.dropFullMark(); err != nil {
+		}
+		if err := c.dropFullMark(); err != nil {
+			return err
+		}
+		c.txid, c.state, c.time = p.At.TXID, p.At.State, p.At.Time
+		return c.fullCopy(p.Why)
+	case At, Fill:
+		if err := dropStaged(c.dir, all); err != nil {
+			return err
+		}
+		if err := c.dropFullMark(); err != nil {
+			return err
+		}
+		d := c.pinned1
+		if p.How == Fill {
+			c.unpin()
+			if err := c.fill(ctx, p); err != nil {
 				return err
 			}
-			return dropStaged(c.dir, func(t ltx.TXID) bool { return t <= p.At.TXID })
-		case !p.AtCopy:
-			return fmt.Errorf("%w: TXID %s", ErrNotAt, p.At.TXID)
+			if d, err = c.readAll(); err != nil {
+				return err
+			}
 		}
-		if err := dropStaged(c.dir, func(ltx.TXID) bool { return true }); err != nil {
-			return err
+		ok, err := c.at(p.At, p.Page1, d)
+		if err == nil && !ok {
+			err = fmt.Errorf("%w: TXID %d", ErrNotAt, p.At.TXID)
 		}
-		c.txid, c.post = p.At.TXID, p.At.Post
-		return c.fullCopy(fmt.Errorf("the database is not at TXID %s", p.At.TXID))
-	case p.Restart != nil:
-		return c.restart(*p.Restart)
+		return err
 	}
-	last, post, ok, err := lastStaged(c.dir)
+	return fmt.Errorf("capture: a plan of how %d", p.How)
+}
+
+// goOnFrom goes on from the last staged file, of p.Replica (GoOn).
+func (c *Capturer) goOnFrom(p Plan) error {
+	if err := dropStaged(c.dir, func(f StagedFile) bool { return f.Header.Replica != p.Replica }); err != nil {
+		return err
+	}
+	last, ok, err := lastStaged(c.dir)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return c.fullCopy(nil)
+		return errors.New("capture: no staged file of the replica to go on from")
 	}
-	// Staging stopped at the limit before: it stays stopped, and the full
-	// copy follows the upload of what is staged.
-	if c.over() {
-		c.txid, c.post = last.MaxTXID, post
+	c.txid, c.state, c.time = last.TXID(), last.Post, last.Header.Time
+	switch {
+	case c.over():
+		// Staging stopped at the limit before: it stays stopped, and the
+		// full copy follows the upload of what is staged.
 		c.note(c.stop())
 		return nil
+	case c.fullMarked:
+		m, _, err := readFullMark(c.path)
+		if err != nil {
+			return err
+		}
+		if same, err := m.of(c.path); err != nil {
+			return err
+		} else if !same {
+			return fmt.Errorf("%w: the database file is not the one the mark of a full copy was written for", ErrNotAt)
+		}
+		return c.fullCopy(fmt.Errorf("the WAL was lost before the process ended: %s", m.why))
+	case c.resuming == nil || c.resuming.last.Name != last.Name:
+		return fmt.Errorf("%w: the database is not where the staged file %s ends", ErrNotAt, last.Name)
 	}
-	if marked {
-		c.txid, c.post = last.MaxTXID, post
-		return c.fullCopy(fmt.Errorf("the WAL was lost before the process ended: %s", why))
-	}
-	if resumed, err := c.resume(last, post); err != nil || resumed {
-		return err
-	}
-	c.txid, c.post = last.MaxTXID, post
-	return c.fullCopy(errors.New("the database is not where the staged files end"))
+	return c.resume(c.resuming)
 }
 
 // run takes a step every Interval until Close.
@@ -846,9 +1076,9 @@ func (c *Capturer) bind(ctx context.Context) (context.Context, context.CancelFun
 // Close stages what is left, checkpoints and stops. With staging stopped at
 // the limit, it stages nothing and gives an error under ErrStagingFull. When
 // a write transaction keeps the driver's write lock longer than closeWait,
-// the WAL is left as it is, staged, for the next Open. Connections of the
-// driver to the database are as before replication from their next
-// statement on.
+// the WAL is left as it is, staged, with the mark of a full copy for the
+// next Open. Connections of the driver to the database are as before
+// replication from their next statement on.
 func (c *Capturer) Close() error { return c.CloseBy(context.Background()) }
 
 // CloseBy is Close, which waits for the driver's write lock until ctx is
@@ -881,17 +1111,29 @@ func (c *Capturer) close(ctx context.Context) ([]error, error) {
 	err := c.step()
 	c.mu.Unlock()
 	// When a write transaction keeps the lock past closeWait, the WAL is
-	// left as it is, staged, for the next Open.
+	// left as it is, staged, for the next Open. What that transaction
+	// commits once replication ended is not staged, and the connections
+	// then checkpoint as they like, the last one as it closes: it may reach
+	// the database file only. The mark of a full copy goes on disk first,
+	// so that the next Open finds the WAL lost.
+	busy := false
 	if err == nil {
 		ctx, cancel := context.WithTimeout(ctx, closeWait)
 		err = c.checkpoint(ctx)
 		cancel()
 		if errors.Is(err, context.DeadlineExceeded) {
-			err = nil
+			err, busy = nil, true
 		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if busy && !c.fullMarked {
+		if werr := writeFullMark(c.path, c.withCut(errCloseBusy), c.walAt()); werr != nil {
+			err = fmt.Errorf("capture: a write transaction held the write lock as replication ended, and the mark of the full copy that follows could not be written: %w", werr)
+		} else {
+			c.fullMarked = true
+		}
+	}
 	// What was committed since staging stopped is in the database only:
 	// the next Open stages it as a full copy.
 	if c.full {
@@ -909,14 +1151,14 @@ func (c *Capturer) close(ctx context.Context) ([]error, error) {
 // Base is the TXID of the last staged file, or the state Open went on
 // from (Plan.At) while none is staged, and the checksum of the database
 // there.
-func (c *Capturer) Base() (ltx.TXID, ltx.Checksum) {
+func (c *Capturer) Base() (uint64, lsr.State) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.txid, c.post
+	return c.txid, c.state
 }
 
 // TXID is the TXID of the last staged file.
-func (c *Capturer) TXID() ltx.TXID {
+func (c *Capturer) TXID() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.txid
@@ -940,11 +1182,29 @@ func (c *Capturer) Path() string { return c.path }
 // and only checkpoints, until nothing staged is pending.
 func (c *Capturer) step() error {
 	// The writers may wait for the next step.
-	defer c.gaveUp.Store(false)
 	if vfs.WALStopped(c.path) {
+		// The cut, when the process is alone, is made as the sync fails:
+		// it is checked before the connections close and the WAL opens.
+		c.cutCheck = true
+		c.lose(errWALStopped)
+		if err := c.checkCuts(); err != nil {
+			return err
+		}
 		if err := c.walStopped(); err != nil {
 			return err
 		}
+	}
+	if c.cutCheck {
+		// A cut made later is made before the WAL opens again, also by
+		// this call.
+		stopped := vfs.WALStopped(c.path)
+		if err := c.checkCuts(); err != nil {
+			return err
+		}
+		if stopped {
+			return errWALWaits
+		}
+		c.cutCheck = false
 	}
 	// A staged file whose folder did not sync is not uploaded until it does.
 	if err := c.syncNames(); err != nil {
@@ -965,18 +1225,146 @@ func (c *Capturer) step() error {
 	return c.stageAndCheckpoint()
 }
 
+// errCloseBusy is why a full copy follows a Close that a write transaction
+// kept from the write lock.
+var errCloseBusy = errors.New("a write transaction held the write lock as replication ended, and what it committed after was not staged")
+
 // errWALStopped is why a full copy follows after a failed sync stopped the
-// WAL.
-var errWALStopped = errors.New("a failed sync of the WAL or the database stopped the WAL, which may have cut frames already staged")
+// WAL. When the cut took commits that were staged, the full copy names them
+// (FullCopyError.Cut).
+var errWALStopped = errors.New("a failed sync of the WAL or the database stopped the WAL, which may have cut commits not staged yet")
+
+// errWALWaits is the error of a step while the WAL a failed sync stopped
+// does not open yet: nothing is staged meanwhile.
+var errWALWaits = errors.New("capture: a failed sync stopped the WAL, which does not open yet")
+
+// checkCuts takes the cuts the driver made of the WAL after a failed sync
+// (vfs.TakeWALCuts) and checks each (checkCut). A cut whose check fails is
+// checked again at the next call.
+func (c *Capturer) checkCuts() error {
+	c.cuts = append(c.cuts, vfs.TakeWALCuts(c.path)...)
+	for len(c.cuts) > 0 {
+		if err := c.checkCut(c.cuts[0]); err != nil {
+			return err
+		}
+		c.cuts = c.cuts[1:]
+	}
+	return nil
+}
+
+// checkCut notes the commits cut took that were staged: of the generation
+// staged, fewer frames than were staged, or a header that did not read
+// (then all of the generation). A cut right where staging ended took none.
+// The database lost those commits, as synchronous=NORMAL allows, and the
+// staged files hold them: the full copy that follows goes after them, and
+// names them (cutLost). Staging is taken to end where the cut left the
+// WAL, so that the mark of the full copy, written or rewritten now, holds
+// to the WAL as it is: a start after a crash stages the full copy, as this
+// process would have.
+func (c *Capturer) checkCut(cut vfs.WALCut) error {
+	if c.pos == 0 || cut.Header && (cut.Salt != c.gen || cut.Frames >= c.pos) {
+		return nil
+	}
+	// The commits lost are those past the frames the cut kept. Staging is
+	// taken to end there when the WAL still holds them, as the mark checks
+	// (walCut), and at no frame otherwise.
+	var named, kept uint32
+	var cksum [2]uint32
+	if cut.Header {
+		named = cut.Frames
+	}
+	if named > 0 {
+		sum, ok, err := c.walSum(cut.Salt, cut.Frames)
+		if err != nil {
+			return err
+		}
+		if ok {
+			kept, cksum = cut.Frames, sum
+		}
+	}
+	i, _ := slices.BinarySearchFunc(c.ends, named+1, func(e walEnd, to uint32) int { return cmp.Compare(e.to, to) })
+	if c.endsGen != c.gen || i == len(c.ends) {
+		return fmt.Errorf("capture: no staged TXID ends past frame %d of the WAL, where a cut left it, and frame %d was staged", named, c.pos)
+	}
+	from := Point{TXID: c.ends[i].txid, Time: c.ends[i].time}
+	if c.cutLost != nil && c.cutLost.From.TXID < from.TXID {
+		from = c.cutLost.From
+	}
+	c.cutLost = &CutError{From: from, To: Point{TXID: c.txid, Time: c.time}}
+	c.ends = c.ends[:i]
+	c.pos, c.cksum = kept, cksum
+	if !c.fullMarked {
+		return nil
+	}
+	// The mark holds to frames the WAL no longer has.
+	c.fullMarked = false
+	return c.markFull()
+}
+
+// walSum gives the checksum of frame n of the WAL file, of generation
+// salt, as SQLite's recovery reads it. It says false when the WAL is not
+// of that generation or does not reach frame n.
+func (c *Capturer) walSum(salt [8]byte, n uint32) ([2]uint32, bool, error) {
+	wal, err := os.Open(c.path + "-wal")
+	if errors.Is(err, fs.ErrNotExist) {
+		return [2]uint32{}, false, nil
+	} else if err != nil {
+		return [2]uint32{}, false, err
+	}
+	defer wal.Close()
+	wh, err := readWALHeader(wal)
+	var pe *fs.PathError
+	switch {
+	case errors.As(err, &pe):
+		return [2]uint32{}, false, err
+	case err != nil || wh.salt != salt || wh.pageSize != c.pageSize:
+		return [2]uint32{}, false, nil
+	}
+	sum, err := scanFrames(wal, wh, 0, n, wh.cksum, func(*frame) error { return nil })
+	if errors.Is(err, errFrame) {
+		return [2]uint32{}, false, nil
+	}
+	return sum, err == nil, err
+}
+
+// A walEnd is where a TXID staged from the WAL ends in it: frame to.
+type walEnd struct {
+	txid uint64
+	time int64
+	to   uint32
+}
+
+// moved notes that staging moved to frame c.pos of generation c.gen, as
+// TXID c.txid (ends). A TXID staged at the same frame as the one before
+// staged no frame: the first of them is kept.
+func (c *Capturer) moved() {
+	if c.endsGen != c.gen {
+		c.ends, c.endsGen = c.ends[:0], c.gen
+	}
+	if n := len(c.ends); c.pos > 0 && (n == 0 || c.ends[n-1].to < c.pos) {
+		c.ends = append(c.ends, walEnd{txid: c.txid, time: c.time, to: c.pos})
+	}
+}
+
+// withCut is why, the reason of a full copy as its mark says it, with the
+// commits a cut took that were staged (cutLost) named, if any.
+func (c *Capturer) withCut(why error) error {
+	switch {
+	case c.cutLost == nil || why == nil:
+		return why
+	case why == errWALStopped:
+		return c.cutLost
+	}
+	return fmt.Errorf("%w, and %w", why, c.cutLost)
+}
 
 // walStopped closes the connections of the capturer after a failed sync
 // stopped the WAL of the database: the WAL opens again only once every
 // connection that has it open is closed (internal/vfs). A failed sync of the
-// WAL may have cut frames that were staged, which the database no longer
-// has, so a full copy follows. A failed sync of the database stops the WAL
-// too and cuts nothing, and vfs does not tell the two apart: it costs a full
-// copy all the same. A snapshot under way keeps its connection until a step
-// after it.
+// WAL may have cut frames, and a failed sync of the database stops the WAL
+// too and cuts nothing: a full copy follows either way, which names the
+// commits the cut took that were staged (checkCut). A snapshot under way
+// keeps its connection until a step after it.
 func (c *Capturer) walStopped() error {
 	c.lose(errWALStopped)
 	if c.wal != nil {
@@ -1036,7 +1424,7 @@ func (c *Capturer) stop() error {
 	// Nothing is staged now: the WAL is checkpointed as if no frame were
 	// waiting to be, and the hold would keep it from starting over.
 	c.letGo()
-	c.lost = fmt.Errorf("%w (%d bytes, at TXID %s): staging stops until they are uploaded", ErrStagingFull, c.opt.Limit, c.txid)
+	c.lost = fmt.Errorf("%w (%d bytes, at TXID %d): staging stops until they are uploaded", ErrStagingFull, c.opt.Limit, c.txid)
 	// A pointer to a copy: c.lost changes under mu, and Stopped reads
 	// without it.
 	err := c.lost
@@ -1127,7 +1515,9 @@ func (c *Capturer) committed(frames, salt uint32, limit int64) {
 		}
 	}
 	defer c.mu.Unlock()
-	if c.closed {
+	// After a failed sync of the WAL nothing checkpoints until the cuts are
+	// checked (checkCuts): a checkpoint could start the WAL over.
+	if c.closed || c.cutCheck {
 		return
 	}
 	// The writer holds its lock: OnError runs after the next step, with none.
@@ -1139,8 +1529,11 @@ func (c *Capturer) committed(frames, salt uint32, limit int64) {
 	switch {
 	case err != nil:
 	case c.full:
-		// Staging stopped: the frames are not staged, a full copy follows.
-		err = c.checkpointAt(frames, limit)
+		// Staging stopped: the frames are not staged, a full copy follows,
+		// marked on disk first (checkpointLost).
+		if err = c.markFull(); err == nil {
+			err = c.checkpointAt(frames, limit)
+		}
 	case c.lost == nil:
 		err = c.checkpointHeld(limit)
 	}
@@ -1396,7 +1789,7 @@ func (c *Capturer) markFull() error {
 	if c.fullMarked {
 		return nil
 	}
-	if err := writeFullMark(c.path, c.lost); err != nil {
+	if err := writeFullMark(c.path, c.withCut(c.lost), c.walAt()); err != nil {
 		return err
 	}
 	c.fullMarked = true
@@ -1495,6 +1888,10 @@ func (c *Capturer) checkpoint(ctx context.Context) error {
 	defer c.mu.Unlock()
 	if c.full {
 		defer unlock()
+		// Marked on disk first (checkpointLost).
+		if err := c.markFull(); err != nil {
+			return err
+		}
 		return c.truncate()
 	}
 	err = func() error {
@@ -1529,8 +1926,14 @@ func (c *Capturer) truncate() error {
 // checkpointLost checkpoints without staging, when the WAL is long enough:
 // once the WAL is lost, its frames are not staged. It does when no writer
 // holds the driver's write lock: one that does checkpoints as it gives the
-// lock back (committed).
+// lock back (committed). The mark of the full copy is on disk first: a
+// start after the process ended finds the WAL lost (Local.Lost) and goes on
+// from the staged files with a full copy, as the frames the checkpoint
+// copies are in no staged file.
 func (c *Capturer) checkpointLost() error {
+	if err := c.markFull(); err != nil {
+		return fmt.Errorf("capture: the mark of the full copy that follows the stop of staging could not be written: %w", err)
+	}
 	if err := c.beginRead(); err != nil {
 		return err
 	}
@@ -1692,6 +2095,7 @@ func (c *Capturer) capture() (uint32, error) {
 		} else if h.Salt != c.gen {
 			// The WAL started over and holds nothing yet.
 			c.gen, c.pos, c.change = h.Salt, 0, h.Change
+			c.moved()
 		}
 		return h.MaxFrame, nil
 	}
@@ -1759,12 +2163,12 @@ func (c *Capturer) capture() (uint32, error) {
 
 // stageFrames stages as the next TXID the pages of last, the latest version
 // of each page in frames from+1 to at.MaxFrame of the WAL whose header SQLite
-// reads is at. Once the file is placed, it moves the checksums and the WAL
+// reads is at. Once the file is placed, it moves the hashes and the WAL
 // position there, even if it then returns an error.
 func (c *Capturer) stageFrames(wal *os.File, wh walHeader, last map[uint32]version, at csqlite.WALHeader, from uint32) error {
 	size := at.Pages
 	old := uint32(len(c.sums))
-	lock := ltx.LockPgno(uint32(c.pageSize))
+	lock := lsr.LockPage(uint32(c.pageSize))
 	for p := old + 1; p <= size; p++ {
 		if _, ok := last[p]; !ok && p != lock {
 			return fmt.Errorf("page %d is new and not in the WAL: %w", p, errFrame)
@@ -1772,77 +2176,97 @@ func (c *Capturer) stageFrames(wal *os.File, wh walHeader, last map[uint32]versi
 	}
 	pgnos := make([]uint32, 0, len(last))
 	for p := range last {
-		if p <= size {
+		if p <= size && p != lock {
 			pgnos = append(pgnos, p)
 		}
 	}
 	slices.Sort(pgnos)
 	h := c.header(size)
-	setWALPos(&h, at.Salt, from, at.MaxFrame)
-	sums := make([]ltx.Checksum, len(pgnos))
-	post := c.post
+	h.WALSalt, h.FrameFrom, h.FrameTo = at.Salt, from, at.MaxFrame
+	hashes := make([]lsr.Hash, len(pgnos))
+	sum := c.state.Sum
 	for p := size + 1; p <= old; p++ {
-		post ^= c.sums[p-1] // the database got shorter
+		sum = sum.Sub(c.sums[p-1]) // the database got shorter
 	}
-	placed, n, err := stageFile(c.dir, c.mode, h, func(put func(uint32, []byte) error) (ltx.Checksum, error) {
+	placed, s, err := stageFile(c.dir, c.mode, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		for i, p := range pgnos {
 			v := last[p]
 			data, err := readFrame(wal, wh, v.n, v.prev, c.frame)
 			if err != nil {
-				return 0, err
+				return lsr.Hash{}, err
 			}
-			sums[i] = c.summer.sum(p, data)
+			hashes[i] = c.hasher.Page(p, data)
 			if p <= old {
-				post ^= c.sums[p-1]
+				sum = sum.Sub(c.sums[p-1])
 			}
-			post ^= sums[i]
+			sum = sum.Add(hashes[i])
 			if err := put(p, data); err != nil {
-				return 0, err
+				return lsr.Hash{}, err
 			}
 		}
-		post |= ltx.ChecksumFlag
-		return post, nil
+		return sum, nil
 	})
 	if !placed {
 		return err
 	}
-	c.addPending(h.MaxTXID, n, false, h.Timestamp)
+	c.addPending(h.MaxTXID, s.Size, false, h.Time)
 	if err == nil {
 		defer c.setDurable(h.MaxTXID)
 	}
 	if size < old {
 		c.sums = c.sums[:size]
 	} else {
-		c.sums = append(c.sums, make([]ltx.Checksum, size-old)...)
+		c.sums = append(c.sums, make([]lsr.Hash, size-old)...)
 	}
 	for i, p := range pgnos {
-		c.sums[p-1] = sums[i]
+		c.sums[p-1] = hashes[i]
 	}
-	c.txid, c.post = h.MaxTXID, post
+	c.txid, c.state, c.time = h.MaxTXID, s.Post, h.Time
 	c.gen, c.pos, c.cksum, c.change = at.Salt, at.MaxFrame, at.Checksum, at.Change
+	c.moved()
 	return err
 }
 
 // header is the header of the next staged file, for a database of size
 // pages.
-func (c *Capturer) header(size uint32) ltx.Header {
-	h := ltx.Header{
-		Version:   ltx.Version,
-		PageSize:  uint32(c.pageSize),
-		Commit:    size,
-		MinTXID:   c.txid + 1,
-		MaxTXID:   c.txid + 1,
-		Timestamp: time.Now().UnixMilli(),
-	}
-	if c.txid > 0 {
-		h.PreApplyChecksum = c.post
-	}
-	return h
+func (c *Capturer) header(size uint32) lsr.Header {
+	return c.headerAfter(c.last(), size)
 }
 
-// fullCopy stages every page of the database as the next TXID, a snapshot
-// for TXID 1. why is the reason when it is not the first.
+// last is where the last staged file leaves the database.
+func (c *Capturer) last() Point {
+	return Point{TXID: c.txid, State: c.state, Time: c.time}
+}
+
+// headerAfter is the header of a staged file that goes on from p, for a
+// database of size pages. Its time is now, or the time of p or Plan.Since
+// when the clock is behind them. The times never go back along the files,
+// so the last file staged by a time t is found by halves (At): with a clock
+// that went back, they hold at the last time until the clock passes it.
+func (c *Capturer) headerAfter(p Point, size uint32) lsr.Header {
+	return lsr.Header{
+		Replica:  c.replica,
+		MinTXID:  p.TXID + 1,
+		MaxTXID:  p.TXID + 1,
+		Pre:      p.State,
+		Pages:    size,
+		PageSize: uint32(c.pageSize),
+		Time:     max(c.opt.Now().UnixMilli(), p.Time, c.since),
+	}
+}
+
+// fullCopy stages every page of the database as the next TXID, a full
+// file: a snapshot for TXID 1. why is the reason when the WAL was lost.
 func (c *Capturer) fullCopy(why error) error {
+	return c.fullCopyAfter(c.last(), why, nil)
+}
+
+// fullCopyAfter stages every page of the database as a full file that goes
+// on from from, as TXID from.TXID+1. Nothing of the capturer moves until
+// the file has its name: a copy that fails before leaves staging where it
+// was. Once it has, took runs first, when not nil, and then the capturer
+// goes on from the copy, even if it then returns an error.
+func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
 	defer c.goLong()()
 	if err := c.beginRead(); err != nil {
 		return err
@@ -1856,42 +2280,51 @@ func (c *Capturer) fullCopy(why error) error {
 	if err != nil {
 		return err
 	}
-	lock := ltx.LockPgno(uint32(c.pageSize))
-	sums := make([]ltx.Checksum, size)
-	hdr := c.header(size)
-	setWALPos(&hdr, h.Salt, h.MaxFrame, h.MaxFrame)
+	lock := lsr.LockPage(uint32(c.pageSize))
+	sums := make([]lsr.Hash, size)
+	hdr := c.headerAfter(from, size)
+	hdr.Full = true
+	hdr.WALSalt, hdr.FrameFrom, hdr.FrameTo = h.Salt, h.MaxFrame, h.MaxFrame
 	page := make([]byte, c.pageSize)
-	var post ltx.Checksum
-	placed, n, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (ltx.Checksum, error) {
+	placed, s, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+		var sum lsr.Hash
 		for p := uint32(1); p <= size; p++ {
 			if p == lock {
 				continue
 			}
 			if err := c.conn.ReadPage(p, page); err != nil {
-				return 0, err
+				return lsr.Hash{}, err
 			}
-			sums[p-1] = c.summer.sum(p, page)
-			post ^= sums[p-1]
+			sums[p-1] = c.hasher.Page(p, page)
+			sum = sum.Add(sums[p-1])
 			if err := put(p, page); err != nil {
-				return 0, err
+				return lsr.Hash{}, err
 			}
 		}
-		post |= ltx.ChecksumFlag
-		return post, nil
+		return sum, nil
 	})
 	if !placed {
 		return err
 	}
-	c.addPending(hdr.MaxTXID, n, true, hdr.Timestamp)
+	if took != nil {
+		took()
+	}
+	c.addPending(hdr.MaxTXID, s.Size, true, hdr.Time)
 	if err == nil {
 		defer c.setDurable(hdr.MaxTXID)
 	}
-	c.txid, c.post, c.sums = hdr.MaxTXID, post, sums
+	c.txid, c.state, c.sums = hdr.MaxTXID, s.Post, sums
+	c.time = hdr.Time
 	c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
-	c.lost = nil
-	if why != nil {
+	c.moved()
+	cut := c.cutLost
+	if cut != nil && why == errWALStopped {
+		why = nil // the cut says what happened
+	}
+	c.lost, c.cutLost = nil, nil
+	if why != nil || cut != nil {
 		c.fullCopies++
-		c.note(&FullCopyError{TXID: hdr.MaxTXID, Time: time.UnixMilli(hdr.Timestamp), Why: why})
+		c.note(&FullCopyError{TXID: hdr.MaxTXID, Time: time.UnixMilli(hdr.Time), Why: why, Cut: cut})
 	}
 	if err != nil {
 		return err
@@ -1914,50 +2347,91 @@ func (c *Capturer) dropFullMark() error {
 	return nil
 }
 
-// resume goes on from the last staged file, last, which leaves the database
-// with checksum post, if the database is there or after it. It reads the
-// whole database, works out its checksum where the file ends from the
-// frames written since, and stages those frames when it is the same.
-func (c *Capturer) resume(last ltx.Header, post ltx.Checksum) (bool, error) {
-	defer c.goLong()()
-	if int(last.PageSize) != c.pageSize {
+// walAt is where in the WAL staging ended.
+func (c *Capturer) walAt() walPos {
+	return walPos{salt: c.gen, pos: c.pos, cksum: c.cksum}
+}
+
+// walCut says whether the WAL file lost frames staged from it, up to at
+// (the mark of a full copy): it still starts with the header of their
+// generation, and its frames, as SQLite's recovery checks them, end before
+// frame at.pos, or frame at.pos is another than the one staged (its
+// checksum carries every frame before it): SQLite went on over frames it
+// lost. A WAL of another generation, or none, is taken to say that the
+// database file holds every frame of that one: SQLite syncs the header of a
+// generation before its first frame, and starts a new generation, or
+// truncates or deletes the WAL, only once every frame is copied into the
+// database and the database synced (synchronous NORMAL or FULL). A WAL that
+// lost every frame of the generation, which a writer then began again with
+// new salts before this start, is not told from it.
+func (c *Capturer) walCut(at walPos) (bool, error) {
+	if at.pos == 0 {
 		return false, nil
 	}
-	if err := c.beginRead(); err != nil {
+	wal, err := os.Open(c.path + "-wal")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
 		return false, err
 	}
-	defer c.endRead()
-	h, err := c.conn.WALHeader()
-	if err != nil {
+	defer wal.Close()
+	wh, err := readWALHeader(wal)
+	var pe *fs.PathError
+	switch {
+	case errors.As(err, &pe):
+		return false, err
+	case err != nil:
+		// Not a whole header: the header of a new generation that a
+		// power loss cut.
+		return false, nil
+	case wh.salt != at.salt || wh.pageSize != c.pageSize:
+		return false, nil
+	}
+	ck, err := scanFrames(wal, wh, 0, at.pos, wh.cksum, func(*frame) error { return nil })
+	switch {
+	case errors.Is(err, errFrame):
+		return true, nil
+	case err != nil:
 		return false, err
 	}
-	size, err := c.conn.PageCount()
-	if err != nil {
-		return false, err
-	}
-	lock := ltx.LockPgno(uint32(c.pageSize))
-	sums := make([]ltx.Checksum, size)
-	var now ltx.Checksum
-	page := make([]byte, c.pageSize)
-	for p := uint32(1); p <= size; p++ {
-		if p == lock {
-			continue
-		}
-		if err := c.conn.ReadPage(p, page); err != nil {
-			return false, err
-		}
-		sums[p-1] = c.summer.sum(p, page)
-		now ^= sums[p-1]
-	}
-	now |= ltx.ChecksumFlag
+	return ck != at.cksum, nil
+}
 
-	// The frames staged are those to end of generation salt. Without one
-	// of them in the WAL, the database file is where staging ended: the
-	// WAL started over after a checkpoint of them all.
-	salt, end := walPos(last)
+// A resumption is what prepareResume found: the database pinned goes on
+// from the staged file last, which leaves it in then (the hash of each page
+// there), with the frames of since after it.
+type resumption struct {
+	last  StagedFile
+	then  []lsr.Hash
+	since map[uint32]version
+	db    pinnedDB
+	wal   *os.File
+	wh    walHeader
+	from  uint32
+}
+
+// prepareResume says whether the database, as d read it pinned, goes on
+// from the last staged file: it works out the state of the database where
+// that file ends from the database file and the frames of the WAL up to
+// where the file stopped, and holds it to the state the file leaves. It
+// gives nil when it does not. It stages nothing.
+func (c *Capturer) prepareResume(last StagedFile, d pinnedDB) (*resumption, error) {
+	defer c.goLong()()
+	if int(last.Header.PageSize) != c.pageSize {
+		return nil, nil
+	}
+	h := d.wal
+	size := d.state.Pages
+	lock := lsr.LockPage(uint32(c.pageSize))
+	page := make([]byte, c.pageSize)
+
+	// The frames staged are those to the end of generation salt. Without
+	// one of them in the WAL, the database file is where staging ended:
+	// the WAL started over after a checkpoint of them all.
+	salt, end := last.Header.WALSalt, last.Header.FrameTo
 	same := h.Salt == salt && end > 0
 	if same && h.MaxFrame < end {
-		return false, nil
+		return nil, nil
 	}
 	from := uint32(0)
 	if same {
@@ -1968,12 +2442,13 @@ func (c *Capturer) resume(last ltx.Header, post ltx.Checksum) (bool, error) {
 	var wh walHeader
 	var endCommit uint32
 	var wal *os.File
+	var err error
 	if h.MaxFrame > 0 {
 		if wal, err = c.walFile(); err != nil {
-			return false, err
+			return nil, err
 		}
 		if wh, err = readWALHeader(wal); err != nil || wh.salt != h.Salt || wh.pageSize != c.pageSize {
-			return false, nil
+			return nil, nil
 		}
 		ck, err := scanFrames(wal, wh, 0, h.MaxFrame, wh.cksum, func(f *frame) error {
 			if f.n <= from {
@@ -1985,168 +2460,144 @@ func (c *Capturer) resume(last ltx.Header, post ltx.Checksum) (bool, error) {
 			return nil
 		})
 		if errors.Is(err, errFrame) || err == nil && ck != h.Checksum {
-			return false, nil
+			return nil, nil
 		} else if err != nil {
-			return false, err
+			return nil, err
 		}
 	}
 	// The size of the database where staging ended.
 	var then uint32
 	if same {
 		if then = endCommit; then == 0 {
-			return false, nil
+			return nil, nil
 		}
 	} else {
 		st, err := os.Stat(c.path)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		then = uint32(st.Size() / int64(c.pageSize))
 	}
-	// Its checksum there: the pages written since were what the frames up
-	// to end, or else the database file, hold.
+	// Its state there: the pages written since were what the frames up to
+	// end, or else the database file, hold.
 	db, err := os.Open(c.path)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer db.Close()
-	thenSums := make([]ltx.Checksum, then)
-	var was ltx.Checksum
+	thenSums := make([]lsr.Hash, then)
+	var was lsr.Hash
 	for p := uint32(1); p <= then; p++ {
 		if p == lock {
 			continue
 		}
 		if _, ok := since[p]; !ok && p <= size {
-			thenSums[p-1] = sums[p-1]
-			was ^= sums[p-1]
+			thenSums[p-1] = d.sums[p-1]
+			was = was.Add(d.sums[p-1])
 			continue
 		}
 		data := page
 		if v, ok := base[p]; ok {
 			if data, err = readFrame(wal, wh, v.n, v.prev, c.frame); err != nil {
-				return false, nil
+				return nil, nil
 			}
 		} else if err := readFull(db, page, int64(p-1)*int64(c.pageSize)); err != nil {
-			return false, nil
+			return nil, nil
 		}
-		thenSums[p-1] = c.summer.sum(p, data)
-		was ^= thenSums[p-1]
+		thenSums[p-1] = c.hasher.Page(p, data)
+		was = was.Add(thenSums[p-1])
 	}
-	if was|ltx.ChecksumFlag != post {
+	if (lsr.State{Sum: was, Pages: then, PageSize: uint32(c.pageSize)}) != last.Post {
+		return nil, nil
+	}
+	return &resumption{last: last, then: thenSums, since: since, db: d, wal: wal, wh: wh, from: from}, nil
+}
+
+// resume goes on from the staged file r.last, staging the frames after
+// it.
+func (c *Capturer) resume(r *resumption) error {
+	defer c.goLong()()
+	h := r.db.wal
+	c.txid, c.state, c.sums = r.last.TXID(), r.last.Post, r.then
+	c.time = r.last.Header.Time
+	if len(r.since) > 0 {
+		if err := c.stageFrames(r.wal, r.wh, r.since, h, r.from); err != nil {
+			return err
+		}
+		if c.state != r.db.state {
+			return fmt.Errorf("capture: resuming: the state is %v after the frames, the database's is %v", c.state, r.db.state)
+		}
+	}
+	c.sums = r.db.sums
+	c.state = r.db.state
+	c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
+	c.moved()
+	return nil
+}
+
+// at goes on from r.TXID if the database, as d read it, is in r.State. It
+// then stages a file of no page as the next TXID, which says where in the
+// WAL staging goes on, for a start after a crash. With page1, page 1 of
+// that state, a database that is there but for page 1 goes on from it too,
+// with its page 1 staged as the next TXID.
+func (c *Capturer) at(r Point, page1 []byte, d pinnedDB) (bool, error) {
+	defer c.goLong()()
+	h := d.wal
+	if d.state == r.State {
+		c.txid, c.state, c.sums = r.TXID, r.State, slices.Clone(d.sums)
+		c.time = r.Time
+		c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
+		c.moved()
+		return true, c.stagePages(nil, d.state.Pages, h)
+	}
+	then, ok := d.butPage1(c, r.State, page1)
+	if !ok {
 		return false, nil
 	}
-	c.txid, c.post, c.sums = last.MaxTXID, post, thenSums
-	if len(since) > 0 {
-		if err := c.stageFrames(wal, wh, since, h, from); err != nil {
-			return false, err
-		}
-		if c.post != now {
-			return false, fmt.Errorf("capture: resuming: the checksum is %s after the frames, the database's is %s", c.post, now)
-		}
-	}
-	c.sums = sums
-	c.post = now
+	c.txid, c.state, c.sums = r.TXID, r.State, slices.Clone(d.sums)
+	c.time = r.Time
+	c.sums[0] = then
 	c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
-	return true, nil
+	c.moved()
+	return true, c.stagePages(d.page1, d.state.Pages, h)
 }
 
-// at goes on from r.TXID, with no file staged, if the database is at
-// r.Post now: it reads the database whole. With page1, the page 1 of that
-// state, a database that is there but for page 1 goes on from it too, with
-// its page 1 staged as the next TXID.
-func (c *Capturer) at(r Restart, page1 []byte) (bool, error) {
-	defer c.goLong()()
-	if err := c.beginRead(); err != nil {
-		return false, err
-	}
-	defer c.endRead()
-	h, err := c.conn.WALHeader()
-	if err != nil {
-		return false, err
-	}
-	size, err := c.conn.PageCount()
-	if err != nil {
-		return false, err
-	}
-	lock := ltx.LockPgno(uint32(c.pageSize))
-	sums := make([]ltx.Checksum, size)
-	var now ltx.Checksum
-	page := make([]byte, c.pageSize)
-	var first []byte // page 1 as it is
-	for p := uint32(1); p <= size; p++ {
-		if p == lock {
-			continue
-		}
-		if err := c.conn.ReadPage(p, page); err != nil {
-			return false, err
-		}
-		if p == 1 {
-			first = slices.Clone(page)
-		}
-		sums[p-1] = c.summer.sum(p, page)
-		now ^= sums[p-1]
-	}
-	stage := false
-	if now|ltx.ChecksumFlag != r.Post {
-		if len(page1) != c.pageSize || size == 0 {
-			return false, nil
-		}
-		then := c.summer.sum(1, page1)
-		if (now^sums[0]^then)|ltx.ChecksumFlag != r.Post {
-			return false, nil
-		}
-		sums[0], stage = then, true
-	}
-	c.txid, c.post, c.sums = r.TXID, r.Post, sums
-	c.gen, c.pos, c.cksum, c.change = h.Salt, h.MaxFrame, h.Checksum, h.Change
-	if stage {
-		return true, c.stagePage1(first, size, h)
-	}
-	return true, nil
-}
-
-// stagePage1 stages data, page 1 of the database of size pages now, as the
-// next TXID: the database the WAL header h describes, where the staged
-// files are but for that page.
-func (c *Capturer) stagePage1(data []byte, size uint32, h csqlite.WALHeader) error {
+// stagePages stages page1, page 1 of the database of size pages now, or no
+// page when nil, as the next TXID: the database the WAL header h
+// describes, where the staged files are but for that page.
+func (c *Capturer) stagePages(page1 []byte, size uint32, h csqlite.WALHeader) error {
 	hdr := c.header(size)
-	setWALPos(&hdr, h.Salt, h.MaxFrame, h.MaxFrame)
-	sum := c.summer.sum(1, data)
-	post := (c.post ^ c.sums[0] ^ sum) | ltx.ChecksumFlag
-	placed, n, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (ltx.Checksum, error) {
-		return post, put(1, data)
+	hdr.WALSalt, hdr.FrameFrom, hdr.FrameTo = h.Salt, h.MaxFrame, h.MaxFrame
+	sum := c.state.Sum
+	var hash lsr.Hash
+	if page1 != nil {
+		hash = c.hasher.Page(1, page1)
+		sum = sum.Sub(c.sums[0]).Add(hash)
+	}
+	placed, s, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+		if page1 != nil {
+			return sum, put(1, page1)
+		}
+		return sum, nil
 	})
 	if !placed {
 		return err
 	}
-	c.addPending(hdr.MaxTXID, n, false, hdr.Timestamp)
+	c.addPending(hdr.MaxTXID, s.Size, false, hdr.Time)
 	if err == nil {
 		defer c.setDurable(hdr.MaxTXID)
 	}
-	c.sums[0] = sum
-	c.txid, c.post = hdr.MaxTXID, post
+	if page1 != nil {
+		c.sums[0] = hash
+	}
+	c.txid, c.state, c.time = hdr.MaxTXID, s.Post, hdr.Time
 	return err
-}
-
-// restart drops the staged files and stages a full copy as r.TXID+1. The
-// files after r.TXID go first, so that none is left behind the copy. Those
-// before go once it is placed: a crash between leaves either the copy to
-// go on from, or the old files, and the next start decides again.
-func (c *Capturer) restart(r Restart) error {
-	if err := dropStaged(c.dir, func(t ltx.TXID) bool { return t > r.TXID }); err != nil {
-		return err
-	}
-	c.txid, c.post = r.TXID, r.Post
-	if err := c.fullCopy(nil); err != nil {
-		return err
-	}
-	return dropStaged(c.dir, func(t ltx.TXID) bool { return t <= r.TXID })
 }
 
 // setDurable records that the names of the staged files up to txid are
 // synced, and signals Staged.
-func (c *Capturer) setDurable(txid ltx.TXID) {
-	c.durable.Store(uint64(txid))
+func (c *Capturer) setDurable(txid uint64) {
+	c.durable.Store(txid)
 	select {
 	case c.staged <- struct{}{}:
 	default:
@@ -2155,14 +2606,14 @@ func (c *Capturer) setDurable(txid ltx.TXID) {
 
 // Durable is the last TXID staged whose name is synced: a crash keeps the
 // files up to it.
-func (c *Capturer) Durable() ltx.TXID { return ltx.TXID(c.durable.Load()) }
+func (c *Capturer) Durable() uint64 { return c.durable.Load() }
 
 // Staged gets a value when Durable moves on.
 func (c *Capturer) Staged() <-chan struct{} { return c.staged }
 
 // The size of a staged file not uploaded yet.
 type stagedSize struct {
-	txid ltx.TXID
+	txid uint64
 	size int64
 	full bool  // a full copy
 	at   int64 // when it was staged, in Unix milliseconds
@@ -2179,7 +2630,7 @@ func (c *Capturer) goOn() error {
 	return c.fullCopy(c.lost)
 }
 
-func (c *Capturer) addPending(txid ltx.TXID, size int64, full bool, at int64) {
+func (c *Capturer) addPending(txid uint64, size int64, full bool, at int64) {
 	c.sizeMu.Lock()
 	defer c.sizeMu.Unlock()
 	if txid > c.acked {
@@ -2208,9 +2659,9 @@ func (c *Capturer) Lag(now time.Time) time.Duration {
 	return max(now.Sub(time.UnixMilli(at)), 0)
 }
 
-// countPending finds the staged files after Options.Uploaded, once Open
-// staged what it stages.
-func (c *Capturer) countPending() error {
+// countPending finds the staged files after uploaded, the last TXID
+// uploaded.
+func (c *Capturer) countPending(uploaded uint64) error {
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
 		return err
@@ -2218,8 +2669,8 @@ func (c *Capturer) countPending() error {
 	var pending []stagedSize
 	var bytes int64
 	for _, e := range entries { // in TXID order: the names are zero-padded hex
-		_, max, err := ltx.ParseFilename(e.Name())
-		if err != nil || max <= c.opt.Uploaded {
+		_, max, ok := parseName(e.Name())
+		if !ok || max <= uploaded {
 			continue
 		}
 		info, err := e.Info()
@@ -2230,13 +2681,12 @@ func (c *Capturer) countPending() error {
 		if err != nil {
 			return err
 		}
-		// A full copy holds no frames of the WAL (setWALPos).
-		pending = append(pending, stagedSize{max, info.Size(), h.WALSize == 0, h.Timestamp})
+		pending = append(pending, stagedSize{max, info.Size(), h.Full, h.Time})
 		bytes += info.Size()
 	}
 	c.sizeMu.Lock()
 	defer c.sizeMu.Unlock()
-	c.acked, c.pending = c.opt.Uploaded, pending
+	c.acked, c.pending = uploaded, pending
 	c.pendingBytes.Store(bytes)
 	c.setOldest()
 	return nil
@@ -2274,7 +2724,7 @@ func (c *Capturer) Pending() int64 { return c.pendingBytes.Load() }
 // Done records that the staged files up to txid are uploaded, or never
 // will be, and removes them but the last staged file, which the capturer
 // goes on from after a restart.
-func (c *Capturer) Done(txid ltx.TXID) error {
+func (c *Capturer) Done(txid uint64) error {
 	durable := c.Durable()
 	c.sizeMu.Lock()
 	if txid > c.acked {
@@ -2294,13 +2744,86 @@ func (c *Capturer) Done(txid ltx.TXID) error {
 		return err
 	}
 	for _, e := range entries {
-		if _, max, err := ltx.ParseFilename(e.Name()); err == nil && max <= keep {
+		if _, max, ok := parseName(e.Name()); ok && max <= keep {
 			if err := remove(filepath.Join(c.dir, e.Name())); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// Damaged stages again from at, where the replica goes on, once the staged
+// file of TXID at.TXID+1, which goes on from it, was found damaged as it
+// was read for its upload (why): the database as it is now is staged as a
+// full copy of that TXID in its place, and the staged files after it,
+// which went on from what it held, go. They were never uploaded: uploads
+// go in TXID order. The full copy is told (FullCopyError). A copy that
+// cannot be written changes nothing: staging goes on after the files there.
+//
+// The copy takes the name of the damaged file before the files after it
+// go: a crash in between leaves those files after a full copy they do not
+// go on from, and the next start fails with the database out of reach
+// (ErrDiverged), never with something staged that was not.
+func (c *Capturer) Damaged(ctx context.Context, at Point, why error) error {
+	if err := c.mu.LockCtx(ctx); err != nil {
+		return err
+	}
+	err := c.damaged(at, why)
+	later := c.later
+	c.later = nil
+	c.mu.Unlock()
+	for _, e := range later {
+		c.report(e)
+	}
+	return err
+}
+
+func (c *Capturer) damaged(at Point, why error) error {
+	if c.closed {
+		return errors.New("capture: closed")
+	}
+	if at.TXID >= c.txid {
+		return fmt.Errorf("capture: the staged file of TXID %d is damaged, and the last one staged is TXID %d", at.TXID+1, c.txid)
+	}
+	// Until the copy has the name of the damaged file, the capturer goes on
+	// from the files staged after it as before, the WAL position and the
+	// hash of each page theirs: a copy that fails changes nothing, and the
+	// next upload finds the damaged file again.
+	took := false
+	err := c.fullCopyAfter(at, fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why), func() {
+		took = true
+		c.sizeMu.Lock()
+		keep := 0
+		for keep < len(c.pending) && c.pending[keep].txid <= at.TXID {
+			keep++
+		}
+		for _, p := range c.pending[keep:] {
+			c.pendingBytes.Add(-p.size)
+		}
+		c.pending = c.pending[:keep]
+		c.setOldest()
+		c.sizeMu.Unlock()
+		// Staging that stopped at the limit goes on: what made it stop goes.
+		c.full = false
+		c.stopped.Store(nil)
+		// The TXIDs after at go, never uploaded: a cut that took staged
+		// commits took those up to at from the replica's view.
+		for n := len(c.ends); n > 0 && c.ends[n-1].txid > at.TXID; n-- {
+			c.ends = c.ends[:n-1]
+		}
+		if c.cutLost != nil && c.cutLost.From.TXID > at.TXID {
+			c.cutLost = nil
+		} else if c.cutLost != nil && c.cutLost.To.TXID > at.TXID {
+			c.cutLost.To = Point{TXID: at.TXID, Time: at.Time}
+		}
+	})
+	if !took {
+		return err
+	}
+	// The capturer goes on from the copy: the files after it go, also when
+	// the copy then failed (its name not synced).
+	return errors.Join(err, dropStaged(c.dir, func(f StagedFile) bool { return f.Min() > at.TXID+1 }))
 }
 
 // Unlock lets another process stage the database, after Close with
@@ -2350,4 +2873,24 @@ func (c *Capturer) checkpointMode(mode int) (log, ckpt int, err error) {
 	}
 	c.ckpt.Exec("ROLLBACK")
 	return c.ckpt.Checkpoint(mode)
+}
+
+// standalone is the Start of a capturer with none, of no replica: it goes
+// on from the staged files when the database goes on from them, from a
+// full copy after them when it does not, and from a snapshot when none is
+// staged.
+func standalone(l Local) (Plan, error) {
+	if len(l.Staged) == 0 {
+		_, err := l.Snapshot([16]byte{})
+		return Plan{How: FromSnapshot}, err
+	}
+	last := l.Staged[len(l.Staged)-1]
+	p := Plan{Replica: last.Header.Replica}
+	if l.GoesOn || l.Lost {
+		p.How = GoOn
+	} else {
+		p.How, p.At = Full, Point{TXID: last.TXID(), State: last.Post}
+		p.Why = errors.New("the database is not where the staged files end")
+	}
+	return p, nil
 }

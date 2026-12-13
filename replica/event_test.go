@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -173,7 +174,9 @@ func TestNoOutput(t *testing.T) {
 	other := filepath.Join(t.TempDir(), "app.db")
 	setUp(t, other)
 	odb := openApp(t, other)
-	if err := Start(context.Background(), odb, cfg.store(), cfg.options()...); !errors.Is(err, ErrDiverged) {
+	// Started there with the token: a disk that is not the writer's gets
+	// ErrOtherWriter first.
+	if err := Start(context.Background(), odb, cfg.store(), append(cfg.options(), takeOver(t, cfg))...); !errors.Is(err, ErrDiverged) {
 		t.Fatalf("Start of a database apart from the replica: %v", err)
 	}
 
@@ -210,7 +213,7 @@ func TestEventRestored(t *testing.T) {
 	var got events
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
-	startOn(t, db, cfg, OnEvent(got.add))
+	startOn(t, db, cfg, OnEvent(got.add), AlwaysTakeOver())
 	ev := got.wait(t, EventRestored)
 	if ev.Point.TXID != uint64(txid) || ev.Path == "" {
 		t.Fatalf("Restored: %+v, want TXID %d", ev, txid)
@@ -339,5 +342,35 @@ func TestEventWithNoLockHeld(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no EventUploadFailed for the state file")
+	}
+}
+
+// A db.Close that comes as Start begins, before Start tells it to end what
+// Start begins, fails Start and leaves no goroutine of OnEvent behind.
+func TestStartClosedLeavesNoNotifier(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "x.db")
+	db := openApp(t, name)
+	before := notifiers()
+	opts := append(cfg.options(), OnEvent(func(Event) {}), func(o *options) {
+		o.boundHook = func() { db.Close() }
+	})
+	if _, err := start(context.Background(), db, cfg.store(), opts); !errors.Is(err, errDBClosed) {
+		t.Fatalf("Start: %v, want errDBClosed", err)
+	}
+	if after := notifiers(); after != before {
+		t.Fatalf("%d goroutines of OnEvent before Start, %d after", before, after)
+	}
+}
+
+// notifiers is how many goroutines of OnEvent run (notifier.run).
+func notifiers() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "replica.(*notifier).run(")
+		}
+		buf = make([]byte, 2*len(buf))
 	}
 }

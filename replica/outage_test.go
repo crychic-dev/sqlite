@@ -18,8 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/superfly/ltx"
-
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -215,9 +213,9 @@ func TestSyncStopped(t *testing.T) {
 
 // TestSoak runs for the time REPLICA_SOAK says (such as 10m), and is
 // skipped without it: writers, a store that goes down and comes back at
-// random, a small staging limit, and compaction, snapshots and retention
-// every few seconds. Staging and the WAL stay bounded throughout, and at the
-// end every point the replica still has restores to the database as it was.
+// random and a small staging limit. Staging and the WAL stay bounded
+// throughout, and at the end every point the replica still has restores
+// to the database as it was.
 func TestSoak(t *testing.T) {
 	d, err := time.ParseDuration(os.Getenv("REPLICA_SOAK"))
 	if err != nil {
@@ -229,6 +227,12 @@ func TestSoak(t *testing.T) {
 	cfg.StagingLimit = 8 << 20
 	cfg.checkpointFrames = 1000
 	cfg.Retention = 20 * time.Second
+	cfg.schedule = func(s *schedule) {
+		s.l1, s.l2 = time.Second, 5*time.Second
+		s.l0Keep, s.l1Keep = 2*time.Second, 8*time.Second
+		s.snapshots = 10 * time.Second
+		s.grace, s.sweep = time.Second, 5*time.Second
+	}
 	var stops, copies atomic.Int64
 	cfg.OnError = func(err error) {
 		switch {
@@ -237,11 +241,6 @@ func TestSoak(t *testing.T) {
 		case errors.Is(err, ErrStagingFull):
 			stops.Add(1)
 		}
-	}
-	cfg.schedule = func(s *schedule) {
-		s.levels = []time.Duration{time.Second, 5 * time.Second}
-		s.keepL0 = 2 * time.Second
-		s.snapshots = 10 * time.Second
 	}
 	name := filepath.Join(t.TempDir(), "x.db")
 	r := newReplica(t, name, cfg)
@@ -289,7 +288,7 @@ func TestSoak(t *testing.T) {
 	// checkpoints, as when they stopped with the store down, the writers
 	// pass it within seconds.
 	walBound := int64(64 << 20)
-	points := map[ltx.TXID]string{}
+	points := map[uint64]string{}
 	rng := rand.New(rand.NewPCG(7, 7))
 	for start := time.Now(); time.Since(start) < d && !t.Failed(); {
 		// The store goes down a quarter of the time, for up to 2 seconds.
@@ -335,8 +334,8 @@ func TestSoak(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	points[r.c.Durable()] = dump(t, name)
-	// Compaction and retention wait while the points restore: they drop the
-	// files that end at a point once later files cover it.
+	// The work on the replica waits while the points restore: it takes off
+	// the lists the files that end at a point once later files hold it.
 	r.busy <- struct{}{}
 	held := true
 	release := func() {
@@ -346,33 +345,21 @@ func TestSoak(t *testing.T) {
 		}
 	}
 	defer release()
-	files := slices.Clone(r.files)
-	ends := map[ltx.TXID]bool{}
-	var oldest ltx.TXID = 1
-	for _, f := range files {
-		ends[f.max] = true
-		if f.level == snapshotLevel && (oldest == 1 || f.max < oldest) {
-			oldest = f.max
-		}
-	}
+	v := meta(t, cfg)
 	checked := 0
 	for txid, want := range points {
-		if txid < oldest || !ends[txid] {
+		if _, err := v.Plan(txid); err != nil {
 			continue
 		}
 		out, got := restoreTo(t, cfg, restoreAt{TXID: uint64(txid)})
 		if got != uint64(txid) || dump(t, out) != want {
-			t.Fatalf("the restore of TXID %s", txid)
+			t.Fatalf("the restore of TXID %d", txid)
 		}
 		checked++
 	}
 	release()
-	levels := map[int]int{}
-	for _, f := range files {
-		levels[f.level]++
-	}
 	t.Logf("%d points, %d restored, %d requests, %d stops at the limit, %d full copies, files by level %v",
-		len(points), checked, cnt.n.Load(), stops.Load(), copies.Load(), levels)
+		len(points), checked, cnt.n.Load(), stops.Load(), copies.Load(), levels(v))
 	if checked == 0 {
 		t.Fatal("no point restored")
 	}
@@ -381,35 +368,25 @@ func TestSoak(t *testing.T) {
 // Close uploads what was committed while staging was stopped at the limit,
 // once the store is back: what is staged goes up first, then a full copy.
 func TestCloseStagingStopped(t *testing.T) {
-	cfg, r, name := stopStaging(t, testConfig(t))
+	cfg, _, r, name := stopStaging(t, testConfig(t))
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
 	sameAs(t, cfg, name)
 }
 
-// failOnce fails the first request for credentials after fail is set.
-type failOnce struct {
-	CredentialsProvider
-	fail atomic.Bool
-}
-
-func (p *failOnce) Credentials(ctx context.Context) (Credentials, error) {
-	if p.fail.Swap(false) {
-		return Credentials{}, errors.New("test: no credentials")
-	}
-	return p.CredentialsProvider.Credentials(ctx)
-}
-
 // When Close cannot upload what is staged before the capturer closes, what
 // was committed while staging was stopped is not staged: Close says so, and
 // the next New stages it as a full copy.
 func TestCloseStagingStoppedFails(t *testing.T) {
-	cfg := testConfig(t)
-	p := &failOnce{CredentialsProvider: cfg.Credentials}
-	cfg.Credentials = p
-	cfg, r, name := stopStaging(t, cfg)
-	p.fail.Store(true)
+	cfg, cnt, r, name := stopStaging(t, testConfig(t))
+	// The first upload of Close fails, with the tries the client of S3
+	// makes again.
+	if cfg.mem != nil {
+		cnt.fail.Store(1)
+	} else {
+		cnt.fail.Store(3)
+	}
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
 	}
@@ -420,10 +397,48 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
+// The mark that the next stage is a full copy holds for the database file
+// it was written beside, not for another put in its place: with the mark
+// and the staged files kept, a database moved over the name fails Start
+// with ErrDiverged, and the replica stays as it was.
+func TestStartReplacedFileFullMark(t *testing.T) {
+	cfg, cnt, r, name := stopStaging(t, testConfig(t))
+	if cfg.mem != nil {
+		cnt.fail.Store(1)
+	} else {
+		cnt.fail.Store(3)
+	}
+	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("Close: %v, want ErrStagingFull", err)
+	}
+	if _, err := os.Stat(filepath.Join(name+"-replica", "full")); err != nil {
+		t.Fatalf("the mark of a full copy: %v", err)
+	}
+	before := head(t, cfg)
+
+	other := filepath.Join(t.TempDir(), "other.db")
+	setUp(t, other, "INSERT INTO t VALUES (99)")
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(name + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Rename(other, name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(context.Background(), name, cfg); !errors.Is(err, ErrDiverged) {
+		t.Fatalf("Start on another database file: %v, want ErrDiverged", err)
+	}
+	if after := head(t, cfg); after.Version != before.Version || after.End != before.End {
+		t.Fatalf("the head went from version %d at TXID %d to version %d at TXID %d",
+			before.Version, before.End.TXID, after.Version, after.End.TXID)
+	}
+}
+
 // stopStaging gives a replicator whose staging stopped at the limit while
 // the store was down, with a row committed since, the store back up and the
 // database closed.
-func stopStaging(t *testing.T, cfg config) (config, *testReplica, string) {
+func stopStaging(t *testing.T, cfg config) (config, *counter, *testReplica, string) {
 	t.Helper()
 	cfg, cnt := countingStore(t, cfg)
 	cfg.StagingLimit = 1
@@ -444,61 +459,5 @@ func stopStaging(t *testing.T, cfg config) (config, *testReplica, string) {
 	}
 	cnt.down.Store(0)
 	db.Close()
-	return cfg, r, name
-}
-
-// The store takes the first PUT of the probe but its answer is lost: the
-// client sends it again and gets 412. The key is the probe's own, and the
-// probe passes.
-func TestProbeLostAnswer(t *testing.T) {
-	cfg, cnt := countingStore(t, testConfig(t))
-	c, path, err := cfg.store().client()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cnt.lose.Store(1)
-	if err := probe(context.Background(), c, path); err != nil {
-		t.Fatal(err)
-	}
-	if n := cnt.lose.Load(); n != 0 {
-		t.Fatalf("%d answers left to lose", n)
-	}
-}
-
-// Several processes start at once on one replica, as two deploys do, and
-// each probe passes. On a store that keeps objects as files, as MinIO
-// does, deleting the last object under a prefix removes its folder, and a
-// write under that prefix at the same moment fails with 400 IncompleteBody,
-// 403 or 404. A probe deletes none of its objects, so that the folder of
-// the probes is never empty once one ran.
-func TestProbeConcurrent(t *testing.T) {
-	cfg := testConfig(t)
-	const rounds, each = 100, 4
-	ctx := context.Background()
-	for range rounds {
-		var wg sync.WaitGroup
-		errs := make([]error, each)
-		for i := range errs {
-			c, path, err := cfg.store().client()
-			if err != nil {
-				t.Fatal(err)
-			}
-			wg.Go(func() { errs[i] = probe(ctx, c, path) })
-		}
-		wg.Wait()
-		if err := errors.Join(errs...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c, path := client(t, cfg)
-	n := 0
-	for _, err := range c.List(ctx, path+"/probe/", "") {
-		if err != nil {
-			t.Fatal(err)
-		}
-		n++
-	}
-	if want := rounds * each * 2; n != want {
-		t.Fatalf("%d objects of the probes, want %d: a probe deleted some", n, want)
-	}
+	return cfg, cnt, r, name
 }

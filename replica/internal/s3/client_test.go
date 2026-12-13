@@ -666,3 +666,89 @@ func TestListRepeatedKey(t *testing.T) {
 		t.Fatalf("listed %s, want p/a p/b p/c", got)
 	}
 }
+
+// PutObject sends If-Match as given and gives the ETag the store answered,
+// for one PUT and for a multipart upload. If-Match goes with one PUT only.
+func TestPutObjectIfMatch(t *testing.T) {
+	var ifMatch atomic.Value
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		switch q := r.URL.Query(); {
+		case q.Has("uploads"):
+			io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>`)
+		case q.Has("partNumber"):
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"p"`)
+		case r.Method == http.MethodPost:
+			io.Copy(io.Discard, r.Body)
+			io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"m-1"</ETag></CompleteMultipartUploadResult>`)
+		case r.Method == http.MethodPut:
+			io.Copy(io.Discard, r.Body)
+			ifMatch.Store(r.Header.Get("If-Match"))
+			w.Header().Set("ETag", `"e2"`)
+		default:
+			t.Errorf("%s %s", r.Method, r.URL)
+		}
+	})
+	etag, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new(`"e1"`)})
+	if err != nil || etag != `"e2"` || ifMatch.Load() != `"e1"` {
+		t.Errorf("PutObject: ETag %s, If-Match sent %v, %v", etag, ifMatch.Load(), err)
+	}
+	etag, err = c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{Multipart: true})
+	if err != nil || etag != `"m-1"` {
+		t.Errorf("multipart PutObject: ETag %s, %v", etag, err)
+	}
+	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new(`"e1"`), Multipart: true}); err == nil {
+		t.Error("If-Match with a multipart upload: no error")
+	}
+	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new(`"e1"`), IfNoneMatch: true}); err == nil {
+		t.Error("If-Match with If-None-Match: no error")
+	}
+}
+
+// A request with Once goes one time, whatever the answer.
+func TestOnce(t *testing.T) {
+	var n atomic.Int32
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	c.retryWait = time.Millisecond
+	_, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new(`"e"`), Once: true})
+	if !Retryable(err) || n.Load() != 1 {
+		t.Errorf("PutObject with Once: sent %d times, %v", n.Load(), err)
+	}
+}
+
+// GetObject reads the whole object and its ETag, and refuses one larger
+// than its limit.
+func TestGetObject(t *testing.T) {
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			t.Errorf("Range %q", r.Header.Get("Range"))
+		}
+		w.Header().Set("ETag", `"e"`)
+		io.WriteString(w, "0123456789")
+	})
+	b, etag, err := c.GetObject(context.Background(), "k", 10)
+	if err != nil || string(b) != "0123456789" || etag != `"e"` {
+		t.Errorf("GetObject: %q %s %v", b, etag, err)
+	}
+	if _, _, err := c.GetObject(context.Background(), "k", 9); err == nil {
+		t.Error("GetObject of an object past its limit: no error")
+	}
+}
+
+// An If-Match with an empty ETag is refused, and nothing is sent: a PUT
+// without its condition would write over any object.
+func TestPutObjectEmptyIfMatch(t *testing.T) {
+	var n atomic.Int32
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"e2"`)
+	})
+	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new("")}); err == nil || n.Load() != 0 {
+		t.Errorf("If-Match with no ETag: sent %d times, %v", n.Load(), err)
+	}
+}

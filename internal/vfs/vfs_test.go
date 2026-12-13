@@ -753,6 +753,7 @@ func TestShmReadOnlyParam(t *testing.T) {
 
 // SetIOWatch is told of each read, write, truncate and sync of a file, in
 // order, with how long each took: the time SetFault's function took too.
+// Its began function is told of each as it begins, with the same start.
 func TestIOWatch(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "watch.db")
 	f := openT(t, name, mainDB)
@@ -762,15 +763,28 @@ func TestIOWatch(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var got []seen
+	// The start each call began with, from began, while it runs.
+	running := map[time.Time]Op{}
 	SetIOWatch(func(path string, op Op, start time.Time, took time.Duration) {
 		if path != name {
 			return
 		}
 		mu.Lock()
+		if o, ok := running[start]; !ok || o != op {
+			t.Errorf("%v of %v ended, not told as it began", op, start)
+		}
+		delete(running, start)
 		got = append(got, seen{op, took})
 		mu.Unlock()
+	}, func(path string, op Op, start time.Time) {
+		if path != name {
+			return
+		}
+		mu.Lock()
+		running[start] = op
+		mu.Unlock()
 	})
-	t.Cleanup(func() { SetIOWatch(nil) })
+	t.Cleanup(func() { SetIOWatch(nil, nil) })
 	const slow = 20 * time.Millisecond
 	SetFault(func(path string, op Op) int {
 		if path == name && op == OpSync {
@@ -852,8 +866,8 @@ func watchClose(t *testing.T) {
 		mu.Lock()
 		got = append(got, seen{filepath.Base(path), op})
 		mu.Unlock()
-	})
-	t.Cleanup(func() { SetIOWatch(nil) })
+	}, nil)
+	t.Cleanup(func() { SetIOWatch(nil, nil) })
 	if rc := f.ShmUnmap(true); rc != OK {
 		t.Fatalf("ShmUnmap = %d", rc)
 	}

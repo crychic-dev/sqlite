@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -25,9 +26,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/superfly/ltx"
-
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
 // testOptions take no step in the background: the tests call Sync.
@@ -89,91 +89,96 @@ func step(t *testing.T, c *Capturer) {
 }
 
 // rebuild applies the staged files of dir, in order, to a new file, checking
-// every checksum on the way, and returns the file's name and the last TXID.
-func rebuild(t *testing.T, dir string) (string, ltx.TXID) {
+// every state on the way, and returns the file's name and the last TXID. A
+// full file starts the database over.
+func rebuild(t *testing.T, dir string) (string, uint64) {
 	t.Helper()
-	entries, err := os.ReadDir(dir)
+	files, err := stagedFiles(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var names []string
-	for _, e := range entries {
-		if _, _, err := ltx.ParseFilename(e.Name()); err == nil {
-			names = append(names, e.Name())
-		}
-	}
-	slices.Sort(names) // the TXIDs are zero-padded hex
 	out := filepath.Join(t.TempDir(), "rebuilt.db")
 	f, err := os.Create(out)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	var txid ltx.TXID
-	var sum ltx.Checksum
-	for _, name := range names {
-		r, err := os.Open(filepath.Join(dir, name))
+	var txid uint64
+	var state lsr.State
+	for i, sf := range files {
+		name := filepath.Base(sf.Name)
+		r, err := os.Open(sf.Name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dec := ltx.NewDecoder(r)
-		if err := dec.DecodeHeader(); err != nil {
+		dec, err := lsr.NewDecoder(r)
+		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		h := dec.Header()
-		if h.MinTXID != txid+1 || h.MaxTXID != h.MinTXID {
-			t.Fatalf("%s after TXID %s", name, txid)
+		switch {
+		case h.MinTXID != h.MaxTXID:
+			t.Fatalf("%s holds TXIDs %d to %d", name, h.MinTXID, h.MaxTXID)
+		case i > 0 && h.MinTXID != txid+1:
+			t.Fatalf("%s after TXID %d", name, txid)
+		case i == 0 && !h.Full:
+			t.Fatalf("%s: the first staged file is not full", name)
+		case i > 0 && h.Pre != state:
+			t.Fatalf("%s: applies to %v, the database is %v", name, h.Pre, state)
 		}
-		if txid == 0 && !h.IsSnapshot() || txid > 0 && h.PreApplyChecksum != sum {
-			t.Fatalf("%s: pre-apply checksum %s, the database's is %s", name, h.PreApplyChecksum, sum)
+		if h.Full {
+			if err := f.Truncate(0); err != nil {
+				t.Fatal(err)
+			}
 		}
-		data := make([]byte, h.PageSize)
 		for {
-			var ph ltx.PageHeader
-			if err := dec.DecodePage(&ph, data); errors.Is(err, io.EOF) {
+			p, err := dec.Next()
+			if errors.Is(err, io.EOF) {
 				break
 			} else if err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
-			if _, err := f.WriteAt(data, int64(ph.Pgno-1)*int64(h.PageSize)); err != nil {
+			if _, err := f.WriteAt(p.Data, int64(p.Pgno-1)*int64(h.PageSize)); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := dec.Close(); err != nil {
+		s, err := dec.Summary()
+		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		r.Close()
-		if err := f.Truncate(int64(h.Commit) * int64(h.PageSize)); err != nil {
+		if err := f.Truncate(int64(h.Pages) * int64(h.PageSize)); err != nil {
 			t.Fatal(err)
 		}
-		sum = fileChecksum(t, f, int(h.PageSize))
-		if post := dec.Trailer().PostApplyChecksum; post != sum {
-			t.Fatalf("%s: post-apply checksum %s, the database's is %s", name, post, sum)
+		state = fileState(t, f, h.PageSize)
+		if s.Post != state {
+			t.Fatalf("%s: state after %v, the database's is %v", name, s.Post, state)
 		}
 		txid = h.MaxTXID
 	}
 	return out, txid
 }
 
-func fileChecksum(t *testing.T, f *os.File, pageSize int) ltx.Checksum {
+func fileState(t *testing.T, f *os.File, pageSize uint32) lsr.State {
 	t.Helper()
 	st, err := f.Stat()
 	if err != nil {
 		t.Fatal(err)
 	}
-	lock := ltx.LockPgno(uint32(pageSize))
+	lock := lsr.LockPage(pageSize)
 	page := make([]byte, pageSize)
-	var sum ltx.Checksum
-	for p := uint32(1); int64(p)*int64(pageSize) <= st.Size(); p++ {
+	var sum lsr.Hash
+	n := uint32(st.Size() / int64(pageSize))
+	for p := uint32(1); p <= n; p++ {
 		if p == lock {
 			continue
 		}
 		if _, err := f.ReadAt(page, int64(p-1)*int64(pageSize)); err != nil {
 			t.Fatal(err)
 		}
-		sum ^= ltx.ChecksumPage(p, page)
+		sum = sum.Add(lsr.PageHash(p, page))
 	}
-	return sum | ltx.ChecksumFlag
+	return lsr.State{Sum: sum, Pages: n, PageSize: pageSize}
 }
 
 // pages are the pages of the database name as a read transaction sees it,
@@ -198,7 +203,7 @@ func pages(t *testing.T, name string) [][]byte {
 		t.Fatal(err)
 	}
 	size := map[string]int{"4096": 4096, "1024": 1024, "65536": 65536}[ps]
-	lock := ltx.LockPgno(uint32(size))
+	lock := lsr.LockPage(uint32(size))
 	out := make([][]byte, n)
 	for p := uint32(1); p <= n; p++ {
 		if p == lock {
@@ -218,7 +223,7 @@ func sameAs(t *testing.T, c *Capturer, name string) {
 	t.Helper()
 	out, txid := rebuild(t, c.Dir())
 	if txid != c.TXID() {
-		t.Fatalf("rebuilt to TXID %s, staged %s", txid, c.TXID())
+		t.Fatalf("rebuilt to TXID %d, staged %d", txid, c.TXID())
 	}
 	got, err := os.ReadFile(out)
 	if err != nil {
@@ -231,20 +236,6 @@ func sameAs(t *testing.T, c *Capturer, name string) {
 	for i, p := range want {
 		if p != nil && !bytes.Equal(got[i*len(p):(i+1)*len(p)], p) {
 			t.Fatalf("page %d differs", i+1)
-		}
-	}
-}
-
-func TestPageSummer(t *testing.T) {
-	s := newPageSummer()
-	data := make([]byte, 4096)
-	for i := range 20 {
-		for j := range data {
-			data[j] = byte(rand.IntN(256))
-		}
-		p := uint32(rand.IntN(1 << 20))
-		if got, want := s.sum(p, data), ltx.ChecksumPage(p, data); got != want || i == 0 && got&ltx.ChecksumFlag == 0 {
-			t.Fatalf("%x, ltx gives %x", got, want)
 		}
 	}
 }
@@ -307,7 +298,7 @@ func TestCapture(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
 	if c.TXID() != 1 {
-		t.Fatalf("TXID %s after open", c.TXID())
+		t.Fatalf("TXID %d after open", c.TXID())
 	}
 	db := openApp(t, name)
 	run(t, db, "CREATE TABLE t(x)")
@@ -322,7 +313,7 @@ func TestCapture(t *testing.T) {
 	before := c.TXID()
 	step(t, c)
 	if c.TXID() != before {
-		t.Fatalf("TXID %s after a step with nothing new, was %s", c.TXID(), before)
+		t.Fatalf("TXID %d after a step with nothing new, was %d", c.TXID(), before)
 	}
 	// The database gets shorter.
 	run(t, db, "DELETE FROM t WHERE rowid % 3 != 0", "VACUUM")
@@ -434,6 +425,15 @@ func crashImage(t *testing.T, name string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A crash leaves the database file the file it was: the mark of a full
+	// copy, written for it, holds for the image.
+	if m, ok, err := readFullMark(copy); err != nil {
+		t.Fatal(err)
+	} else if ok {
+		if err := writeFullMark(copy, errors.New(m.why), m.at); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return copy
 }
 
@@ -449,7 +449,7 @@ func TestResume(t *testing.T) {
 	txid := c.TXID()
 	c = open(t, name, testOptions(t))
 	if c.TXID() != txid || c.FullCopies() != 0 {
-		t.Fatalf("after a clean close: TXID %s, was %s, %d full copies", c.TXID(), txid, c.FullCopies())
+		t.Fatalf("after a clean close: TXID %d, was %d, %d full copies", c.TXID(), txid, c.FullCopies())
 	}
 	db = openApp(t, name)
 	run(t, db, "INSERT INTO t VALUES (2)")
@@ -481,7 +481,7 @@ func TestResumeAfterCrash(t *testing.T) {
 
 			c = open(t, crashed, testOptions(t))
 			if c.FullCopies() != 0 || c.TXID() != txid+1 {
-				t.Fatalf("TXID %s after %s, %d full copies", c.TXID(), txid, c.FullCopies())
+				t.Fatalf("TXID %d after %d, %d full copies", c.TXID(), txid, c.FullCopies())
 			}
 			sameAs(t, c, crashed)
 		})
@@ -580,7 +580,7 @@ func TestSyncDirFails(t *testing.T) {
 		t.Fatalf("Sync: %v", err)
 	}
 	if c.TXID() != 2 || c.Durable() != 1 {
-		t.Fatalf("TXID %s, durable %s after a file whose folder did not sync", c.TXID(), c.Durable())
+		t.Fatalf("TXID %d, durable %d after a file whose folder did not sync", c.TXID(), c.Durable())
 	}
 	before := salt()
 	run(t, db, "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)")
@@ -596,6 +596,46 @@ func TestSyncDirFails(t *testing.T) {
 	if n := c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies", n)
 	}
+	sameAs(t, c, name)
+}
+
+// A full copy in place of a damaged staged file goes on even when its
+// folder then fails to sync: the files staged after the damaged one go,
+// and the staged files rebuild the database.
+func TestDamagedSyncDirFails(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	for range 2 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	files, err := c.StagedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := files[len(files)-3]
+	at := Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}
+	fail := errors.New("no sync")
+	syncDir = func(string) error { return fail }
+	t.Cleanup(func() { syncDir = syncDirFS })
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); !errors.Is(err, fail) {
+		t.Fatalf("Damaged: %v", err)
+	}
+	syncDir = syncDirFS
+	if c.TXID() != at.TXID+1 {
+		t.Fatalf("TXID %d after the full copy of TXID %d", c.TXID(), at.TXID+1)
+	}
+	if files, err = c.StagedFiles(); err != nil {
+		t.Fatal(err)
+	}
+	if last := files[len(files)-1]; last.TXID() != at.TXID+1 || !last.Header.Full {
+		t.Fatalf("the last staged file is %s", last.Name)
+	}
+	run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+	step(t, c)
 	sameAs(t, c, name)
 }
 
@@ -693,7 +733,7 @@ func TestStaleTemp(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
 	db := openApp(t, name)
-	tmp := filepath.Join(c.Dir(), ltx.FormatFilename(c.TXID()+1, c.TXID()+1)+".tmp")
+	tmp := filepath.Join(c.Dir(), FileName(c.TXID()+1, c.TXID()+1)+".tmp")
 	if err := os.WriteFile(tmp, []byte("left"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -707,7 +747,7 @@ func TestDurable(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
 	if c.Durable() != 1 {
-		t.Fatalf("Durable %s after open", c.Durable())
+		t.Fatalf("Durable %d after open", c.Durable())
 	}
 	<-c.Staged()
 	db := openApp(t, name)
@@ -719,7 +759,7 @@ func TestDurable(t *testing.T) {
 		t.Fatalf("Sync: %v", err)
 	}
 	if c.TXID() != 2 || c.Durable() != 1 {
-		t.Fatalf("TXID %s, Durable %s", c.TXID(), c.Durable())
+		t.Fatalf("TXID %d, Durable %d", c.TXID(), c.Durable())
 	}
 	select {
 	case <-c.Staged():
@@ -730,14 +770,17 @@ func TestDurable(t *testing.T) {
 	run(t, db, "INSERT INTO t VALUES (1)")
 	step(t, c)
 	if c.Durable() != 3 {
-		t.Fatalf("Durable %s, want 3", c.Durable())
+		t.Fatalf("Durable %d, want 3", c.Durable())
 	}
 	<-c.Staged()
 }
 
-// Start sees the staged files, and a restart drops them and stages a full
-// copy as the TXID after the one it names.
-func TestStartRestart(t *testing.T) {
+// Start sees the staged files and where the database is, and the plans go
+// on as they say: GoOn from the staged files, Full after a state with a full
+// copy, At from a state where the database is, FromSnapshot from a new
+// snapshot of the replica given. The files staged after are of the replica
+// of the plan.
+func TestStartPlans(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
 	db := openApp(t, name)
@@ -745,110 +788,110 @@ func TestStartRestart(t *testing.T) {
 		run(t, db, "CREATE TABLE t"+strconv.Itoa(i)+"(x)")
 		step(t, c)
 	}
-	post := c.post
+	_, state := c.Base()
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
 
-	var seen []StagedFile
+	replica := [16]byte{1, 2, 3}
+	var seen Local
 	opt := testOptions(t)
-	opt.Start = func(st State) (Plan, error) {
-		seen = st.Staged
-		return Plan{}, nil
+	opt.Start = func(l Local) (Plan, error) {
+		seen = l
+		return Plan{How: GoOn}, nil
 	}
 	c = open(t, name, opt)
-	if len(seen) != 4 {
-		t.Fatalf("Start saw %d files, want 4", len(seen))
+	if len(seen.Staged) != 4 || !seen.GoesOn || seen.Empty || seen.State != state {
+		t.Fatalf("Start saw %d files, goes on %v, empty %v, state %v (want %v)", len(seen.Staged), seen.GoesOn, seen.Empty, seen.State, state)
 	}
-	for i, f := range seen {
-		if f.TXID != ltx.TXID(i+1) || (i > 0 && f.Pre != seen[i-1].Post) {
+	for i, f := range seen.Staged {
+		if f.TXID() != uint64(i+1) || (i > 0 && f.Header.Pre != seen.Staged[i-1].Post) {
 			t.Fatalf("file %d: %+v", i, f)
 		}
 	}
-	if seen[3].Post != post {
-		t.Fatalf("the last post %s, want %s", seen[3].Post, post)
+	if seen.Staged[3].Post != state {
+		t.Fatalf("the last state %v, want %v", seen.Staged[3].Post, state)
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	stop := errors.New("refused")
-	opt.Start = func(State) (Plan, error) { return Plan{}, stop }
+	opt.Start = func(Local) (Plan, error) { return Plan{}, stop }
 	if _, err := Open(context.Background(), name, opt); !errors.Is(err, stop) {
 		t.Fatalf("Open with a Start that fails: %v", err)
 	}
 
-	opt.Start = func(State) (Plan, error) { return Plan{Restart: &Restart{TXID: 10, Post: post}}, nil }
+	// At a state the database is not in.
+	other := lsr.State{Sum: lsr.Hash{Lo: 12345}, Pages: 3, PageSize: 4096}
+	opt.Start = func(Local) (Plan, error) {
+		return Plan{How: At, Replica: replica, At: Point{TXID: 10, State: other}}, nil
+	}
+	if _, err := Open(context.Background(), name, opt); !errors.Is(err, ErrNotAt) {
+		t.Fatalf("Open at another state: %v", err)
+	}
+
+	// A full copy after it.
+	opt.Start = func(Local) (Plan, error) {
+		return Plan{How: Full, Replica: replica, At: Point{TXID: 10, State: other}}, nil
+	}
 	c = open(t, name, opt)
-	entries, err := os.ReadDir(c.Dir())
+	files, err := stagedFiles(c.Dir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != ltx.FormatFilename(11, 11) {
-		t.Fatalf("staged after a restart: %v", entries)
+	if len(files) != 1 || files[0].TXID() != 11 || !files[0].Header.Full || files[0].Header.Pre != other ||
+		files[0].Header.Replica != replica || files[0].Post != state {
+		t.Fatalf("staged after a full copy: %+v", files)
 	}
 	if c.TXID() != 11 || c.FullCopies() != 0 {
-		t.Fatalf("TXID %s, %d full copies", c.TXID(), c.FullCopies())
-	}
-	f, err := os.Open(filepath.Join(c.Dir(), entries[0].Name()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	dec := ltx.NewDecoder(f)
-	if err := dec.Verify(); err != nil {
-		t.Fatal(err)
-	}
-	if h := dec.Header(); h.PreApplyChecksum != post || h.Commit == 0 {
-		t.Fatalf("header %+v", h)
-	}
-}
-
-// A restart into the staged files that stops once the full copy is placed
-// (here, its folder fails to sync) leaves the copy to go on from: the files
-// after it are gone already.
-func TestRestartStopped(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "x.db")
-	c := open(t, name, testOptions(t))
-	db := openApp(t, name)
-	for i := range 3 {
-		run(t, db, "CREATE TABLE t"+strconv.Itoa(i)+"(x)")
-		step(t, c)
+		t.Fatalf("TXID %d, %d full copies", c.TXID(), c.FullCopies())
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
 
-	const post = ltx.ChecksumFlag | 12345
-	opt := testOptions(t)
-	opt.Start = func(State) (Plan, error) { return Plan{Restart: &Restart{TXID: 2, Post: post}}, nil }
-	fail := errors.New("no sync")
-	n := 0 // the first sync is of the drop of the files after TXID 2
-	syncDir = func(string) error {
-		if n++; n == 1 {
-			return nil
-		}
-		return fail
+	// At the state the database is in: a file of no page says where.
+	opt.Start = func(Local) (Plan, error) {
+		return Plan{How: At, Replica: replica, At: Point{TXID: 20, State: state}}, nil
 	}
-	_, err := Open(context.Background(), name, opt)
-	syncDir = syncDirFS
-	if !errors.Is(err, fail) {
-		t.Fatalf("Open: %v", err)
-	}
-	files, err := stagedFiles(StageDir(realPath(t, name)))
-	if err != nil {
+	c = open(t, name, opt)
+	if files, err = stagedFiles(c.Dir()); err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 3 || files[2].TXID != 3 || files[2].Pre != post {
-		t.Fatalf("staged after the stopped restart: %+v", files)
+	if len(files) != 1 || files[0].TXID() != 21 || files[0].Header.Full || files[0].Header.Pre != state || files[0].Post != state {
+		t.Fatalf("staged at a state: %+v", files)
 	}
-	opt.Start = nil
+	db = openApp(t, name)
+	run(t, db, "CREATE TABLE u(x)")
+	step(t, c)
+	if c.TXID() != 22 {
+		t.Fatalf("TXID %d after a write", c.TXID())
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new snapshot of the replica.
+	fresh := [16]byte{9}
+	opt.Start = func(l Local) (Plan, error) {
+		f, err := l.Snapshot(fresh)
+		if err != nil || f.TXID() != 1 || !f.Header.Full || f.Header.Replica != fresh {
+			return Plan{}, fmt.Errorf("snapshot %+v: %v", f, err)
+		}
+		return Plan{How: FromSnapshot, Replica: fresh}, nil
+	}
 	c = open(t, name, opt)
-	if c.TXID() != 3 || c.FullCopies() != 0 {
-		t.Fatalf("TXID %s, %d full copies", c.TXID(), c.FullCopies())
+	run(t, db, "CREATE TABLE v(x)")
+	step(t, c)
+	if files, err = stagedFiles(c.Dir()); err != nil {
+		t.Fatal(err)
 	}
+	if len(files) != 2 || files[1].Header.Replica != fresh {
+		t.Fatalf("staged after a snapshot: %+v", files)
+	}
+	sameAs(t, c, name)
 }
 
 // A snapshot taken while the program writes holds the database where the
@@ -900,29 +943,29 @@ func TestSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap != filepath.Join(SnapshotDir(c.path), ltx.FormatFilename(1, txid)) {
-		t.Fatalf("snapshot %s of TXID %s", snap, txid)
+	if snap != filepath.Join(SnapshotDir(c.path), FileName(1, txid)) {
+		t.Fatalf("snapshot %s of TXID %d", snap, txid)
 	}
 	f, err := os.Open(snap)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	dec := ltx.NewDecoder(f)
-	if err := dec.Verify(); err != nil {
-		t.Fatal(err)
-	}
-	staged, err := readStaged(filepath.Join(c.Dir(), ltx.FormatFilename(txid, txid)))
+	_, sum, err := lsr.Verify(f)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if post := dec.Trailer().PostApplyChecksum; post != staged.Post {
-		t.Fatalf("the snapshot of TXID %s has checksum %s, the staged file %s", txid, post, staged.Post)
+	staged, err := readStaged(filepath.Join(c.Dir(), FileName(txid, txid)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Post != staged.Post {
+		t.Fatalf("the snapshot of TXID %d is in state %v, the staged file %v", txid, sum.Post, staged.Post)
 	}
 	run(t, db, "INSERT INTO t VALUES (randomblob(500))")
 	step(t, c)
 	if c.TXID() <= txid {
-		t.Fatalf("nothing staged after the snapshot of TXID %s", txid)
+		t.Fatalf("nothing staged after the snapshot of TXID %d", txid)
 	}
 	sameAs(t, c, name)
 }
@@ -936,7 +979,7 @@ func uploadAll(t *testing.T, c *Capturer, remote string) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if _, _, err := ltx.ParseFilename(e.Name()); err != nil {
+		if _, _, ok := parseName(e.Name()); !ok {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(c.Dir(), e.Name()))
@@ -968,7 +1011,7 @@ func TestStagingLimit(t *testing.T) {
 	run(t, db, "CREATE TABLE t(x)")
 	step(t, c)
 	uploadAll(t, c, remote)
-	var stopped ltx.TXID
+	var stopped uint64
 	for i := range 300 {
 		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
 		err := c.Sync(context.Background())
@@ -982,7 +1025,7 @@ func TestStagingLimit(t *testing.T) {
 				stopped = c.Durable()
 			}
 			if c.Durable() != stopped {
-				t.Fatalf("step %d: staged TXID %s after stopping at %s", i, c.Durable(), stopped)
+				t.Fatalf("step %d: staged TXID %d after stopping at %d", i, c.Durable(), stopped)
 			}
 		default:
 			t.Fatal(err)
@@ -997,7 +1040,7 @@ func TestStagingLimit(t *testing.T) {
 		}
 	}
 	if n := noted(c, ErrStagingFull); stopped == 0 || n != 1 {
-		t.Fatalf("stopped at TXID %s, %d errors of a full staging", stopped, n)
+		t.Fatalf("stopped at TXID %d, %d errors of a full staging", stopped, n)
 	}
 	if _, _, err := c.Snapshot(context.Background()); err == nil {
 		t.Fatal("a snapshot while staging is stopped")
@@ -1006,7 +1049,7 @@ func TestStagingLimit(t *testing.T) {
 	uploadAll(t, c, remote)
 	step(t, c)
 	if c.Durable() != stopped+1 || c.FullCopies() != 1 {
-		t.Fatalf("staged TXID %s with %d full copies after the upload, want a full copy as %s", c.Durable(), c.FullCopies(), stopped+1)
+		t.Fatalf("staged TXID %d with %d full copies after the upload, want a full copy as %d", c.Durable(), c.FullCopies(), stopped+1)
 	}
 	for range 20 {
 		run(t, db, "INSERT INTO t VALUES (randomblob(3000))", "DELETE FROM t WHERE rowid % 5 = 0")
@@ -1018,7 +1061,7 @@ func TestStagingLimit(t *testing.T) {
 	}
 	out, txid := rebuild(t, remote)
 	if txid != c.TXID() {
-		t.Fatalf("rebuilt TXID %s, staged %s", txid, c.TXID())
+		t.Fatalf("rebuilt TXID %d, staged %d", txid, c.TXID())
 	}
 	got, err := os.ReadFile(out)
 	if err != nil {
@@ -1167,7 +1210,7 @@ func TestStagingLimitSyncDir(t *testing.T) {
 		t.Fatalf("Sync: %v, want ErrStagingFull", err)
 	}
 	if c.Durable() != c.TXID() {
-		t.Fatalf("durable TXID %s after stopping at %s", c.Durable(), c.TXID())
+		t.Fatalf("durable TXID %d after stopping at %d", c.Durable(), c.TXID())
 	}
 	if err := c.Done(c.Durable()); err != nil {
 		t.Fatal(err)
@@ -1194,7 +1237,7 @@ func TestSyncDirIdle(t *testing.T) {
 	syncDir = syncDirFS
 	step(t, c)
 	if c.Durable() != c.TXID() {
-		t.Fatalf("durable TXID %s, staged %s", c.Durable(), c.TXID())
+		t.Fatalf("durable TXID %d, staged %d", c.Durable(), c.TXID())
 	}
 }
 
@@ -1205,7 +1248,7 @@ func TestStagingLimitStep(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		before int // rows before the step
-		files  ltx.TXID
+		files  uint64
 	}{
 		{"first read", 30, 1},
 	} {
@@ -1230,7 +1273,7 @@ func TestStagingLimitStep(t *testing.T) {
 			before := c.TXID()
 			step(t, c)
 			if c.TXID() != before+tc.files {
-				t.Fatalf("the step staged TXIDs %s to %s past the limit", before+1, c.TXID())
+				t.Fatalf("the step staged TXIDs %d to %d past the limit", before+1, c.TXID())
 			}
 		})
 	}
@@ -1313,7 +1356,7 @@ func TestCheckpointAtCommit(t *testing.T) {
 		}
 	}
 	if c.Durable() < 10 {
-		t.Fatalf("staged TXID %s after 200 writes", c.Durable())
+		t.Fatalf("staged TXID %d after 200 writes", c.Durable())
 	}
 
 	fail := errors.New("no sync")
@@ -1410,7 +1453,7 @@ func TestStagingLimitAtCommitSyncDir(t *testing.T) {
 	before := salt()
 	run(t, db, "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)")
 	if salt() != before {
-		t.Fatalf("the WAL started over with TXID %s staged and %s durable", c.TXID(), c.Durable())
+		t.Fatalf("the WAL started over with TXID %d staged and %d durable", c.TXID(), c.Durable())
 	}
 }
 
@@ -1504,7 +1547,7 @@ func TestCheckpointAtCommitEvery(t *testing.T) {
 		}
 		return max(st.Size()-32, 0) / (4096 + 24)
 	}
-	staged := func() ltx.TXID {
+	staged := func() uint64 {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.txid
@@ -1754,8 +1797,7 @@ func noted(c *Capturer, target error) int {
 	return n
 }
 
-// Verify gives an error, not a panic, for a staged file cut anywhere: ltx's
-// decoder slices what follows the pages without checking its length.
+// lsr.Verify gives an error, not a panic, for a staged file cut anywhere.
 func TestVerifyTruncated(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
@@ -1771,11 +1813,11 @@ func TestVerifyTruncated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Verify(bytes.NewReader(b)); err != nil {
+	if _, _, err := lsr.Verify(bytes.NewReader(b)); err != nil {
 		t.Fatal(err)
 	}
 	for n := range len(b) {
-		if _, _, err := Verify(bytes.NewReader(b[:n])); err == nil {
+		if _, _, err := lsr.Verify(bytes.NewReader(b[:n])); err == nil {
 			t.Fatalf("cut at %d of %d bytes: no error", n, len(b))
 		}
 	}
@@ -1916,7 +1958,8 @@ func TestStagingLimitReopen(t *testing.T) {
 		}
 		raw.Close()
 	}
-	// Once all is uploaded, a full copy follows.
+	// The database is not where the staged files end: a full copy
+	// follows, and restores it.
 	c = open(t, name, opt)
 	remote := t.TempDir()
 	uploadAll(t, c, remote)
@@ -1927,7 +1970,7 @@ func TestStagingLimitReopen(t *testing.T) {
 	uploadAll(t, c, remote)
 	out, txid := rebuild(t, remote)
 	if txid != c.TXID() {
-		t.Fatalf("rebuilt TXID %s, staged %s", txid, c.TXID())
+		t.Fatalf("rebuilt TXID %d, staged %d", txid, c.TXID())
 	}
 	got, err := os.ReadFile(out)
 	if err != nil {
@@ -2057,4 +2100,231 @@ func TestCloseLeavesCommitInWAL(t *testing.T) {
 		t.Fatalf("%d full copies: the commit was checkpointed unstaged as the capturer closed", n)
 	}
 	sameAs(t, c, name)
+}
+
+// Staging stopped at the limit, a checkpoint drops frames the staged files
+// never held. The mark of the full copy is on disk before it does: a start
+// after the process ended finds the WAL lost (Local.Lost), and goes on from
+// the staged files with a full copy, not from a database they do not reach.
+func TestStagingStoppedMarksLost(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.Limit = 1
+	opt.CheckpointFrames = 1
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.Sync(context.Background()); err != nil && !errors.Is(err, ErrStagingFull) {
+		t.Fatal(err)
+	}
+	if err := c.Done(c.Durable()); err != nil {
+		t.Fatal(err)
+	}
+	// Staged past the limit: staging stops at the next step.
+	run(t, db, "INSERT INTO t VALUES (1)")
+	step(t, c)
+	run(t, db, "INSERT INTO t VALUES (2)")
+	if err := c.Sync(context.Background()); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("Sync: %v, want ErrStagingFull", err)
+	}
+	// Committed while staging is stopped, and checkpointed.
+	run(t, db, "INSERT INTO t VALUES (3)")
+	if err := c.Sync(context.Background()); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("Sync: %v, want ErrStagingFull", err)
+	}
+	if err := c.Close(); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("Close: %v, want ErrStagingFull", err)
+	}
+	db.Close()
+
+	var seen Local
+	opt = testOptions(t)
+	opt.Start = func(l Local) (Plan, error) {
+		seen = l
+		return Plan{How: GoOn}, nil
+	}
+	c = open(t, name, opt)
+	if !seen.Lost {
+		t.Fatalf("Start saw the WAL not lost: %+v", seen)
+	}
+	if c.FullCopies() != 1 {
+		t.Fatalf("%d full copies, want 1", c.FullCopies())
+	}
+}
+
+// Close that gives up on a write transaction writes the mark of the full
+// copy first: what that transaction commits after replication ended can
+// reach the database file unstaged, as the last connection checkpoints as
+// it closes, and a start after finds the WAL lost (Local.Lost) and makes a
+// full copy.
+func TestCloseBusyMarksLost(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec("INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	wait := closeWait
+	closeWait = 50 * time.Millisecond
+	t.Cleanup(func() { closeWait = wait })
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	// This process wrote after replication ended: only another starts it
+	// again, and finds the mark.
+	if _, ok, err := readFullMark(name); !ok || err != nil {
+		t.Fatalf("no mark of the full copy: %v", err)
+	}
+}
+
+// The time in a staged file never goes back along the files: with a clock
+// that went back, it holds at the last time stamped until the clock passes
+// it, and a start does not stamp before Plan.Since, the time of the end of
+// the replica, nor before the last file it goes on from.
+func TestTimesNeverGoBack(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	var mu sync.Mutex
+	t0 := time.UnixMilli(1_700_000_000_000)
+	now := t0
+	set := func(d time.Duration) {
+		mu.Lock()
+		now = t0.Add(d)
+		mu.Unlock()
+	}
+	opt := testOptions(t)
+	opt.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	for i, d := range []time.Duration{1, 3, 2, 4} {
+		set(d * time.Millisecond)
+		run(t, db, "CREATE TABLE t"+strconv.Itoa(i)+"(x)")
+		step(t, c)
+	}
+	db.Close()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A start after the clock went back an hour goes on from the last file.
+	set(-time.Hour)
+	c = open(t, name, opt)
+	db = openApp(t, name)
+	run(t, db, "CREATE TABLE u(x)")
+	step(t, c)
+	db.Close()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// One whose replica ends later than this clock says.
+	opt.Start = func(Local) (Plan, error) { return Plan{How: GoOn, Since: t0.Add(time.Minute).UnixMilli()}, nil }
+	c = open(t, name, opt)
+	db = openApp(t, name)
+	run(t, db, "CREATE TABLE v(x)")
+	step(t, c)
+	files, err := stagedFiles(c.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, f := range files {
+		got = append(got, f.Header.Time-t0.UnixMilli())
+	}
+	if want := []int64{0, 1, 3, 3, 4, 4, 60000}; !slices.Equal(got, want) {
+		t.Fatalf("the times staged, in ms after the first: %v, want %v", got, want)
+	}
+}
+
+// The mark of a full copy counts only while the WAL still holds what was
+// staged from it. Here staging stopped at the limit and wrote the mark,
+// then the WAL lost the frames staged (a cut after a failed sync, or a
+// power loss) and the process crashed, and another program wrote to the
+// database before the next start: SQLite went on in the same generation of
+// the WAL over the frames lost, so the WAL reaches as far as staging did,
+// with other frames. The next start must not take the mark (Local.Lost).
+func TestFullMarkWALRewritten(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	c := open(t, name, opt)
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(NORMAL)")
+	run(t, db, "CREATE TABLE t(x)")
+	// The WAL starts over: SQLite keeps its salts in the WAL header from
+	// then on, when its frames are gone.
+	if err := c.checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	c.mu.Lock()
+	c.opt.Limit = 1
+	c.mu.Unlock()
+	if err := c.Sync(context.Background()); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("staging past the limit: %v", err)
+	}
+	if _, ok, err := readFullMark(name); !ok || err != nil {
+		t.Fatalf("no mark of a full copy: %v", err)
+	}
+	staged, err := stagedFiles(c.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := staged[len(staged)-1]
+	copy := crashImage(t, name)
+	// The WAL cut after its first commit, which staging went past.
+	wal, err := os.ReadFile(copy + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int64(frameSize(4096))
+	kept := int64(1)
+	for binary.BigEndian.Uint32(wal[32+(kept-1)*size+4:]) == 0 {
+		kept++
+	}
+	if kept >= int64(last.Header.FrameTo) {
+		t.Fatalf("the first commit is frame %d, staging went to frame %d", kept, last.Header.FrameTo)
+	}
+	if err := os.Truncate(copy+"-wal", 32+kept*size); err != nil {
+		t.Fatal(err)
+	}
+	// Open while the start runs, as another program: the last connection
+	// to close would checkpoint the WAL and delete it.
+	raw, err := csqlite.Open(copy, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for range 2 * last.Header.FrameTo {
+		if err := raw.Exec("INSERT INTO t VALUES (randomblob(100))"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if wal, err := os.ReadFile(copy + "-wal"); err != nil || !bytes.Equal(wal[16:24], last.Header.WALSalt[:]) {
+		t.Fatalf("the WAL went on in another generation (%v)", err)
+	}
+	var got Local
+	stop := errors.New("stop")
+	opt.Start = func(l Local) (Plan, error) {
+		got = l
+		return Plan{}, stop
+	}
+	if _, err := Open(context.Background(), copy, opt); !errors.Is(err, stop) {
+		t.Fatalf("Open: %v", err)
+	}
+	if got.Lost || got.GoesOn {
+		t.Fatalf("the start takes the database for one that goes on from the staged files: lost %v, goes on %v", got.Lost, got.GoesOn)
+	}
 }

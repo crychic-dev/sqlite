@@ -1710,7 +1710,7 @@ func watchIO(t *testing.T, dir string, f func(file string, op vfs.Op, start time
 					f(file, op, start, took)
 				}
 			}
-		})
+		}, nil)
 	}
 	ioWatchers.m[key] = f
 	ioWatchers.Unlock()
@@ -1718,7 +1718,7 @@ func watchIO(t *testing.T, dir string, f func(file string, op vfs.Op, start time
 		ioWatchers.Lock()
 		delete(ioWatchers.m, key)
 		if len(ioWatchers.m) == 0 {
-			vfs.SetIOWatch(nil)
+			vfs.SetIOWatch(nil, nil)
 			ioWatchers.m = nil
 		}
 		ioWatchers.Unlock()

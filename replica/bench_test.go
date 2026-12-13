@@ -26,7 +26,6 @@ func BenchmarkGroupCommit(b *testing.B) {
 				if on {
 					cfg := testConfig(b)
 					cfg.SyncInterval = time.Second
-					cfg.schedule = nil
 					cfg.OnError = func(err error) { b.Logf("replica: %v", err) }
 					r, err := New(b.Context(), name, cfg)
 					if err != nil {

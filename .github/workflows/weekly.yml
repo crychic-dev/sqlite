@@ -4,11 +4,12 @@
 # root of this repository.
 
 # Once a week, the checks too long for each push (docs/testing.md): all the
-# fuzz cases on Windows, every fault point, a long run of the replicator, and
-# the checks that need LLVM 22.1.8: the generated engine is what engine/
-# generates, the tests of the generator, and the engine against the same C
-# built by clang. A step that runs one test with -run greps for its PASS
-# line, since go test passes when -run matches nothing.
+# fuzz cases on Windows, every fault point, long runs of the replicator and
+# of its model, the decoders of the replica fuzzed, and the checks that need
+# LLVM 22.1.8: the generated engine is what engine/ generates, the tests of
+# the generator, and the engine against the same C built by clang. A step
+# that runs one test with -run greps for its PASS line, since go test passes
+# when -run matches nothing.
 name: weekly
 
 on:
@@ -104,6 +105,25 @@ jobs:
           CGO_ENABLED: "1"
           REPLICA_SOAK: 30m
           S3_TEST_REQUIRED: "1"
+
+  # TestModel over many seeds, and the decoders of the replica fuzzed.
+  replica-model:
+    name: replica model and fuzz (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          go test -count=1 -v -timeout 60m -run '^TestModel$' ./replica > model.log || { tail -n 200 model.log; exit 1; }
+          grep '^--- PASS: TestModel ' model.log
+        env:
+          REPLICA_MODEL_SEEDS: "100"
+      - run: go test -run '^$' -fuzz '^FuzzDecode$' -fuzztime 5m ./replica/internal/lsr
+      - run: go test -run '^$' -fuzz '^FuzzDecodeHead$' -fuzztime 5m ./replica/internal/history
+      - run: go test -run '^$' -fuzz '^FuzzDecodeManifest$' -fuzztime 5m ./replica/internal/history
 
   # The checks that need LLVM 22.1.8, on each of the two engines.
   # check-gen generates both, and the tests of the generator that link and

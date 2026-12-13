@@ -28,14 +28,15 @@ func TestFillStopped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	post := fileChecksum(t, f, 4096)
+	post := fileState(t, f, 4096)
 	page1 := make([]byte, 4096)
 	if _, err := f.ReadAt(page1, 0); err != nil {
 		t.Fatal(err)
 	}
 	f.Close()
 	const txid = 7
-	state := Restart{TXID: txid, Post: post}
+	var replica [16]byte
+	replica[0] = 1
 
 	name := filepath.Join(dir, "app.db")
 	app := openApp(t, name+"?_pragma=user_version(3)")
@@ -61,7 +62,9 @@ func TestFillStopped(t *testing.T) {
 	stop := errors.New("stopped")
 	afterFill = func() error { return stop }
 	opt := testOptions(t)
-	opt.Start = func(State) (Plan, error) { return Plan{Fill: src, At: &state, AtCopy: true, Page1: page1}, nil }
+	opt.Start = func(Local) (Plan, error) {
+		return Plan{How: Fill, Replica: replica, Fill: src, At: Point{TXID: txid, State: post}, Page1: page1}, nil
+	}
 	_, err = Open(context.Background(), name, opt)
 	afterFill = nil
 	if !errors.Is(err, stop) {
@@ -72,22 +75,25 @@ func TestFillStopped(t *testing.T) {
 		t.Fatalf("copied: %d rows %v", n, err)
 	}
 	m, ok, err := ReadFill(realPath(t, name))
-	if err != nil || !ok || m.TXID != txid || m.Post != post || string(m.Page1) != string(page1) {
+	if err != nil || !ok || m.TXID != txid || m.State != post || m.Replica != replica || string(m.Page1) != string(page1) {
 		t.Fatalf("the mark: %+v %t %v", m.TXID, ok, err)
 	}
 
-	opt.Start = func(st State) (Plan, error) {
-		if st.Empty {
+	opt.Start = func(l Local) (Plan, error) {
+		if l.Empty {
 			t.Error("empty after the copy")
 		}
-		return Plan{At: &Restart{TXID: m.TXID, Post: m.Post}, AtCopy: true, Page1: m.Page1}, nil
+		if l.Fill == nil || !l.FillReached {
+			t.Errorf("the mark %v, reached %t", l.Fill != nil, l.FillReached)
+		}
+		return Plan{How: At, Replica: replica, At: Point{TXID: m.TXID, State: m.State}, Page1: m.Page1}, nil
 	}
 	c := open(t, name, opt)
 	if c.FullCopies() != 0 || c.TXID() != txid+1 {
-		t.Fatalf("TXID %s with %d full copies, want %d and none", c.TXID(), c.FullCopies(), txid+1)
+		t.Fatalf("TXID %d with %d full copies, want %d and none", c.TXID(), c.FullCopies(), txid+1)
 	}
 	staged, err := stagedFiles(c.Dir())
-	if err != nil || len(staged) != 1 || staged[0].Pre != post {
+	if err != nil || len(staged) != 1 || staged[0].Header.Pre != post {
 		t.Fatalf("staged %+v %v", staged, err)
 	}
 	// The staged file leads to the database as it is.
@@ -106,7 +112,7 @@ func TestFillStopped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fileChecksum(t, g, 4096); got != last[len(last)-1].Post {
+	if got := fileState(t, g, 4096); got != last[len(last)-1].Post {
 		t.Fatalf("the database's checksum %s, the staged files end at %s", got, last[len(last)-1].Post)
 	}
 }
@@ -125,7 +131,7 @@ func TestRestoreWindowWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	post := fileChecksum(t, f, 4096)
+	post := fileState(t, f, 4096)
 	f.ReadAt(page1, 0)
 	f.Close()
 	name := filepath.Join(dir, "app.db")
@@ -136,8 +142,8 @@ func TestRestoreWindowWrite(t *testing.T) {
 	fillWindow = func() { runOutside(t, name, "CREATE TABLE theirs(x)") }
 	defer func() { fillWindow = nil }()
 	opt := testOptions(t)
-	opt.Start = func(State) (Plan, error) {
-		return Plan{Fill: src, At: &Restart{TXID: 3, Post: post}, AtCopy: true, Page1: page1}, nil
+	opt.Start = func(Local) (Plan, error) {
+		return Plan{How: Fill, Fill: src, At: Point{TXID: 3, State: post}, Page1: page1}, nil
 	}
 	if _, err := Open(context.Background(), name, opt); !errors.Is(err, ErrNotEmpty) {
 		t.Fatalf("Open: %v, want ErrNotEmpty", err)

@@ -8,45 +8,241 @@ package replica
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
-	"github.com/superfly/ltx"
+	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/headcas"
+	"github.com/liustack/sqlite/replica/internal/history"
 )
 
-// A DivergedError is the error of Start when the database holds data the
-// replica does not lead to. errors.Is(err, ErrDiverged) holds.
+var (
+	// ErrOtherWriter is under the error of Start when another machine
+	// writes the replica, or wrote it last, and this one is not told to
+	// take it over (TakeOver, AlwaysTakeOver). Start wrote nothing to the
+	// store. The error is an *OtherWriterError, with the token.
+	ErrOtherWriter = errors.New("replica: another machine writes this replica")
+	// ErrTakenOver is under the error of a replicator another machine
+	// took the replica over from, with a token or AlwaysTakeOver: it
+	// stops, and writes to the database in this process fail with
+	// ErrStopped. Reads go on. The error is a *TakenOverError, with the
+	// fork point.
+	ErrTakenOver = errors.New("replica: another machine took this replica over")
+	// ErrHeadMissing is under the error of Start, and of a replicator
+	// that stops, when the head of the replica (<path>/head) is gone from
+	// a path that had a replica. The replica cannot be read or written
+	// any more.
+	ErrHeadMissing = errors.New("replica: the head of the replica is missing")
+	// ErrStopped is under the error of each write to a database whose
+	// replicator stopped in this process (ErrTakenOver, ErrHeadMissing,
+	// ErrNoConditionalWrites), and of Sync. Reads go on. Only a new
+	// process ends it. The error is a *StoppedError, under which is why.
+	ErrStopped = errors.New("replica: writes to this database are stopped in this process")
+	// ErrDiverged is under the error of Start when the database is not
+	// where the replica ends, nor goes on from there: another program
+	// wrote to it while it was not replicated, it was replaced, or it is
+	// an old copy. Start wrote nothing to the store. The error is a
+	// *DivergedError, with the token that puts the database after the
+	// replica (AcceptLocal).
+	ErrDiverged = errors.New("replica: the database and the replica went apart")
+	// ErrNoConditionalWrites is under the error of Start, and of a
+	// replicator that stops, on a store that does not keep conditional
+	// writes (If-None-Match, If-Match), which keep two machines from
+	// writing over each other.
+	ErrNoConditionalWrites = errors.New("replica: the store does not keep conditional writes")
+	// ErrStagingFull is under Status.Err, and of EventStagingFull, while
+	// staging is stopped at StagingLimit.
+	ErrStagingFull = errors.New("replica: staging stopped at StagingLimit")
+	// ErrNotReplicator is the error of Sync in a process that follows
+	// another process of the machine, which uploads the writes of both:
+	// call Sync in the process that replicates the database
+	// (State.Replicator).
+	ErrNotReplicator = errors.New("replica: another process of this machine replicates the database: call Sync in that process")
+	// ErrOtherReplica is under the error of Start when another process of
+	// the machine replicates the database to another replica.
+	ErrOtherReplica = errors.New("replica: another process replicates the database to another replica")
+)
+
+// A ForkPoint is where the history of a machine that was taken over
+// leaves the replica: the replica holds its states up to TXID, the
+// machine alone holds what it wrote after. Restore it with AtTXID to find
+// those writes (docs/replication.md, "Bringing writes back").
+type ForkPoint struct {
+	TXID uint64
+	// LowerBound says the replica marks no place where this machine
+	// stopped (a clone of a machine with its memory, which wrote under the
+	// same epoch). TXID is the end of the last version of the head it
+	// wrote: the replica holds it, and may hold some writes after.
+	LowerBound bool
+	// BeforeOldest says the fork is before the oldest snapshot the
+	// replica keeps, at Oldest. TXID is 0.
+	BeforeOldest bool
+	Oldest       uint64
+}
+
+func (f ForkPoint) String() string {
+	switch {
+	case f.BeforeOldest:
+		return fmt.Sprintf("a TXID before the oldest snapshot of the replica, at TXID %d", f.Oldest)
+	case f.LowerBound:
+		return fmt.Sprintf("TXID %d or later", f.TXID)
+	}
+	return fmt.Sprintf("TXID %d", f.TXID)
+}
+
+func forkPoint(f headcas.Fork) ForkPoint {
+	return ForkPoint{TXID: f.TXID, LowerBound: f.LowerBound, BeforeOldest: f.BeforeOldest, Oldest: f.Oldest}
+}
+
+// An OtherWriterError is the error of Start when another machine writes
+// the replica. errors.Is(err, ErrOtherWriter) holds.
+type OtherWriterError struct {
+	Path string // the database
+	URL  string // the replica
+	// Token takes over this version of the head: Start with
+	// TakeOver(Token). It is void once the head is written again, such as
+	// by the other machine while it runs.
+	Token   string
+	Replica string // the ID of the replica
+	Version uint64 // of the head
+	// Host and PID are the machine and the process that wrote the head
+	// last, and End where the replica ends.
+	Host string
+	PID  int64
+	End  Point
+	// Fork, when this machine wrote the replica before, is where its
+	// history leaves it. Nil otherwise.
+	Fork *ForkPoint
+}
+
+func (e *OtherWriterError) Error() string {
+	s := fmt.Sprintf("%v: %s is written by %s pid %d, and ends at TXID %d (version %d of the head of replica %s). Stop that machine first if it runs; to take the replica over from it, start %s with replica.TakeOver(%q)",
+		ErrOtherWriter, e.URL, e.Host, e.PID, e.End.TXID, e.Version, e.Replica, e.Path, e.Token)
+	if e.Fork != nil {
+		s += fmt.Sprintf(". This machine wrote the replica until %v", *e.Fork)
+	}
+	return s
+}
+
+func (e *OtherWriterError) Unwrap() error { return ErrOtherWriter }
+
+// A TakenOverError says another machine took the replica over: this one
+// stopped. errors.Is(err, ErrTakenOver) holds.
+type TakenOverError struct {
+	Path string // the database
+	URL  string // the replica
+	// Host and PID are the machine and the process that wrote the head,
+	// and Epoch the epoch it writes in.
+	Host  string
+	PID   int64
+	Epoch uint64
+	// Fork is where the history of this machine leaves the replica.
+	Fork ForkPoint
+}
+
+func (e *TakenOverError) Error() string {
+	return fmt.Sprintf("%v: %s pid %d writes %s now; the replica holds the writes of %s up to %v, and the writes after are only on this machine",
+		ErrTakenOver, e.Host, e.PID, e.URL, e.Path, e.Fork)
+}
+
+func (e *TakenOverError) Unwrap() error { return ErrTakenOver }
+
+// A HeadMissingError says the head of the replica is gone.
+// errors.Is(err, ErrHeadMissing) holds.
+type HeadMissingError struct {
+	URL string // the replica
+	// Replicas are the IDs of the replicas whose objects are at the path,
+	// and Newest the time of the newest of those objects, as Start found
+	// them. Empty for a replicator that stopped.
+	Replicas []string
+	Newest   time.Time
+}
+
+func (e *HeadMissingError) Error() string {
+	switch {
+	case len(e.Replicas) > 0:
+		return fmt.Sprintf("%v: %s has no head, and holds objects of replica %s, the newest of %v. If another machine started a replica there at the same moment, start again; else start with a new path",
+			ErrHeadMissing, e.URL, strings.Join(e.Replicas, ", "), e.Newest.UTC().Format(time.RFC3339))
+	case e.Newest.IsZero() && e.Replicas == nil:
+		return fmt.Sprintf("%v: %s has no head: the database of this machine is the latest state, start with a new path to make a new replica of it", ErrHeadMissing, e.URL)
+	}
+	return fmt.Sprintf("%v: %s", ErrHeadMissing, e.URL)
+}
+
+func (e *HeadMissingError) Unwrap() error { return ErrHeadMissing }
+
+// A DivergedError is the error of Start when the database is not where
+// the replica ends. errors.Is(err, ErrDiverged) holds.
 type DivergedError struct {
 	Path string // the database
 	URL  string // the replica
-	TXID uint64 // where the replica ends
-	// Staged says the database holds nothing, and its staging folder holds
-	// changes the replica does not lead to.
-	Staged bool
+	// Token puts the database, as it is, after the end of the replica:
+	// Start with AcceptLocal(Token). The replica keeps every state up to
+	// its end. Empty for an empty database, which Start restores from the
+	// replica and never accepts, and when Written.
+	Token string
+	// Local is where the history of the database ends, as its staging
+	// folder says (TXID 0 when it says nothing), and End where the
+	// replica ends.
+	Local Point
+	End   Point
 	// Written says another program wrote to the new database while the
-	// replica was restored into it.
+	// replica was restored into it: nothing was copied over it.
 	Written bool
 }
 
 func (e *DivergedError) Error() string {
-	ways := fmt.Sprintf("If the replica holds the data you want (a new machine, a database made again by a migration or a test): "+
-		"stop every process that has %[1]s open, call replica.RemoveLocal, and start again with replica.Start called before anything writes to the database, "+
-		"migrations too, also those another process runs: Start restores the replica. "+
-		"The database only goes forward: a database whose data the replica does not hold cannot become the replica's state. "+
-		"RemoveLocal keeps it, moved aside, when the replica does not hold all of it.", e.Path)
 	switch {
-	case e.Staged:
-		return fmt.Sprintf("%v: %s holds nothing, and its staging folder %s-replica holds changes that %s does not lead to (it ends at TXID %s). %s",
-			ErrDiverged, e.Path, e.Path, e.URL, ltx.TXID(e.TXID), ways)
 	case e.Written:
-		return fmt.Sprintf("%v: another program wrote to %s while %s was restored into it: nothing was copied over it. %s", ErrDiverged, e.Path, e.URL, ways)
+		return fmt.Sprintf("%v: another program wrote to %s while %s was restored into it: nothing was copied over it. Stop that program, and start again", ErrDiverged, e.Path, e.URL)
+	case e.Token == "":
+		return fmt.Sprintf("%v: %s is empty, and its staging folder %s-replica holds writes that do not go on from %s at TXID %d. To restore the replica into it, call replica.RemoveLocal, then start again",
+			ErrDiverged, e.Path, e.Path, e.URL, e.End.TXID)
 	}
-	return fmt.Sprintf("%v: %s ends at TXID %s, and %s holds data it does not lead to. %s", ErrDiverged, e.URL, ltx.TXID(e.TXID), e.Path, ways)
+	return fmt.Sprintf("%v: %s is at TXID %d (%s), and %s ends at TXID %d (%s), which the database does not go on from. After a power loss or a failed sync, a replica that ends at the later TXID holds writes the database lost: take it with replica.RemoveLocal, then start again. To keep the database as it is and put it after the replica, start with replica.AcceptLocal(%q)",
+		ErrDiverged, e.Path, e.Local.TXID, when(e.Local.Time), e.URL, e.End.TXID, when(e.End.Time), e.Token)
 }
 
 func (e *DivergedError) Unwrap() error { return ErrDiverged }
 
-// ErrOtherReplica is under the error of Start when another process of the
-// machine replicates the database to another replica.
-var ErrOtherReplica = errors.New("replica: another process replicates the database to another replica")
+// A CutError is why a full copy follows (EventFullCopy, and Status.Err
+// until the next upload) when a failed sync of the WAL (linux, darwin) cut
+// commits the replicator had staged: with synchronous=NORMAL, the database
+// lost the commits of TXID From to To, as on a power loss. The replica
+// holds them, and they restore by their TXIDs while Retention keeps them.
+// The full copy puts the database as it is after them: replication and
+// writes go on.
+type CutError struct {
+	Path, URL string
+	From, To  Point
+}
+
+func (e *CutError) Error() string {
+	return fmt.Sprintf("replica: a failed sync of the WAL of %s cut the commits of TXID %d (%s) to %d (%s), which the database lost: %s holds them, restorable by TXID, and a full copy of the database as it is follows them",
+		e.Path, e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL)
+}
+
+func when(t time.Time) string {
+	if t.IsZero() {
+		return "no time known"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// A StoppedError is the error of a write to a database whose replicator
+// stopped in this process, and of Sync. errors.Is(err, ErrStopped) holds,
+// and so does errors.Is with why it stopped (Err), such as ErrTakenOver.
+type StoppedError struct {
+	Path string // the database
+	Err  error  // why it stopped
+}
+
+func (e *StoppedError) Error() string {
+	return fmt.Sprintf("%v (%s): %v", ErrStopped, e.Path, e.Err)
+}
+
+func (e *StoppedError) Is(target error) bool { return target == ErrStopped }
+func (e *StoppedError) Unwrap() error        { return e.Err }
 
 // An OtherReplicaError is the error of Start when another process of the
 // machine replicates the database to another replica than Store.URL says.
@@ -78,3 +274,65 @@ func (e *CloseError) Error() string {
 }
 
 func (e *CloseError) Unwrap() error { return e.Err }
+
+// point is p as a Point of this package.
+func point(p history.Point) Point {
+	var t time.Time
+	if p.Time != 0 {
+		t = time.UnixMilli(p.Time)
+	}
+	return Point{TXID: p.TXID, Time: t}
+}
+
+// publicErr is err, an error of the head (package headcas), as the error
+// of this package that says the same, for the database path and the
+// replica url. Other errors are as they are.
+func publicErr(err error, path, url string) error {
+	var ow *headcas.OtherWriterError
+	var to *headcas.TakenOverError
+	var hm *headcas.HeadMissingError
+	var dv *headcas.DivergedError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &ow):
+		e := &OtherWriterError{Path: path, URL: url, Token: ow.Token, Replica: ow.Replica.String(), Version: ow.Version,
+			Host: ow.Host, PID: ow.PID, End: point(ow.End)}
+		if ow.Fork != nil {
+			f := forkPoint(*ow.Fork)
+			e.Fork = &f
+		}
+		return e
+	case errors.As(err, &to):
+		return &TakenOverError{Path: path, URL: url, Host: to.Host, PID: to.PID, Epoch: to.Epoch, Fork: forkPoint(to.Fork)}
+	case errors.Is(err, headcas.ErrTakenOver):
+		return fmt.Errorf("%w: %s: %v", ErrTakenOver, url, err)
+	case errors.As(err, &hm):
+		return &HeadMissingError{URL: url, Replicas: hm.Replicas, Newest: hm.Newest}
+	case errors.Is(err, headcas.ErrHeadMissing):
+		return &HeadMissingError{URL: url}
+	case errors.As(err, &dv):
+		e := &DivergedError{Path: path, URL: url, Token: dv.Token, End: point(dv.End),
+			Local: Point{TXID: dv.Local}}
+		if dv.LocalTime != 0 {
+			e.Local.Time = time.UnixMilli(dv.LocalTime)
+		}
+		return e
+	case errors.Is(err, headcas.ErrAcceptEmpty):
+		return fmt.Errorf("replica: AcceptLocal with the empty database %s: an empty database is restored from the replica, start without it", path)
+	case errors.Is(err, headcas.ErrNoConditionalWrites):
+		return fmt.Errorf("%w: %s: %v", ErrNoConditionalWrites, url, err)
+	case errors.Is(err, headcas.ErrSlowDown):
+		return fmt.Errorf("replica: %s limits the rate of requests: start again later: %w", url, err)
+	}
+	return err
+}
+
+// localPoint is p, a point of the staged files, as a Point.
+func localPoint(p capture.Point) Point {
+	var t time.Time
+	if p.Time != 0 {
+		t = time.UnixMilli(p.Time)
+	}
+	return Point{TXID: p.TXID, Time: t}
+}

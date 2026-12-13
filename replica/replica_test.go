@@ -17,342 +17,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/superfly/ltx"
-
-	_ "github.com/liustack/sqlite"
-	"github.com/liustack/sqlite/replica/internal/s3"
-	"github.com/liustack/sqlite/replica/internal/s3test"
+	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
-
-func TestMain(m *testing.M) {
-	if name := os.Getenv(killEnvDB); name != "" {
-		os.Exit(killHelper(name, os.Getenv(killEnvURL)))
-	}
-	if os.Getenv(procEnv) != "" {
-		os.Exit(procHelper())
-	}
-	if name := os.Getenv(syncEnvDB); name != "" {
-		os.Exit(syncHelper(name, os.Getenv(syncEnvURL)))
-	}
-	code := m.Run()
-	s3test.Stop()
-	os.Exit(code)
-}
-
-// config is what a test replicates with: the Store, the options, and the
-// settings only tests have.
-type config struct {
-	URL          string
-	Credentials  CredentialsProvider
-	AllowHTTP    bool
-	SyncInterval time.Duration
-	SingleWriter bool
-	Retention    time.Duration
-	StagingLimit int64
-	// OnError gets each error of the background, as it is logged.
-	OnError func(error)
-	// DSN opens the database, "file:<name>?<DSN>", when not "".
-	DSN string
-
-	schedule         func(*schedule)
-	checkpointFrames uint32
-	manual           bool
-}
-
-func (c config) store() Store {
-	return Store{URL: c.URL, Credentials: c.Credentials, AllowHTTP: c.AllowHTTP}
-}
-
-func (c config) options() []Option {
-	opts := []Option{func(o *options) {
-		o.schedule, o.checkpointFrames, o.manual, o.onError = c.schedule, c.checkpointFrames, c.manual, c.OnError
-	}}
-	if c.SyncInterval > 0 {
-		opts = append(opts, SyncInterval(c.SyncInterval))
-	}
-	if c.Retention > 0 {
-		opts = append(opts, Retention(c.Retention))
-	}
-	if c.StagingLimit > 0 {
-		opts = append(opts, StagingLimit(c.StagingLimit))
-	}
-	if c.SingleWriter {
-		opts = append(opts, SingleWriter())
-	}
-	return opts
-}
-
-// testConfig is a config for a replica of its own on the test store, which
-// takes no step and compacts nothing in the background: the tests call Sync
-// and compact.
-func testConfig(t testing.TB) config {
-	t.Helper()
-	s, prefix := s3test.Store(t)
-	return config{
-		URL: fmt.Sprintf("s3://%s/%s?endpoint=%s&region=%s", s.Bucket, strings.TrimSuffix(prefix, "/"),
-			url.QueryEscape(s.Endpoint), s.Region),
-		Credentials:  s.Credentials,
-		AllowHTTP:    true,
-		SyncInterval: time.Hour,
-		OnError:      func(err error) { t.Logf("replica: %v", err) },
-		schedule:     func(s *schedule) { s.levels = nil },
-	}
-}
-
-// A testReplica is a database a test opened and replicates: Close closes
-// the database, which ends replication.
-type testReplica struct {
-	*replicator
-	db *sql.DB
-}
-
-func (r *testReplica) Close() error { return r.db.Close() }
-
-// testStatus is Status, with the last TXID staged and the last uploaded.
-type testStatus struct {
-	State
-	Staged, Uploaded uint64
-}
-
-func (r *testReplica) Status() testStatus {
-	s := r.replicator.Status()
-	return testStatus{s, uint64(r.c.Durable()), s.Latest.TXID}
-}
-
-// startReplica opens the database name and starts replicating it with
-// cfg.
-func startReplica(ctx context.Context, name string, cfg config) (*testReplica, error) {
-	dsn := name
-	if cfg.DSN != "" {
-		dsn = "file:" + name + "?" + cfg.DSN
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	r, err := start(ctx, db, cfg.store(), cfg.options())
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
-	return &testReplica{r, db}, nil
-}
-
-// New starts replicating the database name, opened as a database the test
-// does not write to.
-func New(ctx context.Context, name string, cfg config) (*testReplica, error) {
-	return startReplica(ctx, name, cfg)
-}
-
-func newReplica(t *testing.T, name string, cfg config) *testReplica {
-	t.Helper()
-	r, err := New(context.Background(), name, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { r.Close() })
-	return r
-}
-
-// restoreAt picks the state a test restores: a TXID, a time, or the
-// latest.
-type restoreAt struct {
-	TXID uint64
-	At   time.Time
-}
-
-func (o restoreAt) options() []RestoreOption {
-	var opts []RestoreOption
-	if o.TXID != 0 {
-		opts = append(opts, AtTXID(o.TXID))
-	}
-	if !o.At.IsZero() {
-		opts = append(opts, At(o.At))
-	}
-	return opts
-}
-
-// restore is RestoreFile with cfg and o, giving the TXID restored.
-func restore(ctx context.Context, name string, cfg config, o restoreAt) (uint64, error) {
-	p, err := RestoreFile(ctx, name, cfg.store(), o.options()...)
-	return p.TXID, err
-}
-
-func openDB(t *testing.T, name string) *sql.DB {
-	t.Helper()
-	db, err := sql.Open("sqlite", name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
-}
-
-func run(t *testing.T, db *sql.DB, queries ...string) {
-	t.Helper()
-	for _, q := range queries {
-		if _, err := db.Exec(q); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-}
-
-func syncNow(t *testing.T, r *testReplica) {
-	t.Helper()
-	if err := r.Sync(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func client(t *testing.T, cfg config) (*s3.Client, string) {
-	t.Helper()
-	scfg, path, err := parseURL(cfg.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	scfg.Credentials, scfg.AllowHTTP = cfg.Credentials, cfg.AllowHTTP
-	c, err := s3.New(scfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return c, path
-}
-
-// rebuild applies the replica's level 0 files, in order, to a new file,
-// checking every checksum on the way, and returns the file's name and the
-// last TXID.
-func rebuild(t *testing.T, cfg config) (string, ltx.TXID) {
-	t.Helper()
-	c, path := client(t, cfg)
-	ctx := context.Background()
-	out := filepath.Join(t.TempDir(), "rebuilt.db")
-	f, err := os.Create(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	var txid ltx.TXID
-	var sum ltx.Checksum
-	for o, err := range c.List(ctx, path+"/0000/", "") {
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := c.Get(ctx, o.Key, 0, -1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dec := ltx.NewDecoder(body)
-		if err := dec.DecodeHeader(); err != nil {
-			t.Fatalf("%s: %v", o.Key, err)
-		}
-		h := dec.Header()
-		if h.MinTXID != txid+1 || h.MaxTXID != h.MinTXID {
-			t.Fatalf("%s after TXID %s", o.Key, txid)
-		}
-		if txid == 0 && !h.IsSnapshot() || txid > 0 && h.PreApplyChecksum != sum {
-			t.Fatalf("%s: pre-apply checksum %s, the database's is %s", o.Key, h.PreApplyChecksum, sum)
-		}
-		data := make([]byte, h.PageSize)
-		for {
-			var ph ltx.PageHeader
-			if err := dec.DecodePage(&ph, data); errors.Is(err, io.EOF) {
-				break
-			} else if err != nil {
-				t.Fatalf("%s: %v", o.Key, err)
-			}
-			if _, err := f.WriteAt(data, int64(ph.Pgno-1)*int64(h.PageSize)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := dec.Close(); err != nil {
-			t.Fatalf("%s: %v", o.Key, err)
-		}
-		body.Close()
-		if err := f.Truncate(int64(h.Commit) * int64(h.PageSize)); err != nil {
-			t.Fatal(err)
-		}
-		sum = checksum(t, f, h.PageSize)
-		if post := dec.Trailer().PostApplyChecksum; post != sum {
-			t.Fatalf("%s: post-apply checksum %s, the database's is %s", o.Key, post, sum)
-		}
-		txid = h.MaxTXID
-	}
-	return out, txid
-}
-
-func checksum(t *testing.T, f *os.File, pageSize uint32) ltx.Checksum {
-	t.Helper()
-	st, err := f.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	lock := ltx.LockPgno(pageSize)
-	page := make([]byte, pageSize)
-	var sum ltx.Checksum
-	for p := uint32(1); int64(p)*int64(pageSize) <= st.Size(); p++ {
-		if p == lock {
-			continue
-		}
-		if _, err := f.ReadAt(page, int64(p-1)*int64(pageSize)); err != nil {
-			t.Fatal(err)
-		}
-		sum ^= ltx.ChecksumPage(p, page)
-	}
-	return ltx.ChecksumFlag | sum
-}
-
-// dump is the schema and rows of the database name.
-func dump(t *testing.T, name string) string {
-	t.Helper()
-	db, err := sql.Open("sqlite", name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var ok string
-	if err := db.QueryRow("PRAGMA integrity_check").Scan(&ok); err != nil || ok != "ok" {
-		t.Fatalf("%s: integrity_check %q %v", name, ok, err)
-	}
-	var b strings.Builder
-	rows, err := db.Query("SELECT name, sql FROM sqlite_schema WHERE type = 'table' ORDER BY name")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tables []string
-	for rows.Next() {
-		var n, s string
-		if err := rows.Scan(&n, &s); err != nil {
-			t.Fatal(err)
-		}
-		tables = append(tables, n)
-		fmt.Fprintln(&b, s)
-	}
-	rows.Close()
-	for _, tb := range tables {
-		var s sql.NullString
-		if err := db.QueryRow("SELECT group_concat(hex(x), ',') FROM (SELECT x FROM " + tb + " ORDER BY rowid)").Scan(&s); err != nil {
-			t.Fatal(err)
-		}
-		fmt.Fprintln(&b, tb, s.String)
-	}
-	return b.String()
-}
-
-// sameAs checks that the replica rebuilds the database name.
-func sameAs(t *testing.T, cfg config, name string) ltx.TXID {
-	t.Helper()
-	out, txid := rebuild(t, cfg)
-	if got, want := dump(t, out), dump(t, name); got != want {
-		t.Fatalf("the replica holds\n%s\nthe database\n%s", got, want)
-	}
-	return txid
-}
 
 func TestReplicate(t *testing.T) {
 	cfg := testConfig(t)
@@ -365,35 +40,30 @@ func TestReplicate(t *testing.T) {
 	}
 	syncNow(t, r)
 	txid := sameAs(t, cfg, name)
-	if s := r.Status(); s.Uploaded != uint64(txid) || s.Staged != s.Uploaded || s.Err != nil {
-		t.Fatalf("status %+v, the replica ends at %s", s, txid)
+	if s := r.Status(); s.Uploaded != txid || s.Staged != s.Uploaded || s.Err != nil || s.Epoch != 1 || s.Version < 2 || s.Replica == "" {
+		t.Fatalf("status %+v, the replica ends at %d", s, txid)
+	}
+	if h := head(t, cfg); h.End.TXID != txid || h.Epoch != 1 {
+		t.Fatalf("the head ends at TXID %d in epoch %d, want %d in 1", h.End.TXID, h.Epoch, txid)
 	}
 	// What was uploaded is no longer staged, but the last file.
 	entries, err := os.ReadDir(r.c.Dir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != ltx.FormatFilename(txid, txid) {
+	if len(entries) != 1 || entries[0].Name() != capture.FileName(txid, txid) {
 		t.Fatalf("staged: %v", entries)
 	}
-	// The probe left its two objects, which maintenance deletes.
-	c, path := client(t, cfg)
-	var left []string
-	for o, err := range c.List(context.Background(), path+"/probe/", "") {
-		if err != nil {
-			t.Fatal(err)
-		}
-		left = append(left, o.Key)
-	}
-	if len(left) != 2 {
-		t.Fatalf("left by the probe: %q", left)
-	}
 	// A file uploaded again, as after a PUT that got no answer, is ours.
+	f, err := capture.ReadStaged(name, txid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	r.busy <- struct{}{}
-	err = r.put(context.Background(), txid)
+	_, err = r.putFile(context.Background(), r.com.Layout().L0(r.com.Epoch(), txid), f)
 	<-r.busy
 	if err != nil {
-		t.Fatalf("a second upload of TXID %s: %v", txid, err)
+		t.Fatalf("a second upload of TXID %d: %v", txid, err)
 	}
 }
 
@@ -402,7 +72,7 @@ func TestReplicate(t *testing.T) {
 func TestTwoDatabases(t *testing.T) {
 	dir := t.TempDir()
 	names := []string{filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")}
-	cfgs := []config{testConfig(t), testConfig(t)}
+	cfgs := []config{testConfig(t), moved(t, testConfig(t), "b")}
 	var rs []*testReplica
 	var dbs []*sql.DB
 	for i, name := range names {
@@ -422,7 +92,8 @@ func TestTwoDatabases(t *testing.T) {
 	}
 }
 
-// Close uploads what is left, and New goes on from it.
+// Close uploads what is left, and a restart goes on from it in a new
+// epoch, with no full copy.
 func TestResume(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "x.db")
@@ -433,7 +104,7 @@ func TestResume(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	sameAs(t, cfg, name)
+	end := sameAs(t, cfg, name)
 
 	r = newReplica(t, name, cfg)
 	db = openDB(t, name)
@@ -443,30 +114,23 @@ func TestResume(t *testing.T) {
 	if n := r.c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies", n)
 	}
+	h := head(t, cfg)
+	if h.Epoch != 2 {
+		t.Fatalf("epoch %d after a restart, want 2", h.Epoch)
+	}
+	// The restart is marked where it began, and the state there restores.
+	if !slices.ContainsFunc(h.Marks, func(m history.Mark) bool { return m.TXID == end && m.Start.To == 2 }) {
+		t.Fatalf("no start mark at TXID %d: %+v", end, h.Marks)
+	}
+	if _, txid := restoreTo(t, cfg, restoreAt{TXID: end}); txid != end {
+		t.Fatalf("restored TXID %d, want %d", txid, end)
+	}
 }
 
-// copyDB copies the database name, closed, and its staging folder, as a
-// second machine with the same history would have them.
-func copyDB(t *testing.T, name string) string {
-	t.Helper()
-	to := filepath.Join(t.TempDir(), "copy.db")
-	if err := os.CopyFS(to+"-replica", os.DirFS(name+"-replica")); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(to, b, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return to
-}
-
-// Two replicators that go on from the same history to one replica: the
-// second to upload stops at its first file, and the replica holds the
-// first one's database.
-func TestTwoReplicators(t *testing.T) {
+// A machine made from an image of the disk, after the original wrote to
+// the replica again, is refused with ErrOtherWriter and writes nothing.
+// Its token does not make its old database the replica's: ErrDiverged.
+func TestDiskImage(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "x.db")
 	r := newReplica(t, name, cfg)
@@ -476,75 +140,264 @@ func TestTwoReplicators(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	other := copyDB(t, name)
+	image := copyDB(t, name)
 
 	a := newReplica(t, name, cfg)
-	b := newReplica(t, other, cfg)
-	dbA, dbB := openDB(t, name), openDB(t, other)
+	dbA := openDB(t, name)
 	run(t, dbA, "INSERT INTO t VALUES ('a')")
-	run(t, dbB, "INSERT INTO t VALUES ('b')")
 	syncNow(t, a)
-	if err := b.Sync(context.Background()); !errors.Is(err, ErrConflict) {
-		t.Fatalf("the second replicator: %v, want ErrConflict", err)
+	before := keys(t, cfg)
+
+	_, err := New(context.Background(), image, cfg)
+	var ow *OtherWriterError
+	if !errors.As(err, &ow) || ow.Token == "" || ow.End.TXID != a.Status().Uploaded || ow.Fork == nil {
+		t.Fatalf("Start of the image: %v, want ErrOtherWriter with a token and a fork", err)
 	}
-	// What it staged is dropped at once: nothing is pending, so that a
-	// staging stopped at its limit goes on.
-	if s := b.Status(); !errors.Is(s.Err, ErrConflict) || s.Pending != 0 {
-		t.Fatalf("status of the second: %+v", s)
+	if got := keys(t, cfg); !slices.Equal(got, before) {
+		t.Fatalf("the image wrote to the store: %v, before %v", got, before)
 	}
-	// It stays stopped, and the program's writes go on.
-	run(t, dbB, "INSERT INTO t VALUES ('b2')")
-	if err := b.Sync(context.Background()); !errors.Is(err, ErrConflict) {
-		t.Fatalf("the second replicator again: %v, want ErrConflict", err)
+	_, err = New(context.Background(), image, cfg.with(TakeOver(ow.Token)))
+	var dv *DivergedError
+	if !errors.As(err, &dv) || dv.Token == "" {
+		t.Fatalf("Start of the image with the token: %v, want ErrDiverged with a token", err)
 	}
-	// What it stages is dropped, but the last file.
-	if entries, err := os.ReadDir(b.c.Dir()); err != nil || len(entries) != 1 {
-		t.Fatalf("staged by the second replicator: %v %v", entries, err)
-	}
+	// The original goes on.
 	run(t, dbA, "INSERT INTO t VALUES ('a2')")
 	syncNow(t, a)
 	sameAs(t, cfg, name)
 }
 
-// A replica written from another database is refused, with a message that
-// says where each is and what to do.
+// A machine made from an image of an idle disk is taken for the original:
+// it takes the replica over, and the original stops at its next write to
+// the replica, with the fork point. Its writes to the database fail from
+// then on, its reads go on.
+func TestDiskImageIdle(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "x.db")
+	var events []Event
+	var mu sync.Mutex
+	a := newReplica(t, name, cfg.with(OnEvent(func(e Event) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	})))
+	dbA := openDB(t, name)
+	run(t, dbA, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, a)
+	fork := a.Status().Uploaded
+	// The image, of the database closed and its staging folder.
+	a.c.Sync(context.Background())
+	image := filepath.Join(t.TempDir(), "image.db")
+	copyDir(t, image+"-replica", name+"-replica")
+	if err := os.WriteFile(image, readDB(t, dbA, name), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b := newReplica(t, image, cfg)
+	dbB := openDB(t, image)
+	run(t, dbB, "INSERT INTO t VALUES (2)")
+	syncNow(t, b)
+
+	run(t, dbA, "INSERT INTO t VALUES (3)")
+	err := a.Sync(context.Background())
+	var to *TakenOverError
+	if !errors.Is(err, ErrStopped) || !errors.As(err, &to) || to.Fork.TXID != fork || to.Fork.LowerBound {
+		t.Fatalf("Sync of the original: %v, want ErrStopped and ErrTakenOver at TXID %d", err, fork)
+	}
+	if _, err := dbA.Exec("INSERT INTO t VALUES (4)"); !errors.Is(err, ErrStopped) || !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("a write after the takeover: %v, want ErrStopped", err)
+	}
+	var n int
+	if err := dbA.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("a read after the takeover: %d rows, %v", n, err)
+	}
+	if s := a.Status(); s.Phase != PhaseStopped || s.Fork == nil || s.Fork.TXID != fork {
+		t.Fatalf("status %+v", s)
+	}
+	sameAs(t, cfg, image)
+	if err := a.Close(); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Close: %v, want ErrTakenOver", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.ContainsFunc(events, func(e Event) bool { return e.Kind == EventTakenOver && errors.Is(e.Err, ErrTakenOver) }) {
+		t.Fatalf("events %v, want EventTakenOver", events)
+	}
+}
+
+// readDB is the database name, which db has open, as one file: its WAL
+// checkpointed into it.
+func readDB(t *testing.T, db *sql.DB, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The frames of the WAL, as a copy of the disk has them.
+	if w, err := os.ReadFile(name + "-wal"); err == nil && len(w) > 0 {
+		dir := t.TempDir()
+		tmp := filepath.Join(dir, "x.db")
+		if err := os.WriteFile(tmp, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tmp+"-wal", w, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c, err := sql.Open("sqlite", tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		if b, err = os.ReadFile(tmp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b
+}
+
+// Another machine with an empty database is refused, and writes nothing.
+// With the token it restores the latest state and writes the replica,
+// and the machine it took over stops. A token is void once the head
+// moved on.
+func TestTakeOver(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "x.db")
+	a := newReplica(t, name, cfg)
+	dbA := openDB(t, name)
+	run(t, dbA, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, a)
+
+	other := filepath.Join(t.TempDir(), "x.db")
+	before := keys(t, cfg)
+	_, err := New(context.Background(), other, cfg)
+	var ow *OtherWriterError
+	if !errors.As(err, &ow) || ow.Fork != nil {
+		t.Fatalf("Start of another machine: %v, want ErrOtherWriter with no fork", err)
+	}
+	if got := keys(t, cfg); !slices.Equal(got, before) {
+		t.Fatalf("the other machine wrote to the store: %v", got)
+	}
+	// The head moves on: the token is void.
+	run(t, dbA, "INSERT INTO t VALUES (2)")
+	syncNow(t, a)
+	if _, err := New(context.Background(), other, cfg.with(TakeOver(ow.Token))); !errors.As(err, &ow) {
+		t.Fatalf("Start with a token the head moved past: %v, want ErrOtherWriter", err)
+	}
+	b := newReplica(t, other, cfg.with(TakeOver(ow.Token)))
+	if s := b.Status(); s.Restores != 1 {
+		t.Fatalf("status %+v, want a restore", s)
+	}
+	dbB := openDB(t, other)
+	var n int
+	if err := dbB.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("restored %d rows, %v", n, err)
+	}
+	run(t, dbB, "INSERT INTO t VALUES (3)")
+	syncNow(t, b)
+	run(t, dbA, "INSERT INTO t VALUES (4)")
+	if err := a.Sync(context.Background()); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Sync of the machine taken over: %v", err)
+	}
+	if _, err := dbA.Exec("INSERT INTO t VALUES (5)"); !errors.Is(err, ErrStopped) || !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("a write to the machine taken over: %v, want ErrStopped", err)
+	}
+	var rows int
+	if err := dbA.QueryRow("SELECT count(*) FROM t").Scan(&rows); err != nil || rows != 3 {
+		t.Fatalf("a read of the machine taken over: %d rows, %v", rows, err)
+	}
+	sameAs(t, cfg, other)
+	fork := a.Status().Uploaded
+	if err := a.Close(); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Close of the machine taken over: %v", err)
+	}
+	// Restarted, the machine taken over is refused, with its fork point.
+	// Its writes stay stopped in this process: the restart is of a copy of
+	// its files, as a new process finds them.
+	again := filepath.Join(t.TempDir(), "again")
+	copyDir(t, again, filepath.Dir(name))
+	_, err = New(context.Background(), filepath.Join(again, "x.db"), cfg)
+	if !errors.As(err, &ow) || ow.Fork == nil || ow.Fork.TXID != fork {
+		t.Fatalf("restart of the machine taken over: %v, want ErrOtherWriter with the fork", err)
+	}
+}
+
+// AlwaysTakeOver takes the replica over with no token into an empty
+// database, and changes nothing for one that holds data.
+func TestAlwaysTakeOver(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "x.db")
+	a := newReplica(t, name, cfg)
+	dbA := openDB(t, name)
+	run(t, dbA, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, a)
+	a.Close()
+
+	full := filepath.Join(t.TempDir(), "x.db")
+	setUp(t, full, "INSERT INTO t VALUES ('mine')")
+	if _, err := New(context.Background(), full, cfg.with(AlwaysTakeOver())); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("AlwaysTakeOver with data: %v, want ErrOtherWriter", err)
+	}
+	other := filepath.Join(t.TempDir(), "x.db")
+	b := newReplica(t, other, cfg.with(AlwaysTakeOver()))
+	syncNow(t, b)
+	sameAs(t, cfg, other)
+	if _, err := New(context.Background(), name, cfg); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("the machine taken over: %v, want ErrOtherWriter", err)
+	}
+}
+
+// A database replaced while replication was off is refused with
+// ErrDiverged, which says where each is. Its token puts the database after
+// the replica, whose states before stay.
 func TestDiverged(t *testing.T) {
 	cfg := testConfig(t)
 	dir := t.TempDir()
-	first, second := filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")
-	r := newReplica(t, first, cfg)
-	db := openDB(t, first)
+	name := filepath.Join(dir, "a.db")
+	r := newReplica(t, name, cfg)
+	db := openDB(t, name)
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES ('a')")
 	syncNow(t, r)
 	end := r.Status().Uploaded
+	want := dump(t, name)
+	db.Close()
+	r.Close()
 
-	setUp(t, second, "INSERT INTO t VALUES ('b')")
-	_, err := New(context.Background(), second, cfg)
-	if !errors.Is(err, ErrDiverged) {
-		t.Fatalf("Start of another database: %v, want ErrDiverged", err)
+	other := filepath.Join(dir, "b.db")
+	setUp(t, other, "INSERT INTO t VALUES ('b')")
+	for _, f := range []string{"", "-wal", "-shm"} {
+		os.Remove(name + f)
 	}
-	for _, want := range []string{ltx.TXID(end).String(), realPath(t, second), "replica.RemoveLocal", cfg.URL,
-		"before anything writes to the database, migrations too", "only goes forward"} {
+	if err := os.Rename(other, name); err != nil {
+		t.Fatal(err)
+	}
+	_, err := New(context.Background(), name, cfg)
+	var dv *DivergedError
+	if !errors.As(err, &dv) || dv.Token == "" || dv.End.TXID != end {
+		t.Fatalf("Start of another database: %v, want ErrDiverged with a token", err)
+	}
+	for _, want := range []string{fmt.Sprint(end), realPath(t, name), "replica.AcceptLocal", "replica.RemoveLocal", cfg.URL} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the error does not say %s: %v", want, err)
 		}
 	}
-
-}
-
-// realPath is the name SQLite gives the file name.
-func realPath(t *testing.T, name string) string {
-	t.Helper()
-	db := openDB(t, name)
-	var path string
-	if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&path); err != nil {
-		t.Fatal(err)
+	r = newReplica(t, name, cfg.with(AcceptLocal(dv.Token)))
+	syncNow(t, r)
+	if txid := sameAs(t, cfg, name); txid != end+1 {
+		t.Fatalf("the replica ends at TXID %d, want %d", txid, end+1)
 	}
-	db.Close()
-	return path
+	if out, _ := restoreTo(t, cfg, restoreAt{TXID: end}); dump(t, out) != want {
+		t.Fatal("the end before AcceptLocal does not restore")
+	}
+	// The TXIDs go on with no gap.
+	run(t, openDB(t, name), "INSERT INTO t VALUES ('c')")
+	syncNow(t, r)
+	sameAs(t, cfg, name)
 }
 
-// Staged files of another replica start over at TXID 1 in an empty one.
+// A machine that wrote a replica and starts with an empty path makes a
+// new replica of its database, and says so with EventNewReplica.
 func TestNewReplica(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "x.db")
@@ -554,15 +407,28 @@ func TestNewReplica(t *testing.T) {
 		run(t, db, fmt.Sprintf("CREATE TABLE t%d(x)", i))
 		syncNow(t, r)
 	}
+	end := r.Status().Uploaded
+	old := r.Status().Replica
 	db.Close()
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	moved := testConfig(t)
-	r = newReplica(t, name, moved)
+	to := moved(t, cfg, "new")
+	events := make(chan Event, 16)
+	r = newReplica(t, name, to.with(OnEvent(func(e Event) { events <- e })))
 	syncNow(t, r)
-	if txid := sameAs(t, moved, name); txid != 1 {
-		t.Fatalf("the new replica ends at TXID %s, want 1", txid)
+	if txid := sameAs(t, to, name); txid != 1 {
+		t.Fatalf("the new replica ends at TXID %d, want 1", txid)
+	}
+	r.Close()
+	for e := range events {
+		if e.Kind != EventNewReplica {
+			continue
+		}
+		if e.OldURL != cfg.URL || e.OldReplica != old || e.OldEnd == 0 || e.OldEnd > end || e.Replica == "" || e.Replica == old {
+			t.Fatalf("event %+v", e)
+		}
+		return
 	}
 }
 
@@ -608,83 +474,41 @@ func sameFile(t *testing.T, a, b string) {
 	}
 }
 
-// A store that lists an empty replica and refuses every write: the error of
-// the uploads is in the status, with no secret, and Close does not wait on
-// it.
+// A store that refuses every write once started: the error of the uploads
+// is in the status, and Close does not wait on it.
 func TestStatusErr(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method == http.MethodGet && req.URL.Query().Get("list-type") == "2" {
-			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`)
-			return
-		}
-		w.WriteHeader(http.StatusForbidden)
-		fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
-	}))
-	defer srv.Close()
-	const secret = "secret-0123456789"
-	cfg := config{
-		URL:          "s3://bucket/app.db?endpoint=" + url.QueryEscape(srv.URL),
-		Credentials:  StaticCredentials(Credentials{AccessKeyID: "key", SecretAccessKey: secret}),
-		AllowHTTP:    true,
-		SingleWriter: true,
-		SyncInterval: time.Hour,
-	}
+	cfg, cnt := countingStore(t, testConfig(t))
 	name := filepath.Join(t.TempDir(), "x.db")
 	r, err := New(context.Background(), name, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	cnt.down.Store(1)
+	db := openDB(t, name)
+	run(t, db, "CREATE TABLE t(x)")
 	if err := r.Sync(context.Background()); err == nil {
 		t.Fatal("Sync to a store that refuses writes: no error")
 	}
 	s := r.Status()
-	if s.Err == nil || s.Uploaded != 0 || s.Staged != 1 {
+	if s.Err == nil || s.Uploaded != 1 || s.Staged != 2 || s.Phase != PhaseReplicating {
 		t.Fatalf("status %+v", s)
-	}
-	if strings.Contains(fmt.Sprintf("%v %+v", s.Err, s), secret) {
-		t.Fatalf("the status shows the secret: %v", s.Err)
 	}
 	start := time.Now()
 	if err := r.Close(); err == nil {
 		t.Fatal("Close with nothing uploaded: no error")
 	}
-	if d := time.Since(start); d > 5*time.Second {
+	if d := time.Since(start); d > closeTime+5*time.Second {
 		t.Fatalf("Close took %v", d)
 	}
 }
 
-// lockedBuilder is a strings.Builder that OnError writes to from the
-// background too.
-type lockedBuilder struct {
-	mu sync.Mutex
-	b  strings.Builder
-}
-
-func (l *lockedBuilder) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.Write(p)
-}
-
-func (l *lockedBuilder) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.String()
-}
-
-// No secret and no session token in what a program sees: the errors of New,
-// Sync, Close and Restore, the errors given to OnError, the status, and the
-// Config printed, against a store that puts the request's headers in its
-// errors.
+// No secret and no session token in what a program sees: the errors of
+// Start, RestoreFile and Verify, and the Config printed, against a store
+// that puts the request's headers in its errors.
 func TestNoSecrets(t *testing.T) {
 	const secret, token = "secret-0123456789", "token-0123456789"
-	var listOK atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		io.Copy(io.Discard, req.Body)
-		if listOK.Load() && req.Method == http.MethodGet && req.URL.Query().Get("list-type") == "2" {
-			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`)
-			return
-		}
 		w.WriteHeader(http.StatusForbidden)
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidToken</Code><Message>%s %s</Message></Error>`,
 			req.Header.Get("X-Amz-Security-Token"), req.Header.Get("Authorization"))
@@ -700,27 +524,14 @@ func TestNoSecrets(t *testing.T) {
 	}
 	fmt.Fprintf(&seen, "%v %+v %#v\n", cfg, cfg, cfg)
 	name := filepath.Join(t.TempDir(), "x.db")
-	// The probe fails.
 	if _, err := New(context.Background(), name, cfg); err == nil {
 		t.Fatal("New against a store that refuses all: no error")
 	} else {
 		fmt.Fprintln(&seen, err)
 	}
-	// Listing works, writes fail.
-	listOK.Store(true)
-	cfg.SingleWriter = true
-	r, err := New(context.Background(), name, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db := openDB(t, name)
-	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
-	fmt.Fprintln(&seen, r.Sync(context.Background()))
-	time.Sleep(100 * time.Millisecond)
-	fmt.Fprintf(&seen, "%v %+v\n", r.Status(), r.Status())
-	fmt.Fprintln(&seen, r.Close())
-	listOK.Store(false)
-	_, err = restore(context.Background(), filepath.Join(t.TempDir(), "out.db"), cfg, restoreAt{})
+	_, err := restoreOut(context.Background(), filepath.Join(t.TempDir(), "out.db"), cfg, restoreAt{})
+	fmt.Fprintln(&seen, err)
+	_, err = Verify(context.Background(), cfg.store())
 	fmt.Fprintln(&seen, err)
 	out := seen.String()
 	if !strings.Contains(out, "InvalidToken") {
@@ -733,118 +544,22 @@ func TestNoSecrets(t *testing.T) {
 	}
 }
 
-// A replicator cut off from the store while another one, from the same
-// history, uploads, compacts and deletes the level 0 files it would write
-// over: once back, it stops with ErrConflict and publishes nothing.
-func TestStaleReplicator(t *testing.T) {
-	cfg := testConfig(t)
-	name := filepath.Join(t.TempDir(), "x.db")
-	r := newReplica(t, name, cfg)
-	db := openDB(t, name)
-	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES ('both')")
-	db.Close()
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	base := ltx.TXID(r.Status().Uploaded)
-	other := copyDB(t, name)
-
-	cfgA := cfg
-	cfgA.schedule = func(s *schedule) {
-		s.levels = []time.Duration{50 * time.Millisecond, time.Hour}
-		s.keepL0 = 100 * time.Millisecond
-	}
-	cfgB, cnt := countingStore(t, cfg)
-	cfgB.schedule = func(s *schedule) { s.recheck = 50 * time.Millisecond }
-	a := newReplica(t, name, cfgA)
-	b := newReplica(t, other, cfgB)
-	cnt.down.Store(1)
-	dbB := openDB(t, other)
-	run(t, dbB, "INSERT INTO t VALUES ('b')")
-
-	// A goes on until the level 0 file of base+1 is gone.
-	c, path := client(t, cfg)
-	key := levelKey(path, 0, base+1, base+1)
-	dbA := openDB(t, name)
-	gone := false
-	for i := 0; !gone && i < 200; i++ {
-		run(t, dbA, "INSERT INTO t VALUES ('a')")
-		syncNow(t, a)
-		time.Sleep(20 * time.Millisecond)
-		_, err := c.Head(context.Background(), key)
-		gone = errors.Is(err, s3.ErrNotFound)
-	}
-	if !gone {
-		t.Fatal("the level 0 file was not deleted")
-	}
-
-	cnt.down.Store(0)
-	if err := b.Sync(context.Background()); !errors.Is(err, ErrConflict) {
-		t.Fatalf("the replicator cut off: %v, want ErrConflict", err)
-	}
-	if _, err := c.Head(context.Background(), key); !errors.Is(err, s3.ErrNotFound) {
-		t.Fatalf("%s is back: %v", key, err)
-	}
-	syncNow(t, a)
-	out, _ := restoreTo(t, cfg, restoreAt{})
-	if dump(t, out) != dump(t, name) {
-		t.Fatal("the replica is not the first replicator's database")
-	}
-}
-
-// An upload whose answer was lost is the replicator's own: the check that
-// the replica ends where the replicator left it does not take it for
-// another replicator's, however long the store was away.
-func TestRecheckLostAnswer(t *testing.T) {
-	cfg, cnt := countingStore(t, testConfig(t))
-	cfg.manual = true // no upload but the Syncs of the test
-	var clock atomic.Int64
-	clock.Store(time.Now().UnixNano())
-	cfg.schedule = func(s *schedule) {
-		s.levels = nil
-		s.now = func() time.Time { return time.Unix(0, clock.Load()) }
-	}
-	name := filepath.Join(t.TempDir(), "x.db")
-	r := newReplica(t, name, cfg)
-	db := openDB(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	syncNow(t, r)
-
-	// The clock stands still: the upload comes before any check.
-	cnt.down.Store(3)
-	run(t, db, "INSERT INTO t VALUES (1)")
-	if err := r.Sync(context.Background()); err == nil {
-		t.Fatal("Sync got an answer the store did not send")
-	}
-	cnt.down.Store(0)
-	c, path := client(t, cfg)
-	lost := ltx.TXID(r.Status().Uploaded) + 1
-	if _, err := c.Head(context.Background(), levelKey(path, 0, lost, lost)); err != nil {
-		t.Fatalf("the store did not take the upload whose answer was lost: %v", err)
-	}
-
-	clock.Add(int64(2 * r.sched.recheck))
-	run(t, db, "INSERT INTO t VALUES (2)")
-	syncNow(t, r)
-	if err := r.Status().Err; err != nil {
-		t.Fatal(err)
-	}
-	out, _ := restoreTo(t, cfg, restoreAt{})
-	if dump(t, out) != dump(t, name) {
-		t.Fatal("the replica is not the database")
-	}
-}
-
 // Close uploads what it staged before another process can stage the
 // database: the staging folder stays locked until then.
 func TestCloseHoldsStaging(t *testing.T) {
 	base := testConfig(t)
 	cfg, cnt := countingStore(t, base)
 	cfg.manual = true // the PUTs watched are the ones of Close
+	var put func(string)
 	// Close uploads what is staged before it closes the capturer: that
-	// upload fails, and the PUTs watched come after the capturer closed.
-	p := &failOnce{CredentialsProvider: cfg.Credentials}
-	cfg.Credentials = p
+	// upload fails, and the PUTs watched come after the capturer closed,
+	// when another Start of the file in this process takes the lock.
+	cfg = cfg.with(func(o *options) {
+		o.closeHook = func() {
+			cnt.down.Store(0)
+			cnt.put.Store(&put)
+		}
+	})
 	name := filepath.Join(t.TempDir(), "x.db")
 	r := newReplica(t, name, cfg)
 	if err := r.Sync(context.Background()); err != nil {
@@ -854,11 +569,9 @@ func TestCloseHoldsStaging(t *testing.T) {
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
 	db.Close()
 
-	other := base
-	other.SingleWriter = true
 	var newErr error
 	tried := false
-	put := func(string) {
+	put = func(string) {
 		if tried {
 			return
 		}
@@ -867,19 +580,15 @@ func TestCloseHoldsStaging(t *testing.T) {
 		// It waits for the lock, which Close holds while it uploads.
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
-		if s, newErr = New(ctx, name, other); newErr == nil {
+		if s, newErr = New(ctx, name, base); newErr == nil {
 			s.Close()
 		}
 	}
-	cnt.put.Store(&put)
-	p.fail.Store(true)
+	cnt.down.Store(1)
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
 	cnt.put.Store(nil)
-	if p.fail.Load() {
-		t.Fatal("Close asked for no credentials")
-	}
 	if !tried {
 		t.Fatal("Close uploaded nothing")
 	}
@@ -890,6 +599,7 @@ func TestCloseHoldsStaging(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
+	sameAs(t, cfg, name)
 }
 
 // Close ends a Sync whose upload hangs before it lets another process stage
@@ -934,5 +644,192 @@ func TestCloseEndsSync(t *testing.T) {
 	}
 	if err := r.Sync(context.Background()); err == nil {
 		t.Fatal("Sync after Close")
+	}
+}
+
+// The head lost while the machine writes: it stops with ErrHeadMissing,
+// and a Start finds the head missing and writes nothing.
+func TestHeadDeleted(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	db := openDB(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	c, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(context.Background(), path+"/head"); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	if err := r.Sync(context.Background()); !errors.Is(err, ErrHeadMissing) || !errors.Is(err, ErrStopped) {
+		t.Fatalf("Sync with the head gone: %v, want ErrHeadMissing", err)
+	}
+	if _, err := db.Exec("INSERT INTO t VALUES (2)"); !errors.Is(err, ErrStopped) {
+		t.Fatalf("a write once stopped: %v", err)
+	}
+	before := keys(t, cfg)
+	other := filepath.Join(t.TempDir(), "x.db")
+	if _, err := New(context.Background(), other, cfg); !errors.Is(err, ErrHeadMissing) {
+		t.Fatalf("Start with the head gone: %v, want ErrHeadMissing", err)
+	}
+	if got := keys(t, cfg); !slices.Equal(got, before) {
+		t.Fatalf("Start wrote %v", got)
+	}
+}
+
+// A staged file damaged on the local disk before its upload is never
+// uploaded: one byte of its pages changed (its header and trailer as they
+// were), the file cut shorter than a header and a trailer, or a byte of its
+// header changed. The database as it is goes up as a full copy in its
+// place, told as one (Status, EventFullCopy), Sync returns nil, and the
+// replica restores to the database. The damage hits the first file of a
+// round, or one after a good one.
+func TestDamagedStagedFile(t *testing.T) {
+	damages := []struct {
+		name   string
+		damage func([]byte) []byte
+	}{
+		{"pages", func(b []byte) []byte { b[len(b)/2] ^= 0x10; return b }},
+		{"cut", func(b []byte) []byte { return b[:lsr.HeaderSize+lsr.TrailerSize-1] }},
+		{"header", func(b []byte) []byte { b[20] ^= 1; return b }},
+	}
+	for _, d := range damages {
+		for _, before := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, %d good before", d.name, before), func(t *testing.T) {
+				cfg := testConfig(t)
+				cfg.manual = true // only Sync and Close upload
+				name := filepath.Join(t.TempDir(), "x.db")
+				r := newReplica(t, name, cfg)
+				db := openDB(t, name)
+				run(t, db, "CREATE TABLE t(x)")
+				syncNow(t, r)
+				ctx := context.Background()
+				for range before {
+					run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
+					if err := r.c.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
+				if err := r.c.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
+				f, err := capture.ReadStaged(name, r.c.Durable())
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := os.ReadFile(f.Name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(f.Name, d.damage(b), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
+				if err := r.Sync(ctx); err != nil {
+					t.Fatalf("Sync: %v", err)
+				}
+				if s := r.Status(); s.FullCopies != 1 || s.Err != nil {
+					t.Fatalf("%d full copies, error %v: want one full copy", s.FullCopies, s.Err)
+				}
+				sameAs(t, cfg, name)
+			})
+		}
+	}
+}
+
+// A full copy in place of a damaged staged file that cannot be written
+// leaves staging where it was: the next upload finds the damaged file
+// again, and the commits after it reach the replica, the one in the
+// damaged file too.
+func TestDamagedStagedFileCopyFails(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.manual = true // only Sync and Close upload
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	db := openDB(t, name)
+	run(t, db, "CREATE TABLE a(x)", "CREATE TABLE b(x)")
+	syncNow(t, r)
+	ctx := context.Background()
+	run(t, db, "INSERT INTO a VALUES (1)")
+	if err := r.c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f, err := capture.ReadStaged(name, r.c.Durable())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(f.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)-1] ^= 1
+	if err := os.WriteFile(f.Name, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The full copy is written under this name first.
+	if err := os.Mkdir(f.Name+".tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Sync(ctx); err == nil {
+		t.Fatal("Sync with the full copy failing returned nil")
+	}
+	if err := os.Remove(f.Name + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO b VALUES (2)")
+	if err := r.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	sameAs(t, cfg, name)
+}
+
+// A replicator that was taken over keeps the lock of its staging folder
+// until the process ends (design 6.6), also once its database is closed
+// and nothing of it is left for the collector to keep.
+func TestTakenOverKeepsLock(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "a.db")
+	takenOverAndClosed(t, cfg, name)
+	for range 3 {
+		runtime.GC()
+		time.Sleep(10 * time.Millisecond)
+	}
+	lk, err := capture.TryLockStaging(name)
+	if err == nil {
+		lk.Unlock()
+		t.Fatal("the lock of the staging folder went with the replicator taken over")
+	}
+	if !errors.Is(err, capture.ErrStagedElsewhere) {
+		t.Fatal(err)
+	}
+}
+
+// takenOverAndClosed replicates the database name, has an empty database
+// take the replica over, and closes the first, keeping nothing of it.
+func takenOverAndClosed(t *testing.T, cfg config, name string) {
+	ctx := context.Background()
+	a, err := startReplica(ctx, name, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	if err := a.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b, err := startReplica(ctx, filepath.Join(t.TempDir(), "b.db"), cfg.with(AlwaysTakeOver()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Sync after the takeover: %v, want ErrTakenOver", err)
+	}
+	if err := a.Close(); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Close: %v, want ErrTakenOver", err)
 	}
 }

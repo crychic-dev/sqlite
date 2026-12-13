@@ -29,12 +29,19 @@ type Event struct {
 	Kind  EventKind
 	Path  string // the database
 	Time  time.Time
-	Err   error // for the kinds that fail, and why a full copy was staged
+	Err   error // for the kinds that fail, why a full copy was staged, and why replication stopped
 	Point Point // for EventRestored and EventFullCopy
+	// For EventNewReplica: the replica this machine wrote before (its URL,
+	// its ID, and a TXID it ends at or after: the end this machine wrote
+	// down before its last write of the head), and the ID of the new one.
+	OldURL     string
+	OldReplica string
+	OldEnd     uint64
+	Replica    string
 }
 
-// LogValue gives the event to log/slog as a group: kind and path, and
-// txid and err when the event has them.
+// LogValue gives the event to log/slog as a group: kind and path, txid
+// and err when the event has them, and the replicas of EventNewReplica.
 func (e Event) LogValue() slog.Value {
 	attrs := []slog.Attr{slog.String("kind", e.Kind.String()), slog.String("path", e.Path)}
 	if e.Point.TXID > 0 {
@@ -42,6 +49,10 @@ func (e Event) LogValue() slog.Value {
 	}
 	if e.Err != nil {
 		attrs = append(attrs, slog.String("err", e.Err.Error()))
+	}
+	if e.Kind == EventNewReplica {
+		attrs = append(attrs, slog.String("old_url", e.OldURL), slog.String("old_replica", e.OldReplica),
+			slog.Uint64("old_end", e.OldEnd), slog.String("replica", e.Replica))
 	}
 	return slog.GroupValue(attrs...)
 }
@@ -51,17 +62,19 @@ type EventKind int
 
 const (
 	EventRestored       EventKind = iota // Start restored the latest state into the database
-	EventFullCopy                        // a full copy was staged: Err says why
+	EventFullCopy                        // a full copy was staged: Err says why, a *CutError when a failed sync of the WAL cut commits the replica holds
 	EventUploadFailed                    // the work in the background failed and is tried again: the first failure, then once a minute at most
 	EventUploadsResumed                  // uploads go through again
 	EventStagingFull                     // staging stopped at StagingLimit
-	EventConflict                        // another replicator wrote to the replica: uploads stopped
+	EventTakenOver                       // another machine took the replica over: replication stopped, and writes to the database in this process fail (Err is a *TakenOverError)
+	EventStopped                         // replication stopped for another reason (Err), such as a missing head: writes to the database in this process fail
+	EventNewReplica                      // this machine, which wrote another replica, made a new one at an empty path: OldURL, OldReplica, OldEnd and Replica say which
 	EventTookOver                        // this process took over from another of this machine
 	EventTakeoverFailed                  // this process could not take over from another of this machine, and tries again: the first failure, then once a minute at most
 )
 
-var eventNames = [...]string{"restored", "full-copy", "upload-failed", "uploads-resumed", "staging-full", "conflict",
-	"took-over", "takeover-failed"}
+var eventNames = [...]string{"restored", "full-copy", "upload-failed", "uploads-resumed", "staging-full", "taken-over",
+	"stopped", "new-replica", "took-over", "takeover-failed"}
 
 func (k EventKind) String() string {
 	if k >= 0 && int(k) < len(eventNames) {
@@ -74,30 +87,20 @@ func (k EventKind) String() string {
 type Phase int
 
 const (
-	PhaseStarting     Phase = iota // Start runs: checks, or restores
-	PhaseWaitingLease              // Start waits for the lease another machine holds
-	PhaseReplicating               // this process uploads
-	PhaseFollowing                 // another process of this machine uploads (State.Replicator)
-	PhaseStopped                   // uploads stopped for good (ErrConflict): State.Err says why
-	PhaseClosed                    // db.Close ended it
+	PhaseStarting    Phase = iota // Start runs: checks, or restores
+	PhaseReplicating              // this process uploads
+	PhaseFollowing                // another process of this machine uploads (State.Replicator)
+	PhaseStopped                  // replication stopped for good, and writes to the database in this process fail: State.Err says why
+	PhaseClosed                   // db.Close ended it
 )
 
-var phaseNames = [...]string{"starting", "waiting-lease", "replicating", "following", "stopped", "closed"}
+var phaseNames = [...]string{"starting", "replicating", "following", "stopped", "closed"}
 
 func (p Phase) String() string {
 	if p >= 0 && int(p) < len(phaseNames) {
 		return phaseNames[p]
 	}
 	return "unknown"
-}
-
-// LeaseStatus is how the lease of the replica stands. Without Lease it is
-// nil.
-type LeaseStatus struct {
-	Holder     string // host:pid, this process when it holds it
-	Generation int64
-	Renewed    time.Duration // since the last renewal this machine saw
-	Refusing   bool          // writes are refused (ErrLeaseLost)
 }
 
 // notifier gives the events of a database to OnEvent: in a goroutine of its

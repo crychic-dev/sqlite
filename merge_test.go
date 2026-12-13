@@ -1384,6 +1384,67 @@ func TestWriteAfterSchemaChange(t *testing.T) {
 	}
 }
 
+// A connection keeps the schema it last read until it next steps a
+// statement, and SQLite fails some statements as it prepares them against
+// that old schema, without reading it again: an INSERT with a count of
+// values that fits the old table and not the new. A write merged into the
+// batch of such a connection gets what it gets alone on its own connection,
+// which has read the new schema, and not the error of the old one.
+func TestMergeRunnerOldSchema(t *testing.T) {
+	db := mOpen(t, "file:"+mPath(t)+"?_pragma=journal_mode(WAL)")
+	mExec(t, db, `CREATE TABLE t(a, b, c)`)
+	ctx := t.Context()
+	runner, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Close()
+	caller, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer caller.Close()
+	var n int
+	if err := runner.QueryRowContext(ctx, `SELECT count(*) FROM t`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	mExec(t, caller, `BEGIN; DROP TABLE t; CREATE TABLE t(a, b); COMMIT`)
+	// The transaction of runner steps nothing, so its schema stays the old
+	// one as it runs the batch of the insert at its commit.
+	tx, err := runner.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := caller.ExecContext(ctx, `INSERT INTO t VALUES (1, 2)`)
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for waiting() == 0 {
+		select {
+		case err := <-done:
+			tx.Rollback()
+			t.Fatalf("the insert did not wait for the lock (it returned %v)", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			tx.Rollback()
+			t.Fatal("the insert never waited for the lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("insert behind a connection with the old schema: %v", err)
+	}
+	if got := mCount(t, db, `SELECT count(*) FROM t WHERE a = 1 AND b = 2`); got != 1 {
+		t.Fatalf("%d rows inserted, want 1", got)
+	}
+}
+
 // queue runs f(0) to f(n-1) at once while holder holds the write lock in a
 // transaction (which wrote a row of h), and commits once all n wait.
 func queue(t *testing.T, holder *sql.DB, n int, f func(i int) error) {

@@ -26,6 +26,18 @@ type PutOptions struct {
 	// IfNoneMatch writes the object only if the key has none: Put fails
 	// with ErrPreconditionFailed when it has.
 	IfNoneMatch bool
+	// IfMatch, when not nil, writes the object only if the key holds an
+	// object of this ETag, given as the store gives it (with its quotes):
+	// Put fails with ErrPreconditionFailed when it holds another, and with a
+	// 404 (AWS) or a 412 when it holds none. Only one PUT takes it, not a
+	// multipart upload, and not with IfNoneMatch. An empty ETag is refused,
+	// and nothing is sent: a write without its condition could write over
+	// any object.
+	IfMatch *string
+	// Once sends each request one time, never again after an error. The
+	// replicator finds out what became of a write of the head by reading
+	// the head, so it sends each one once.
+	Once bool
 	// Multipart sends the object as a multipart upload even when it fits
 	// one PUT, as one part: a probe of whether the store makes the
 	// completion of an upload conditional too.
@@ -58,46 +70,66 @@ func (o PutOptions) header() (http.Header, error) {
 // to abort: a lifecycle rule of the bucket (AbortIncompleteMultipartUpload)
 // removes its parts. body must not change during the call.
 func (c *Client) Put(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions) error {
+	_, err := c.PutObject(ctx, key, body, size, opt)
+	return err
+}
+
+// PutObject is Put, and gives the ETag the store answered for the object
+// it wrote.
+func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions) (etag string, err error) {
 	if err := checkKey(key); err != nil {
-		return err
+		return "", err
 	}
 	if size < 0 {
-		return fmt.Errorf("s3: PUT %s: a size of %d", key, size)
+		return "", fmt.Errorf("s3: PUT %s: a size of %d", key, size)
 	}
 	h, err := opt.header()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if size > c.partSize || opt.Multipart && size > 0 {
-		return c.putParts(ctx, key, body, size, opt.IfNoneMatch, h)
+	multipart := size > c.partSize || opt.Multipart && size > 0
+	switch {
+	case opt.IfMatch != nil && opt.IfNoneMatch:
+		return "", fmt.Errorf("s3: PUT %s: both If-Match and If-None-Match", key)
+	case opt.IfMatch != nil && *opt.IfMatch == "":
+		return "", fmt.Errorf("s3: PUT %s: If-Match with no ETag", key)
+	case opt.IfMatch != nil && multipart:
+		return "", fmt.Errorf("s3: PUT %s: If-Match with a multipart upload", key)
+	}
+	if multipart {
+		return c.putParts(ctx, key, body, size, opt.IfNoneMatch, opt.Once, h)
 	}
 	hash, err := hashOf(body, 0, size)
 	if err != nil {
-		return fmt.Errorf("s3: PUT %s: reading the body: %w", key, err)
+		return "", fmt.Errorf("s3: PUT %s: reading the body: %w", key, err)
 	}
 	if opt.IfNoneMatch {
 		h.Set("If-None-Match", "*")
 	}
-	resp, err := c.do(ctx, request{op: "PUT", method: http.MethodPut, key: key, header: h, body: body, size: size, hash: hash})
-	if err != nil {
-		return err
+	if opt.IfMatch != nil {
+		h.Set("If-Match", *opt.IfMatch)
 	}
+	resp, err := c.do(ctx, request{op: "PUT", method: http.MethodPut, key: key, header: h, body: body, size: size, hash: hash, once: opt.Once})
+	if err != nil {
+		return "", err
+	}
+	etag = resp.Header.Get("ETag")
 	done(resp)
-	return nil
+	return etag, nil
 }
 
 // putParts writes the object in parts: at most 10000, of partSize or more.
-func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, ifNoneMatch bool, h http.Header) (err error) {
+func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, ifNoneMatch, once bool, h http.Header) (etag string, err error) {
 	partSize := max(c.partSize, (size+9999)/10000)
-	resp, err := c.do(ctx, request{op: "CreateMultipartUpload", method: http.MethodPost, key: key, query: query("uploads", ""), header: h})
+	resp, err := c.do(ctx, request{op: "CreateMultipartUpload", method: http.MethodPost, key: key, query: query("uploads", ""), header: h, once: once})
 	if err != nil {
-		return err
+		return "", err
 	}
 	var created struct{ UploadId string }
 	err = readXML(resp, 64<<10, &created)
 	done(resp)
 	if err != nil || created.UploadId == "" {
-		return fmt.Errorf("s3: CreateMultipartUpload %s: no upload ID in the answer (%v)", key, err)
+		return "", fmt.Errorf("s3: CreateMultipartUpload %s: no upload ID in the answer (%v)", key, err)
 	}
 	id := created.UploadId
 	shown := scrub(resp.Request, id) // in an error
@@ -126,19 +158,19 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		num := len(parts) + 1
 		hash, err := hashOf(body, off, n)
 		if err != nil {
-			return fmt.Errorf("s3: UploadPart %s: reading the body: %w", key, err)
+			return "", fmt.Errorf("s3: UploadPart %s: reading the body: %w", key, err)
 		}
 		resp, err := c.do(ctx, request{op: "UploadPart", method: http.MethodPut, key: key,
-			query: query("partNumber", strconv.Itoa(num), "uploadId", id), body: body, off: off, size: n, hash: hash})
+			query: query("partNumber", strconv.Itoa(num), "uploadId", id), body: body, off: off, size: n, hash: hash, once: once})
 		if err != nil {
-			return err
+			return "", err
 		}
-		etag := resp.Header.Get("ETag")
+		partETag := resp.Header.Get("ETag")
 		done(resp)
-		if etag == "" {
-			return fmt.Errorf("s3: UploadPart %s: no ETag in the answer of part %d", key, num)
+		if partETag == "" {
+			return "", fmt.Errorf("s3: UploadPart %s: no ETag in the answer of part %d", key, num)
 		}
-		parts = append(parts, part{num, etag})
+		parts = append(parts, part{num, partETag})
 	}
 
 	doc, err := xml.Marshal(struct {
@@ -146,7 +178,7 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		Parts   []part   `xml:"Part"`
 	}{Parts: parts})
 	if err != nil {
-		return err
+		return "", err
 	}
 	ch := http.Header{}
 	if ifNoneMatch {
@@ -154,21 +186,24 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 	}
 	sum := sha256.Sum256(doc)
 	resp, err = c.do(ctx, request{op: "CompleteMultipartUpload", method: http.MethodPost, key: key, query: query("uploadId", id),
-		header: ch, body: bytes.NewReader(doc), size: int64(len(doc)), hash: hex.EncodeToString(sum[:])})
+		header: ch, body: bytes.NewReader(doc), size: int64(len(doc)), hash: hex.EncodeToString(sum[:]), once: once})
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer done(resp)
 	// The store can answer 200 and still fail: the error is then the body.
 	answer, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return fmt.Errorf("s3: CompleteMultipartUpload %s: %w: %w", key, ErrNoAnswer, err)
+		return "", fmt.Errorf("s3: CompleteMultipartUpload %s: %w: %w", key, ErrNoAnswer, err)
 	}
-	var root struct{ XMLName xml.Name }
+	var root struct {
+		XMLName xml.Name
+		ETag    string
+	}
 	if xml.Unmarshal(answer, &root) != nil || root.XMLName.Local != "CompleteMultipartUploadResult" {
-		return c.errorOf(resp, "CompleteMultipartUpload", key, answer)
+		return "", c.errorOf(resp, "CompleteMultipartUpload", key, answer)
 	}
-	return nil
+	return root.ETag, nil
 }
 
 // Get reads the object at key: n bytes from byte off, or all from off when
@@ -210,6 +245,27 @@ func (c *Client) Get(ctx context.Context, key string, off, n int64) (io.ReadClos
 		}
 	}
 	return resp.Body, nil
+}
+
+// GetObject reads the whole object at key and its ETag. An object larger
+// than limit bytes is an error.
+func (c *Client) GetObject(ctx context.Context, key string, limit int64) (body []byte, etag string, err error) {
+	if err := checkKey(key); err != nil {
+		return nil, "", err
+	}
+	resp, err := c.do(ctx, request{op: "GET", method: http.MethodGet, key: key})
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("s3: GET %s: %w: %w", key, ErrNoAnswer, err)
+	}
+	if int64(len(body)) > limit {
+		return nil, "", fmt.Errorf("s3: GET %s: larger than %d bytes", key, limit)
+	}
+	return body, resp.Header.Get("ETag"), nil
 }
 
 // contentRange reads "bytes <start>-<end>/<total>".

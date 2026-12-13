@@ -6,53 +6,33 @@
 package replica
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/superfly/ltx"
-
-	"github.com/liustack/sqlite/replica/internal/capture"
-	"github.com/liustack/sqlite/replica/internal/s3"
+	"github.com/liustack/sqlite/replica/internal/history"
 )
-
-// restoreTo restores the replica of cfg into a new file and returns its
-// name and the TXID restored.
-func restoreTo(t *testing.T, cfg config, opt restoreAt) (string, uint64) {
-	t.Helper()
-	out := filepath.Join(t.TempDir(), "restored.db")
-	txid, err := restore(context.Background(), out, cfg, opt)
-	if err != nil {
-		t.Fatalf("Restore %+v: %v", opt, err)
-	}
-	return out, txid
-}
 
 // A point of the history of a database: what it held at a TXID, and a
 // time after that TXID's file and before the next.
-type point struct {
+type histPoint struct {
 	txid uint64
 	at   time.Time
 	dump string
 }
 
-// history writes rounds to a replicated database, one uploaded file each,
+// writeHistory writes rounds to a replicated database, one uploaded file each,
 // and returns the points after each. A VACUUM makes the database shrink.
-func history(t *testing.T, cfg config) (string, []point) {
+func writeHistory(t *testing.T, cfg config) (string, []histPoint) {
 	t.Helper()
 	name := filepath.Join(t.TempDir(), "x.db")
 	r := newReplica(t, name, cfg)
 	db := openDB(t, name)
-	var points []point
+	var points []histPoint
 	for i, q := range []string{
 		"CREATE TABLE t(x)",
 		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 40) INSERT INTO t SELECT randomblob(3000) FROM s",
@@ -64,7 +44,7 @@ func history(t *testing.T, cfg config) (string, []point) {
 		run(t, db, q)
 		syncNow(t, r)
 		time.Sleep(2 * time.Millisecond)
-		p := point{txid: r.Status().Uploaded, at: time.Now(), dump: dump(t, name)}
+		p := histPoint{txid: r.Status().Uploaded, at: time.Now(), dump: dump(t, name)}
 		points = append(points, p)
 		if i > 0 && p.txid <= points[i-1].txid {
 			t.Fatalf("round %d: TXID %d after %d", i, p.txid, points[i-1].txid)
@@ -76,7 +56,7 @@ func history(t *testing.T, cfg config) (string, []point) {
 
 func TestRestore(t *testing.T) {
 	cfg := testConfig(t)
-	name, points := history(t, cfg)
+	name, points := writeHistory(t, cfg)
 	last := points[len(points)-1]
 
 	out, txid := restoreTo(t, cfg, restoreAt{})
@@ -123,7 +103,7 @@ func TestRestore(t *testing.T) {
 		{TXID: 1, At: time.Now()},
 	} {
 		out := filepath.Join(t.TempDir(), "restored.db")
-		if _, err := restore(ctx, out, cfg, opt); err == nil {
+		if _, err := restoreOut(ctx, out, cfg, opt); err == nil {
 			t.Fatalf("Restore %+v: no error", opt)
 		}
 		if entries, _ := os.ReadDir(filepath.Dir(out)); len(entries) != 0 {
@@ -138,10 +118,10 @@ func TestRestoreRefuses(t *testing.T) {
 	cfg := testConfig(t)
 	ctx := context.Background()
 	out := filepath.Join(t.TempDir(), "restored.db")
-	if _, err := restore(ctx, out, cfg, restoreAt{}); !errors.Is(err, ErrNoReplica) {
+	if _, err := restoreOut(ctx, out, cfg, restoreAt{}); !errors.Is(err, ErrNoReplica) {
 		t.Fatalf("Restore of an empty replica: %v", err)
 	}
-	history(t, cfg)
+	writeHistory(t, cfg)
 	for _, there := range []string{"restored.db", "restored.db-wal", "restored.db-journal"} {
 		dir := t.TempDir()
 		keep := filepath.Join(dir, there)
@@ -152,7 +132,7 @@ func TestRestoreRefuses(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := filepath.Join(dir, "restored.db")
-		if _, err := restore(ctx, out, cfg, restoreAt{}); err == nil {
+		if _, err := restoreOut(ctx, out, cfg, restoreAt{}); err == nil {
 			t.Fatalf("Restore with %s there: no error", there)
 		}
 		if b, err := os.ReadFile(keep); err != nil || string(b) != "keep" {
@@ -166,464 +146,93 @@ func TestRestoreRefuses(t *testing.T) {
 	}
 }
 
-// reencode decodes the LTX file body and encodes it again with the header
-// hdr gives and the pages page gives (in place, false drops one). With
-// fixPost the post-apply checksum follows the pages, else it is the file's.
-func reencode(t *testing.T, body []byte, hdr func(*ltx.Header), page func(pgno uint32, data []byte) bool, fixPost bool) []byte {
-	t.Helper()
-	dec := ltx.NewDecoder(bytes.NewReader(body))
-	if err := dec.DecodeHeader(); err != nil {
-		t.Fatal(err)
-	}
-	h := dec.Header()
-	if hdr != nil {
-		hdr(&h)
-	}
-	var out bytes.Buffer
-	enc, err := ltx.NewEncoder(&out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := enc.EncodeHeader(h); err != nil {
-		t.Fatal(err)
-	}
-	var change ltx.Checksum
-	data := make([]byte, h.PageSize)
-	for {
-		var ph ltx.PageHeader
-		if err := dec.DecodePage(&ph, data); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		was := ltx.ChecksumPage(ph.Pgno, data)
-		if page != nil && !page(ph.Pgno, data) {
-			change ^= was
-			continue
-		}
-		change ^= was ^ ltx.ChecksumPage(ph.Pgno, data)
-		if err := enc.EncodePage(ph, data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := dec.Close(); err != nil {
-		t.Fatal(err)
-	}
-	post := dec.Trailer().PostApplyChecksum
-	if fixPost {
-		post = (post ^ change) | ltx.ChecksumFlag
-	}
-	enc.SetPostApplyChecksum(post)
-	if err := enc.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return out.Bytes()
-}
-
-// A replica that is not whole or not right is refused, at the bad file and
-// after it, and nothing is left of the restore.
-func TestRestoreBad(t *testing.T) {
-	ctx := context.Background()
+// At gives the last state whose time is not after t, also after the clock
+// of the writer went back: the times of the states never go back, they
+// hold at the last one until the clock passes it. Before any state, At
+// says the time is before the oldest snapshot.
+func TestRestoreAtClockBack(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		point int                                    // the point whose file is spoiled, 2 when 0
-		want  string                                 // in the error
-		spoil func(t *testing.T, body []byte) []byte // nil: delete the file
+		steps []time.Duration // the clock at TXID 2 and after, from the snapshot
 	}{
-		{"gap", 0, "do not lead", nil},
-		{"crc", 0, "checksum mismatch", func(t *testing.T, body []byte) []byte {
-			body[len(body)/2] ^= 0x40
-			return body
-		}},
-		{"page", 0, "checksum after it", func(t *testing.T, body []byte) []byte {
-			// A valid file with the right post-apply checksum, but a page
-			// that is not the one written.
-			first := true
-			return reencode(t, body, nil, func(_ uint32, data []byte) bool {
-				if first {
-					data[len(data)-1] ^= 1
-					first = false
-				}
-				return true
-			}, false)
-		}},
-		{"missing", 0, "checksum after it", func(t *testing.T, body []byte) []byte {
-			first := true
-			return reencode(t, body, nil, func(uint32, []byte) bool {
-				keep := !first
-				first = false
-				return keep
-			}, true)
-		}},
-		{"hole", 1, "never written", func(t *testing.T, body []byte) []byte {
-			// The file that makes the database grow leaves out its last
-			// page, and its checksum agrees.
-			last := uint32(0)
-			reencode(t, body, nil, func(pgno uint32, _ []byte) bool { last = max(last, pgno); return true }, false)
-			return reencode(t, body, nil, func(pgno uint32, _ []byte) bool { return pgno != last }, true)
-		}},
-		{"txids", 0, "holds TXIDs", func(t *testing.T, body []byte) []byte {
-			return reencode(t, body, func(h *ltx.Header) { h.MaxTXID++ }, nil, false)
-		}},
-		{"pre", 0, "checksum before it", func(t *testing.T, body []byte) []byte {
-			return reencode(t, body, func(h *ltx.Header) { h.PreApplyChecksum ^= 1 }, nil, false)
-		}},
-		{"cut", 0, "a damaged file", func(t *testing.T, body []byte) []byte {
-			// Cut less than 8 bytes after the pages, where ltx's decoder
-			// panics.
-			for n := len(body) - 1; n > 0; n-- {
-				if _, _, err := capture.Verify(bytes.NewReader(body[:n])); err != nil && strings.Contains(err.Error(), "a damaged file") {
-					return body[:n]
-				}
-			}
-			t.Fatal("no cut that ltx panics on")
-			return nil
-		}},
-		{"corrupt", 0, "integrity_check", func(t *testing.T, body []byte) []byte {
-			// Every checksum agrees with the pages, which SQLite cannot
-			// read: a b-tree page of no type.
-			done := false
-			return reencode(t, body, nil, func(pgno uint32, data []byte) bool {
-				if pgno > 1 && !done {
-					data[0], done = 0xff, true
-				}
-				return true
-			}, true)
-		}},
+		{"back", []time.Duration{1, 3, 2, 4}},
+		{"before the snapshot", []time.Duration{-10, 5}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			clock := newClock()
+			t0 := clock.Now()
+			set := func(d time.Duration) { clock.Add(t0.Add(d).Sub(clock.Now())) }
 			cfg := testConfig(t)
-			_, points := history(t, cfg)
-			c, path := client(t, cfg)
-			if tc.point == 0 {
-				tc.point = 2
+			cfg.schedule = func(s *schedule) { quiet(s); clock.use(s) }
+			name := filepath.Join(t.TempDir(), "x.db")
+			r := newReplica(t, name, cfg)
+			for i, d := range tc.steps {
+				set(d * time.Millisecond)
+				run(t, r.db, fmt.Sprintf("CREATE TABLE t%d(x)", i))
+				syncNow(t, r)
 			}
-			bad := ltx.TXID(points[tc.point].txid)
-			key := levelKey(path, 0, bad, bad)
-			if tc.spoil == nil {
-				if err := c.Delete(ctx, key); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				body, err := c.Get(ctx, key, 0, -1)
+			ctx := context.Background()
+			end := r.Status().Uploaded
+			times := map[uint64]time.Duration{}
+			for txid := uint64(1); txid <= end; txid++ {
+				p, err := RestoreFile(ctx, filepath.Join(t.TempDir(), "x.db"), cfg.store(), AtTXID(txid))
 				if err != nil {
 					t.Fatal(err)
 				}
-				b, err := io.ReadAll(body)
-				body.Close()
-				if err != nil {
-					t.Fatal(err)
-				}
-				b = tc.spoil(t, b)
-				if err := c.Put(ctx, key, bytes.NewReader(b), int64(len(b)), s3.PutOptions{}); err != nil {
-					t.Fatal(err)
-				}
+				times[txid] = p.Time.Sub(t0)
 			}
-			for _, opt := range []restoreAt{{TXID: uint64(bad)}, {}} {
-				out := filepath.Join(t.TempDir(), "restored.db")
-				_, err := restore(ctx, out, cfg, opt)
-				if err == nil {
-					t.Fatalf("Restore %+v: no error", opt)
+			for d := -12 * time.Millisecond; d <= 6*time.Millisecond; d += time.Millisecond {
+				var want uint64
+				for txid, at := range times {
+					if at <= d {
+						want = max(want, txid)
+					}
 				}
-				t.Logf("Restore %+v: %v", opt, err)
-				// Past the bad file, it may be the check of the next.
-				if opt.TXID != 0 && !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("Restore %+v: %v, want an error about %q", opt, err, tc.want)
+				got, err := restoreOut(ctx, filepath.Join(t.TempDir(), "x.db"), cfg, restoreAt{At: t0.Add(d)})
+				switch {
+				case want == 0 && !errors.Is(err, history.ErrBeforeSnapshot):
+					t.Errorf("At %v: TXID %d, %v, want before the oldest snapshot (the times of the TXIDs %v)", d, got, err, times)
+				case want > 0 && (err != nil || got != want):
+					t.Errorf("At %v: TXID %d, %v, want %d (the times of the TXIDs %v)", d, got, err, want, times)
 				}
-				if entries, _ := os.ReadDir(filepath.Dir(out)); len(entries) != 0 {
-					t.Fatalf("Restore %+v left %v", opt, entries)
-				}
-			}
-			// Before the bad file, the replica is fine.
-			before := points[tc.point-1]
-			out, txid := restoreTo(t, cfg, restoreAt{TXID: before.txid})
-			if txid != before.txid || dump(t, out) != before.dump {
-				t.Fatalf("restored TXID %d before the bad file", txid)
 			}
 		})
 	}
 }
 
-// A restored database is replicated from where the replica ends, without
-// a full copy.
-func TestRestoreResume(t *testing.T) {
+// A WAL or a journal that comes beside the target while the restore runs,
+// or as it places the database, fails the restore, and the database it
+// placed goes: SQLite would apply that WAL to it.
+func TestRestoreTargetWALLate(t *testing.T) {
 	cfg := testConfig(t)
-	history(t, cfg)
-	out, txid := restoreTo(t, cfg, restoreAt{})
-	r := newReplica(t, out, cfg)
-	if n := r.c.FullCopies(); n != 0 {
-		t.Fatalf("%d full copies", n)
-	}
-	if s := r.Status(); s.Uploaded != txid || s.Staged != txid {
-		t.Fatalf("status %+v after restoring TXID %d", s, txid)
-	}
-	db := openDB(t, out)
-	run(t, db, "INSERT INTO t VALUES (42)")
-	syncNow(t, r)
-	if got := sameAs(t, cfg, out); uint64(got) != txid+1 {
-		t.Fatalf("the replica ends at TXID %s, want %d", got, txid+1)
-	}
-	if n := r.c.FullCopies(); n != 0 {
-		t.Fatalf("%d full copies", n)
-	}
-}
-
-// compactNow merges level from into level to, as the background work does.
-func compactNow(t *testing.T, r *testReplica, from, to int) {
-	t.Helper()
-	r.busy <- struct{}{}
-	defer func() { <-r.busy }()
-	if _, err := r.compact(context.Background(), from, to); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// The replica restores from a snapshot and compacted files, to every TXID
-// a file ends at and to every time, and a
-// database restored from a compacted file goes on replicating.
-func TestRestoreLevels(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig(t)
-	name := filepath.Join(t.TempDir(), "x.db")
-	r := newReplica(t, name, cfg)
-	db := openDB(t, name)
-	run(t, db, "CREATE TABLE t(x)")
-	var points []point
-	for i := range 12 {
-		run(t, db, fmt.Sprintf("INSERT INTO t VALUES (randomblob(%d))", 500+i*300))
-		if i == 7 {
-			run(t, db, "DELETE FROM t WHERE rowid < 4", "VACUUM")
-		}
-		syncNow(t, r)
-		time.Sleep(2 * time.Millisecond)
-		points = append(points, point{txid: r.Status().Uploaded, at: time.Now(), dump: dump(t, name)})
-		time.Sleep(2 * time.Millisecond)
-		switch i {
-		case 3:
-			compactNow(t, r, 0, snapshotLevel) // TXIDs 1 to 4ish, a snapshot
-		case 5, 9:
-			compactNow(t, r, 0, 1)
-		case 10:
-			compactNow(t, r, 1, 2)
-		}
-	}
-	// A TXID before the snapshot comes from the level 0 files.
-	if out, txid := restoreTo(t, cfg, restoreAt{TXID: points[1].txid}); txid != points[1].txid || dump(t, out) != points[1].dump {
-		t.Fatalf("restored TXID %d, want %d", txid, points[1].txid)
-	}
-	compactNow(t, r, 0, 1)
-	// The level 0 files the compacted ones hold go, but the last.
-	c, path := client(t, cfg)
-	files, err := listRemote(ctx, c, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var l1, last ltx.TXID
-	for _, f := range files {
-		if f.level == 1 {
-			l1 = max(l1, f.max)
-		}
-		last = max(last, f.max)
-	}
-	if l1 != last {
-		t.Fatalf("level 1 ends at %s, the replica at %s", l1, last)
-	}
-	ends := map[uint64]bool{}
-	for _, f := range files {
-		if f.level == 0 && f.max < last {
-			if err := c.Delete(ctx, f.key); err != nil {
-				t.Fatal(err)
-			}
-			continue
-		}
-		ends[uint64(f.max)] = true
-	}
-	t.Logf("files: %v", ends)
-
-	// The latest state comes from the snapshot and the compacted files.
-	plan, _, err := restorePlan(ctx, c, path, 0, time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, f := range plan {
-		if i == 0 && f.level != snapshotLevel || i > 0 && f.level == 0 {
-			t.Fatalf("plan: %+v", plan)
-		}
-	}
-	out, txid := restoreTo(t, cfg, restoreAt{})
-	if txid != uint64(last) {
-		t.Fatalf("restored TXID %d, the replica ends at %s", txid, last)
-	}
-
-	reached := uint64(0) // the last TXID a file ends at, up to the point
-	for _, p := range points {
-		for txid := reached + 1; txid <= p.txid; txid++ {
-			if ends[txid] {
-				reached = txid
-			}
-		}
-		out := filepath.Join(t.TempDir(), "restored.db")
-		_, err := restore(ctx, out, cfg, restoreAt{TXID: p.txid})
-		switch {
-		case !ends[p.txid] && err == nil:
-			t.Fatalf("Restore TXID %d, which no file ends at: no error", p.txid)
-		case ends[p.txid] && err != nil:
-			t.Fatalf("Restore TXID %d: %v", p.txid, err)
-		case ends[p.txid]:
-			if got := dump(t, out); got != p.dump {
-				t.Fatalf("restored at TXID %d\n%s\nthen\n%s", p.txid, got, p.dump)
-			}
-		}
-		if reached == 0 {
-			continue
-		}
-		_, txid := restoreTo(t, cfg, restoreAt{At: p.at})
-		if txid != reached {
-			t.Fatalf("restored TXID %d at the time of TXID %d, want %d", txid, p.txid, reached)
-		}
-	}
-
-	// From the database restored from the compacted file, replication goes
-	// on without a full copy.
-	r.Close()
-	out, txid = restoreTo(t, cfg, restoreAt{})
-	r2 := newReplica(t, out, cfg)
-	if n := r2.c.FullCopies(); n != 0 {
-		t.Fatalf("%d full copies", n)
-	}
-	db2 := openDB(t, out)
-	run(t, db2, "INSERT INTO t VALUES (42)")
-	syncNow(t, r2)
-	again, txid2 := restoreTo(t, cfg, restoreAt{})
-	if txid2 != txid+1 || dump(t, again) != dump(t, out) {
-		t.Fatalf("restored TXID %d after going on from %d", txid2, txid)
-	}
-}
-
-// A time restore reads the times of the files it leaves out from their
-// headers, which their checksum covers: a damaged time that hides the last
-// state is an error, not an older state.
-func TestRestoreBadTime(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig(t)
-	_, points := history(t, cfg)
-	c, path := client(t, cfg)
-	last := ltx.TXID(points[len(points)-1].txid)
-	key := levelKey(path, 0, last, last)
-	body, err := c.Get(ctx, key, 0, -1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := io.ReadAll(body)
-	body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary.BigEndian.PutUint64(b[32:], uint64(time.Now().Add(time.Hour).UnixMilli()))
-	if err := c.Put(ctx, key, bytes.NewReader(b), int64(len(b)), s3.PutOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(t.TempDir(), "restored.db")
-	_, err = restore(ctx, out, cfg, restoreAt{At: time.Now().Add(time.Minute)})
-	if err == nil {
-		t.Fatal("Restore: no error")
-	}
-	t.Logf("Restore: %v", err)
-	if entries, _ := os.ReadDir(filepath.Dir(out)); len(entries) != 0 {
-		t.Fatalf("Restore left %v", entries)
-	}
-}
-
-// Retention deletes a file a restore planned to read: the restore plans
-// again, to the same state, from the files left.
-func TestRestoreFileGone(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig(t)
-	_, points := history(t, cfg)
-	c, path := client(t, cfg)
-	last := ltx.TXID(points[len(points)-1].txid)
-	// A file of level 1 the restore takes over the one of level 0.
-	l0, l1 := levelKey(path, 0, last, last), levelKey(path, 1, last, last)
-	body, err := c.Get(ctx, l0, 0, -1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := io.ReadAll(body)
-	body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Put(ctx, l1, bytes.NewReader(b), int64(len(b)), s3.PutOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	cfg, cnt := countingStore(t, cfg)
-	var once sync.Once
-	get := func(p string) {
-		if strings.HasSuffix(p, "/"+l1) {
-			once.Do(func() {
-				if err := c.Delete(ctx, l1); err != nil {
-					t.Error(err)
+	writeHistory(t, cfg)
+	for _, when := range []string{"restored", "linked"} {
+		for _, suffix := range []string{"-wal", "-journal"} {
+			t.Run(when+suffix, func(t *testing.T) {
+				out := filepath.Join(t.TempDir(), "restored.db")
+				hook := func(o *restoreOptions) {
+					o.placing = func(step string) {
+						if step == when {
+							if err := os.WriteFile(out+suffix, []byte("keep"), 0o644); err != nil {
+								t.Error(err)
+							}
+						}
+					}
+				}
+				_, err := RestoreFile(context.Background(), out, cfg.store(), hook)
+				if err == nil {
+					t.Fatal("no error")
+				}
+				t.Log(err)
+				entries, _ := os.ReadDir(filepath.Dir(out))
+				var names []string
+				for _, e := range entries {
+					names = append(names, e.Name())
+				}
+				if fmt.Sprint(names) != "[restored.db"+suffix+"]" {
+					t.Fatalf("left %v", names)
 				}
 			})
 		}
-	}
-	cnt.get.Store(&get)
-	out, txid := restoreTo(t, cfg, restoreAt{})
-	if txid != uint64(last) {
-		t.Fatalf("restored TXID %d, want %d", txid, last)
-	}
-	if got, want := dump(t, out), points[len(points)-1].dump; got != want {
-		t.Fatal("the restored database differs")
-	}
-}
-
-// Times grow along a level, not across levels: a time restore checks the
-// first file it leaves out of each level. Here level 0 has a file made
-// after the time asked for, and level 1 one whose time was damaged.
-func TestRestoreBadTimeLevels(t *testing.T) {
-	ctx := context.Background()
-	cfg := testConfig(t)
-	_, points := history(t, cfg)
-	c, path := client(t, cfg)
-	n := ltx.TXID(points[len(points)-1].txid)
-	get := func(key string) []byte {
-		body, err := c.Get(ctx, key, 0, -1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer body.Close()
-		b, err := io.ReadAll(body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return b
-	}
-	put := func(key string, b []byte) {
-		if err := c.Put(ctx, key, bytes.NewReader(b), int64(len(b)), s3.PutOptions{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	before, last := get(levelKey(path, 0, n-1, n-1)), get(levelKey(path, 0, n, n))
-	var l1 bytes.Buffer
-	comp, err := ltx.NewCompactor(&l1, []io.Reader{bytes.NewReader(before), bytes.NewReader(last)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := comp.Compact(ctx); err != nil {
-		t.Fatal(err)
-	}
-	later := time.Now().Add(time.Hour).UnixMilli()
-	damaged := l1.Bytes()
-	binary.BigEndian.PutUint64(damaged[32:], uint64(later))
-	put(levelKey(path, 1, n-1, n), damaged)
-	put(levelKey(path, 0, n-1, n-1), reencode(t, before, func(h *ltx.Header) { h.Timestamp = later }, nil, false))
-	if err := c.Delete(ctx, levelKey(path, 0, n, n)); err != nil {
-		t.Fatal(err)
-	}
-	out := filepath.Join(t.TempDir(), "restored.db")
-	if txid, err := restore(ctx, out, cfg, restoreAt{At: time.Now().Add(time.Minute)}); err == nil {
-		t.Fatalf("Restore: TXID %d, no error", txid)
-	} else {
-		t.Logf("Restore: %v", err)
 	}
 }

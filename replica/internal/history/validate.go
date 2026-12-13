@@ -1,0 +1,266 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package history
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"sort"
+	"unicode/utf8"
+
+	"github.com/liustack/sqlite/replica/internal/lsr"
+)
+
+func invalid(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrInvalid}, args...)...)
+}
+
+// validState says s can be the state of a database: a page size of SQLite,
+// and the sum 0 when there is no page.
+func validState(s lsr.State) bool {
+	return lsr.ValidPageSize(s.PageSize) && (s.Pages > 0 || s.Sum == (lsr.Hash{}))
+}
+
+// Validate reports the first rule of a head on its own that h breaks.
+func (h Head) Validate() error {
+	switch {
+	case h.Format != Format:
+		return invalid("head format %d", h.Format)
+	case h.Replica == ID{}:
+		return invalid("head of no replica")
+	case h.Version < 1:
+		return invalid("head version 0")
+	case h.Epoch < 1:
+		return invalid("head epoch 0")
+	case (h.Version == 1) != (h.Prev == Digest{}):
+		return invalid("head version %d with prev %v: only version 1 has none", h.Version, h.Prev)
+	case h.Writer.Lineage == ID{} || h.Writer.Process == ID{} || h.Writer.Attempt == ID{}:
+		return invalid("writer with a zero ID")
+	case !utf8.ValidString(h.Writer.Host):
+		return invalid("host name not UTF-8")
+	case h.End.TXID < 1:
+		return invalid("end at TXID 0")
+	case !validState(h.End.State):
+		return invalid("end in state %v", h.End.State)
+	}
+	if err := h.validRuns(); err != nil {
+		return err
+	}
+	if err := h.validMarks(); err != nil {
+		return err
+	}
+	if r := h.Manifest; r != nil && (r.Epoch < 1 || r.Epoch > h.Epoch) {
+		return invalid("manifest of epoch %d in a head of epoch %d", r.Epoch, h.Epoch)
+	}
+	return nil
+}
+
+func (h Head) validRuns() error {
+	if len(h.Runs) == 0 {
+		return invalid("no run")
+	}
+	for i, r := range h.Runs {
+		switch {
+		case r.Epoch < 1:
+			return invalid("run of epoch 0")
+		case r.Lo < 1 || r.Lo-1 > r.Hi: // not r.Hi+1, which wraps at the largest TXID
+			return invalid("run %d to %d", r.Lo, r.Hi)
+		case !validState(r.Pre) || !validState(r.Post):
+			return invalid("run of epoch %d in states %v and %v", r.Epoch, r.Pre, r.Post)
+		case r.Empty() && r.Pre != r.Post:
+			return invalid("empty run of epoch %d from %v to %v", r.Epoch, r.Pre, r.Post)
+		}
+		if i > 0 {
+			p := h.Runs[i-1]
+			if r.Epoch <= p.Epoch || r.Lo <= p.Hi {
+				return invalid("run of epoch %d from %d after run of epoch %d to %d", r.Epoch, r.Lo, p.Epoch, p.Hi)
+			}
+		}
+		if i < len(h.Runs)-1 && r.Empty() {
+			return invalid("empty run of past epoch %d", r.Epoch)
+		}
+	}
+	last := h.Runs[len(h.Runs)-1]
+	switch {
+	case last.Epoch != h.Epoch:
+		return invalid("last run of epoch %d in a head of epoch %d", last.Epoch, h.Epoch)
+	case last.Hi != h.End.TXID || last.Post != h.End.State:
+		return invalid("run of the epoch ends at %d in %v, the head at %d in %v", last.Hi, last.Post, h.End.TXID, h.End.State)
+	}
+	return nil
+}
+
+func (h Head) validMarks() error {
+	for i, m := range h.Marks {
+		switch {
+		case m.TXID < 1 || m.TXID > h.End.TXID:
+			return invalid("mark at %d, the end at %d", m.TXID, h.End.TXID)
+		case i > 0 && m.TXID <= h.Marks[i-1].TXID:
+			return invalid("mark at %d after mark at %d", m.TXID, h.Marks[i-1].TXID)
+		case !validState(m.State):
+			return invalid("mark at %d in state %v", m.TXID, m.State)
+		case !m.Snapshot && !m.Full && m.Start == (Span{}):
+			return invalid("mark at %d of no kind", m.TXID)
+		case m.Full && m.TXID >= h.End.TXID:
+			// The full file comes after the mark, and is in the history.
+			return invalid("full mark at %d, the end at %d", m.TXID, h.End.TXID)
+		case m.Start != (Span{}) && (m.Start.From < 1 || m.Start.From >= m.Start.To || m.Start.To > h.Epoch):
+			return invalid("start %v at %d in a head of epoch %d", m.Start, m.TXID, h.Epoch)
+		}
+	}
+	return nil
+}
+
+// Validate reports the first rule of a manifest on its own that m breaks.
+func (m Manifest) Validate() error {
+	if m.Format != Format {
+		return invalid("manifest format %d", m.Format)
+	}
+	if m.Replica == (ID{}) {
+		return invalid("manifest of no replica")
+	}
+	for i, f := range m.Files {
+		if err := f.validate(); err != nil {
+			return err
+		}
+		if i > 0 && compareFiles(m.Files[i-1], f) >= 0 {
+			return invalid("file %v after %v", f.Key(), m.Files[i-1].Key())
+		}
+	}
+	return nil
+}
+
+func (f File) validate() error {
+	k := f.Key()
+	switch {
+	case f.Level != L1 && f.Level != L2 && f.Level != Snapshot:
+		return invalid("file %v of level %d", k, f.Level)
+	case f.Epoch < 1:
+		return invalid("file %v of epoch 0", k)
+	case f.Min < 1 || f.Min > f.Max:
+		return invalid("file %v of TXIDs %d to %d", k, f.Min, f.Max)
+	case f.Size < 1:
+		return invalid("file %v of %d bytes", k, f.Size)
+	case !validState(f.Pre) || !validState(f.Post):
+		return invalid("file %v in states %v and %v", k, f.Pre, f.Post)
+	case (f.Level == Snapshot) != (f.Min == 1):
+		// TXID 1 is the snapshot that begins a replica, and only a snapshot
+		// starts there.
+		return invalid("file %v: a snapshot, and only a snapshot, starts at TXID 1", k)
+	case f.Min == 1 && (!f.Full || f.Pre != lsr.Empty(f.Post.PageSize)):
+		return invalid("snapshot %v not full from the empty database", k)
+	case !f.Full && f.Pre.PageSize != f.Post.PageSize:
+		return invalid("file %v changes the page size and is not full", k)
+	}
+	return nil
+}
+
+// Validate reports the first rule of a version that m breaks: of the head,
+// of the manifest, and between them.
+func (m Meta) Validate() error {
+	h := m.Head
+	if err := h.Validate(); err != nil {
+		return err
+	}
+	if h.Manifest == nil {
+		if m.Manifest.Format != 0 || m.Manifest.Replica != (ID{}) || len(m.Manifest.Files) > 0 {
+			return invalid("a manifest and a head that names none")
+		}
+	} else {
+		if err := m.Manifest.Validate(); err != nil {
+			return err
+		}
+		if m.Manifest.Replica != h.Replica {
+			return invalid("manifest of replica %v in replica %v", m.Manifest.Replica, h.Replica)
+		}
+	}
+	marks := map[uint64]Mark{}
+	for _, k := range h.Marks {
+		marks[k.TXID] = k
+	}
+	snapshots := map[uint64]bool{}
+	for _, f := range m.Manifest.Files {
+		k := f.Key()
+		if f.Epoch > h.Epoch {
+			return invalid("file %v in a head of epoch %d", k, h.Epoch)
+		}
+		if f.Max > h.End.TXID {
+			return invalid("file %v past the end %d", k, h.End.TXID)
+		}
+		if f.Level == Snapshot {
+			snapshots[f.Max] = true
+			if k, ok := marks[f.Max]; !ok || !k.Snapshot {
+				return invalid("snapshot at %d with no snapshot mark", f.Max)
+			}
+			continue
+		}
+		// Merging never crosses a mark: the first mark at or after Min is at
+		// or after Max.
+		if i := sort.Search(len(h.Marks), func(i int) bool { return h.Marks[i].TXID >= f.Min }); i < len(h.Marks) && h.Marks[i].TXID < f.Max {
+			return invalid("file %v across the mark at %d", f.Key(), h.Marks[i].TXID)
+		}
+		if k, ok := marks[f.Min-1]; ok && k.Full && !f.Full {
+			return invalid("file %v after the full mark at %d is not full", f.Key(), k.TXID)
+		}
+	}
+	for _, k := range h.Marks {
+		if k.Snapshot && !snapshots[k.TXID] {
+			return invalid("snapshot mark at %d with no snapshot", k.TXID)
+		}
+	}
+	if _, err := m.known(); err != nil {
+		return err
+	}
+	// Last, as it encodes the manifest: the SHA-256 the head gives is that
+	// of these files, so that a restore, which reads the manifest and
+	// checks it, reads these.
+	if h.Manifest != nil {
+		b, err := encodeManifest(m.Manifest)
+		if err != nil {
+			return err
+		}
+		if sum := Digest(sha256.Sum256(b)); sum != h.Manifest.SHA256 {
+			return invalid("the head gives the manifest SHA-256 %v, the files are %v", h.Manifest.SHA256, sum)
+		}
+	}
+	return nil
+}
+
+// known is the TXIDs whose state the metadata says, and the state. Two
+// different states at one TXID are an error. TXID 0 is left out: the pre of
+// a snapshot is the empty database of its own page size, and snapshots
+// after a full file that changed the page size do not agree on it, while
+// no restore stops at TXID 0.
+func (m Meta) known() (map[uint64]lsr.State, error) {
+	h := m.Head
+	k := map[uint64]lsr.State{}
+	var err error
+	// what says where the state comes from, for the error only: fmt would
+	// allocate for each TXID.
+	add := func(txid uint64, s lsr.State, what string, args ...any) {
+		if err != nil || txid == 0 {
+			return
+		}
+		if old, ok := k[txid]; ok && old != s {
+			err = invalid("TXID %d in state %v and, by %s, %v", txid, old, fmt.Sprintf(what, args...), s)
+			return
+		}
+		k[txid] = s
+	}
+	add(h.End.TXID, h.End.State, "the end")
+	for _, r := range h.Runs {
+		add(r.Lo-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
+		add(r.Hi, r.Post, "the post of the run of epoch %d", r.Epoch)
+	}
+	for _, x := range h.Marks {
+		add(x.TXID, x.State, "a mark")
+	}
+	for _, f := range m.Manifest.Files {
+		add(f.Min-1, f.Pre, "the pre of file %v", f.Key())
+		add(f.Max, f.Post, "the post of file %v", f.Key())
+	}
+	return k, err
+}

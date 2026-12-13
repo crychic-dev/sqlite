@@ -98,23 +98,27 @@ var TryLock func(path string) (unlock func(), ok bool, err error)
 // replica.State says: the phase, the process that uploads, the newest state
 // in the replica and its time, how long the oldest staged commit not
 // uploaded has waited, the bytes staged and not uploaded, what keeps the
-// replica behind ("" when nothing does), the lease, and the restores and
-// full copies since Start.
+// replica behind ("" when nothing does), the replica, the epoch, the
+// staging folder and the version of the head, the fork point once
+// another machine took the replica over, and the restores and full copies
+// since Start.
 type Stats struct {
-	Phase         string
-	Replicator    int
-	LatestTXID    uint64
-	LatestTime    time.Time
-	Lag           time.Duration
-	Pending       int64
-	Err           string
-	LeaseHolder   string
-	LeaseRenewed  time.Duration
-	LeaseRefusing bool
-	Restores      int64
-	LastRestore   time.Time
-	FullCopies    int64
-	LastFullCopy  time.Time
+	Phase        string
+	Replicator   int
+	LatestTXID   uint64
+	LatestTime   time.Time
+	Lag          time.Duration
+	Pending      int64
+	Err          string
+	Replica      string
+	Epoch        uint64
+	Lineage      string
+	HeadVersion  uint64
+	Fork         string
+	Restores     int64
+	LastRestore  time.Time
+	FullCopies   int64
+	LastFullCopy time.Time
 }
 
 // SetStats gives the driver the function it calls for the Stats of the
@@ -162,37 +166,57 @@ func HeldFile(name string) bool {
 // over.
 var Follow func(ctx context.Context, path string) (unfollow func(), err error)
 
+// Stop stops the writes of the program to the database file path in this
+// process, until the process ends: every statement that would take the
+// driver's write lock of the file gets err instead, before it runs, also
+// those that wait for the lock or sit in the queue of group commit as it
+// stops. A transaction that holds the lock then ends as it would. Reads
+// go on, and so do the replicator's own takes of the lock (Lock,
+// TryLock). Another database cannot ATTACH the file from then on. The
+// first err given stays.
+var Stop func(path string, err error) error
+
+// Stopped is the err of Stop for the database file path, nil when its
+// writes did not stop in this process.
+var Stopped func(path string) error
+
 // NoLock says err, of opening LockFile, means there is no lock file: no
 // process replicates the database. Any other error does not tell.
 func NoLock(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
-// The lock files of the staging this process holds (HoldStaging).
+// The lock files of the staging this process holds (HoldStaging): each
+// open file, which the note keeps from the collector, so that a lock noted
+// as held is held, and what it is, to compare.
 var holding struct {
 	sync.Mutex
-	files []os.FileInfo
+	files []heldStaging
+}
+
+type heldStaging struct {
+	f  *os.File
+	st os.FileInfo
 }
 
 // HoldStaging notes that this process holds the lock of the staging whose
 // open lock file is f, until letGo: CheckpointGuard lets its checkpoints
-// through.
+// through. While noted, f stays open even when nothing else refers to it:
+// the collector would close it, and its lock would go with it.
 func HoldStaging(f *os.File) (letGo func(), err error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	holding.Lock()
-	holding.files = append(holding.files, st)
+	holding.files = append(holding.files, heldStaging{f, st})
 	holding.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			holding.Lock()
 			defer holding.Unlock()
-			if i := slices.Index(holding.files, st); i >= 0 {
-				holding.files = slices.Delete(holding.files, i, i+1)
-			}
+			holding.files = slices.DeleteFunc(holding.files, func(h heldStaging) bool { return h.f == f })
 		})
 	}, nil
 }
@@ -201,7 +225,7 @@ func HoldStaging(f *os.File) (letGo func(), err error) {
 func heldHere(st os.FileInfo) bool {
 	holding.Lock()
 	defer holding.Unlock()
-	return slices.ContainsFunc(holding.files, func(h os.FileInfo) bool { return os.SameFile(h, st) })
+	return slices.ContainsFunc(holding.files, func(h heldStaging) bool { return os.SameFile(h.st, st) })
 }
 
 // CheckpointGuard is vfs.CheckpointGuard: a checkpoint of the database db

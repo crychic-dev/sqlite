@@ -155,6 +155,10 @@ type writeLock struct {
 	// writeLocks.
 	n     counters
 	conns []*conn
+	// stopped is why the writes of the program to the file stopped in this
+	// process (replhook.Stop), nil while they go on. It is set with l.mu
+	// held, and read without it.
+	stopped atomic.Pointer[error]
 }
 
 // batchStats counts what group commit does on one file, for the benchmarks
@@ -168,11 +172,25 @@ type batchStats struct {
 	commitTime atomic.Int64
 }
 
-// A waiter is a writer that waits for the lock: ch is closed as the lock
-// goes to it. seq is its place in line (writeLock.seq).
+// A waiter is a writer that waits for the lock: ch is closed as its wait
+// ends, by the lock going to it or by the stop of the writes to the file.
+// seq is its place in line (writeLock.seq).
 type waiter struct {
 	ch  chan struct{}
 	seq uint64
+	// end says how the wait ended, set under writeLock.mu before ch is
+	// closed and the waiter leaves the line.
+	end *waitEnd
+}
+
+// waitEnd is how the wait of a waiter ended: the lock went to it (handed),
+// or the writes to the file stopped (refused, writeLock.stop) and the lock
+// did not. A waiter whose own wait ended first, by its timeout or its
+// context, looks here under writeLock.mu: only one the lock went to may
+// give it back.
+type waitEnd struct {
+	handed  bool
+	refused error
 }
 
 // A request is one statement of the queue.
@@ -279,6 +297,9 @@ func dropSignal(ws weak.Pointer[queuehook.Signal]) {
 // asked for. writeLocks is held.
 func newWriteLock(file os.FileInfo, path string) *writeLock {
 	l := &writeLock{file: file, path: path, freed: make(chan struct{}, 1)}
+	if err := stoppedOf(path, file); err != nil {
+		l.stop(err)
+	}
 	if s := findSignal(file); s != nil {
 		l.signal.Store(s)
 		l.poll = newPoller(l, s)
@@ -401,8 +422,9 @@ func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waite
 		return errBusy
 	}
 	ch := make(chan struct{})
+	end := new(waitEnd)
 	l.seq++
-	l.waiters = append(l.waiters, waiter{ch, l.seq})
+	l.waiters = append(l.waiters, waiter{ch, l.seq, end})
 	l.mu.Unlock()
 	l.n.lockWaits.Add(1)
 	start := time.Now()
@@ -418,7 +440,7 @@ func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waite
 	var err error
 	select {
 	case <-ch:
-		return nil
+		return end.refused // written before ch was closed
 	case <-t.C:
 		err = errBusy
 	case <-ctx.Done():
@@ -432,7 +454,12 @@ func (l *writeLock) acquireFor(ctx context.Context, timeout time.Duration, waite
 			return err
 		}
 	}
-	return nil // handed the lock as the wait ended
+	// Out of line already: the lock went to it as the wait ended, or the
+	// writes stopped and the lock stayed where it was.
+	if end.handed {
+		return nil
+	}
+	return end.refused
 }
 
 // release gives the lock back from c, nil for the replicator. c first runs
@@ -544,9 +571,10 @@ func (l *writeLock) handOn() {
 	for {
 		switch {
 		case len(l.waiters) > 0 && (len(l.queue) == 0 || l.waiters[0].seq < l.queue[0].seq):
-			ch := l.waiters[0].ch
+			w := l.waiters[0]
 			l.waiters = l.waiters[1:]
-			close(ch) // the lock goes to it, still held
+			w.end.handed = true
+			close(w.ch) // the lock goes to it, still held
 		case len(l.queue) > 0:
 			r := l.queue[0]
 			l.queue = l.queue[1:]
@@ -639,6 +667,10 @@ func (l *writeLock) lead(c *conn, req *request) bool {
 // queue when not.
 func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.NamedValue) (*result, error) {
 	l.mu.Lock()
+	if err := l.stoppedErr(); err != nil {
+		l.mu.Unlock()
+		return nil, err
+	}
 	if !l.held {
 		l.held = true
 		l.mu.Unlock()
@@ -738,6 +770,12 @@ func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, er
 			c.endWrite()
 			return nil, err
 		}
+		if err := c.wl.stoppedErr(); err != nil {
+			// The writes stopped as it waited: nothing runs.
+			c.hold()
+			c.endWrite()
+			return nil, err
+		}
 		if !c.canMerge() || !c.wl.lead(c, req) {
 			if !c.c.AutoCommit() {
 				// The batch c led would not roll back (conn.abandon). req
@@ -816,7 +854,7 @@ func (c *conn) beginWrite(ctx context.Context, readOnly bool) error {
 	if c.c.InTx() {
 		timeout = 0
 	}
-	if err := c.wl.acquireFor(ctx, timeout, &c.waited); err != nil {
+	if err := c.wl.acquireWrite(ctx, timeout, &c.waited); err != nil {
 		return err
 	}
 	c.hold()
@@ -976,8 +1014,8 @@ type outcome int
 
 const (
 	// skipped: the statement never stepped, and the transaction is still
-	// open. Its context ended, or its prepare or its bind failed: r.err
-	// says which. It is answered alone.
+	// open. Its context ended, its bind failed, or its prepare ran out of
+	// memory or failed an I/O: r.err says which. It is answered alone.
 	skipped outcome = iota
 	// notHere: c does not run it as the caller's connection would. It did
 	// nothing, and goes back to the queue.
@@ -1020,7 +1058,21 @@ func (c *conn) runOne(r *request) (outcome, error) {
 			r.err = c.abandon(err)
 			return ended, r.err
 		}
-		return skipped, nil
+		if c.c.Spent() {
+			// SQLite ran out of memory or failed an I/O on c as it
+			// prepared it: that is the error of the request.
+			return skipped, nil
+		}
+		// Its caller prepared it, so c does not prepare it as the caller's
+		// connection does. A connection keeps the schema it last read
+		// until it steps a statement, and c may have stepped none since
+		// another connection changed the schema: SQLite then fails some
+		// statements as it prepares them against the old schema (an
+		// INSERT with a count of values that fits the old table and not
+		// the new), without reading it again. Run on its caller's
+		// connection, it gets what it would get alone.
+		r.err = nil
+		return notHere, nil
 	}
 	sort := func() (outcome, error) {
 		err := s.s.Sort()

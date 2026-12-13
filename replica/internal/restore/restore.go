@@ -1,0 +1,132 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+// Package restore reads a replica of the new layout back into a database
+// file: the latest state, the state of a TXID, or the last state staged by
+// a time (design 6.10). It also checks that every object the head names is
+// there (Verify) and tells whether a local database is the latest state of
+// the replica, for RemoveLocal (design 6.11).
+//
+// A restore reads the head and the manifest it names, plans from those
+// alone with the planner of package history, and reads no other object
+// than those the plan takes: no LIST. It downloads the files of the plan
+// but the snapshot first, as those are the ones the writer deletes soonest,
+// then streams the snapshot into a temporary file beside the database it
+// is for and applies the rest one after the other. Each file is checked
+// against its key, the manifest and the state it applies to, and the
+// state after it is computed from the pages and held to the one its
+// trailer and the metadata say. The result is checked with PRAGMA
+// integrity_check before it is given. A named object that is gone (404)
+// means the history moved on meanwhile: the restore throws its work away
+// and begins again from the head, a few times.
+package restore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3"
+)
+
+// Store is what a restore needs of the store. *s3.Client has these
+// methods, and so has the store in memory of the tests.
+type Store interface {
+	GetObject(ctx context.Context, key string, limit int64) (body []byte, etag string, err error)
+	Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error)
+	Head(ctx context.Context, key string) (s3.Info, error)
+}
+
+// Config is where a restore reads and writes.
+type Config struct {
+	Store Store
+	// Path is where the replica is in the bucket, with no slash at either
+	// end.
+	Path string
+	// Beside is the database file the restore is for. The restored file
+	// and the files downloaded go beside it, named after it, so that the
+	// caller can link or rename the result in place on the same file
+	// system.
+	Beside string
+	// Schema gives the connection of integrity_check the functions and
+	// collations of the program, which its indexes may need. Nil gives
+	// none. The check itself is never relaxed.
+	Schema func(*csqlite.Conn) error
+
+	// noCheck leaves integrity_check out, for the tests whose pages are
+	// not a database of SQLite.
+	noCheck bool
+	// onAttempt, when set, is called as each attempt begins, from 1.
+	onAttempt func(n int)
+}
+
+// Target is the state a restore brings back.
+type Target struct {
+	txid uint64
+	at   time.Time
+}
+
+// Latest is the end of the head.
+func Latest() Target { return Target{} }
+
+// AtTXID is the state of TXID txid, above 0.
+func AtTXID(txid uint64) Target { return Target{txid: txid} }
+
+// At is the last state staged by the time t, by the clock of the writer
+// that staged it.
+func At(t time.Time) Target { return Target{at: t} }
+
+// latest says t is the end of the head.
+func (t Target) latest() bool { return t.txid == 0 && t.at.IsZero() }
+
+func (t Target) String() string {
+	switch {
+	case t.txid > 0:
+		return fmt.Sprintf("TXID %d", t.txid)
+	case !t.at.IsZero():
+		return "the time " + t.at.UTC().Format(time.RFC3339Nano)
+	}
+	return "the latest state"
+}
+
+var (
+	// ErrNoReplica: there is no head at the path.
+	ErrNoReplica = errors.New("restore: there is no replica at the path")
+	// ErrBadFile: an object the head names is not what the head and the
+	// manifest say it is, or does not apply to the state before it.
+	ErrBadFile = errors.New("restore: an object of the replica is not what its head says")
+	// ErrIntegrity: every file checked out, and the database they make
+	// fails PRAGMA integrity_check.
+	ErrIntegrity = errors.New("restore: the restored database fails integrity_check")
+	// ErrMissing: Verify found an object the head names gone.
+	ErrMissing = errors.New("restore: an object the head names is not in the store")
+)
+
+// Result is a restored database: a file beside Config.Beside, synced and
+// closed, that the caller links or renames into place, or removes.
+type Result struct {
+	// Name is the file.
+	Name string
+	// Point is the TXID it is the state of, the state, and the time of
+	// the last file applied.
+	Point history.Point
+	// Meta is the version of the head it was restored from.
+	Meta history.Meta
+	// read is the keys of the data files the restore read.
+	read map[string]bool
+}
+
+// Remove removes the file of r.
+func (r *Result) Remove() error {
+	if err := os.Remove(r.Name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}

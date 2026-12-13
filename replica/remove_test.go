@@ -11,10 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
-
-	"github.com/superfly/ltx"
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -50,22 +49,6 @@ func replace(t *testing.T, name, from string) {
 	}
 }
 
-// sumOf is the LTX checksum of the database file name, as the replicator
-// works it out.
-func sumOf(t *testing.T, name string) ltx.Checksum {
-	t.Helper()
-	b, err := os.ReadFile(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const size = 4096
-	var sum ltx.Checksum
-	for p := 0; p*size < len(b); p++ {
-		sum ^= ltx.ChecksumPage(uint32(p+1), b[p*size:(p+1)*size])
-	}
-	return sum | ltx.ChecksumFlag
-}
-
 // movedAside checks that RemoveLocal moved the database name aside, and
 // that the copy there holds want.
 func movedAside(t *testing.T, name, movedTo string, err error, want string) {
@@ -93,26 +76,24 @@ func sqliteName(t *testing.T, name string) string {
 	return p
 }
 
-// Two databases whose pages are the same but for two of them swapped have
-// the same LTX checksum. RemoveLocal compares the pages: the local one is
-// not the replica's, and is moved aside.
+// Two databases whose pages are the same but for two of them swapped are
+// told apart: the hash of a page holds its number. The local one is not
+// the replica's, and is moved aside.
 func TestRemoveLocalSwappedPages(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
 	replicated(t, name, cfg, "CREATE TABLE b(x INTEGER)", "INSERT INTO t VALUES (11)", "INSERT INTO b VALUES (22)")
 	other := filepath.Join(t.TempDir(), "other.db")
 	setUp(t, other, "CREATE TABLE b(x INTEGER)", "INSERT INTO t VALUES (22)", "INSERT INTO b VALUES (11)")
-	if sumOf(t, name) != sumOf(t, other) {
-		t.Skip("the two databases do not have the same checksum here")
-	}
 	want := dump(t, other)
 	replace(t, name, other)
-	movedTo, err := RemoveLocal(context.Background(), name, cfg.store())
-	movedAside(t, name, movedTo, err, want)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	movedAside(t, name, rm.MovedTo, err, want)
 }
 
-// A replica that cannot be restored, though its last file ends where the
-// database is, does not hold the database: RemoveLocal moves it aside.
+// A replica that cannot be restored, though its head ends where the
+// database is, does not hold the database: RemoveLocal moves it aside, and
+// says why.
 func TestRemoveLocalReplicaDamaged(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -127,21 +108,28 @@ func TestRemoveLocalReplicaDamaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := dump(t, name)
-	client, path, err := cfg.store().client()
+	// The snapshot, which every restore starts from.
+	c, _, err := cfg.store().open()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
-	files, err := listRemote(ctx, client, path)
-	if err != nil || len(files) < 2 {
-		t.Fatalf("%d files %v", len(files), err)
+	gone := 0
+	for _, k := range keys(t, cfg) {
+		if strings.Contains(k, "/9/") {
+			if err := c.Delete(context.Background(), k); err != nil {
+				t.Fatal(err)
+			}
+			gone++
+		}
 	}
-	// The first file, which every restore starts from.
-	if err := client.Delete(ctx, files[0].key); err != nil {
-		t.Fatal(err)
+	if gone == 0 {
+		t.Fatalf("no snapshot in %v", keys(t, cfg))
 	}
-	movedTo, err := RemoveLocal(ctx, name, cfg.store())
-	movedAside(t, name, movedTo, err, want)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	movedAside(t, name, rm.MovedTo, err, want)
+	if rm.Why == nil {
+		t.Fatal("RemoveLocal says no reason it moved the database aside")
+	}
 }
 
 // A database put back from an older copy, beside the staging that ends
@@ -166,21 +154,12 @@ func TestRemoveLocalOlderCopy(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	client, path, err := cfg.store().client()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	before, err := listRemote(ctx, client, path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := keys(t, cfg)
 	replace(t, name, old)
-	movedTo, err := RemoveLocal(ctx, name, cfg.store())
-	movedAside(t, name, movedTo, err, want)
-	after, err := listRemote(ctx, client, path)
-	if err != nil || len(after) != len(before) {
-		t.Fatalf("%d files in the replica, %d before (%v)", len(after), len(before), err)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	movedAside(t, name, rm.MovedTo, err, want)
+	if after := keys(t, cfg); !slices.Equal(after, before) {
+		t.Fatalf("the replica holds %v, before %v", after, before)
 	}
 }
 
@@ -192,8 +171,8 @@ func TestRemoveLocalEmptyReplica(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "app.db")
 	setUp(t, name, "INSERT INTO t VALUES (3)")
 	want := dump(t, name)
-	movedTo, err := RemoveLocal(context.Background(), name, cfg.store())
-	movedAside(t, name, movedTo, err, want)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	movedAside(t, name, rm.MovedTo, err, want)
 }
 
 // A move aside that stopped half way goes on into the same folder the next
@@ -214,7 +193,7 @@ func TestRemoveLocalMoveGoesOn(t *testing.T) {
 		}
 		return nil
 	}
-	movedTo, err := RemoveLocal(context.Background(), name, cfg.store())
+	movedTo, err := removeLocal(context.Background(), name, cfg.store())
 	movingHook = nil
 	if !errors.Is(err, stop) || movedTo == "" {
 		t.Fatalf("RemoveLocal stopped: %q %v", movedTo, err)
@@ -227,7 +206,7 @@ func TestRemoveLocalMoveGoesOn(t *testing.T) {
 		}
 		t.Fatalf("sqlite.Open while a move aside did not end: %v", err)
 	}
-	again, err := RemoveLocal(context.Background(), name, cfg.store())
+	again, err := removeLocal(context.Background(), name, cfg.store())
 	if again != movedTo {
 		t.Fatalf("RemoveLocal again moved into %q, the first into %q (%v)", again, movedTo, err)
 	}
@@ -254,7 +233,7 @@ func TestRemoveLocalSymlink(t *testing.T) {
 	if err := os.Symlink("real.db", alias); err != nil {
 		t.Fatal(err)
 	}
-	movedTo, err := RemoveLocal(context.Background(), alias, cfg.store())
+	movedTo, err := removeLocal(context.Background(), alias, cfg.store())
 	if err != nil || movedTo != "" {
 		t.Fatalf("RemoveLocal: %q %v", movedTo, err)
 	}
@@ -279,7 +258,7 @@ func TestRemoveLocalHoldsTheDatabase(t *testing.T) {
 		defer raw.Close()
 		wrote = raw.Exec("INSERT INTO t VALUES (7)")
 	}
-	movedTo, err := RemoveLocal(context.Background(), name, cfg.store())
+	movedTo, err := removeLocal(context.Background(), name, cfg.store())
 	removeChecked = nil
 	if err != nil || movedTo != "" {
 		t.Fatalf("RemoveLocal: %q %v", movedTo, err)
@@ -313,7 +292,7 @@ func TestRemoveLocalFolderNotMade(t *testing.T) {
 	if err := os.WriteFile(intentName(name), []byte(filepath.Base(dir)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	movedTo, err := RemoveLocal(context.Background(), name, cfg.store())
+	movedTo, err := removeLocal(context.Background(), name, cfg.store())
 	if dir = filepath.Join(filepath.Dir(sqliteName(t, name)), filepath.Base(dir)); movedTo != dir {
 		t.Fatalf("RemoveLocal moved into %q, the note says %q (%v)", movedTo, dir, err)
 	}
@@ -356,7 +335,7 @@ func TestRemoveLocalKilledThenOpened(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "RemoveLocal") {
 		t.Fatalf("the program opened a database whose RemoveLocal did not end: %v", err)
 	}
-	movedTo, err := RemoveLocal(context.Background(), name, down)
+	movedTo, err := removeLocal(context.Background(), name, down)
 	if err != nil || movedTo == "" {
 		t.Fatalf("RemoveLocal again: %q %v", movedTo, err)
 	}
@@ -401,12 +380,12 @@ func TestRemoveLocalLinkedFolder(t *testing.T) {
 			return nil
 		}
 		ctx := context.Background()
-		movedTo, err := RemoveLocal(ctx, name, down)
+		movedTo, err := removeLocal(ctx, name, down)
 		movingHook = nil
 		if !errors.Is(err, stop) || filepath.Dir(movedTo) != filepath.Dir(opened) {
 			t.Fatalf("RemoveLocal of %s: %q %v, want it stopped as it moved %s", name, movedTo, err, opened)
 		}
-		again, err := RemoveLocal(ctx, name, down)
+		again, err := removeLocal(ctx, name, down)
 		if err != nil || again != movedTo {
 			t.Fatalf("RemoveLocal of %s again: %q %v, the first moved into %q", name, again, err, movedTo)
 		}
@@ -417,4 +396,10 @@ func TestRemoveLocalLinkedFolder(t *testing.T) {
 			t.Fatalf("left: %v", left)
 		}
 	}
+}
+
+// removeLocal is RemoveLocal, and gives where it moved the database.
+func removeLocal(ctx context.Context, name string, s Store) (string, error) {
+	rm, err := RemoveLocal(ctx, name, s)
+	return rm.MovedTo, err
 }
