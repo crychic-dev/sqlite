@@ -1,4 +1,4 @@
-<!-- translatedFrom: 6f3771b91de8 -->
+<!-- translatedFrom: e84d57bd3c2b -->
 # Go SQLite 驱动基准测试：mattn、modernc、ncruces
 
 [English](benchmarks.md) · 简体中文
@@ -376,27 +376,27 @@
 
 [复制](replication.zh-CN.md)在程序里复制每次提交，所以 CPU 花在程序自己的进程里。`replica` 里的 `BenchmarkGroupCommit` 让 8 个或 64 个 goroutine 同时插入，每次一行（WAL，`synchronous=NORMAL`），分别关掉和打开复制。存储是同一台机器另一个核上的 MinIO，它的开销不落在基准的核上，就像存储在别的机器上时一样。
 
-Go 1.27.4，AMD EPYC 7B13（4 核，没有超线程），Linux 7.0.0-1017-gcp。单核这组是提交 `a3d6bc1`，2026-12-02，负载开始前 0.00，结束后 1.22。三核这组是提交 `8671819`，2026-11-20，开始前 0.00，结束后 2.42。每组跑 6 轮，用 benchstat 比较（`~` 表示和噪声分不开）。原始输出在 [bench/published/replica/](../bench/published/replica/)。
+Go 1.27.4，AMD EPYC 7B13（4 核，没有超线程），Linux 7.0.0-1018-gcp。两组都是提交 `dbc106d`，2026-12-13，一组接着一组跑。负载开始前和结束后：单核 0.19 和 1.15，三核 1.15 和 1.68。每组跑 6 轮，用 benchstat 比较（`~` 表示和噪声分不开）。原始输出在 [bench/published/replica/](../bench/published/replica/)。
 
 单核（`GOMAXPROCS=1`，在核 0 上，MinIO 在核 3）：
 
 ```
               关复制          开复制
-g=8           23.82µ ± 2%    24.15µ ± 1%   +1.39% (p=0.002 n=6)
-g=64          22.08µ ± 1%    23.13µ ± 0%   +4.78% (p=0.002 n=6)
-geomean       22.93µ         23.64µ        +3.07%
+g=8           24.09µ ± 7%    24.49µ ± 1%        ~ (p=0.065 n=6)
+g=64          22.92µ ± 8%    23.08µ ± 1%        ~ (p=0.485 n=6)
+geomean       23.50µ         23.77µ        +1.16%
 ```
 
 三核（`GOMAXPROCS=3`，在核 0 到 2 上，MinIO 在核 3）：
 
 ```
               关复制          开复制
-g=8           12.20µ ±  2%   12.33µ ±  2%        ~ (p=0.180 n=6)
-g=64           4.154µ ± 4%    4.098µ ± 10%       ~ (p=0.937 n=6)
-geomean        7.118µ         7.107µ        -0.15%
+g=8           10.28µ ± 8%    11.01µ ± 6%   +7.09% (p=0.026 n=6)
+g=64          3.276µ ± 3%    3.636µ ± 7%  +11.01% (p=0.002 n=6)
+geomean       5.804µ         6.328µ        +9.03%
 ```
 
-也就是说，开复制后每次插入多花约 5%，三核上看不出差别。用 MinIO 二进制自己跑一遍，把它绑在基准以外的核上（linux 上 `MINIO` 可以指向一个执行 `taskset -c 3 minio "$@"` 的脚本，测试本身用 `taskset -c 0` 跑）：
+也就是说，所有活都在一个核上时，开复制后每次插入花的时间一样（差别没有大到 benchstat 能和噪声分开），三核上多花 7% 到 11%。用 MinIO 二进制自己跑一遍，把它绑在基准以外的核上（linux 上 `MINIO` 可以指向一个执行 `taskset -c 3 minio "$@"` 的脚本，测试本身用 `taskset -c 0` 跑）：
 
 ```sh
 MINIO=<minio> go test ./replica -run '^$' -bench GroupCommit -benchtime 3s -count 6
