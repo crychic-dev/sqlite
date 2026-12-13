@@ -214,7 +214,9 @@ type State struct {
 	Pending int64
 	// Err is what keeps the replica behind, nil when nothing does: the
 	// error of the last upload, under ErrStagingFull while staging is
-	// stopped, a *StoppedError once replication stopped for good.
+	// stopped, a *StoppedError once replication stopped for good. After a
+	// failed sync of the WAL cut commits that were staged, it holds the
+	// *CutError that names them until the next upload.
 	Err error
 	// Fork, once another machine took the replica over, is where the
 	// history of this machine leaves it.
@@ -993,12 +995,9 @@ func (r *replicator) report(err error) {
 		r.opt.onError(fromCapture(err))
 	}
 	var full *capture.FullCopyError
-	var cut *capture.CutError
 	switch {
-	case errors.As(err, &cut):
-		r.diverge(cut)
 	case errors.As(err, &full):
-		r.fullCopy(Point{TXID: full.TXID, Time: full.Time}, full.Why)
+		r.fullCopy(Point{TXID: full.TXID, Time: full.Time}, full.Why, full.Cut)
 	case errors.Is(err, capture.ErrStagingFull):
 		r.emit(Event{Kind: EventStagingFull, Err: fromCapture(err)})
 	case errors.Is(err, ErrStopped):
@@ -1031,11 +1030,24 @@ func (r *replicator) succeeded() bool {
 	return was
 }
 
-// fullCopy counts a full copy staged as p, for why.
-func (r *replicator) fullCopy(p Point, why error) {
+// fullCopy counts a full copy staged as p, for why, or after the commits
+// cut took (a failed sync of the WAL), or both. Status.Err says the cut
+// until the next upload.
+func (r *replicator) fullCopy(p Point, why error, cut *capture.CutError) {
+	if cut != nil {
+		c := &CutError{Path: r.name, URL: r.store.URL, From: localPoint(cut.From), To: localPoint(cut.To)}
+		if why == nil {
+			why = c
+		} else {
+			why = fmt.Errorf("%w, and %w", why, c)
+		}
+	}
 	r.setStatus(func(s *State) {
 		s.FullCopies++
 		s.LastFullCopy = p.Time
+		if cut != nil {
+			s.Err = why
+		}
 	})
 	r.emit(Event{Kind: EventFullCopy, Point: p, Err: why})
 }
@@ -1100,9 +1112,6 @@ func (r *replicator) sync(ctx context.Context) error {
 		return st
 	}
 	err := r.c.Sync(ctx)
-	if cut := (*capture.CutError)(nil); errors.As(err, &cut) {
-		return r.diverge(cut)
-	}
 	if errors.Is(err, capture.ErrStagingFull) {
 		if err := r.uploadTo(ctx, r.c.Durable()); err != nil {
 			return err
@@ -1241,14 +1250,4 @@ func (r *replicator) setLatest(m history.Meta) {
 		s.Version = m.Head.Version
 		s.Lineage = r.com.Lineage().String()
 	})
-}
-
-// diverge stops replication for good (halt) once a failed sync of the WAL
-// cut writes that were staged (capture.CutError): the database no longer
-// has them, and the staged files, and maybe the replica, do. A full copy
-// after them would make an older state the latest. A person decides, from
-// the next Start, which gives the token of AcceptLocal.
-func (r *replicator) diverge(cut *capture.CutError) *StoppedError {
-	return r.halt(&DivergedError{Path: r.name, URL: r.store.URL, Cut: true,
-		Local: Point{TXID: cut.TXID, Time: cut.Time}, End: point(r.com.Base().Head.End)})
 }

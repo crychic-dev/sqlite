@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 )
@@ -188,19 +189,10 @@ type DivergedError struct {
 	// Written says another program wrote to the new database while the
 	// replica was restored into it: nothing was copied over it.
 	Written bool
-	// Cut says a failed sync of the WAL (linux, darwin) cut writes that
-	// were staged, as the program ran: the database no longer has them, and
-	// replication stopped (the error is under ErrStopped too). Local is the
-	// last staged write. No token: the next Start gives one, as it finds the
-	// database then.
-	Cut bool
 }
 
 func (e *DivergedError) Error() string {
 	switch {
-	case e.Cut:
-		return fmt.Sprintf("%v: a failed sync of the WAL of %s cut writes it had up to TXID %d (%s), which %s holds or was to get: %s ends at TXID %d (%s). Replication stopped, and writes are refused until the program starts again. Then Start says the TXID of each side, and how to take either: the one at the later TXID holds more",
-			ErrDiverged, e.Path, e.Local.TXID, when(e.Local.Time), e.URL, e.URL, e.End.TXID, when(e.End.Time))
 	case e.Written:
 		return fmt.Sprintf("%v: another program wrote to %s while %s was restored into it: nothing was copied over it. Stop that program, and start again", ErrDiverged, e.Path, e.URL)
 	case e.Token == "":
@@ -212,6 +204,23 @@ func (e *DivergedError) Error() string {
 }
 
 func (e *DivergedError) Unwrap() error { return ErrDiverged }
+
+// A CutError is why a full copy follows (EventFullCopy, and Status.Err
+// until the next upload) when a failed sync of the WAL (linux, darwin) cut
+// commits the replicator had staged: with synchronous=NORMAL, the database
+// lost the commits of TXID From to To, as on a power loss. The replica
+// holds them, and they restore by their TXIDs while Retention keeps them.
+// The full copy puts the database as it is after them: replication and
+// writes go on.
+type CutError struct {
+	Path, URL string
+	From, To  Point
+}
+
+func (e *CutError) Error() string {
+	return fmt.Sprintf("replica: a failed sync of the WAL of %s cut the commits of TXID %d (%s) to %d (%s), which the database lost: %s holds them, restorable by TXID, and a full copy of the database as it is follows them",
+		e.Path, e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL)
+}
 
 func when(t time.Time) string {
 	if t.IsZero() {
@@ -317,4 +326,13 @@ func publicErr(err error, path, url string) error {
 		return fmt.Errorf("replica: %s limits the rate of requests: start again later: %w", url, err)
 	}
 	return err
+}
+
+// localPoint is p, a point of the staged files, as a Point.
+func localPoint(p capture.Point) Point {
+	var t time.Time
+	if p.Time != 0 {
+		t = time.UnixMilli(p.Time)
+	}
+	return Point{TXID: p.TXID, Time: t}
 }

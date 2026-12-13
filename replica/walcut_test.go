@@ -10,14 +10,12 @@ package replica
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite/internal/vfs"
-	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
 // failWALSync fails the next sync of the WAL name, as a disk that fails
@@ -35,129 +33,135 @@ func failWALSync(t *testing.T, name string) *atomic.Bool {
 	return &done
 }
 
-// With synchronous=NORMAL the WAL is synced at a checkpoint. When that sync
-// fails, the driver cuts the commits since the last good one from the WAL,
-// and the replica has one of them already. The replicator must not put the
-// database after the staged files as a full copy, which would make an older
-// state the latest of the replica: replication stops with ErrDiverged, and
-// writes are refused. The next Start finds the database behind the replica
-// and gives the token that keeps it, and the replica still holds the write
-// the database lost.
-func TestWALCutStaged(t *testing.T) {
-	cfg := testConfig(t)
-	cfg.manual = true // only Sync uploads
-	cfg.DSN = "_pragma=synchronous(NORMAL)"
+// walCutRun starts a replicator of a new database under cfg, commits a row
+// and uploads it, then fails the next sync of the WAL as it commits a row
+// large enough for a checkpoint. It gives the replicator, the TXID of the
+// first row, the error of the second commit, and the events of the full
+// copies.
+func walCutRun(t *testing.T, cfg config) (r *testReplica, name string, first uint64, err error, got *events) {
+	t.Helper()
+	cfg.manual = true                        // only Sync uploads
+	cfg.SyncInterval = 10 * time.Millisecond // the steps of the capturer
 	cfg.checkpointFrames = 8
-	var mu sync.Mutex
-	var kinds []EventKind
-	cfg = cfg.with(OnEvent(func(e Event) {
-		mu.Lock()
-		kinds = append(kinds, e.Kind)
-		mu.Unlock()
-	}))
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+	got = &events{}
+	cfg = cfg.with(OnEvent(got.add))
+	dir, derr := filepath.EvalSymlinks(t.TempDir())
+	if derr != nil {
+		t.Fatal(derr)
 	}
-	name := filepath.Join(dir, "x.db")
+	name = filepath.Join(dir, "x.db")
 	outside(t, name, "CREATE TABLE t(x)")
-	ctx := context.Background()
-	r, err := startReplica(ctx, name, cfg)
-	if err != nil {
-		t.Fatal(err)
+	r, rerr := startReplica(context.Background(), name, cfg)
+	if rerr != nil {
+		t.Fatal(rerr)
 	}
-	defer r.Close()
+	t.Cleanup(func() { r.Close() })
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
-	end := head(t, cfg).End
+	first = head(t, cfg).End.TXID
 	failed := failWALSync(t, name+"-wal")
-	// Enough pages for a checkpoint as it commits, whose sync fails.
-	run(t, r.db, "INSERT INTO t VALUES (randomblob(40000))")
+	_, err = r.db.Exec("INSERT INTO t VALUES (randomblob(40000))")
 	if !failed.Load() {
 		t.Fatal("no sync of the WAL failed")
 	}
-	err = r.Sync(ctx)
-	var de *DivergedError
-	if !errors.As(err, &de) || !de.Cut || !errors.Is(err, ErrDiverged) || !errors.Is(err, ErrStopped) {
-		t.Fatalf("Sync after the cut: %v, want ErrDiverged and ErrStopped", err)
-	}
-	if de.End.TXID != end.TXID || de.Local.TXID <= end.TXID || de.Token != "" {
-		t.Fatalf("the error: %+v, the replica ends at TXID %d", de, end.TXID)
-	}
-	if s := r.Status(); !errors.Is(s.Err, ErrDiverged) || s.Phase != PhaseStopped {
-		t.Fatalf("Status: %v %v", s.Phase, s.Err)
-	}
-	// The step after the halt lets the WAL open again: reads go on, writes
-	// are refused.
-	if err := r.c.Sync(ctx); !errors.Is(err, capture.ErrCut) {
-		t.Fatalf("a step after the halt: %v, want ErrCut", err)
-	}
-	var n int
-	if err := r.db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 0 {
-		t.Fatalf("a read after the cut: %d rows, %v", n, err)
-	}
-	if _, err := r.db.Exec("INSERT INTO t VALUES (3)"); !errors.Is(err, ErrStopped) {
-		t.Fatalf("a write after the cut: %v, want ErrStopped", err)
-	}
-	if got := head(t, cfg); got.End != end {
-		t.Fatalf("the replica ends at TXID %d, was %d", got.End.TXID, end.TXID)
-	}
-	if r.c.FullCopies() != 0 {
-		t.Fatalf("%d full copies", r.c.FullCopies())
-	}
-	r.Close()
-	mu.Lock()
-	stopped := false
-	for _, k := range kinds {
-		stopped = stopped || k == EventStopped
-	}
-	mu.Unlock()
-	if !stopped {
-		t.Fatalf("events %v, want EventStopped", kinds)
-	}
-	// The program starts again. Its writes stay stopped in this process,
-	// for this file: a copy of the files stands for it.
 	vfs.SetFault(nil)
-	capture.LetKeptGo()
-	dir2, err := filepath.EvalSymlinks(t.TempDir())
+	return r, name, first, err, got
+}
+
+// With synchronous=NORMAL the WAL is synced at a checkpoint. When that sync
+// fails, the driver cuts from the WAL the commits since its last good sync,
+// as a power loss would, and the replicator had staged them, and uploaded
+// one. The database is what the program goes on with: the replicator puts
+// it after the staged files as a full copy, and says which commits the
+// database lost (CutError), which the replica still holds by TXID. Writes
+// and replication go on.
+func TestWALCutStaged(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DSN = "_pragma=synchronous(NORMAL)"
+	r, name, first, err, got := walCutRun(t, cfg)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("the commit of the checkpoint whose sync failed: %v", err)
 	}
-	moved := filepath.Join(dir2, "x.db")
-	for _, suffix := range []string{"", "-wal"} {
-		b, err := os.ReadFile(name + suffix)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(moved+suffix, b, 0o644); err != nil {
-			t.Fatal(err)
-		}
+	last := first + 1 // the commit whose checkpoint failed
+	// A step of the capturer stages the full copy: Status says the cut
+	// until the next upload.
+	ctx := context.Background()
+	full := got.wait(t, EventFullCopy)
+	var cut *CutError
+	if s := r.Status(); !errors.As(s.Err, &cut) {
+		t.Fatalf("Status.Err after the cut: %v, want a *CutError", s.Err)
 	}
-	if err := os.CopyFS(moved+"-replica", os.DirFS(name+"-replica")); err != nil {
-		t.Fatal(err)
+	if cut.From.TXID != first || cut.To.TXID != last || cut.Path != name || cut.URL != cfg.URL {
+		t.Fatalf("the cut: %+v, want TXID %d to %d", cut, first, last)
 	}
-	name = moved
-	_, err = startReplica(ctx, name, cfg)
-	if !errors.As(err, &de) || de.Cut || de.Token == "" {
-		t.Fatalf("Start after the cut: %v, want ErrDiverged with a token", err)
+	syncNow(t, r)
+	if s := r.Status(); s.Err != nil {
+		t.Fatalf("Status.Err after the upload: %v", s.Err)
 	}
-	r, err = startReplica(ctx, name, cfg.with(AcceptLocal(de.Token)))
-	if err != nil {
-		t.Fatal(err)
+	if !errors.As(full.Err, &cut) || cut.From.TXID != first || cut.To.TXID != last || full.Point.TXID != last+1 {
+		t.Fatalf("the full copy: %+v, want one at TXID %d after the cut of TXID %d to %d", full, last+1, first, last)
 	}
-	defer r.Close()
-	run(t, r.db, "INSERT INTO t VALUES (4)")
+	// Writes go on, and so does replication.
+	run(t, r.db, "INSERT INTO t VALUES (3)")
 	syncNow(t, r)
 	sameAs(t, cfg, name)
-	// The write the database lost is in the replica, at its TXID.
-	out := filepath.Join(t.TempDir(), "end.db")
-	if _, err := restoreOut(ctx, out, cfg, restoreAt{TXID: end.TXID}); err != nil {
+	if got := dump(t, name); got != "CREATE TABLE t(x)\nt 33\n" {
+		t.Fatalf("the database holds\n%s", got)
+	}
+	// The commits the database lost restore by their TXIDs.
+	out := filepath.Join(t.TempDir(), "first.db")
+	if _, err := restoreOut(ctx, out, cfg, restoreAt{TXID: first}); err != nil {
 		t.Fatal(err)
 	}
 	if got := dump(t, out); got != "CREATE TABLE t(x)\nt 31\n" {
-		t.Fatalf("the replica at TXID %d holds\n%s", end.TXID, got)
+		t.Fatalf("the replica at TXID %d holds\n%s", first, got)
 	}
+	out = filepath.Join(t.TempDir(), "last.db")
+	if _, err := restoreOut(ctx, out, cfg, restoreAt{TXID: last}); err != nil {
+		t.Fatal(err)
+	}
+	if n := rows(t, out); n != 2 {
+		t.Fatalf("the replica at TXID %d holds %d rows, want 2", last, n)
+	}
+}
+
+// With synchronous=FULL a commit syncs the WAL before it returns, so a
+// failed sync cuts only the commit that failed, which was never staged: the
+// full copy that follows names no commit lost, and the replica holds every
+// commit that returned.
+func TestWALCutFull(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DSN = "_pragma=synchronous(FULL)"
+	r, name, first, err, got := walCutRun(t, cfg)
+	if err == nil {
+		t.Fatal("the commit whose sync failed returned nil")
+	}
+	syncNow(t, r)
+	full := got.wait(t, EventFullCopy)
+	var cut *CutError
+	if errors.As(full.Err, &cut) {
+		t.Fatalf("the full copy: %+v, want one that names no cut", full)
+	}
+	run(t, r.db, "INSERT INTO t VALUES (3)")
+	syncNow(t, r)
+	sameAs(t, cfg, name)
+	if got := dump(t, name); got != "CREATE TABLE t(x)\nt 31,33\n" {
+		t.Fatalf("the database holds\n%s", got)
+	}
+	out := filepath.Join(t.TempDir(), "first.db")
+	if _, err := restoreOut(context.Background(), out, cfg, restoreAt{TXID: first}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rows is the number of rows of t in the database name.
+func rows(t *testing.T, name string) int {
+	t.Helper()
+	db := openDB(t, name)
+	defer db.Close()
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }

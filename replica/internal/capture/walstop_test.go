@@ -50,9 +50,11 @@ func failNextSync(t *testing.T, name string) *atomic.Bool {
 
 // A failed sync of the WAL cuts it at the first byte written since its last
 // good sync. With synchronous=NORMAL the WAL is synced at a checkpoint, and
-// the frames staged since the last one are cut: the database no longer has
-// writes the staged files hold. The capturer stops with ErrCut, stages no
-// full copy and checkpoints nothing, and the mark of a full copy goes.
+// the frames staged since the last one are cut: the database lost commits
+// the staged files hold, as synchronous=NORMAL allows. The capturer closes
+// its connections, so that the WAL opens again, stages a full copy of the
+// database as it is after the staged files, and names the TXIDs the
+// database lost (FullCopyError.Cut).
 func TestWALStopped(t *testing.T) {
 	ctx := context.Background()
 	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
@@ -65,6 +67,8 @@ func TestWALStopped(t *testing.T) {
 	}
 	// The WAL starts over, and its header is synced.
 	run(t, db, "INSERT INTO t VALUES (1)")
+	step(t, c)
+	first := c.TXID()
 	failed := failNextSync(t, name+"-wal")
 	run(t, db, "INSERT INTO t VALUES (2)")
 	step(t, c)
@@ -72,28 +76,47 @@ func TestWALStopped(t *testing.T) {
 	if _, _, err := c.Snapshot(ctx); err != nil {
 		t.Fatal(err)
 	}
-	copies, txid := c.FullCopies(), c.TXID()
+	copies, last := c.FullCopies(), c.TXID()
 
 	err = c.checkpoint(ctx)
 	if err == nil || !failed.Load() {
 		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
 	}
-	for range 3 {
-		err := c.Sync(ctx)
-		var cut *CutError
-		if !errors.As(err, &cut) || !errors.Is(err, ErrCut) {
-			t.Fatalf("Sync after the cut: %v, want ErrCut", err)
-		}
-		if cut.TXID != txid || cut.Kept >= cut.Staged {
-			t.Fatalf("the cut: %+v, the last staged TXID %d", cut, txid)
+	ok := false
+	for range 10 {
+		c.Sync(ctx)
+		if _, err := db.Exec("INSERT INTO t VALUES (3)"); err == nil {
+			ok = true
+			break
 		}
 	}
-	if c.FullCopies() != copies || c.TXID() != txid {
-		t.Fatalf("%d full copies, TXID %d after the cut, was %d", c.FullCopies()-copies, c.TXID(), txid)
+	if !ok {
+		t.Fatal("the database does not take writes again")
 	}
-	if _, ok, err := readFullMark(name); ok || err != nil {
-		t.Fatalf("the mark of a full copy after the cut: %v %v", ok, err)
+	step(t, c)
+	if c.FullCopies() != copies+1 {
+		t.Fatalf("%d full copies after the failure", c.FullCopies()-copies)
 	}
+	full := fullCopyTold(t, c)
+	if full.Cut == nil || full.Why != nil || full.Cut.From.TXID != first || full.Cut.To.TXID != last || full.TXID != last+1 {
+		t.Fatalf("the full copy: %v, want TXID %d after the cut of TXID %d to %d", full, last+1, first, last)
+	}
+	sameAs(t, c, name)
+}
+
+// fullCopyTold is the last full copy c told of, which OnError gets after
+// the next step of run, or Close.
+func fullCopyTold(t *testing.T, c *Capturer) *FullCopyError {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := len(c.later) - 1; i >= 0; i-- {
+		if full, ok := c.later[i].(*FullCopyError); ok {
+			return full
+		}
+	}
+	t.Fatalf("no full copy told: %v", c.later)
+	return nil
 }
 
 // A failed sync of the WAL under synchronous=FULL cuts only the frames of
@@ -114,9 +137,7 @@ func TestWALStoppedNotStaged(t *testing.T) {
 	}
 	ok := false
 	for range 10 {
-		if err := c.Sync(ctx); errors.Is(err, ErrCut) {
-			t.Fatalf("Sync: %v", err)
-		}
+		c.Sync(ctx)
 		if _, err := db.Exec("INSERT INTO t VALUES (3)"); err == nil {
 			ok = true
 			break
@@ -128,6 +149,9 @@ func TestWALStoppedNotStaged(t *testing.T) {
 	step(t, c)
 	if c.FullCopies() != copies+1 {
 		t.Fatalf("%d full copies after the failure", c.FullCopies()-copies)
+	}
+	if full := fullCopyTold(t, c); full.Cut != nil {
+		t.Fatalf("the full copy names a cut: %v", full)
 	}
 	sameAs(t, c, name)
 }
@@ -175,5 +199,71 @@ func TestDatabaseSyncStopped(t *testing.T) {
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
 		t.Fatalf("%d rows, %v: want 2", n, err)
+	}
+}
+
+// Staging stopped at the limit writes the mark of a full copy, which says
+// where in the WAL staging ended. A failed sync of the WAL then cuts frames
+// staged before it: the capturer writes the mark again where the cut left
+// the WAL, so that a start after a crash stages the full copy this process
+// would have, not ErrDiverged for frames the WAL no longer has.
+func TestWALCutMarked(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	opt := testOptions(t)
+	c := open(t, name, opt)
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(NORMAL)")
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	step(t, c)
+	run(t, db, "INSERT INTO t VALUES (2)")
+	step(t, c)
+	c.mu.Lock()
+	c.opt.Limit = 1
+	c.mu.Unlock()
+	if err := c.Sync(ctx); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("staging past the limit: %v", err)
+	}
+	before, ok, err := readFullMark(name)
+	if !ok || err != nil {
+		t.Fatalf("no mark of a full copy: %v", err)
+	}
+	failed := failNextSync(t, name+"-wal")
+	if err := c.checkpoint(ctx); err == nil || !failed.Load() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
+	}
+	ok = false
+	for range 10 {
+		c.Sync(ctx)
+		if _, err := db.Exec("INSERT INTO t VALUES (3)"); err == nil {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		t.Fatal("the database does not take writes again")
+	}
+	after, ok, err := readFullMark(name)
+	if !ok || err != nil {
+		t.Fatalf("no mark of a full copy after the cut: %v", err)
+	}
+	if after.at.pos >= before.at.pos {
+		t.Fatalf("the mark says frame %d after the cut, %d before", after.at.pos, before.at.pos)
+	}
+	copy := crashImage(t, name)
+	var got Local
+	stop := errors.New("stop")
+	opt.Start = func(l Local) (Plan, error) {
+		got = l
+		return Plan{}, stop
+	}
+	if _, err := Open(ctx, copy, opt); !errors.Is(err, stop) {
+		t.Fatalf("Open: %v", err)
+	}
+	if !got.Lost {
+		t.Fatal("the start after the cut does not stage the full copy the mark says")
 	}
 }
