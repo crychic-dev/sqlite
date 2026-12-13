@@ -1,0 +1,181 @@
+ 22:42:51 up 11 days,  1:00,  4 users,  load average: 8.32, 6.70, 5.79
+round 1 of 6: pg-sync,pg-async, load 8.32 6.70 5.79
+round 2 of 6: pg-async,pg-sync, load 8.27 6.82 5.85
+round 3 of 6: pg-sync,pg-async, load 6.52 6.53 5.78
+round 4 of 6: pg-async,pg-sync, load 7.25 6.68 5.85
+round 5 of 6: pg-sync,pg-async, load 7.04 6.67 5.87
+round 6 of 6: pg-async,pg-sync, load 6.21 6.49 5.83
+ 22:45:19 up 11 days,  1:03,  4 users,  load average: 7.04, 6.63, 5.89
+=== RUN   TestSettings
+=== RUN   TestSettings/pg-sync
+    settings_test.go:52: pool: at most 9 connections
+    settings_test.go:71: PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit
+    settings_test.go:85: DateStyle = ISO, MDY (configuration file)
+    settings_test.go:85: TimeZone = Etc/UTC (configuration file)
+    settings_test.go:85: autovacuum_worker_slots = 16 (configuration file)
+    settings_test.go:85: cluster_name = 18/main (configuration file)
+    settings_test.go:85: commit_delay = 0 (default)
+    settings_test.go:85: default_text_search_config = pg_catalog.english (configuration file)
+    settings_test.go:85: dynamic_shared_memory_type = posix (configuration file)
+    settings_test.go:85: effective_cache_size = 12GB (configuration file)
+    settings_test.go:85: external_pid_file = /var/run/postgresql/18-main.pid (configuration file)
+    settings_test.go:85: fsync = on (default)
+    settings_test.go:85: full_page_writes = on (default)
+    settings_test.go:85: huge_pages = try (default)
+    settings_test.go:85: io_method = worker (default)
+    settings_test.go:85: lc_messages = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_monetary = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_numeric = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_time = C.UTF-8 (configuration file)
+    settings_test.go:85: log_line_prefix = %m [%p] %q%u@%d  (configuration file)
+    settings_test.go:85: log_timezone = Etc/UTC (configuration file)
+    settings_test.go:85: max_connections = 100 (configuration file)
+    settings_test.go:85: max_wal_size = 1GB (configuration file)
+    settings_test.go:85: min_wal_size = 80MB (configuration file)
+    settings_test.go:85: port = 5432 (configuration file)
+    settings_test.go:85: shared_buffers = 4GB (configuration file)
+    settings_test.go:85: ssl = on (configuration file)
+    settings_test.go:85: ssl_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem (configuration file)
+    settings_test.go:85: ssl_key_file = /etc/ssl/private/ssl-cert-snakeoil.key (configuration file)
+    settings_test.go:85: synchronous_commit = on (client)
+    settings_test.go:85: unix_socket_directories = /var/run/postgresql (configuration file)
+    settings_test.go:85: wal_sync_method = fdatasync (default)
+=== RUN   TestSettings/pg-async
+    settings_test.go:52: pool: at most 9 connections
+    settings_test.go:71: PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit
+    settings_test.go:85: DateStyle = ISO, MDY (configuration file)
+    settings_test.go:85: TimeZone = Etc/UTC (configuration file)
+    settings_test.go:85: autovacuum_worker_slots = 16 (configuration file)
+    settings_test.go:85: cluster_name = 18/main (configuration file)
+    settings_test.go:85: commit_delay = 0 (default)
+    settings_test.go:85: default_text_search_config = pg_catalog.english (configuration file)
+    settings_test.go:85: dynamic_shared_memory_type = posix (configuration file)
+    settings_test.go:85: effective_cache_size = 12GB (configuration file)
+    settings_test.go:85: external_pid_file = /var/run/postgresql/18-main.pid (configuration file)
+    settings_test.go:85: fsync = on (default)
+    settings_test.go:85: full_page_writes = on (default)
+    settings_test.go:85: huge_pages = try (default)
+    settings_test.go:85: io_method = worker (default)
+    settings_test.go:85: lc_messages = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_monetary = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_numeric = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_time = C.UTF-8 (configuration file)
+    settings_test.go:85: log_line_prefix = %m [%p] %q%u@%d  (configuration file)
+    settings_test.go:85: log_timezone = Etc/UTC (configuration file)
+    settings_test.go:85: max_connections = 100 (configuration file)
+    settings_test.go:85: max_wal_size = 1GB (configuration file)
+    settings_test.go:85: min_wal_size = 80MB (configuration file)
+    settings_test.go:85: port = 5432 (configuration file)
+    settings_test.go:85: shared_buffers = 4GB (configuration file)
+    settings_test.go:85: ssl = on (configuration file)
+    settings_test.go:85: ssl_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem (configuration file)
+    settings_test.go:85: ssl_key_file = /etc/ssl/private/ssl-cert-snakeoil.key (configuration file)
+    settings_test.go:85: synchronous_commit = off (client)
+    settings_test.go:85: unix_socket_directories = /var/run/postgresql (configuration file)
+    settings_test.go:85: wal_sync_method = fdatasync (default)
+--- PASS: TestSettings (0.03s)
+    --- PASS: TestSettings/pg-sync (0.01s)
+    --- PASS: TestSettings/pg-async (0.01s)
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPointParallel/g=8/db=pg-sync-4         	   89235	     13480 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4        	   84315	     13875 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4        	   86870	     13861 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4       	   80557	     12766 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                	    2247	    500492 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4               	   25773	     48799 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                	    9114	    114344 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4               	   79962	     15364 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4               	   11690	    104811 ns/op	     474 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4              	   74761	     15492 ns/op	     472 B/op	      10 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                 	   82528	     14271 ns/op	      1561 writes/s	    1159 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                	   72582	     15465 ns/op	      7055 writes/s	    1187 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPointParallel/g=8/db=pg-async-4         	  100843	     12828 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4          	   88896	     13831 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4        	   80776	     13614 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4         	   85617	     13713 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                	   24525	     50929 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                 	    2360	    513385 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                	   77784	     14638 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                 	   10195	    114432 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4               	   80917	     15632 ns/op	     472 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                	   12064	     98647 ns/op	     474 B/op	      10 allocs/op
+BenchmarkReadWrite/db=pg-async-4                 	   78544	     14901 ns/op	      7248 writes/s	    1187 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                  	   77571	     14343 ns/op	      1603 writes/s	    1160 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPointParallel/g=8/db=pg-sync-4         	   80206	     13640 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4        	   88318	     13547 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4        	   86781	     13964 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4       	   83787	     14810 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                	    2208	    518524 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4               	   24776	     52793 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                	   10203	    110415 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4               	   76039	     14456 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4               	    9741	    105929 ns/op	     474 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4              	   81405	     16254 ns/op	     472 B/op	      10 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                 	   72871	     14249 ns/op	      1598 writes/s	    1160 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                	   76863	     15891 ns/op	      7041 writes/s	    1188 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPointParallel/g=8/db=pg-async-4         	   92253	     13201 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4          	   76648	     14147 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4        	   84422	     14039 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4         	   85360	     14169 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                	   24795	     48140 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                 	    2323	    516602 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                	   73556	     14676 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                 	    8902	    117652 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4               	   68824	     15216 ns/op	     472 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                	   11388	    102220 ns/op	     474 B/op	      10 allocs/op
+BenchmarkReadWrite/db=pg-async-4                 	   82897	     15429 ns/op	      7317 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                  	   83013	     14472 ns/op	      1516 writes/s	    1159 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPointParallel/g=8/db=pg-sync-4         	   84436	     13436 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4        	   88680	     13490 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4        	   83648	     14849 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4       	   82147	     13564 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                	    2184	    537177 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4               	   24285	     47258 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                	    8268	    122432 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4               	   88786	     14557 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4               	   10915	    108921 ns/op	     474 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4              	   75571	     15543 ns/op	     472 B/op	      10 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                 	   83566	     14600 ns/op	      1561 writes/s	    1159 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                	   79852	     15709 ns/op	      7116 writes/s	    1188 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPointParallel/g=8/db=pg-async-4         	   91766	     13594 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4          	   86010	     13535 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4        	   70164	     14321 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4         	   90303	     13735 ns/op	    1296 B/op	      35 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                	   22794	     49999 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                 	    2158	    527143 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                	   88496	     15306 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                 	   10036	    122636 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4               	   77604	     16026 ns/op	     472 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                	   10993	    109264 ns/op	     474 B/op	      10 allocs/op
+BenchmarkReadWrite/db=pg-async-4                 	   85318	     15653 ns/op	      7152 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                  	   77569	     14794 ns/op	      1580 writes/s	    1160 B/op	      33 allocs/op
+PASS

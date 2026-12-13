@@ -1,0 +1,441 @@
+ 22:20:40 up 11 days, 38 min,  4 users,  load average: 4.26, 5.19, 3.17
+round 1 of 6: pg-sync,pgtcp-sync,pg-async,pgtcp-async, load 4.26 5.19 3.17
+round 2 of 6: pgtcp-sync,pg-async,pgtcp-async,pg-sync, load 6.34 5.90 3.63
+round 3 of 6: pg-async,pgtcp-async,pg-sync,pgtcp-sync, load 6.44 6.36 4.00
+round 4 of 6: pgtcp-async,pg-sync,pgtcp-sync,pg-async, load 9.47 7.64 4.68
+round 5 of 6: pg-sync,pgtcp-sync,pg-async,pgtcp-async, load 10.96 9.13 5.53
+round 6 of 6: pgtcp-sync,pg-async,pgtcp-async,pg-sync, load 8.33 8.84 5.76
+ 22:29:35 up 11 days, 47 min,  4 users,  load average: 7.01, 8.44, 5.90
+=== RUN   TestSettings
+=== RUN   TestSettings/pg-sync
+    settings_test.go:52: pool: at most 64 connections
+    settings_test.go:71: PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit
+    settings_test.go:85: DateStyle = ISO, MDY (configuration file)
+    settings_test.go:85: TimeZone = Etc/UTC (configuration file)
+    settings_test.go:85: autovacuum_worker_slots = 16 (configuration file)
+    settings_test.go:85: cluster_name = 18/main (configuration file)
+    settings_test.go:85: commit_delay = 0 (default)
+    settings_test.go:85: default_text_search_config = pg_catalog.english (configuration file)
+    settings_test.go:85: dynamic_shared_memory_type = posix (configuration file)
+    settings_test.go:85: effective_cache_size = 12GB (configuration file)
+    settings_test.go:85: external_pid_file = /var/run/postgresql/18-main.pid (configuration file)
+    settings_test.go:85: fsync = on (default)
+    settings_test.go:85: full_page_writes = on (default)
+    settings_test.go:85: huge_pages = try (default)
+    settings_test.go:85: io_method = worker (default)
+    settings_test.go:85: lc_messages = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_monetary = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_numeric = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_time = C.UTF-8 (configuration file)
+    settings_test.go:85: log_line_prefix = %m [%p] %q%u@%d  (configuration file)
+    settings_test.go:85: log_timezone = Etc/UTC (configuration file)
+    settings_test.go:85: max_connections = 100 (configuration file)
+    settings_test.go:85: max_wal_size = 1GB (configuration file)
+    settings_test.go:85: min_wal_size = 80MB (configuration file)
+    settings_test.go:85: port = 5432 (configuration file)
+    settings_test.go:85: shared_buffers = 4GB (configuration file)
+    settings_test.go:85: ssl = on (configuration file)
+    settings_test.go:85: ssl_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem (configuration file)
+    settings_test.go:85: ssl_key_file = /etc/ssl/private/ssl-cert-snakeoil.key (configuration file)
+    settings_test.go:85: synchronous_commit = on (client)
+    settings_test.go:85: unix_socket_directories = /var/run/postgresql (configuration file)
+    settings_test.go:85: wal_sync_method = fdatasync (default)
+=== RUN   TestSettings/pgtcp-sync
+    settings_test.go:52: pool: at most 64 connections
+    settings_test.go:71: PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit
+    settings_test.go:85: DateStyle = ISO, MDY (configuration file)
+    settings_test.go:85: TimeZone = Etc/UTC (configuration file)
+    settings_test.go:85: autovacuum_worker_slots = 16 (configuration file)
+    settings_test.go:85: cluster_name = 18/main (configuration file)
+    settings_test.go:85: commit_delay = 0 (default)
+    settings_test.go:85: default_text_search_config = pg_catalog.english (configuration file)
+    settings_test.go:85: dynamic_shared_memory_type = posix (configuration file)
+    settings_test.go:85: effective_cache_size = 12GB (configuration file)
+    settings_test.go:85: external_pid_file = /var/run/postgresql/18-main.pid (configuration file)
+    settings_test.go:85: fsync = on (default)
+    settings_test.go:85: full_page_writes = on (default)
+    settings_test.go:85: huge_pages = try (default)
+    settings_test.go:85: io_method = worker (default)
+    settings_test.go:85: lc_messages = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_monetary = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_numeric = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_time = C.UTF-8 (configuration file)
+    settings_test.go:85: log_line_prefix = %m [%p] %q%u@%d  (configuration file)
+    settings_test.go:85: log_timezone = Etc/UTC (configuration file)
+    settings_test.go:85: max_connections = 100 (configuration file)
+    settings_test.go:85: max_wal_size = 1GB (configuration file)
+    settings_test.go:85: min_wal_size = 80MB (configuration file)
+    settings_test.go:85: port = 5432 (configuration file)
+    settings_test.go:85: shared_buffers = 4GB (configuration file)
+    settings_test.go:85: ssl = on (configuration file)
+    settings_test.go:85: ssl_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem (configuration file)
+    settings_test.go:85: ssl_key_file = /etc/ssl/private/ssl-cert-snakeoil.key (configuration file)
+    settings_test.go:85: synchronous_commit = on (client)
+    settings_test.go:85: unix_socket_directories = /var/run/postgresql (configuration file)
+    settings_test.go:85: wal_sync_method = fdatasync (default)
+=== RUN   TestSettings/pg-async
+    settings_test.go:52: pool: at most 64 connections
+    settings_test.go:71: PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit
+    settings_test.go:85: DateStyle = ISO, MDY (configuration file)
+    settings_test.go:85: TimeZone = Etc/UTC (configuration file)
+    settings_test.go:85: autovacuum_worker_slots = 16 (configuration file)
+    settings_test.go:85: cluster_name = 18/main (configuration file)
+    settings_test.go:85: commit_delay = 0 (default)
+    settings_test.go:85: default_text_search_config = pg_catalog.english (configuration file)
+    settings_test.go:85: dynamic_shared_memory_type = posix (configuration file)
+    settings_test.go:85: effective_cache_size = 12GB (configuration file)
+    settings_test.go:85: external_pid_file = /var/run/postgresql/18-main.pid (configuration file)
+    settings_test.go:85: fsync = on (default)
+    settings_test.go:85: full_page_writes = on (default)
+    settings_test.go:85: huge_pages = try (default)
+    settings_test.go:85: io_method = worker (default)
+    settings_test.go:85: lc_messages = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_monetary = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_numeric = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_time = C.UTF-8 (configuration file)
+    settings_test.go:85: log_line_prefix = %m [%p] %q%u@%d  (configuration file)
+    settings_test.go:85: log_timezone = Etc/UTC (configuration file)
+    settings_test.go:85: max_connections = 100 (configuration file)
+    settings_test.go:85: max_wal_size = 1GB (configuration file)
+    settings_test.go:85: min_wal_size = 80MB (configuration file)
+    settings_test.go:85: port = 5432 (configuration file)
+    settings_test.go:85: shared_buffers = 4GB (configuration file)
+    settings_test.go:85: ssl = on (configuration file)
+    settings_test.go:85: ssl_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem (configuration file)
+    settings_test.go:85: ssl_key_file = /etc/ssl/private/ssl-cert-snakeoil.key (configuration file)
+    settings_test.go:85: synchronous_commit = off (client)
+    settings_test.go:85: unix_socket_directories = /var/run/postgresql (configuration file)
+    settings_test.go:85: wal_sync_method = fdatasync (default)
+=== RUN   TestSettings/pgtcp-async
+    settings_test.go:52: pool: at most 64 connections
+    settings_test.go:71: PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit
+    settings_test.go:85: DateStyle = ISO, MDY (configuration file)
+    settings_test.go:85: TimeZone = Etc/UTC (configuration file)
+    settings_test.go:85: autovacuum_worker_slots = 16 (configuration file)
+    settings_test.go:85: cluster_name = 18/main (configuration file)
+    settings_test.go:85: commit_delay = 0 (default)
+    settings_test.go:85: default_text_search_config = pg_catalog.english (configuration file)
+    settings_test.go:85: dynamic_shared_memory_type = posix (configuration file)
+    settings_test.go:85: effective_cache_size = 12GB (configuration file)
+    settings_test.go:85: external_pid_file = /var/run/postgresql/18-main.pid (configuration file)
+    settings_test.go:85: fsync = on (default)
+    settings_test.go:85: full_page_writes = on (default)
+    settings_test.go:85: huge_pages = try (default)
+    settings_test.go:85: io_method = worker (default)
+    settings_test.go:85: lc_messages = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_monetary = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_numeric = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_time = C.UTF-8 (configuration file)
+    settings_test.go:85: log_line_prefix = %m [%p] %q%u@%d  (configuration file)
+    settings_test.go:85: log_timezone = Etc/UTC (configuration file)
+    settings_test.go:85: max_connections = 100 (configuration file)
+    settings_test.go:85: max_wal_size = 1GB (configuration file)
+    settings_test.go:85: min_wal_size = 80MB (configuration file)
+    settings_test.go:85: port = 5432 (configuration file)
+    settings_test.go:85: shared_buffers = 4GB (configuration file)
+    settings_test.go:85: ssl = on (configuration file)
+    settings_test.go:85: ssl_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem (configuration file)
+    settings_test.go:85: ssl_key_file = /etc/ssl/private/ssl-cert-snakeoil.key (configuration file)
+    settings_test.go:85: synchronous_commit = off (client)
+    settings_test.go:85: unix_socket_directories = /var/run/postgresql (configuration file)
+    settings_test.go:85: wal_sync_method = fdatasync (default)
+--- PASS: TestSettings (0.06s)
+    --- PASS: TestSettings/pg-sync (0.01s)
+    --- PASS: TestSettings/pgtcp-sync (0.02s)
+    --- PASS: TestSettings/pg-async (0.01s)
+    --- PASS: TestSettings/pgtcp-async (0.02s)
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pg-sync-4         	   21628	     48239 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-sync-4      	   18340	     66923 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4        	   24489	     52846 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-async-4     	   20199	     62933 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4         	   83508	     13379 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-sync-4      	   69138	     16434 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4        	   96180	     13757 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-async-4     	   66307	     17421 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4        	   93943	     12132 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-sync-4     	   75198	     15047 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4       	   87141	     12717 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-async-4    	   62133	     16907 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                	    2161	    516900 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-sync-4             	    2287	    527483 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4               	   23494	     51461 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-async-4            	   19706	     63490 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                	    9566	    125625 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-sync-4             	    8274	    124923 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4               	   90327	     14312 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-async-4            	   60550	     18118 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4               	   34699	     31392 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-sync-4            	   29625	     34843 ns/op	     334 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4              	   61458	     19029 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-async-4           	   47637	     22603 ns/op	     332 B/op	       7 allocs/op
+BenchmarkScan/db=pg-sync-4                      	      21	  53095200 ns/op	10398913 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-sync-4                   	      21	  53514089 ns/op	10398910 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                     	      21	  52632707 ns/op	10398911 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-async-4                  	      21	  53392076 ns/op	10398909 B/op	  799765 allocs/op
+BenchmarkAggregate/db=pg-sync-4                 	     547	   2119439 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-sync-4              	     532	   2144650 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                	     552	   2104400 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-async-4             	     548	   2135165 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=pg-sync-4               	      54	  22087583 ns/op	  177713 B/op	    4878 allocs/op
+BenchmarkReal/insert/db=pgtcp-sync-4            	      45	  27100127 ns/op	  177369 B/op	    4836 allocs/op
+BenchmarkReal/insert/db=pg-async-4              	      62	  20983513 ns/op	  177900 B/op	    4904 allocs/op
+BenchmarkReal/insert/db=pgtcp-async-4           	      43	  25506000 ns/op	  177277 B/op	    4824 allocs/op
+BenchmarkReal/query/db=pg-sync-4                	    1242	    872130 ns/op	  147919 B/op	    7929 allocs/op
+BenchmarkReal/query/db=pgtcp-sync-4             	    1234	    907521 ns/op	  147912 B/op	    7929 allocs/op
+BenchmarkReal/query/db=pg-async-4               	    1285	    871995 ns/op	  147946 B/op	    7933 allocs/op
+BenchmarkReal/query/db=pgtcp-async-4            	    1236	    904139 ns/op	  147914 B/op	    7929 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                 	   85034	     13211 ns/op	      1681 writes/s	    1159 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-sync-4              	   66816	     18268 ns/op	      1555 writes/s	    1161 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                	   80456	     15188 ns/op	      7126 writes/s	    1187 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-async-4             	   57519	     20136 ns/op	      5622 writes/s	    1189 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pgtcp-sync-4         	   18955	     66137 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4           	   22676	     51612 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-async-4        	   19327	     61943 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-sync-4            	   24802	     52496 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-sync-4         	   73005	     16508 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4           	   84460	     13608 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-async-4        	   70228	     17716 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4            	   99048	     13218 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-sync-4        	   60050	     17325 ns/op	    1156 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4          	  102508	     12574 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-async-4       	   63626	     16202 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4           	   80668	     12748 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-sync-4                	    2202	    527674 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                  	   23900	     50475 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-async-4               	   19473	     62971 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                   	    2236	    529437 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-sync-4                	   10195	    115510 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                  	   75944	     14260 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-async-4               	   59997	     19359 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                   	    8870	    115538 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-sync-4               	   31988	     33821 ns/op	     334 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4                 	   59949	     18661 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-async-4              	   49453	     23145 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                  	   32378	     33475 ns/op	     334 B/op	       7 allocs/op
+BenchmarkScan/db=pgtcp-sync-4                      	      21	  53419182 ns/op	10398910 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                        	      21	  53359001 ns/op	10398911 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-async-4                     	      21	  53614766 ns/op	10398907 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-sync-4                         	      21	  52901063 ns/op	10398909 B/op	  799765 allocs/op
+BenchmarkAggregate/db=pgtcp-sync-4                 	     518	   2146613 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                   	     546	   2093206 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-async-4                	     564	   2131173 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-sync-4                    	     572	   2094373 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=pgtcp-sync-4               	      44	  27016015 ns/op	  177343 B/op	    4831 allocs/op
+BenchmarkReal/insert/db=pg-async-4                 	      61	  20277358 ns/op	  177878 B/op	    4901 allocs/op
+BenchmarkReal/insert/db=pgtcp-async-4              	      48	  26192164 ns/op	  177480 B/op	    4851 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                  	      56	  21260675 ns/op	  177772 B/op	    4885 allocs/op
+BenchmarkReal/query/db=pgtcp-sync-4                	    1257	    905600 ns/op	  147927 B/op	    7931 allocs/op
+BenchmarkReal/query/db=pg-async-4                  	    1322	    874745 ns/op	  147908 B/op	    7928 allocs/op
+BenchmarkReal/query/db=pgtcp-async-4               	    1227	    901690 ns/op	  147907 B/op	    7928 allocs/op
+BenchmarkReal/query/db=pg-sync-4                   	    1292	    880242 ns/op	  147951 B/op	    7934 allocs/op
+BenchmarkReadWrite/db=pgtcp-sync-4                 	   66859	     17724 ns/op	      1446 writes/s	    1161 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                   	   82672	     13915 ns/op	      7995 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-async-4                	   56532	     19474 ns/op	      5908 writes/s	    1189 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                    	   88702	     14602 ns/op	      1566 writes/s	    1160 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pg-async-4         	   23094	     49692 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-async-4      	   18220	     66156 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-sync-4          	   25569	     50225 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-sync-4       	   17842	     64331 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4         	   90232	     14084 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-async-4      	   69696	     17210 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4          	   90411	     13632 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-sync-4       	   70498	     16984 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4        	   99865	     11845 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-async-4     	   79477	     16817 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4         	   84337	     12428 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-sync-4      	   61430	     16421 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                	   23965	     48460 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-async-4             	   18156	     63389 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                 	    2112	    519721 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-sync-4              	    2235	    515568 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                	   82975	     15244 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-async-4             	   64527	     18631 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                 	    9687	    119552 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-sync-4              	   10015	    115874 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4               	   54136	     20409 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-async-4            	   54804	     23172 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                	   33856	     31717 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-sync-4             	   32769	     33508 ns/op	     333 B/op	       7 allocs/op
+BenchmarkScan/db=pg-async-4                      	      21	  52876907 ns/op	10398907 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-async-4                   	      21	  52857736 ns/op	10398910 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-sync-4                       	      21	  52729427 ns/op	10398908 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-sync-4                    	      22	  52879456 ns/op	10398904 B/op	  799765 allocs/op
+BenchmarkAggregate/db=pg-async-4                 	     572	   2110027 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-async-4              	     552	   2158296 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-sync-4                  	     538	   2112157 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-sync-4               	     555	   2127482 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=pg-async-4               	      57	  18940949 ns/op	  177800 B/op	    4889 allocs/op
+BenchmarkReal/insert/db=pgtcp-async-4            	      48	  25647640 ns/op	  177486 B/op	    4852 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                	      56	  21466374 ns/op	  177758 B/op	    4885 allocs/op
+BenchmarkReal/insert/db=pgtcp-sync-4             	      45	  27277974 ns/op	  177369 B/op	    4836 allocs/op
+BenchmarkReal/query/db=pg-async-4                	    1243	    874816 ns/op	  147917 B/op	    7929 allocs/op
+BenchmarkReal/query/db=pgtcp-async-4             	    1270	    904636 ns/op	  147937 B/op	    7932 allocs/op
+BenchmarkReal/query/db=pg-sync-4                 	    1335	    879718 ns/op	  147914 B/op	    7929 allocs/op
+BenchmarkReal/query/db=pgtcp-sync-4              	    1251	    931943 ns/op	  147924 B/op	    7930 allocs/op
+BenchmarkReadWrite/db=pg-async-4                 	   73633	     14213 ns/op	      8063 writes/s	    1189 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-async-4              	   64322	     19349 ns/op	      5694 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                  	   83444	     13756 ns/op	      1563 writes/s	    1159 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-sync-4               	   61682	     18774 ns/op	      1421 writes/s	    1161 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pgtcp-async-4         	   17941	     59793 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-sync-4             	   25874	     49573 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-sync-4          	   18405	     66013 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4            	   24416	     47574 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-async-4         	   74596	     17800 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4             	   86642	     14001 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-sync-4          	   74535	     17406 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4            	   92487	     13524 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-async-4        	   78834	     15895 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4            	   92361	     12132 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-sync-4         	   70840	     15241 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4           	   91140	     12214 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-async-4                	   19839	     60364 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                    	    2264	    476000 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-sync-4                 	    2372	    498873 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                   	   23799	     48379 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-async-4                	   65179	     19685 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                    	   11178	    112947 ns/op	     329 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-sync-4                 	   10416	    112380 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                   	   89967	     15561 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-async-4               	   46017	     24187 ns/op	     332 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                   	   36864	     32804 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-sync-4                	   33008	     36656 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4                  	   58839	     18725 ns/op	     331 B/op	       7 allocs/op
+BenchmarkScan/db=pgtcp-async-4                      	      20	  53919843 ns/op	10398910 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-sync-4                          	      21	  52654338 ns/op	10398907 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-sync-4                       	      21	  53449648 ns/op	10398902 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                         	      20	  53166892 ns/op	10398914 B/op	  799765 allocs/op
+BenchmarkAggregate/db=pgtcp-async-4                 	     535	   2142988 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-sync-4                     	     570	   2120540 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-sync-4                  	     558	   2133158 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                    	     560	   2106878 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=pgtcp-async-4               	      49	  26646710 ns/op	  177512 B/op	    4856 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                   	      56	  21820979 ns/op	  177751 B/op	    4885 allocs/op
+BenchmarkReal/insert/db=pgtcp-sync-4                	      45	  26166886 ns/op	  177372 B/op	    4836 allocs/op
+BenchmarkReal/insert/db=pg-async-4                  	      61	  21325282 ns/op	  177885 B/op	    4901 allocs/op
+BenchmarkReal/query/db=pgtcp-async-4                	    1244	    902610 ns/op	  147919 B/op	    7930 allocs/op
+BenchmarkReal/query/db=pg-sync-4                    	    1311	    866471 ns/op	  147907 B/op	    7928 allocs/op
+BenchmarkReal/query/db=pgtcp-sync-4                 	    1279	    901097 ns/op	  147942 B/op	    7933 allocs/op
+BenchmarkReal/query/db=pg-async-4                   	    1324	    874968 ns/op	  147908 B/op	    7928 allocs/op
+BenchmarkReadWrite/db=pgtcp-async-4                 	   64470	     18680 ns/op	      6001 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                     	   81867	     14467 ns/op	      1651 writes/s	    1160 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-sync-4                  	   69025	     18560 ns/op	      1546 writes/s	    1162 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                    	   77979	     15837 ns/op	      6937 writes/s	    1187 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pg-sync-4         	   23395	     52634 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-sync-4      	   18452	     63540 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4        	   23349	     51059 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-async-4     	   18106	     67768 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4         	   89058	     13683 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-sync-4      	   62917	     16520 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4        	   93290	     13937 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-async-4     	   64310	     17658 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4        	   92355	     12353 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-sync-4     	   71607	     16112 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4       	   87379	     12789 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-async-4    	   75669	     16730 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                	    2322	    510382 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-sync-4             	    2139	    499715 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4               	   25627	     50348 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-async-4            	   18208	     65514 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                	   10725	    113676 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-sync-4             	    9309	    111567 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4               	   82510	     15210 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-async-4            	   66736	     17619 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4               	   34814	     32087 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-sync-4            	   28432	     37846 ns/op	     334 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4              	   60442	     18771 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-async-4           	   45906	     22488 ns/op	     332 B/op	       7 allocs/op
+BenchmarkScan/db=pg-sync-4                      	      21	  52766017 ns/op	10398910 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-sync-4                   	      21	  53830455 ns/op	10398907 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                     	      21	  52690017 ns/op	10398910 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-async-4                  	      21	  53872959 ns/op	10398905 B/op	  799765 allocs/op
+BenchmarkAggregate/db=pg-sync-4                 	     507	   2126219 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-sync-4              	     559	   2161361 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                	     570	   2118047 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-async-4             	     559	   2110357 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=pg-sync-4               	      56	  21741963 ns/op	  177745 B/op	    4885 allocs/op
+BenchmarkReal/insert/db=pgtcp-sync-4            	      45	  27532789 ns/op	  177382 B/op	    4836 allocs/op
+BenchmarkReal/insert/db=pg-async-4              	      61	  20987707 ns/op	  177891 B/op	    4901 allocs/op
+BenchmarkReal/insert/db=pgtcp-async-4           	      48	  27114917 ns/op	  177485 B/op	    4852 allocs/op
+BenchmarkReal/query/db=pg-sync-4                	    1326	    866931 ns/op	  147910 B/op	    7928 allocs/op
+BenchmarkReal/query/db=pgtcp-sync-4             	    1232	    897191 ns/op	  147909 B/op	    7929 allocs/op
+BenchmarkReal/query/db=pg-async-4               	    1304	    865683 ns/op	  147939 B/op	    7932 allocs/op
+BenchmarkReal/query/db=pgtcp-async-4            	    1287	    885908 ns/op	  147947 B/op	    7933 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                 	   83383	     13882 ns/op	      1565 writes/s	    1159 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-sync-4              	   65608	     18074 ns/op	      1447 writes/s	    1161 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                	   71319	     15688 ns/op	      7150 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-async-4             	   64815	     20117 ns/op	      5586 writes/s	    1188 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pgtcp-sync-4         	   18943	     62847 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4           	   24390	     51581 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pgtcp-async-4        	   19838	     66425 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-sync-4            	   24109	     52200 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-sync-4         	   66554	     16264 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4           	   88047	     13956 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pgtcp-async-4        	   75021	     17633 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4            	   88525	     13688 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-sync-4        	   69079	     15137 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4          	   90022	     12315 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pgtcp-async-4       	   64515	     15810 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4           	  105490	     12117 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-sync-4                	    2106	    532752 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                  	   24266	     51088 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pgtcp-async-4               	   20124	     58780 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                   	    2391	    519208 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-sync-4                	   10071	    120815 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                  	   75925	     15443 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pgtcp-async-4               	   59059	     19102 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                   	    9837	    118874 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-sync-4               	   32197	     36024 ns/op	     334 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4                 	   54007	     18704 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pgtcp-async-4              	   48181	     22739 ns/op	     332 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                  	   33213	     33257 ns/op	     333 B/op	       7 allocs/op
+BenchmarkScan/db=pgtcp-sync-4                      	      20	  53527340 ns/op	10398909 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                        	      21	  52565735 ns/op	10398916 B/op	  799765 allocs/op
+BenchmarkScan/db=pgtcp-async-4                     	      21	  54451278 ns/op	10398910 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-sync-4                         	      21	  52808624 ns/op	10398907 B/op	  799765 allocs/op
+BenchmarkAggregate/db=pgtcp-sync-4                 	     556	   2175839 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                   	     550	   2129094 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pgtcp-async-4                	     556	   2143951 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-sync-4                    	     562	   2111879 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=pgtcp-sync-4               	      45	  27431819 ns/op	  177362 B/op	    4836 allocs/op
+BenchmarkReal/insert/db=pg-async-4                 	      61	  21578275 ns/op	  177887 B/op	    4901 allocs/op
+BenchmarkReal/insert/db=pgtcp-async-4              	      49	  26926901 ns/op	  177514 B/op	    4856 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                  	      49	  22985126 ns/op	  177545 B/op	    4857 allocs/op
+BenchmarkReal/query/db=pgtcp-sync-4                	    1210	    910067 ns/op	  147910 B/op	    7928 allocs/op
+BenchmarkReal/query/db=pg-async-4                  	    1294	    865411 ns/op	  147953 B/op	    7934 allocs/op
+BenchmarkReal/query/db=pgtcp-async-4               	    1260	    908848 ns/op	  147929 B/op	    7931 allocs/op
+BenchmarkReal/query/db=pg-sync-4                   	    1292	    882983 ns/op	  147953 B/op	    7934 allocs/op
+BenchmarkReadWrite/db=pgtcp-sync-4                 	   63312	     18149 ns/op	      1387 writes/s	    1160 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                   	   77908	     15546 ns/op	      7066 writes/s	    1187 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pgtcp-async-4                	   63496	     19029 ns/op	      5952 writes/s	    1189 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                    	   79768	     14015 ns/op	      1561 writes/s	    1159 B/op	      33 allocs/op
+PASS
