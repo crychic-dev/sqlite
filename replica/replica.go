@@ -274,6 +274,8 @@ type replicator struct {
 	// and the state after those a confirmed version named.
 	uploaded  map[uint64]capture.StagedFile
 	confirmed map[uint64]lsr.State
+	// confirmedLow is the lowest TXID confirmed may hold.
+	confirmedLow uint64
 	// n counts the objects of this epoch with a number in their key
 	// (manifests, merged files, snapshots).
 	n atomic.Uint64

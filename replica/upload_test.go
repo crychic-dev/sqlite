@@ -229,3 +229,32 @@ func TestSnapshotDoesNotBlockCommits(t *testing.T) {
 	}
 	sameAs(t, m.cfg, m.name)
 }
+
+// The tables of the level 0 files uploaded and confirmed keep only what a
+// later version can need: an upload confirmed leaves the first, and a
+// TXID merged into an L1 file leaves the second. A process that writes
+// for months would grow them without end.
+func TestUploadTablesShrink(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 120 {
+		m.commit(i, 20*time.Second)
+	}
+	var uploaded, confirmed int
+	if err := m.r.held(context.Background(), func() error {
+		uploaded, confirmed = len(m.r.uploaded), len(m.r.confirmed)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	end := m.r.Status().Uploaded
+	t.Logf("end %d, uploaded %d, confirmed %d", end, uploaded, confirmed)
+	if uploaded != 0 {
+		t.Fatalf("%d level 0 files uploaded and confirmed are still in the table", uploaded)
+	}
+	// Commits every 20 seconds, merged each minute: a few TXIDs at most
+	// are after the last L1 file.
+	if confirmed > 10 {
+		t.Fatalf("%d states confirmed are kept, of %d TXIDs", confirmed, end)
+	}
+	m.restores(end)
+}

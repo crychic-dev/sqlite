@@ -314,9 +314,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 	}
 	r.maintConfirmed(conf)
 	confEnd := conf.Meta.Head.End.TXID
-	for t := base.Head.End.TXID + 1; t <= confEnd; t++ {
-		r.confirmed[t] = r.uploaded[t].Post
-	}
+	r.noteConfirmed(base.Head.End.TXID, conf.Meta)
 	r.setLatest(conf.Meta)
 	if confEnd > base.Head.End.TXID {
 		r.wakeMaint()
@@ -327,6 +325,33 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		}
 	}
 	return int(confEnd - base.Head.End.TXID), nil
+}
+
+// noteConfirmed moves the level 0 files after TXID from that the confirmed
+// version m names from the table of uploads to the table of states
+// confirmed: no round uploads or names them again. It then takes off the
+// second the TXIDs no later version can name a new state at: a new merged
+// file ends after the start of the merges into L1 (history.Meta.Merges),
+// and a new snapshot at a TXID staged after the merges that came before
+// it, which is not before that start. With the work on the
+// replica stopped, no version names a new state but at the files it
+// appends, which the checks hold to how they were staged. Under busy.
+func (r *replicator) noteConfirmed(from uint64, m history.Meta) {
+	end := m.Head.End.TXID
+	for t := from + 1; t <= end; t++ {
+		if len(r.confirmed) == 0 {
+			r.confirmedLow = t
+		}
+		r.confirmed[t] = r.uploaded[t].Post
+		delete(r.uploaded, t)
+	}
+	floor := m.MergeStart(history.L1)
+	if r.maint.off != nil {
+		floor = end + 1
+	}
+	for ; r.confirmedLow < floor && len(r.confirmed) > 0; r.confirmedLow++ {
+		delete(r.confirmed, r.confirmedLow)
+	}
 }
 
 // confirmedState is headcas.Change.Confirmed: the state after the level 0
