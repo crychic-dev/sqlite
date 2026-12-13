@@ -11,7 +11,7 @@ read_when:
   - 要处理 Consume 的错误（OnError），或者被问到 Consume 什么时候返回、返回了该怎么办
   - 改 queue/、internal/queuehook 或 writer.go 里的信号
 audience: users
-translatedFrom: f7ee172c3feb
+translatedFrom: 283af53fbc6f
 ---
 
 # Go 里用 SQLite 做任务队列：不用 Redis 的后台任务
@@ -548,7 +548,14 @@ func publishEvery(ctx context.Context, q *queue.Queue, name string, period time.
 
 - **`Publish` 是一次写**，驱动把它和别的 goroutine 的写入合在一起提交（[合并提交](group-commit.zh-CN.md)）。所以发布的 goroutine 越多，每秒的消息越多，而每一个仍然要等它的消息提交了才返回。
 - **`PublishTx` 是你事务里的一条语句**，跟着事务一起提交。
-- **一条消息有几个订阅，正文也只写一次，** 再给每个订阅写一小行，所以多一个订阅不会把消息再复制一份。
+- **一条消息有几个订阅，正文也只写一次，** 再给每个订阅写一行，约 50 字节，所以多一个订阅不会把消息再复制一份。发布 10 万条消息并做完 checkpoint 之后，每条消息在文件里占多少：
+
+  | 正文 | 1 个订阅 | 2 | 4 | 8 |
+  | --- | --- | --- | --- | --- |
+  | 200 B | 290 B | 345 B | 451 B | 662 B |
+  | 2 KB | 4.2 KB | 4.2 KB | 4.3 KB | 4.5 KB |
+
+  每个订阅存一份副本的队列（v0.8.0 之前的这个队列就是这样），2 KB 的消息配 8 个订阅要占 33 KB，发布时写盘的字节也多一倍左右。只有一个订阅时，现在每条消息比那时多约 28 字节（200 B 正文多 10%，2 KB 多 1%），多的是它那个订阅的那一行。
 - **处理一条消息大约是两次写：** 一次取走它，空着几个名额就顺带取走几条，一次写它的结果。处理函数在跑的时候，每 10 秒一次写，替一个进程手上所有的消息续上占用。
 - **处理函数不花时间时，积压清得多快看磁盘有多快：** 一个 worker 处理两条消息之间要等两次提交。[`Prefetch`](#prefetch) 省掉这段等待，代价在崩溃之后。
 - **用 `sqlite.Open` 打开数据库，** 它会让连接开着。`database/sql` 自己只留 2 个空闲连接，goroutine 比这多的时候，它会不停地关连接再开连接。别人替你打开的 `*sql.DB`，用 `sqlite.OptimizePool(db)` 做同样的事。

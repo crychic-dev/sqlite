@@ -549,7 +549,14 @@ Triggers on the message and delivery tables do the bookkeeping, so that every wr
 
 - **`Publish` is one write,** committed together with writes from other goroutines ([group commit](group-commit.md)). More publishing goroutines mean more messages a second, and each call still returns only after its message is committed.
 - **`PublishTx` is one statement inside your transaction,** committed with it.
-- **A message with several subscriptions writes its body once,** and a small row for each subscription, so another subscription does not copy the message again.
+- **A message with several subscriptions writes its body once,** and a row of about 50 bytes for each subscription, so another subscription does not copy the message again. What a message takes in the file, after 100,000 were published and checkpointed:
+
+  | Body | 1 subscription | 2 | 4 | 8 |
+  | --- | --- | --- | --- | --- |
+  | 200 B | 290 B | 345 B | 451 B | 662 B |
+  | 2 KB | 4.2 KB | 4.2 KB | 4.3 KB | 4.5 KB |
+
+  A queue that kept a copy for each subscription, as this one did before v0.8.0, took 33 KB for a 2 KB message with 8 subscriptions, and wrote about twice as many bytes to the disk to publish it. With one subscription a message now takes about 28 bytes more than then (10% for a 200 B body, 1% for 2 KB), for the row of its subscription.
 - **Handling a message costs about two writes:** one to take it (along with as many other messages as there are free workers), and one to write its result. While handlers run, one write every 10 seconds keeps all of a process's messages held.
 - **A backlog drains at disk speed** when handlers take no time, because a worker waits for two commits between messages. [`Prefetch`](#prefetch) removes that wait, at a cost after a crash.
 - **Open the database with `sqlite.Open`,** which keeps connections open. By default, `database/sql` keeps only 2 idle connections, so with more goroutines it keeps closing and reopening connections. If something else opened the `*sql.DB`, call `sqlite.OptimizePool(db)` for the same effect.
