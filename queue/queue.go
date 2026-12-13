@@ -276,13 +276,27 @@ func New(ctx context.Context, db *sql.DB, name string, opts ...Option) (*Queue, 
 	}
 	// The trigger _fanout gives the message a delivery for each
 	// subscription the queue has as it is published.
-	q.publish = `INSERT INTO ` + q.table + ` (queue, run_at, body, published_at) VALUES (?1, ?2, ?3, ?4)`
+	// A queue whose messages are logged as New ends, as it keeps messages
+	// or has no default subscription, sets logged and nonce in the INSERT
+	// (queuecdc.LogValues), so that the trigger _logged has nothing to do.
+	// Another leaves them to the trigger, which finds the message is not
+	// logged and gives it no nonce. Both are right whatever the queue is
+	// when the message is published, as another process may change it.
+	logs, err := q.logs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cols, vals := "", ""
+	if logs {
+		cols, vals = ", logged, nonce", ", "+queuecdc.LogValues(q.queues, "?1")
+	}
+	q.publish = `INSERT INTO ` + q.table + ` (queue, run_at, body, published_at` + cols + `) VALUES (?1, ?2, ?3, ?4` + vals + `)`
 	// The key is taken while a message with it has a subscription to handle
 	// it (key_freed 0), and then in the table of keys for ?6 ms from when
 	// it was freed. It is kept no more by the time the write runs, not the
 	// time Publish began to wait for it.
-	q.publishKey = `INSERT INTO ` + q.table + ` (queue, run_at, body, published_at, dedup_key)
-		SELECT ?1, ?2, ?3, ?4, ?5
+	q.publishKey = `INSERT INTO ` + q.table + ` (queue, run_at, body, published_at, dedup_key` + cols + `)
+		SELECT ?1, ?2, ?3, ?4, ?5` + vals + `
 		WHERE NOT EXISTS (SELECT 1 FROM ` + q.table + ` WHERE queue = ?1 AND dedup_key = ?5 AND key_freed = 0)
 			AND NOT EXISTS (SELECT 1 FROM ` + q.keys + ` WHERE queue = ?1 AND dedup_key = ?5 AND freed_at > ` + nowMS + ` - ?6)`
 	// SQLite does not tell apart names of tables in other cases of ASCII
@@ -380,17 +394,23 @@ var columnsOf = map[string][]string{
 //   - _fanout gives a message published a delivery for each named
 //     subscription of its queue, or for the default one when it has none.
 //   - _logged marks a message logged, and gives it its nonce, when its
-//     queue keeps messages (retain) or has no default subscription: a
-//     reader by position reads the index _log, and knows a message again
-//     by its ID and nonce. Only a queue with retain above 0 may be read by
-//     position: a queue with no default subscription and retain 0 has its
-//     messages logged, but deletes them without moving trimmed_to, as
-//     every queue that keeps none. A message of any other queue is not in
-//     _log and has nonce 0, so that it costs nothing for reading by
-//     position. A message published before its queue began to keep
-//     messages stays not logged, and its ID is not above trimmed_to, which
-//     the statement that began to keep them moved to the last ID given: a
-//     reader by position never reads it.
+//     queue keeps messages (retain) or has no default subscription and the
+//     INSERT that published it did not: a reader by position reads the
+//     index _log, and knows a message again by its ID and nonce. Publish
+//     and the triggers of package cdc set logged and nonce in their
+//     INSERT (queuecdc.LogValues), and give every message a nonce, so
+//     that _logged has nothing to do for them: an UPDATE of the row they
+//     just wrote would write the whole row, its body too, once more. It is
+//     for an INSERT that names neither, as a trigger of the program that
+//     publishes, and one SQLite gives nonce 0. Only a queue with retain above 0 may be
+//     read by position: a queue with no default subscription and retain 0
+//     has its messages logged, but deletes them without moving trimmed_to,
+//     as every queue that keeps none. A message of any other queue is not
+//     in _log, so that it costs nothing for reading by position, and its
+//     nonce means nothing. A message published before its queue began to
+//     keep messages stays not logged, and its ID is not above trimmed_to,
+//     which the statement that began to keep them moved to the last ID
+//     given: a reader by position never reads it.
 //   - _done deletes a message once its last delivery is deleted, unless it
 //     is logged and its queue keeps messages and has not passed it in
 //     cleanup (trim_from), and then marks the key of a message it kept
@@ -521,10 +541,7 @@ func schema(table string) (stmts []string, names map[string][]string) {
 				SELECT '' WHERE NOT EXISTS (SELECT 1 FROM ` + s + ` WHERE queue = NEW.queue)
 					AND NOT EXISTS (SELECT 1 FROM ` + qs + ` WHERE queue = NEW.queue AND no_default));
 		END`,
-		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_logged AFTER INSERT ON ` + table + `
-		WHEN EXISTS (SELECT 1 FROM ` + qs + ` WHERE queue = NEW.queue AND (retain > 0 OR no_default)) BEGIN
-			UPDATE ` + table + ` SET logged = 1, nonce = random() WHERE id = NEW.id;
-		END`,
+		loggedTrigger(table),
 		`CREATE TRIGGER IF NOT EXISTS main.` + table + `_done AFTER DELETE ON ` + d + `
 		WHEN NOT EXISTS (SELECT 1 FROM ` + d + ` WHERE msg = OLD.msg) BEGIN
 			DELETE FROM ` + table + ` WHERE id = OLD.msg AND NOT (logged AND EXISTS (
@@ -549,6 +566,20 @@ func schema(table string) (stmts []string, names map[string][]string) {
 	return stmts, names
 }
 
+// loggedWhen starts the condition of the trigger _logged: it has nothing to
+// do for a message whose INSERT gave it a nonce (queuecdc.LogValues). The
+// trigger of a file made before had no such condition, and makeTables
+// makes it again.
+const loggedWhen = "WHEN NEW.nonce = 0 AND "
+
+// loggedTrigger is the trigger _logged of the table of messages table.
+func loggedTrigger(table string) string {
+	return `CREATE TRIGGER IF NOT EXISTS main.` + table + `_logged AFTER INSERT ON ` + table + `
+		` + loggedWhen + `EXISTS (SELECT 1 FROM ` + table + `_queues WHERE queue = NEW.queue AND (retain > 0 OR no_default)) BEGIN
+			UPDATE ` + table + ` SET logged = 1, nonce = random() WHERE id = NEW.id;
+		END`
+}
+
 // setUp makes the tables of the queue, their indexes and triggers if they
 // are not there, and checks that tables of those names are the queue's.
 // table is the name of the table of messages.
@@ -568,12 +599,13 @@ func (q *Queue) setUp(ctx context.Context, table string) error {
 }
 
 // tablesThere says whether the tables of the queues of table, their
-// indexes and triggers are all there, and then checks that the tables are
-// the queue's.
+// indexes and triggers are all there, as this version makes them, and then
+// checks that the tables are the queue's.
 func tablesThere(ctx context.Context, db schemaDB, table string) (bool, error) {
 	_, names := schema(table)
 	var pairs []string
-	var args []any
+	// The arguments of the ? in the order they come in the SQL.
+	args := []any{loggedWhen, table + "_logged"}
 	for typ, ns := range names {
 		for _, n := range ns {
 			pairs = append(pairs, "(?, ?)")
@@ -581,18 +613,22 @@ func tablesThere(ctx context.Context, db schemaDB, table string) (bool, error) {
 		}
 	}
 	var have int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM main.sqlite_schema
-		WHERE (type, name) IN (VALUES `+strings.Join(pairs, ", ")+`)`, args...).Scan(&have); err != nil {
+	var logged bool
+	if err := db.QueryRowContext(ctx, `SELECT count(*),
+		coalesce((SELECT instr(sql, ?) > 0 FROM main.sqlite_schema WHERE type = 'trigger' AND name = ?), 0)
+		FROM main.sqlite_schema WHERE (type, name) IN (VALUES `+strings.Join(pairs, ", ")+`)`, args...).Scan(&have, &logged); err != nil {
 		return false, err
 	}
-	if have < len(pairs) {
+	if have < len(pairs) || !logged {
 		return false, nil
 	}
 	return true, checkTables(ctx, db, table)
 }
 
 // makeTables makes, with tx, the tables of the queues of table, their
-// indexes and triggers that are not there.
+// indexes and triggers that are not there. A trigger _logged made before
+// Publish set logged and nonce itself is made again (loggedWhen): it would
+// write each message it logs once more.
 func makeTables(ctx context.Context, tx schemaDB, table string) error {
 	stmts, names := schema(table)
 	for i, s := range stmts {
@@ -601,6 +637,16 @@ func makeTables(ctx context.Context, tx schemaDB, table string) error {
 			// gets no index or trigger.
 			if err := checkTables(ctx, tx, table); err != nil {
 				return err
+			}
+			var old bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
+				WHERE type = 'trigger' AND name = ?1 AND instr(sql, ?2) = 0)`, table+"_logged", loggedWhen).Scan(&old); err != nil {
+				return err
+			}
+			if old {
+				if _, err := tx.ExecContext(ctx, `DROP TRIGGER main.`+table+`_logged`); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err := tx.ExecContext(ctx, s); err != nil {
@@ -660,6 +706,14 @@ func checkColumns(ctx context.Context, db querier, table string, want []string) 
 	return nil
 }
 
+// logs says whether the messages of the queue are logged now: whether it
+// keeps messages or has no default subscription.
+func (q *Queue) logs(ctx context.Context) (bool, error) {
+	var logs bool
+	err := q.db.QueryRowContext(ctx, `SELECT retain > 0 OR no_default FROM `+q.queues+` WHERE queue = ?1`, q.name).Scan(&logs)
+	return logs, err
+}
+
 // addQueue adds the row of the queue to the table of queues, unless it is
 // there. Its trimmed_to is the largest ID the table of messages ever gave
 // then: a reader by position never reads a message from before the row.
@@ -679,7 +733,7 @@ func (q *Queue) addQueue(ctx context.Context, db schemaDB, table string) error {
 
 // setRetain sets how long the queue keeps its messages once handled, d,
 // in milliseconds rounded up. Its messages are logged from the next
-// publish on (the trigger _logged). As it begins to keep them, the same
+// publish on (queuecdc.LogValues). As it begins to keep them, the same
 // statement moves trimmed_to to the largest ID the table of messages ever
 // gave, as if every message up to it were deleted: those are not logged,
 // and a reader by position, which reads from trimmed_to on, must never

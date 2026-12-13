@@ -83,3 +83,13 @@ var Ready func(ctx context.Context, db *sql.DB) error
 // and a Watch that fails leaves none of them: queue.New after it finds
 // them there, and writes nothing.
 var SetUp func(ctx context.Context, tx *sql.Tx, name string, c *Config) error
+
+// LogValues gives the SQL of the values of the columns logged and nonce of a
+// message of the queue queue (an expression of SQL), for the INSERT that
+// publishes it to a table of messages whose table of queues is queues: as
+// the trigger _logged of package queue would set them, and a nonce for
+// every message, so that the trigger has nothing to do. Package queue
+// publishes with it, and so do the triggers of package cdc, into Table.
+func LogValues(queues, queue string) string {
+	return `EXISTS (SELECT 1 FROM ` + queues + ` WHERE queue = ` + queue + ` AND (retain > 0 OR no_default)), random()`
+}

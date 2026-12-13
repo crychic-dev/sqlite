@@ -255,8 +255,14 @@ func row(which string, cols []string) string {
 // lower case is low, as SQLite keeps it in sqlite_schema: CREATE TRIGGER
 // and its name, unqualified, which puts it in the database of its table,
 // main. Its INSERT names the table of the queue unqualified too, as SQLite
-// wants in a trigger: in a trigger of main it is the table of main.
+// wants in a trigger: in a trigger of main it is the table of main. It
+// sets logged and nonce of the message itself, so that the trigger _logged
+// of package queue has nothing to do.
 func triggerSQL(low string, t *table, cfg *config, op Op) (string, error) {
+	return triggerOf(low, t, cfg, op, false)
+}
+
+func triggerOf(low string, t *table, cfg *config, op Op, before bool) (string, error) {
 	cols, err := columns(t, cfg)
 	if err != nil {
 		return "", err
@@ -290,16 +296,29 @@ func triggerSQL(low string, t *table, cfg *config, op Op) (string, error) {
 	if op != Insert {
 		body += ", 'old', " + row("OLD", cols)
 	}
-	b.WriteString(" BEGIN INSERT INTO " + queuecdc.Table + " (queue, body, published_at, run_at) VALUES (" +
-		literal(queueName(low)) + ", CAST(json_object(" + body + ") AS BLOB), " + nowMS + ", " + nowMS + "); END")
+	q := literal(queueName(low))
+	if before {
+		b.WriteString(" BEGIN INSERT INTO " + queuecdc.Table + " (queue, body, published_at, run_at) VALUES (" +
+			q + ", CAST(json_object(" + body + ") AS BLOB), " + nowMS + ", " + nowMS + "); END")
+		return b.String(), nil
+	}
+	b.WriteString(" BEGIN INSERT INTO " + queuecdc.Table + " (queue, body, published_at, run_at, logged, nonce) VALUES (" +
+		q + ", CAST(json_object(" + body + ") AS BLOB), " + nowMS + ", " + nowMS + ", " + queuecdc.LogValues(queuecdc.Table+"_queues", q) + "); END")
 	return b.String(), nil
 }
 
 // wanted gives the triggers t has when watched with cfg, by name.
 func wanted(low string, t *table, cfg *config) (map[string]trigger, error) {
+	return wantedOf(low, t, cfg, false)
+}
+
+// wantedOf gives the triggers of wanted, or with before those Watch made
+// before their INSERT set logged and nonce: they write the same changes,
+// and lost takes them for those of today.
+func wantedOf(low string, t *table, cfg *config, before bool) (map[string]trigger, error) {
 	out := map[string]trigger{}
 	for _, op := range cfg.Ops {
-		s, err := triggerSQL(low, t, cfg, op)
+		s, err := triggerOf(low, t, cfg, op, before)
 		if err != nil {
 			return nil, err
 		}
