@@ -216,6 +216,8 @@ The tests in `replica` rebuild the database from the files in the store and chec
 - `TestDocExamples`: each Go block of docs/replication.md is in `replica/doc_example_test.go` as it is, and a test runs it.
 - `TestNoSecrets`: collects every error and status a program sees from a store that puts request headers in its errors, and checks that neither the secret nor the session token appears.
 
+Each test in `replica` ends as its process would end. A replicator that stopped (taken over, head deleted) keeps the locks of its staging folder until the process ends, so before the temporary folders of the test are removed, `capture.LetKeptGo` lets those locks go. On linux the test then fails when a file in its folders is still open, since Windows cannot remove an open file and the test would fail there.
+
 In `replica/internal/s3`:
 
 - `TestErrorScrubsRotatedToken`: changes credentials while a request waits for its answer and checks that its error does not contain the old token.
