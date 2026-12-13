@@ -400,7 +400,7 @@ func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	}
 	// BEGIN IMMEDIATE waits for the write lock of another process.
 	c.waitCtx = ctx
-	err := c.c.Exec(begin)
+	err := c.execTx(begin)
 	c.waitCtx = nil
 	if err == nil && c.ruled && c.c.AutoCommit() {
 		// The authorizer ignored BEGIN, which SQLite then runs as nothing.
@@ -465,7 +465,7 @@ func (t *tx) end(sql string) error {
 		return err
 	}
 	start := time.Now()
-	err := c.c.Exec(sql)
+	err := c.execTx(sql)
 	c.runTime = time.Since(start)
 	if !c.c.AutoCommit() {
 		if err == nil && sql == "COMMIT" {
@@ -480,6 +480,23 @@ func (t *tx) end(sql string) error {
 	}
 	c.endWrite()
 	return err
+}
+
+// execTx runs sql, the BEGIN, COMMIT or ROLLBACK of a transaction of
+// database/sql. A connection that never changed itself and has no authorizer
+// runs the statement it keeps for it (execControl), as a batch runs its own,
+// and does not prepare it again on every call. Any other prepares it each
+// time, as SQLite runs it with sqlite3_exec. SQLite codes the databases of the
+// connection into a BEGIN IMMEDIATE or EXCLUSIVE as it prepares it, and one
+// kept from before an ATTACH would not lock the attached file: an ATTACH
+// changes the connection. And a BEGIN or COMMIT the authorizer ignored is
+// found after it ran (errBeginIgnored, errCommitIgnored): its answers are
+// asked for each time.
+func (c *conn) execTx(sql string) error {
+	if c.ruled || c.c.ChangedItself() {
+		return c.c.Exec(sql)
+	}
+	return c.execControl(sql)
 }
 
 // errCommitIgnored is the error of a Commit after whose COMMIT SQLite was

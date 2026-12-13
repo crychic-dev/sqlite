@@ -2,10 +2,10 @@
 summary: '驱动替调用方留下的预编译语句的全部规则：留哪些、什么时候扔、哪些写语句留、为什么只留这些，以及改这部分代码时必须守住什么'
 read_when:
   - 改 cache.go、conn.go 的 prepare、QueryContext 和 ExecContext、rows 的 Close
-  - 改 writer.go 的 cached 或 execCached
+  - 改 writer.go 的 cached、execCached 或 execControl，或者 conn.go 开始和结束事务的写法
   - 改 engine/os.c 的 goClassify，或者新加一种会改连接的语句
   - 被问到 Query 为什么比别的驱动快，或者缓存会不会读到旧的东西
-translatedFrom: bc0cda490a0c
+translatedFrom: e943ac843120
 ---
 
 # 语句缓存的规则
@@ -23,7 +23,9 @@ translatedFrom: bc0cda490a0c
 | 查询缓存 | `cache.go`，`conn.queries` | `Query`、`QueryRow` 的读语句 | 64 条 |
 | 写语句缓存 | `cache.go`，`conn.writes` | 从没改过自己的连接上 `Exec` 的写语句 | 64 条 |
 | 批语句缓存 | `writer.go` 的 `cached`，`conn.cache` | 这个连接替别人跑的合并写语句 | 64 条 |
-| 控制语句 | `writer.go` 的 `execCached`，`conn.control` | `BEGIN IMMEDIATE`、`SAVEPOINT merge`、`COMMIT` 这几条固定的 SQL | 不限（就那几条） |
+| 控制语句 | `writer.go` 的 `execControl`，`conn.control` | 批里那几条固定的 SQL（`BEGIN IMMEDIATE`、`SAVEPOINT merge`、`COMMIT` 等），和 `database/sql` 事务的 `BEGIN`、`COMMIT`、`ROLLBACK` | 不限（就那几条） |
+
+`database/sql` 的事务只在从没改过自己（规则 6）、也没有 authorizer 的连接上用控制语句开始和结束。SQLite 准备 `BEGIN IMMEDIATE` 时就把连接当时有哪些数据库写进了语句，所以 `ATTACH` 之后，之前留下的那条锁不住新挂上的文件：这样的连接每次都重新准备 `BEGIN`、`COMMIT`、`ROLLBACK`。有 authorizer 的连接也一样，每条都要问它。
 
 调用方自己的 `*sql.Stmt` 不归驱动管：它留多久由调用方决定，和其他驱动一样。
 

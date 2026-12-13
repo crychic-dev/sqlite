@@ -1330,6 +1330,12 @@ func (c *conn) execCached(sql string) error {
 			return err
 		}
 	}
+	return c.execControl(sql)
+}
+
+// execControl runs sql, a statement with no parameters, with the statement c
+// keeps for it in c.control, prepared the first time.
+func (c *conn) execControl(sql string) error {
 	s := c.control[sql]
 	if s == nil {
 		p, tail, err := c.c.Prepare(sql)
