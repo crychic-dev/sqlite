@@ -92,6 +92,9 @@ type maintenance struct {
 	// wakeOnEnd says the work on the replica waits for the end to move:
 	// the next commit wakes it (wakeMaint).
 	wakeOnEnd bool
+	// reading is the first TXID of the staged files a merge into L1 reads,
+	// 0 when none does: they stay on disk (keepFrom). Set under busy.
+	reading uint64
 }
 
 type deletion struct {
@@ -381,20 +384,34 @@ func (r *replicator) snapshotDue(base history.Meta) (time.Time, bool) {
 // reads them.
 func mergeDir(name string) string { return filepath.Join(name+"-replica", "merge") }
 
-// merge makes and uploads the file m, from the files base names: each is
-// downloaded and checked against its SHA-256 when the manifest gives one,
-// lsr.Merge checks them page by page as it merges, and the merged file
-// must begin and end where m says. It is not named yet.
+// merge makes and uploads the file m, from the files base names. Each is
+// read from this disk when this process has it there and it has the
+// SHA-256 of what went up, else downloaded: a level 0 file this epoch
+// uploaded is read from its staged file, with the SHA-256 of its upload.
+// A file read here or downloaded must have its SHA-256 when it is known
+// (that of the upload, or of the manifest). lsr.Merge checks them page by
+// page as it merges, and the merged file must begin and end where m says.
+// It is not named yet.
 func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Merge) (history.File, error) {
 	layout, epoch := r.com.Layout(), r.com.Epoch()
-	type input struct {
-		key string
-		sum *history.Digest
-	}
 	var ins []input
 	if m.Level == history.L1 {
+		sums, err := r.readStaged(ctx, m, epoch)
+		if err != nil {
+			return history.File{}, err
+		}
+		if sums != nil {
+			defer r.held(context.WithoutCancel(ctx), func() error {
+				r.maint.reading = 0
+				return nil
+			})
+		}
 		for t := m.Min; t <= m.Max; t++ {
-			ins = append(ins, input{key: layout.L0(m.Epoch, t)})
+			in := input{key: layout.L0(m.Epoch, t)}
+			if sum, ok := sums[t]; ok {
+				in.sum, in.local = &sum, filepath.Join(capture.StageDir(r.name), capture.FileName(t, t))
+			}
+			ins = append(ins, in)
 		}
 	} else {
 		for _, f := range m.Files {
@@ -423,13 +440,9 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 	for i, part := 0, 0; i < len(ins); part++ {
 		batch := acc
 		for ; i < len(ins) && len(batch) < maxMergeInputs; i++ {
-			in := filepath.Join(dir, fmt.Sprintf("in-%d.lsr", i))
-			digest, err := r.download(ctx, ins[i].key, in)
+			in, digest, err := r.fetch(ctx, ins[i], filepath.Join(dir, fmt.Sprintf("in-%d.lsr", i)))
 			if err != nil {
 				return history.File{}, err
-			}
-			if ins[i].sum != nil && digest != *ins[i].sum {
-				return history.File{}, fmt.Errorf("replica: %s is not the file the replica names: its SHA-256 differs", ins[i].key)
 			}
 			batch = append(batch, lsr.Input{Open: opener(in), SHA256: digest})
 		}
@@ -467,6 +480,74 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 	}
 	return history.File{Epoch: epoch, Level: m.Level, Min: m.Min, Max: m.Max, N: n, Full: h.Full, Pre: h.Pre, Post: sum.Post,
 		Time: h.Time, Made: r.sched.now().UnixMilli(), Size: sum.Size, SHA256: digest}, nil
+}
+
+// An input is a file a merge reads: its key, its SHA-256 when it is known,
+// and where this disk may hold it.
+type input struct {
+	key   string
+	sum   *history.Digest
+	local string // with sum
+}
+
+// readStaged gives the SHA-256 of the level 0 files of m, a merge into L1,
+// that the merge reads from their staged files: those of this epoch whose
+// upload a confirmed version names, by the SHA-256 of their upload. They
+// stay on disk until the merge clears reading (keepFrom). nil for none.
+func (r *replicator) readStaged(ctx context.Context, m history.Merge, epoch uint64) (map[uint64]history.Digest, error) {
+	if m.Epoch != epoch {
+		return nil, nil
+	}
+	var sums map[uint64]history.Digest
+	err := r.held(ctx, func() error {
+		for t := m.Min; t <= m.Max; t++ {
+			if c, ok := r.confirmed[t]; ok {
+				if sums == nil {
+					sums = map[uint64]history.Digest{}
+				}
+				sums[t] = c.sum
+			}
+		}
+		if sums != nil {
+			r.maint.reading = m.Min
+		}
+		return nil
+	})
+	return sums, err
+}
+
+// fetch gives the file of in to merge, and its SHA-256: in.local when it
+// holds the bytes of in.sum, else the object downloaded to name, which
+// must have the SHA-256 in.sum when there is one.
+func (r *replicator) fetch(ctx context.Context, in input, name string) (string, history.Digest, error) {
+	if in.local != "" {
+		// Gone, or changed on the disk: it is downloaded.
+		if sum, err := fileSHA256(in.local); err == nil && sum == *in.sum {
+			return in.local, sum, nil
+		}
+	}
+	digest, err := r.download(ctx, in.key, name)
+	if err != nil {
+		return "", history.Digest{}, err
+	}
+	if in.sum != nil && digest != *in.sum {
+		return "", history.Digest{}, fmt.Errorf("replica: %s is not the file the replica names: its SHA-256 differs", in.key)
+	}
+	return name, digest, nil
+}
+
+// fileSHA256 is the SHA-256 of the file name.
+func fileSHA256(name string) (history.Digest, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return history.Digest{}, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return history.Digest{}, err
+	}
+	return history.Digest(h.Sum(nil)), nil
 }
 
 // opener opens the file name for lsr.Merge.

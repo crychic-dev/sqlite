@@ -63,7 +63,6 @@ import (
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
-	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/restore"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
@@ -273,8 +272,8 @@ type replicator struct {
 	// Under busy: the level 0 files this epoch uploaded, by TXID, as they
 	// were checked and uploaded (their header and the state after them),
 	// and the state after those a confirmed version named.
-	uploaded  map[uint64]capture.StagedFile
-	confirmed map[uint64]lsr.State
+	uploaded  map[uint64]uploadedL0
+	confirmed map[uint64]confirmedL0
 	// confirmedLow is the lowest TXID confirmed may hold.
 	confirmedLow uint64
 	// n counts the objects of this epoch with a number in their key
@@ -551,7 +550,7 @@ func errWrittenBefore(name string) error {
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
 	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
-		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]capture.StagedFile{}, confirmed: map[uint64]lsr.State{},
+		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]uploadedL0{}, confirmed: map[uint64]confirmedL0{},
 		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{})}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)

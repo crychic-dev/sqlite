@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/s3"
@@ -1030,4 +1032,76 @@ func TestCommitsWakeMaintenance(t *testing.T) {
 	if n := passes.Load() - before; n > 1 {
 		t.Fatalf("%d passes of the work on the replica for 50 commits", n)
 	}
+}
+
+// The merges into L1 read the level 0 files this process staged and
+// uploaded from its disk, where they stay until an L1 holds them, each
+// checked against the SHA-256 of what went up first. A file changed on the disk
+// is downloaded. What stays on disk is bounded.
+func TestMergesReadLocal(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	var mu sync.Mutex
+	gets := map[string]int{}
+	get := func(key string) {
+		mu.Lock()
+		gets[key]++
+		mu.Unlock()
+	}
+	cnt.get.Store(&get)
+	m := newMaintained(t, cfg)
+	stage := capture.StageDir(m.name)
+	files := func(dir string) int {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	most := 0
+	for i := range 200 {
+		m.commit(i, 20*time.Second)
+		most = max(most, files(stage))
+		if i == 150 {
+			// A level 0 file changed on the disk after its upload goes
+			// down from the store.
+			name := filepath.Join(stage, capture.FileName(m.r.Status().Uploaded, m.r.Status().Uploaded))
+			b, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b[len(b)/2] ^= 1
+			if err := os.WriteFile(name, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	v := meta(t, m.cfg)
+	if lv := levels(v); lv[1] < 30 || lv[2] < 1 {
+		t.Fatalf("files by level %v", lv)
+	}
+	var l0, l1 []string
+	mu.Lock()
+	for k := range gets {
+		switch {
+		case strings.Contains(k, "/0/"):
+			l0 = append(l0, k)
+		case strings.Contains(k, "/1/"):
+			l1 = append(l1, k)
+		}
+	}
+	mu.Unlock()
+	t.Logf("downloaded %d level 0 and %d L1 files, at most %d files staged", len(l0), len(l1), most)
+	if len(l0) != 1 {
+		t.Fatalf("downloaded level 0 files %v, L1 files %v", l0, l1)
+	}
+	// Commits every 20 seconds, merged each minute.
+	if most > 10 {
+		t.Fatalf("%d files staged", most)
+	}
+	for _, f := range v.Manifest.Files {
+		if f.Level == history.L1 && f.Max%3 == 0 {
+			m.restores(f.Max)
+		}
+	}
+	sameAs(t, m.cfg, m.name)
 }

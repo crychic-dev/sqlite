@@ -2724,7 +2724,12 @@ func (c *Capturer) Pending() int64 { return c.pendingBytes.Load() }
 // Done records that the staged files up to txid are uploaded, or never
 // will be, and removes them but the last staged file, which the capturer
 // goes on from after a restart.
-func (c *Capturer) Done(txid uint64) error {
+func (c *Capturer) Done(txid uint64) error { return c.DoneKeeping(txid, txid+1) }
+
+// DoneKeeping is Done, but it keeps the staged files from TXID from on,
+// uploaded or not: the caller reads them again. A later call removes
+// them.
+func (c *Capturer) DoneKeeping(txid, from uint64) error {
 	durable := c.Durable()
 	c.sizeMu.Lock()
 	if txid > c.acked {
@@ -2738,7 +2743,7 @@ func (c *Capturer) Done(txid uint64) error {
 		c.setOldest()
 	}
 	c.sizeMu.Unlock()
-	keep := min(txid, durable-1)
+	keep := min(txid, durable-1, from-1)
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
 		return err

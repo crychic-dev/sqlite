@@ -179,7 +179,8 @@ func (r *replicator) round(ctx context.Context, to uint64) error {
 	var size int64
 	for t := end.TXID + 1; t <= to && len(files) < roundFiles; t++ {
 		// A file uploaded in a round before goes as it was uploaded.
-		f, ok := r.uploaded[t]
+		u, ok := r.uploaded[t]
+		f := u.StagedFile
 		if !ok {
 			var err error
 			f, err = capture.ReadStaged(r.name, t)
@@ -242,7 +243,8 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		t := h.End.TXID + 1
 		// A file uploaded in a round before is named as it was checked and
 		// uploaded: the staged file may read otherwise by now.
-		up, uploaded := r.uploaded[t]
+		u, uploaded := r.uploaded[t]
+		up := u.StagedFile
 		if !uploaded {
 			up = f
 		}
@@ -253,7 +255,8 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 			return 0, fmt.Errorf("replica: the staged file %s goes on from the state %v, and the replica is at %v", f.Name, up.Header.Pre, h.End.State)
 		}
 		if !uploaded {
-			if _, err := r.putFile(ctx, layout.L0(epoch, t), f); err != nil {
+			sum, err := r.putFile(ctx, layout.L0(epoch, t), f)
+			if err != nil {
 				switch {
 				case errors.Is(err, headcas.ErrTakenOver):
 					return 0, r.halt(err)
@@ -264,7 +267,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 				}
 				return 0, err
 			}
-			r.uploaded[t] = up
+			r.uploaded[t] = uploadedL0{up, sum}
 		}
 		if up.Header.Full {
 			marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Full: true})
@@ -321,7 +324,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		r.wakeMaint()
 	}
 	if r.c != nil {
-		if err := r.c.Done(confEnd); err != nil {
+		if err := r.c.DoneKeeping(confEnd, r.keepFrom(conf.Meta)); err != nil {
 			return int(confEnd - base.Head.End.TXID), err
 		}
 	}
@@ -343,7 +346,8 @@ func (r *replicator) noteConfirmed(from uint64, m history.Meta) {
 		if len(r.confirmed) == 0 {
 			r.confirmedLow = t
 		}
-		r.confirmed[t] = r.uploaded[t].Post
+		u := r.uploaded[t]
+		r.confirmed[t] = confirmedL0{u.Post, u.sum}
 		delete(r.uploaded, t)
 	}
 	floor := m.MergeStart(history.L1)
@@ -355,11 +359,50 @@ func (r *replicator) noteConfirmed(from uint64, m history.Meta) {
 	}
 }
 
+// An uploadedL0 is a level 0 file this epoch uploaded, as it was checked
+// and uploaded, and the SHA-256 of what went up.
+type uploadedL0 struct {
+	capture.StagedFile
+	sum history.Digest
+}
+
+// A confirmedL0 is a level 0 file this epoch uploaded that a confirmed
+// version names: the state after it, and the SHA-256 of what went up.
+type confirmedL0 struct {
+	post lsr.State
+	sum  history.Digest
+}
+
+// keptStaged is the most staged files uploaded that stay on disk for the
+// merges into L1 to read (keepFrom): 30 minutes of them at the default
+// SyncInterval. Past it a merge downloads them.
+const keptStaged = 1800
+
+// keepFrom is the first TXID whose staged file stays on disk once
+// uploaded, once m is confirmed: those after the start of the merges into
+// L1, which read them there (merge), keptStaged of them at most, and those
+// of a merge that reads from earlier. With the work on the replica
+// stopped, none. Under busy, which merge holds as it says what it reads.
+func (r *replicator) keepFrom(m history.Meta) uint64 {
+	end := m.Head.End.TXID
+	if r.maint.off != nil {
+		return end + 1
+	}
+	from := m.MergeStart(history.L1) + 1
+	if end > keptStaged {
+		from = max(from, end-keptStaged+1)
+	}
+	if t := r.maint.reading; t != 0 {
+		from = min(from, t)
+	}
+	return from
+}
+
 // confirmedState is headcas.Change.Confirmed: the state after the level 0
 // file of txid this epoch uploaded, once a confirmed version named it.
 func (r *replicator) confirmedState(txid uint64) (lsr.State, bool) {
-	s, ok := r.confirmed[txid]
-	return s, ok
+	c, ok := r.confirmed[txid]
+	return c.post, ok
 }
 
 // cloneHead is a copy of m whose head can change. It shares the files of
