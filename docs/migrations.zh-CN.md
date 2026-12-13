@@ -5,8 +5,9 @@ read_when:
   - 要回填一个列，或者删很多行
   - 被问到迁移会不会让应用停下来，或者让写入失败
   - 要用迁移工具（goose、golang-migrate）去改 SQLite 文件
+  - 刚迁移完，INSERT 报 "table has N columns but M values were supplied"
 audience: users
-translatedFrom: b9e95a9ff333
+translatedFrom: 885c0e238dc9
 ---
 
 # 改表结构，写入不报 locked
@@ -133,6 +134,12 @@ func rebuildUsers(ctx context.Context, db *sql.DB) error {
 为什么要把连接扔掉：跑过会改设置的 `PRAGMA` 的连接，驱动不再拿它去合并写入（[group-commit.zh-CN.md](group-commit.zh-CN.md)），而且它会带着关掉的外键回到连接池。最后关掉它，连接池就会给出一个按你的设置新建的连接。同样的代码也在驱动的[包文档](../sqlite.go)里。
 
 SQLite 的同一页还列了各步骤的顺序，以及之后要重建什么：旧表的索引、触发器和视图。删表之前，用 `SELECT type, sql FROM sqlite_schema WHERE tbl_name = 'users'` 把它们读出来。名字以 `_liustack_cdc_` 开头的触发器要排除在外，它们是 [cdc](cdc.zh-CN.md) 放在被监视的表上的：别手工重建。`cdc.Watch`，或者这张表的 `Consume` 或 `Follow` 的下一次检查，会把它们建回来，并先写一条说改动可能丢了的消息，因为从删表到那时的写入都没有改动。
+
+## 迁移之后报 "table has N columns but M values were supplied"
+
+另一个连接或另一个进程改了一张表之后，不带列名的 `INSERT INTO t VALUES (...)` 可能报 `table t has 5 columns but 2 values were supplied`，可这张表现在只有 2 列。每个 SQLite 连接都一直用它上次读到的 schema，直到它再执行一条语句。准备语句时，SQLite 只在 `no such table` 这类错误之后才会重读 schema。`UNION` 里的 `SELECT *` 列数对不上了，或者往一个已经从视图改成表的对象里 `INSERT`，也是同样的情况。这是 SQLite 本身的行为，换哪个驱动都一样，而且在那个连接再执行一条别的语句之前，每次都会报这个错。
+
+在事务之外，驱动会兜住它：准备语句这样失败时，驱动会看这个连接的 schema 是不是比文件里的旧，是的话就读新的 schema，再准备一次。驱动只对 main 库这样做，在事务里、对 `PRAGMA` 都不做：这些情况下错误照旧。写明列名在哪儿都能避开它：`INSERT INTO t (a, b) VALUES (...)`。缺了某个列名时 SQLite 会自己重读 schema，语句执行时 SQLite 也会照新表重新准备它。
 
 ## WAL 和副本
 

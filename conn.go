@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -61,6 +62,9 @@ type conn struct {
 	writes      map[string]*stmt // writes of ExecContext, while the connection never changed itself (cache.go)
 	writeTick   uint64           // counts the runs of kept writes
 	writeBytes  int              // what the kept writes hold (stmt.size)
+	// schemaChecks counts the times a failed prepare looked whether the
+	// schema of the connection was old (prepare), for the tests.
+	schemaChecks int
 
 	// key is the connector's key: group commit merges only between
 	// connections of one key (writer.go).
@@ -203,6 +207,12 @@ func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string
 	}
 	c.waitCtx = ctx
 	s, tail, err := c.c.Prepare(query)
+	if err != nil && c.schemaMayBeOld(ctx, query, err) {
+		c.schemaChecks++
+		if c.c.SchemaWasOld() {
+			s, tail, err = c.c.Prepare(query)
+		}
+	}
 	c.waitCtx = nil
 	if err != nil {
 		err = ctxErr(ctx, err)
@@ -213,6 +223,40 @@ func (c *conn) prepare(ctx context.Context, query string) (*csqlite.Stmt, string
 		c.dropWrites()
 	}
 	return s, tail, err
+}
+
+// schemaMayBeOld says the prepare of query, which failed with err, may have
+// failed on a schema of main older than the file's, and may be prepared
+// once more after the connection read the schema again (SchemaWasOld). A
+// connection keeps the schema it last read until it steps a statement, and
+// SQLite fails some statements as it prepares them against that old schema
+// without reading it again, as "table t has 3 columns but 2 values were
+// supplied": the prepare looks at the schema again only for errors such as
+// "no such table". A connection whose writes merge into the batches of
+// others steps none of them, and keeps an old schema as long as it only
+// writes.
+//
+// Only an error of code SQLITE_ERROR of a statement that goClassify saw
+// reading or writing nothing but tables of main, outside a transaction (a
+// statement in one reads the schema of its snapshot), and for a ctx not
+// done. Never a PRAGMA: SQLite applies some as it prepares them, so the
+// text is not prepared again when it holds the word, as a PRAGMA may fail
+// before goClassify sees it (PRAGMA nosuch.user_version = 1). This runs
+// only after a prepare failed, and costs nothing otherwise.
+func (c *conn) schemaMayBeOld(ctx context.Context, query string, err error) bool {
+	var se *csqlite.Error
+	return errors.As(err, &se) && se.Code() == ERROR && c.c.PrepareFailedOnMain() &&
+		c.c.AutoCommit() && !c.c.InTx() && ctx.Err() == nil && !containsFold(query, "pragma")
+}
+
+// containsFold says s holds word in any case of ASCII letters.
+func containsFold(s, word string) bool {
+	for i := 0; i+len(word) <= len(s); i++ {
+		if strings.EqualFold(s[i:i+len(word)], word) {
+			return true
+		}
+	}
+	return false
 }
 
 func newStmt(c *conn, s *csqlite.Stmt, sql string, once bool) *stmt {
