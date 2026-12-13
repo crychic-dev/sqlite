@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **`table t has 5 columns but 2 values were supplied` no longer comes right after another connection or process changed the table.** A connection keeps the schema it last read until it runs a statement, and SQLite fails such an INSERT as it prepares it, without reading the schema again, with any driver. Outside a transaction the driver now checks whether the schema of the connection is older than the file's, and then prepares the statement once more. A write merged into the batch of a connection with an old schema runs on its own connection. In a transaction, and for a `PRAGMA`, the error stays: name the columns ([docs/migrations.md](docs/migrations.md)).
+
 ## v0.9.0 (2026-12-13)
 
 - **A TEXT column that a JSON function wrote comes in a change as the text it is.** A value made by `json_object`, `json_array` or `json()` carried SQLite's JSON mark into the trigger, and the change held it as an object, an array or `null`, or `cdc.Values` read `{"$blob":"41"}` as a BLOB, primary keys too. Each TEXT is now a JSON string in the change. As the triggers change, each table watched by an earlier version gets the message that says changes may be lost once, at its first check after the upgrade.
