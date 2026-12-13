@@ -122,6 +122,9 @@ type Conn struct {
 	// justChanged says the last Prepare was of such a statement, whether it
 	// failed or not.
 	justChanged bool
+	// failedOnMain says the last Prepare failed after goClassify saw nothing
+	// but reads and writes of tables of main (PrepareFailedOnMain).
+	failedOnMain bool
 	// spent says a call on the connection failed with SQLITE_NOMEM,
 	// SQLITE_IOERR or SQLITE_FULL (Spent).
 	spent bool
@@ -410,6 +413,7 @@ func (c *Conn) execResult(r int32) error {
 // nil statement with no error is sql with no statement in it.
 func (c *Conn) Prepare(sql string) (s *Stmt, tail string, err error) {
 	c.justChanged = false
+	c.failedOnMain = false
 	if err := c.brokenErr(); err != nil {
 		return nil, "", err
 	}
@@ -463,6 +467,7 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 		c.changed = true
 	}
 	if r != OK {
+		c.failedOnMain = kind&^(writesMain|wakes) == 0
 		return nil, "", c.err(int(r))
 	}
 	// The error of a denial SQLite went past stays with this call.
@@ -834,6 +839,51 @@ func (c *Conn) SetChangedItself(v bool) { c.changed = v }
 // connection, even one that failed after SQLite applied it (PRAGMA
 // busy_timeout = 0 junk).
 func (c *Conn) JustChanged() bool { return c.justChanged }
+
+// PrepareFailedOnMain says the last Prepare failed after goClassify saw
+// nothing but reads and writes of tables of the main database: no PRAGMA,
+// no other database, no Go table, nothing that changes the connection. It
+// may have seen nothing at all, when the prepare failed before SQLite asked
+// about anything.
+func (c *Conn) PrepareFailedOnMain() bool { return c.failedOnMain }
+
+// schemaCheck reads nothing, and steps the check of the schema cookie of
+// main that SQLite codes for any statement that reads a table of main.
+const schemaCheck = "SELECT 1 FROM main.sqlite_schema WHERE 0"
+
+// SchemaWasOld says the schema of main the connection had in memory was
+// older than the one of the file, and has read the file's. A connection
+// keeps the schema it last read until it steps a statement, and SQLite
+// fails some statements as it prepares them against that old schema
+// without reading it again: only errors such as "no such table" make
+// sqlite3_prepare look at the schema cookie (Parse.checkSchema). The step of
+// schemaCheck compares the cookie of the file with the one in memory: when
+// they differ SQLite drops the schema, reads it again and prepares the
+// statement again, which its count of REPREPARE tells.
+//
+// It runs only outside a transaction, where the step opens a read of its
+// own and ends it, and takes no lock a write holds. The authorizer of the
+// program is not asked about it: it is the driver's, as the ROLLBACK of
+// RollbackUnasked is. A failure of the check (SQLITE_BUSY once the busy
+// handler gave up, an interrupt) says false.
+func (c *Conn) SchemaWasOld() bool {
+	if c.brokenErr() != nil || !c.AutoCommit() || c.InTx() {
+		return false
+	}
+	w := (*int32)(at(c.classifyWord() + askOffset))
+	ask := *w
+	*w = 0
+	defer func() { *w = ask }()
+	s, _, err := c.prepare(schemaCheck)
+	if err != nil || s == nil {
+		return false
+	}
+	defer s.Finalize()
+	if _, err := s.Step(); err != nil {
+		return false
+	}
+	return s.Reprepares() != 0
+}
 
 // Reprepares is how many times SQLite prepared the statement again, after a
 // change of the schema or for the value of an argument, counted modulo 2^32

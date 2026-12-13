@@ -5,6 +5,7 @@ read_when:
   - Backfilling a column or deleting many rows
   - Asked whether a migration stops the app or fails its writes
   - Running a migration tool (goose, golang-migrate) against a SQLite file
+  - An INSERT fails with "table has N columns but M values were supplied" right after a migration
 audience: users
 ---
 
@@ -132,6 +133,12 @@ func rebuildUsers(ctx context.Context, db *sql.DB) error {
 Close that connection for two reasons. Once a connection runs a `PRAGMA` that sets a value, the driver no longer merges writes on it ([group-commit.md](group-commit.md)), and returning it to the pool would leave foreign keys off. Closing it gives the pool a fresh connection with your settings. The same code is in the driver's [package documentation](../sqlite.go).
 
 The same SQLite page lists the step order and what to rebuild afterwards: the old table's indexes, triggers, and views. Read them with `SELECT type, sql FROM sqlite_schema WHERE tbl_name = 'users'` before you drop the table. Leave out the triggers whose names start with `_liustack_cdc_`, which [cdc](cdc.md) put on a watched table: do not make them again by hand. `cdc.Watch`, or the next check of a `Consume` or `Follow` of the table, makes them again, and first writes the message that says changes may be lost, since writes between the drop and then have no change.
+
+## "table has N columns but M values were supplied" after a migration
+
+After another connection or another process changes a table, `INSERT INTO t VALUES (...)` with no column list can fail with `table t has 5 columns but 2 values were supplied`, though the table has 2 columns now. Each SQLite connection keeps the schema it last read until it runs a statement, and as it prepares a statement SQLite reads the schema again only after errors such as `no such table`. The same goes for `SELECT *` in a `UNION` whose column counts no longer match, and for an `INSERT` into a view that is now a table. This is how SQLite works with any driver, and the error comes back on that connection each time until it runs another statement.
+
+The driver catches it outside a transaction: when a prepare fails this way, it checks whether the connection still has an older schema than the file, and if so it reads the new one and prepares the statement once more. It does this only for the main database, and not in a transaction or for a `PRAGMA`: there the error stays. Naming the columns avoids it everywhere: `INSERT INTO t (a, b) VALUES (...)`. SQLite then reads the schema again itself if a column is missing, and prepares the statement again for the new table when it runs.
 
 ## The WAL and the replica
 

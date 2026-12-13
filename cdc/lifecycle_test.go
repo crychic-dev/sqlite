@@ -535,7 +535,13 @@ func TestOptionsAsGiven(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.waitLost(t, 1)
-	mustExec(t, db, `INSERT INTO orders VALUES (1, 'v')`)
+	// The columns are named: a connection of the pool that stepped no
+	// statement of its own since the migration still has the old table of 5
+	// columns, and SQLite fails an INSERT whose count of values does not fit
+	// it as it prepares it, without reading the schema again. Named columns
+	// that the old table has too prepare, and the step prepares the INSERT
+	// again for the new table.
+	mustExec(t, db, `INSERT INTO orders (id, status) VALUES (1, 'v')`)
 	if got := r.wait(t, 1); string(got[0].New) != `{"status":"v","id":1}` {
 		t.Fatalf("change after the migration: %s", got[0].New)
 	}
