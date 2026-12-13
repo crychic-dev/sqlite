@@ -88,6 +88,7 @@ err := json.Unmarshal(c.New, &row)
 - **At least once.** A change may come twice, as when the process dies after the handler did its work. Use (`m.Sub`, `m.ID`) to do the work once.
 - **No order** for a subscription. With several workers, several processes and retries, two changes can come in either order, also two changes of one row. Read the row by its key, or compare `m.PublishedAt`. `Follow` reads in the order of the commits.
 - **Nothing is dropped while it waits for a subscription.** A change waits however long no `Consume` runs. Only a dead change goes, 30 days after it died ([Dead changes](#dead-changes)), and a change with no subscription at all goes 10 minutes after its commit.
+- **A change is a hint, the table is the truth.** Build what you show or copy from the table, and use changes to know when to read it again and which row. A copy kept only from changes drifts in the end ([Keep the page, the cache and the index consistent with the table](realtime.md#keep-the-page-the-cache-and-the-index-consistent-with-the-table)).
 
 ## Options of Watch
 
