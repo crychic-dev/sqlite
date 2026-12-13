@@ -116,13 +116,16 @@ type planner struct {
 }
 
 func (m Meta) planner(target uint64) (*planner, error) {
-	if err := m.Validate(); err != nil {
-		return nil, err
-	}
-	known, err := m.known()
+	known, err := m.validate()
 	if err != nil {
 		return nil, err
 	}
+	return m.plannerOf(known, target), nil
+}
+
+// plannerOf is the planner of m, valid, whose known states are known
+// (validate): it does not change them.
+func (m Meta) plannerOf(known map[uint64]lsr.State, target uint64) *planner {
 	p := &planner{m: m, target: target, starts: map[uint64][]File{}}
 	for t := range known {
 		if t <= target {
@@ -158,7 +161,7 @@ func (m Meta) planner(target uint64) (*planner, error) {
 		}
 	}
 	p.solve()
-	return p, nil
+	return p
 }
 
 // file is the file a plan takes from node i: the first, in the order the

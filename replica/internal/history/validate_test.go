@@ -6,6 +6,7 @@
 package history
 
 import (
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"testing"
@@ -190,5 +191,40 @@ func TestValidateManifestDigest(t *testing.T) {
 	m.Head.Manifest.SHA256[0] ^= 1
 	if err := m.Validate(); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("a head with the SHA-256 of another manifest: %v", err)
+	}
+}
+
+// A manifest whose SHA-256 was computed is not encoded again, but only
+// when its files are those that were hashed: other files under the same
+// SHA-256, also the same slice changed in place since, fail as they did.
+func TestValidateManifestDigestKept(t *testing.T) {
+	m := epochs()
+	// Files no other call hashed, so that Validate hashes these.
+	m.Manifest.Files[0].Made++
+	b, err := encodeManifest(m.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Head.Manifest.SHA256 = sha256.Sum256(b)
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	other := m.clone()
+	other.Manifest.Files[len(other.Manifest.Files)-1].Made++
+	if err := other.Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("other files under the SHA-256 of the manifest: %v", err)
+	}
+	m.Manifest.Files[0].Size++
+	if err := m.Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("the files changed in place since they were hashed: %v", err)
+	}
+	m.Manifest.Files[0].Size--
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	m.Manifest.Replica[0] ^= 1
+	m.Head.Replica = m.Manifest.Replica
+	if err := m.Validate(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("another replica under the SHA-256 of the manifest: %v", err)
 	}
 }

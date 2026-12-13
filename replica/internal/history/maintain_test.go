@@ -228,7 +228,7 @@ func TestTrimAt(t *testing.T) {
 // sim is a writer of made up states, which merges, takes snapshots and
 // trims as the replicator does, every version checked by CheckNext.
 type sim struct {
-	t     *testing.T
+	t     testing.TB
 	m     Meta
 	r     Rules
 	now   time.Time
@@ -241,7 +241,7 @@ type sim struct {
 	l1 map[uint64]int64
 }
 
-func newSim(t *testing.T, seed uint64) *sim {
+func newSim(t testing.TB, seed uint64) *sim {
 	now := time.UnixMilli(1_800_000_000_000).Truncate(time.Hour)
 	s0 := st(1)
 	snap := File{Epoch: 1, Level: Snapshot, Min: 1, Max: 1, N: 1, Full: true, Pre: lsr.Empty(4096), Post: s0,

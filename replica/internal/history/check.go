@@ -132,6 +132,17 @@ type pair struct {
 	strong map[uint64]bool
 	oldest uint64 // the TXID of the oldest snapshot of next, 0 if none
 	rules  Rules
+	// plan is the planner of next to its end, once endPlanner built it.
+	plan *planner
+}
+
+// endPlanner is the planner of next to its end, built once for the checks
+// that need it.
+func (p *pair) endPlanner() *planner {
+	if p.plan == nil {
+		p.plan = p.next.plannerOf(p.nextKnown, p.next.Head.End.TXID)
+	}
+	return p.plan
 }
 
 // CheckNext runs every check of the version next, to be written over prev,
@@ -146,15 +157,15 @@ func CheckNext(prev, next Meta, r Rules) error {
 	if r.Confirmed == nil || r.Dropped == nil {
 		return fmt.Errorf("%w: Confirmed and Dropped are needed", ErrRules)
 	}
-	if err := prev.Validate(); err != nil {
+	prevKnown, err := prev.validate()
+	if err != nil {
 		return fmt.Errorf("the version before: %w", err)
 	}
-	if err := next.Validate(); err != nil {
+	nextKnown, err := next.validate()
+	if err != nil {
 		return err
 	}
-	p := &pair{prev: prev, next: next, rules: r, strong: map[uint64]bool{}}
-	p.prevKnown, _ = prev.known()
-	p.nextKnown, _ = next.known()
+	p := &pair{prev: prev, next: next, rules: r, strong: map[uint64]bool{}, prevKnown: prevKnown, nextKnown: nextKnown}
 	for _, m := range []Meta{prev, next} {
 		for _, k := range m.Head.Marks {
 			p.strong[k.TXID] = true
@@ -168,8 +179,9 @@ func CheckNext(prev, next Meta, r Rules) error {
 	}
 	for _, check := range []func() error{
 		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkAppended, p.checkRuns, p.checkManifest,
-		p.checkFiles, p.checkRemovedFiles, p.checkMarks, p.checkRemovedL0, next.checkRestorable,
-		next.checkStranded,
+		p.checkFiles, p.checkRemovedFiles, p.checkMarks, p.checkRemovedL0,
+		func() error { return next.checkRestorable(p.endPlanner) },
+		func() error { return next.checkStranded(p.endPlanner) },
 	} {
 		if err := check(); err != nil {
 			return err
@@ -181,9 +193,6 @@ func CheckNext(prev, next Meta, r Rules) error {
 // CheckFirst checks the first version of a replica: version
 // 1, epoch 1, the end at the snapshot of TXID 1, and it restores (checkRestorable).
 func CheckFirst(m Meta) error {
-	if err := m.Validate(); err != nil {
-		return err
-	}
 	h := m.Head
 	if h.Version != 1 || h.Epoch != 1 || h.End.TXID != 1 {
 		return fmt.Errorf("%w: first version %d of epoch %d ends at %d", ErrNotNext, h.Version, h.Epoch, h.End.TXID)
@@ -198,7 +207,11 @@ func CheckFirst(m Meta) error {
 		!slices.Equal(h.Marks, []Mark{{TXID: 1, State: s, Snapshot: true}}) {
 		return fmt.Errorf("%w: the first version names more than the snapshot of TXID 1: runs %v, marks %v, files %d", ErrNotNext, h.Runs, h.Marks, len(files))
 	}
-	return m.checkRestorable()
+	known, err := m.validate()
+	if err != nil {
+		return err
+	}
+	return m.checkRestorable(func() *planner { return m.plannerOf(known, m.Head.End.TXID) })
 }
 
 func (p *pair) checkFollows() error {
@@ -477,10 +490,7 @@ func (p *pair) nameMerged(f File) error {
 	if i := slices.IndexFunc(a.Marks, func(k Mark) bool { return k.TXID == f.Min-1 }); f.Full && (i < 0 || !a.Marks[i].Full) {
 		return bad("is full with no full mark at %d", f.Min-1)
 	}
-	pl, err := p.prev.planner(f.Max)
-	if err != nil {
-		return err
-	}
+	pl := p.prev.plannerOf(p.prevKnown, f.Max)
 	if i, ok := pl.at[f.Min-1]; !ok || !pl.known[i] || pl.state[i] != f.Pre || !pl.ok[i] {
 		return bad("holds files the version before does not name")
 	}
@@ -591,7 +601,7 @@ func firstUnheld(lo, hi uint64, files []File) (uint64, bool) {
 // checkRestorable: the version names a snapshot, and from each one
 // the planner reaches the end, in the state of the end, with the metadata
 // alone.
-func (m Meta) checkRestorable() error {
+func (m Meta) checkRestorable(plan func() *planner) error {
 	snaps := m.snapshots()
 	if len(snaps) == 0 {
 		return fmt.Errorf("%w: no snapshot", ErrNotRestorable)
@@ -599,10 +609,7 @@ func (m Meta) checkRestorable() error {
 	// One planner for every snapshot: it knows from which TXIDs the end can
 	// be reached, and a plan that reaches the end ends in its state, which
 	// is the state the metadata gives the end.
-	p, err := m.planner(m.Head.End.TXID)
-	if err != nil {
-		return err
-	}
+	p := plan()
 	for _, s := range snaps {
 		if !p.ok[p.at[s.Max]] {
 			return fmt.Errorf("%w: from the snapshot %v: %w", ErrNotRestorable, s.Key(),
@@ -665,16 +672,13 @@ func checkAppended(prev, next Head, files []Appended) error {
 // file after it, is on some restore from a snapshot. Taking an L1 away
 // while an L2 holds it can leave the next L1 with no way in, and its
 // minutes would no longer restore, though the end still does.
-func (m Meta) checkStranded() error {
+func (m Meta) checkStranded(plan func() *planner) error {
 	snaps := m.snapshots()
 	if len(snaps) == 0 {
 		return nil // checkRestorable
 	}
 	oldest := snaps[0].Max
-	p, err := m.planner(m.Head.End.TXID)
-	if err != nil {
-		return err
-	}
+	p := plan()
 	reached, _ := p.reach()
 	// in says a node from lo to hi was reached.
 	in := func(lo, hi uint64) bool {

@@ -6,7 +6,6 @@
 package history
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"sort"
 	"unicode/utf8"
@@ -161,20 +160,26 @@ func (f File) validate() error {
 // Validate reports the first rule of a version that m breaks: of the head,
 // of the manifest, and between them.
 func (m Meta) Validate() error {
+	_, err := m.validate()
+	return err
+}
+
+// validate is Validate, and gives what m.known gives once m is valid.
+func (m Meta) validate() (map[uint64]lsr.State, error) {
 	h := m.Head
 	if err := h.Validate(); err != nil {
-		return err
+		return nil, err
 	}
 	if h.Manifest == nil {
 		if m.Manifest.Format != 0 || m.Manifest.Replica != (ID{}) || len(m.Manifest.Files) > 0 {
-			return invalid("a manifest and a head that names none")
+			return nil, invalid("a manifest and a head that names none")
 		}
 	} else {
 		if err := m.Manifest.Validate(); err != nil {
-			return err
+			return nil, err
 		}
 		if m.Manifest.Replica != h.Replica {
-			return invalid("manifest of replica %v in replica %v", m.Manifest.Replica, h.Replica)
+			return nil, invalid("manifest of replica %v in replica %v", m.Manifest.Replica, h.Replica)
 		}
 	}
 	marks := map[uint64]Mark{}
@@ -185,48 +190,50 @@ func (m Meta) Validate() error {
 	for _, f := range m.Manifest.Files {
 		k := f.Key()
 		if f.Epoch > h.Epoch {
-			return invalid("file %v in a head of epoch %d", k, h.Epoch)
+			return nil, invalid("file %v in a head of epoch %d", k, h.Epoch)
 		}
 		if f.Max > h.End.TXID {
-			return invalid("file %v past the end %d", k, h.End.TXID)
+			return nil, invalid("file %v past the end %d", k, h.End.TXID)
 		}
 		if f.Level == Snapshot {
 			snapshots[f.Max] = true
 			if k, ok := marks[f.Max]; !ok || !k.Snapshot {
-				return invalid("snapshot at %d with no snapshot mark", f.Max)
+				return nil, invalid("snapshot at %d with no snapshot mark", f.Max)
 			}
 			continue
 		}
 		// Merging never crosses a mark: the first mark at or after Min is at
 		// or after Max.
 		if i := sort.Search(len(h.Marks), func(i int) bool { return h.Marks[i].TXID >= f.Min }); i < len(h.Marks) && h.Marks[i].TXID < f.Max {
-			return invalid("file %v across the mark at %d", f.Key(), h.Marks[i].TXID)
+			return nil, invalid("file %v across the mark at %d", f.Key(), h.Marks[i].TXID)
 		}
 		if k, ok := marks[f.Min-1]; ok && k.Full && !f.Full {
-			return invalid("file %v after the full mark at %d is not full", f.Key(), k.TXID)
+			return nil, invalid("file %v after the full mark at %d is not full", f.Key(), k.TXID)
 		}
 	}
 	for _, k := range h.Marks {
 		if k.Snapshot && !snapshots[k.TXID] {
-			return invalid("snapshot mark at %d with no snapshot", k.TXID)
+			return nil, invalid("snapshot mark at %d with no snapshot", k.TXID)
 		}
 	}
-	if _, err := m.known(); err != nil {
-		return err
+	known, err := m.known()
+	if err != nil {
+		return nil, err
 	}
 	// Last, as it encodes the manifest: the SHA-256 the head gives is that
 	// of these files, so that a restore, which reads the manifest and
-	// checks it, reads these.
+	// checks it, reads these. A manifest whose SHA-256 was computed before
+	// is not encoded again (sums).
 	if h.Manifest != nil {
-		b, err := encodeManifest(m.Manifest)
+		sum, err := sumOf(m.Manifest, h.Manifest.SHA256)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if sum := Digest(sha256.Sum256(b)); sum != h.Manifest.SHA256 {
-			return invalid("the head gives the manifest SHA-256 %v, the files are %v", h.Manifest.SHA256, sum)
+		if sum != h.Manifest.SHA256 {
+			return nil, invalid("the head gives the manifest SHA-256 %v, the files are %v", h.Manifest.SHA256, sum)
 		}
 	}
-	return nil
+	return known, nil
 }
 
 // known is the TXIDs whose state the metadata says, and the state. Two

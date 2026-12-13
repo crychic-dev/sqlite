@@ -328,7 +328,11 @@ func TestPlanAllocations(t *testing.T) {
 		if err != nil || len(p.Steps) < n {
 			t.Fatalf("%d files: %d steps, %v", n, len(p.Steps), err)
 		}
-		if err := m.checkRestorable(); err != nil {
+		pl, err := m.planner(m.Head.End.TXID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.checkRestorable(func() *planner { return pl }); err != nil {
 			t.Fatal(err)
 		}
 	}
