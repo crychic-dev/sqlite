@@ -993,7 +993,10 @@ func (r *replicator) report(err error) {
 		r.opt.onError(fromCapture(err))
 	}
 	var full *capture.FullCopyError
+	var cut *capture.CutError
 	switch {
+	case errors.As(err, &cut):
+		r.diverge(cut)
 	case errors.As(err, &full):
 		r.fullCopy(Point{TXID: full.TXID, Time: full.Time}, full.Why)
 	case errors.Is(err, capture.ErrStagingFull):
@@ -1097,6 +1100,9 @@ func (r *replicator) sync(ctx context.Context) error {
 		return st
 	}
 	err := r.c.Sync(ctx)
+	if cut := (*capture.CutError)(nil); errors.As(err, &cut) {
+		return r.diverge(cut)
+	}
 	if errors.Is(err, capture.ErrStagingFull) {
 		if err := r.uploadTo(ctx, r.c.Durable()); err != nil {
 			return err
@@ -1235,4 +1241,14 @@ func (r *replicator) setLatest(m history.Meta) {
 		s.Version = m.Head.Version
 		s.Lineage = r.com.Lineage().String()
 	})
+}
+
+// diverge stops replication for good (halt) once a failed sync of the WAL
+// cut writes that were staged (capture.CutError): the database no longer
+// has them, and the staged files, and maybe the replica, do. A full copy
+// after them would make an older state the latest. A person decides, from
+// the next Start, which gives the token of AcceptLocal.
+func (r *replicator) diverge(cut *capture.CutError) *StoppedError {
+	return r.halt(&DivergedError{Path: r.name, URL: r.store.URL, Cut: true,
+		Local: Point{TXID: cut.TXID, Time: cut.Time}, End: point(r.com.Base().Head.End)})
 }

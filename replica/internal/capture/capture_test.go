@@ -430,7 +430,7 @@ func crashImage(t *testing.T, name string) string {
 	if m, ok, err := readFullMark(copy); err != nil {
 		t.Fatal(err)
 	} else if ok {
-		if err := writeFullMark(copy, errors.New(m.why)); err != nil {
+		if err := writeFullMark(copy, errors.New(m.why), m.at); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2244,5 +2244,87 @@ func TestTimesNeverGoBack(t *testing.T) {
 	}
 	if want := []int64{0, 1, 3, 3, 4, 4, 60000}; !slices.Equal(got, want) {
 		t.Fatalf("the times staged, in ms after the first: %v, want %v", got, want)
+	}
+}
+
+// The mark of a full copy counts only while the WAL still holds what was
+// staged from it. Here staging stopped at the limit and wrote the mark,
+// then the WAL lost the frames staged (a cut after a failed sync, or a
+// power loss) and the process crashed, and another program wrote to the
+// database before the next start: SQLite went on in the same generation of
+// the WAL over the frames lost, so the WAL reaches as far as staging did,
+// with other frames. The next start must not take the mark (Local.Lost).
+func TestFullMarkWALRewritten(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	c := open(t, name, opt)
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(NORMAL)")
+	run(t, db, "CREATE TABLE t(x)")
+	// The WAL starts over: SQLite keeps its salts in the WAL header from
+	// then on, when its frames are gone.
+	if err := c.checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	c.mu.Lock()
+	c.opt.Limit = 1
+	c.mu.Unlock()
+	if err := c.Sync(context.Background()); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("staging past the limit: %v", err)
+	}
+	if _, ok, err := readFullMark(name); !ok || err != nil {
+		t.Fatalf("no mark of a full copy: %v", err)
+	}
+	staged, err := stagedFiles(c.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := staged[len(staged)-1]
+	copy := crashImage(t, name)
+	// The WAL cut after its first commit, which staging went past.
+	wal, err := os.ReadFile(copy + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int64(frameSize(4096))
+	kept := int64(1)
+	for binary.BigEndian.Uint32(wal[32+(kept-1)*size+4:]) == 0 {
+		kept++
+	}
+	if kept >= int64(last.Header.FrameTo) {
+		t.Fatalf("the first commit is frame %d, staging went to frame %d", kept, last.Header.FrameTo)
+	}
+	if err := os.Truncate(copy+"-wal", 32+kept*size); err != nil {
+		t.Fatal(err)
+	}
+	// Open while the start runs, as another program: the last connection
+	// to close would checkpoint the WAL and delete it.
+	raw, err := csqlite.Open(copy, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	for range 2 * last.Header.FrameTo {
+		if err := raw.Exec("INSERT INTO t VALUES (randomblob(100))"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if wal, err := os.ReadFile(copy + "-wal"); err != nil || !bytes.Equal(wal[16:24], last.Header.WALSalt[:]) {
+		t.Fatalf("the WAL went on in another generation (%v)", err)
+	}
+	var got Local
+	stop := errors.New("stop")
+	opt.Start = func(l Local) (Plan, error) {
+		got = l
+		return Plan{}, stop
+	}
+	if _, err := Open(context.Background(), copy, opt); !errors.Is(err, stop) {
+		t.Fatalf("Open: %v", err)
+	}
+	if got.Lost || got.GoesOn {
+		t.Fatalf("the start takes the database for one that goes on from the staged files: lost %v, goes on %v", got.Lost, got.GoesOn)
 	}
 }

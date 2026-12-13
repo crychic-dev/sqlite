@@ -188,10 +188,19 @@ type DivergedError struct {
 	// Written says another program wrote to the new database while the
 	// replica was restored into it: nothing was copied over it.
 	Written bool
+	// Cut says a failed sync of the WAL (linux, darwin) cut writes that
+	// were staged, as the program ran: the database no longer has them, and
+	// replication stopped (the error is under ErrStopped too). Local is the
+	// last staged write. No token: the next Start gives one, as it finds the
+	// database then.
+	Cut bool
 }
 
 func (e *DivergedError) Error() string {
 	switch {
+	case e.Cut:
+		return fmt.Sprintf("%v: a failed sync of the WAL of %s cut writes it had up to TXID %d (%s), which %s holds or was to get: %s ends at TXID %d (%s). Replication stopped, and writes are refused until the program starts again. Then Start says where the database and the replica are, with the token to keep the database",
+			ErrDiverged, e.Path, e.Local.TXID, when(e.Local.Time), e.URL, e.URL, e.End.TXID, when(e.End.Time))
 	case e.Written:
 		return fmt.Sprintf("%v: another program wrote to %s while %s was restored into it: nothing was copied over it. Stop that program, and start again", ErrDiverged, e.Path, e.URL)
 	case e.Token == "":

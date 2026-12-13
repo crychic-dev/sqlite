@@ -409,7 +409,68 @@ func (s *stopped) cut(name string, fd, shm int) bool {
 	if faultOn(name, OpTruncate) != OK {
 		return false
 	}
-	return retry(func() error { return unix.Ftruncate(fd, s.at) }) == nil && fullFsync(fd, true) == nil
+	c := noteCut(name, fd, s.at)
+	if retry(func() error { return unix.Ftruncate(fd, s.at) }) != nil || fullFsync(fd, true) != nil {
+		return false
+	}
+	addCut(name, c)
+	return true
+}
+
+// A WALCut is a cut of a stopped WAL (TakeWALCuts): the salts in the header
+// of the WAL as it was cut, and the frames the cut kept. Header is false
+// when the header did not read as a WAL header: then neither is known.
+type WALCut struct {
+	Salt   [8]byte
+	Frames uint32
+	Header bool
+}
+
+// walCuts are the cuts made in the process and not taken yet, by the name
+// of the WAL.
+var walCuts struct {
+	sync.Mutex
+	m map[string][]WALCut
+}
+
+// TakeWALCuts gives the cuts of the WAL of the database name made since the
+// last call, and forgets them. A cut is made before the WAL opens again,
+// so once WALStopped says false after it said true, the cut, if one was
+// made, is here. The replicator learns from it whether frames it had read
+// from the WAL are gone.
+func TakeWALCuts(name string) []WALCut {
+	walCuts.Lock()
+	defer walCuts.Unlock()
+	cuts := walCuts.m[name+"-wal"]
+	delete(walCuts.m, name+"-wal")
+	return cuts
+}
+
+// noteCut notes the cut of the WAL name, of the descriptor fd, at the
+// offset at, read before it is made.
+func noteCut(name string, fd int, at int64) WALCut {
+	var c WALCut
+	var hdr [32]byte
+	n, err := unix.Pread(fd, hdr[:], 0)
+	magic, page := binary.BigEndian.Uint32(hdr[:]), int64(binary.BigEndian.Uint32(hdr[8:]))
+	if err != nil || n != len(hdr) || magic&^1 != 0x377f0682 || page < 512 || page > 65536 || page&(page-1) != 0 {
+		return c
+	}
+	c.Header, c.Salt = true, [8]byte(hdr[16:24])
+	if at > 32 {
+		c.Frames = uint32((at - 32) / (24 + page))
+	}
+	return c
+}
+
+// addCut records c, a cut of the WAL name that was made.
+func addCut(name string, c WALCut) {
+	walCuts.Lock()
+	defer walCuts.Unlock()
+	if walCuts.m == nil {
+		walCuts.m = make(map[string][]WALCut)
+	}
+	walCuts.m[name] = append(walCuts.m[name], c)
 }
 
 // lockNode returns the node of the database id, whose WAL is wal, with its

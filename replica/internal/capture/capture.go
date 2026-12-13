@@ -163,7 +163,7 @@ type Local struct {
 	// its file and the frames of the WAL up to where that file stopped
 	// (Plan.GoOn stages the frames after). Lost says a mark, written for
 	// this database file, says the WAL was lost after the last staged file,
-	// and the WAL did not lose frames that file staged (walCut): the next
+	// and the WAL did not lose frames staged (walCut): the next
 	// stage is a full copy, which goes on from it all the same.
 	GoesOn, Lost bool
 	// Fill is the mark of a copy into the database (WriteFill), nil for
@@ -263,6 +263,29 @@ func (e *FullCopyError) Error() string {
 
 func (e *FullCopyError) Unwrap() []error { return []error{ErrFullCopy, e.Why} }
 
+// ErrCut is under the error of a capturer that a failed sync of the WAL
+// stopped: the driver cut frames of the WAL that were staged (CutError).
+var ErrCut = errors.New("capture: a failed sync of the WAL cut writes that were staged")
+
+// A CutError is the error of every step, Sync and Close of a capturer once
+// a failed sync of the WAL cut frames it had staged (internal/vfs cuts the
+// WAL at the first byte written since its last good sync): the database no
+// longer has writes the staged files hold, and no full copy may follow
+// them. The capturer stages and checkpoints nothing more.
+type CutError struct {
+	// TXID and Time are of the last staged file.
+	TXID uint64
+	Time time.Time
+	// Staged is the frames of the WAL staged, Kept those the cut kept.
+	Staged, Kept uint32
+}
+
+func (e *CutError) Error() string {
+	return fmt.Sprintf("%v: frames 1 to %d of the WAL were staged up to TXID %d, and the cut kept %d", ErrCut, e.Staged, e.TXID, e.Kept)
+}
+
+func (e *CutError) Unwrap() error { return ErrCut }
+
 // ErrStagingFull is under the error reported when staging stops at
 // Options.Limit, and the error of Sync while it is stopped.
 var ErrStagingFull = errors.New("capture: the staged files not uploaded reached the limit")
@@ -326,6 +349,16 @@ type Capturer struct {
 	// fullMarked says the mark that the next stage is a full copy is
 	// written (writeFullMark): the next full copy drops it.
 	fullMarked bool
+	// cutCheck says a failed sync stopped the WAL: until the cuts of the WAL
+	// are checked and the WAL opens again, nothing is staged or checkpointed
+	// (checkCuts). cut, once set, is the error of every step: the cut took
+	// frames that were staged. cutTold says OnError got it (toldCut).
+	// cutLet says the capturer closed its connections after the cut, once
+	// the writes stopped (afterCut), so that the WAL opens again for reads.
+	cutCheck bool
+	cut      *CutError
+	cutTold  atomic.Bool
+	cutLet   bool
 
 	pageSize int
 	// replica is the replica of the files staged (Plan.Replica).
@@ -561,8 +594,9 @@ func (c *Capturer) local() (Local, error) {
 		// The mark says the WAL was lost after the last staged file, not
 		// that the database holds what that file staged: with
 		// synchronous=NORMAL a power loss takes the frames written since
-		// the WAL was last synced, staged or not.
-		cut, err := c.walCut(last)
+		// the WAL was last synced, staged or not, and so does the cut after
+		// a failed sync.
+		cut, err := c.walCut(mark.at)
 		if err != nil {
 			return l, err
 		}
@@ -976,7 +1010,8 @@ func (c *Capturer) run() {
 		for _, e := range later {
 			c.report(e)
 		}
-		if err != nil && c.ctx.Err() == nil {
+		// The error of a cut is told once.
+		if err != nil && c.ctx.Err() == nil && !(errors.Is(err, ErrCut) && c.toldCut()) {
 			c.report(err)
 		}
 	}
@@ -1080,7 +1115,7 @@ func (c *Capturer) close(ctx context.Context) ([]error, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if busy && !c.fullMarked {
-		if werr := writeFullMark(c.path, errCloseBusy); werr != nil {
+		if werr := writeFullMark(c.path, errCloseBusy, c.walAt()); werr != nil {
 			err = fmt.Errorf("capture: a write transaction held the write lock as replication ended, and the mark of the full copy that follows could not be written: %w", werr)
 		} else {
 			c.fullMarked = true
@@ -1135,10 +1170,31 @@ func (c *Capturer) Path() string { return c.path }
 func (c *Capturer) step() error {
 	// The writers may wait for the next step.
 	defer c.gaveUp.Store(false)
+	if c.cut != nil {
+		return c.afterCut()
+	}
 	if vfs.WALStopped(c.path) {
+		// The cut, when the process is alone, is made as the sync fails:
+		// it is checked before the connections close and the WAL opens.
+		c.cutCheck = true
+		if err := c.checkCuts(); err != nil {
+			return err
+		}
 		if err := c.walStopped(); err != nil {
 			return err
 		}
+	}
+	if c.cutCheck {
+		// A cut made later is made before the WAL opens again, also by
+		// this call.
+		stopped := vfs.WALStopped(c.path)
+		if err := c.checkCuts(); err != nil {
+			return err
+		}
+		if stopped {
+			return errWALWaits
+		}
+		c.cutCheck = false
 	}
 	// A staged file whose folder did not sync is not uploaded until it does.
 	if err := c.syncNames(); err != nil {
@@ -1165,18 +1221,75 @@ var errCloseBusy = errors.New("a write transaction held the write lock as replic
 
 // errWALStopped is why a full copy follows after a failed sync stopped the
 // WAL.
-var errWALStopped = errors.New("a failed sync of the WAL or the database stopped the WAL, which may have cut frames already staged")
+var errWALStopped = errors.New("a failed sync of the WAL or the database stopped the WAL, which may have cut commits not staged yet")
+
+// toldCut says OnError got the error of the cut already, and notes that
+// it gets it now.
+func (c *Capturer) toldCut() bool { return !c.cutTold.CompareAndSwap(false, true) }
+
+// errWALWaits is the error of a step while the WAL a failed sync stopped
+// does not open yet: nothing is staged meanwhile.
+var errWALWaits = errors.New("capture: a failed sync stopped the WAL, which does not open yet")
+
+// checkCuts takes the cuts the driver made of the WAL after a failed sync
+// (vfs.TakeWALCuts), and stops the capturer (c.cut) when one took frames
+// that were staged: of the generation staged, fewer frames than were
+// staged, or a header that did not read. The database no longer has the
+// writes those frames hold, and the staged files and the replica do: a full
+// copy after them would make an older state the latest. The mark of a full
+// copy goes, so that a start after a crash finds the database behind the
+// staged files, as it is. A cut right where staging ended took none.
+func (c *Capturer) checkCuts() error {
+	for _, cut := range vfs.TakeWALCuts(c.path) {
+		if c.cut != nil || c.pos == 0 || cut.Header && (cut.Salt != c.gen || cut.Frames >= c.pos) {
+			continue
+		}
+		c.cut = &CutError{TXID: c.txid, Time: time.UnixMilli(c.time), Staged: c.pos, Kept: cut.Frames}
+	}
+	if c.cut == nil {
+		return nil
+	}
+	if err := c.dropFullMark(); err != nil {
+		return errors.Join(c.cut, err)
+	}
+	return c.cut
+}
 
 // walStopped closes the connections of the capturer after a failed sync
 // stopped the WAL of the database: the WAL opens again only once every
-// connection that has it open is closed (internal/vfs). A failed sync of the
-// WAL may have cut frames that were staged, which the database no longer
-// has, so a full copy follows. A failed sync of the database stops the WAL
-// too and cuts nothing, and vfs does not tell the two apart: it costs a full
-// copy all the same. A snapshot under way keeps its connection until a step
-// after it.
+// connection that has it open is closed (internal/vfs). It runs when no cut
+// took frames that were staged (checkCuts): a failed sync of the WAL may
+// still have cut frames committed after them, and a failed sync of the
+// database stops the WAL too, so a full copy follows all the same. A
+// snapshot under way keeps its connection until a step after it.
 func (c *Capturer) walStopped() error {
 	c.lose(errWALStopped)
+	return c.reopen()
+}
+
+// afterCut is a step after a cut that took staged frames: the error of the
+// cut, every time. Once the writes to the database stopped (the replicator
+// stops them as it gets the error), the capturer closes its connections,
+// which kept the stopped WAL from opening again: the program reads again,
+// and writes nothing more.
+func (c *Capturer) afterCut() error {
+	if !c.cutLet && replhook.Stopped(c.path) != nil {
+		if err := c.reopen(); err != nil {
+			return errors.Join(c.checkCuts(), err)
+		}
+		// A snapshot under way kept its connection: a step after it
+		// closes it.
+		if c.snapMu.TryLock() {
+			c.cutLet = c.snap == nil
+			c.snapMu.Unlock()
+		}
+	}
+	return c.checkCuts()
+}
+
+// reopen closes the connections of the capturer, which may have the WAL
+// open, and opens new ones in their place.
+func (c *Capturer) reopen() error {
 	if c.wal != nil {
 		c.wal.Close()
 		c.wal = nil
@@ -1325,7 +1438,9 @@ func (c *Capturer) committed(frames, salt uint32, limit int64) {
 		}
 	}
 	defer c.mu.Unlock()
-	if c.closed {
+	// After a failed sync of the WAL nothing checkpoints until the cuts are
+	// checked (checkCuts): a checkpoint could start the WAL over.
+	if c.closed || c.cutCheck || c.cut != nil {
 		return
 	}
 	// The writer holds its lock: OnError runs after the next step, with none.
@@ -1597,7 +1712,7 @@ func (c *Capturer) markFull() error {
 	if c.fullMarked {
 		return nil
 	}
-	if err := writeFullMark(c.path, c.lost); err != nil {
+	if err := writeFullMark(c.path, c.lost, c.walAt()); err != nil {
 		return err
 	}
 	c.fullMarked = true
@@ -2148,16 +2263,25 @@ func (c *Capturer) dropFullMark() error {
 	return nil
 }
 
-// walCut says whether the WAL file lost frames the staged file last staged
-// from it: it still starts with the header of their generation, and its
-// frames of that generation, as SQLite's recovery checks them, end before
-// the last one staged. SQLite syncs the header of a generation before its
-// first frame, and starts a new generation, or truncates or deletes the
-// WAL, only once every frame is copied into the database and the database
-// synced (with synchronous NORMAL or FULL). So a WAL of another generation,
-// or none, says the database file holds every frame of that one.
-func (c *Capturer) walCut(last StagedFile) (bool, error) {
-	if last.Header.FrameTo == 0 {
+// walAt is where in the WAL staging ended.
+func (c *Capturer) walAt() walPos {
+	return walPos{salt: c.gen, pos: c.pos, cksum: c.cksum}
+}
+
+// walCut says whether the WAL file lost frames staged from it, up to at
+// (the mark of a full copy): it still starts with the header of their
+// generation, and its frames, as SQLite's recovery checks them, end before
+// frame at.pos, or frame at.pos is another than the one staged (its
+// checksum carries every frame before it): SQLite went on over frames it
+// lost. A WAL of another generation, or none, is taken to say that the
+// database file holds every frame of that one: SQLite syncs the header of a
+// generation before its first frame, and starts a new generation, or
+// truncates or deletes the WAL, only once every frame is copied into the
+// database and the database synced (synchronous NORMAL or FULL). A WAL that
+// lost every frame of the generation, which a writer then began again with
+// new salts before this start, is not told from it.
+func (c *Capturer) walCut(at walPos) (bool, error) {
+	if at.pos == 0 {
 		return false, nil
 	}
 	wal, err := os.Open(c.path + "-wal")
@@ -2176,14 +2300,17 @@ func (c *Capturer) walCut(last StagedFile) (bool, error) {
 		// Not a whole header: the header of a new generation that a
 		// power loss cut.
 		return false, nil
-	case wh.salt != last.Header.WALSalt || wh.pageSize != c.pageSize:
+	case wh.salt != at.salt || wh.pageSize != c.pageSize:
 		return false, nil
 	}
-	_, err = scanFrames(wal, wh, 0, last.Header.FrameTo, wh.cksum, func(*frame) error { return nil })
-	if errors.Is(err, errFrame) {
+	ck, err := scanFrames(wal, wh, 0, at.pos, wh.cksum, func(*frame) error { return nil })
+	switch {
+	case errors.Is(err, errFrame):
 		return true, nil
+	case err != nil:
+		return false, err
 	}
-	return false, err
+	return ck != at.cksum, nil
 }
 
 // A resumption is what prepareResume found: the database pinned goes on

@@ -601,18 +601,30 @@ func (a fileIdentity) same(b fileIdentity) bool {
 }
 
 // A fullMark is the mark of writeFullMark: the database file it was
-// written for, and why the next stage is a full copy.
+// written for, where in the WAL staging ended, and why the next stage is a
+// full copy.
 type fullMark struct {
 	file fileIdentity
+	at   walPos
 	why  string
+}
+
+// A walPos is where in the WAL staging ended: frames 1 to pos of the
+// generation salt, cksum the checksum of frame pos. pos 0 says no frame was
+// staged from the WAL.
+type walPos struct {
+	salt  [8]byte
+	pos   uint32
+	cksum [2]uint32
 }
 
 // writeFullMark writes the mark that the next stage of the database path is a
 // full copy, for why, durably: a start that finds it, beside the same
 // database file, stages a full copy, whatever the staged files and the WAL
-// say. It is written whole under another name and then renamed: a mark
-// there is whole.
-func writeFullMark(path string, why error) error {
+// say, as long as the WAL holds what was staged from it, at (walCut). It
+// is written whole under another name and then renamed: a mark there is
+// whole.
+func writeFullMark(path string, why error, at walPos) error {
 	id, err := identify(path)
 	if err != nil {
 		return err
@@ -623,7 +635,7 @@ func writeFullMark(path string, why error) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(f, "file %d %d %d\n%s", id.Dev, id.Ino, id.Birth, why.Error())
+	_, err = fmt.Fprintf(f, "file %d %d %d\nwal %x %d %d %d\n%s", id.Dev, id.Ino, id.Birth, at.salt, at.pos, at.cksum[0], at.cksum[1], why.Error())
 	if err == nil {
 		err = f.Sync()
 	}
@@ -651,13 +663,19 @@ func readFullMark(path string) (m fullMark, ok bool, err error) {
 	} else if err != nil {
 		return fullMark{}, false, err
 	}
-	line, why, found := strings.Cut(string(b), "\n")
-	if !found {
+	line, rest, found := strings.Cut(string(b), "\n")
+	walLine, why, found2 := strings.Cut(rest, "\n")
+	if !found || !found2 {
 		return fullMark{}, false, fmt.Errorf("capture: the mark of a full copy %s does not read: %q", name, b)
 	}
 	if _, err := fmt.Sscanf(line, "file %d %d %d", &m.file.Dev, &m.file.Ino, &m.file.Birth); err != nil {
 		return fullMark{}, false, fmt.Errorf("capture: the mark of a full copy %s does not read: %q: %w", name, line, err)
 	}
+	var salt []byte
+	if _, err := fmt.Sscanf(walLine, "wal %x %d %d %d", &salt, &m.at.pos, &m.at.cksum[0], &m.at.cksum[1]); err != nil || len(salt) != 8 {
+		return fullMark{}, false, fmt.Errorf("capture: the mark of a full copy %s does not read: %q: %v", name, walLine, err)
+	}
+	m.at.salt = [8]byte(salt)
 	m.why = why
 	return m, true, nil
 }

@@ -9,6 +9,7 @@ package capture
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -47,9 +48,11 @@ func failNextSync(t *testing.T, name string) *atomic.Bool {
 	return &done
 }
 
-// After a failed sync stops the WAL, the capturer closes its connections,
-// so that the WAL opens again, and stages a full copy: the transactions cut
-// from the WAL were staged, and the database no longer has them.
+// A failed sync of the WAL cuts it at the first byte written since its last
+// good sync. With synchronous=NORMAL the WAL is synced at a checkpoint, and
+// the frames staged since the last one are cut: the database no longer has
+// writes the staged files hold. The capturer stops with ErrCut, stages no
+// full copy and checkpoints nothing, and the mark of a full copy goes.
 func TestWALStopped(t *testing.T) {
 	ctx := context.Background()
 	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
@@ -69,15 +72,51 @@ func TestWALStopped(t *testing.T) {
 	if _, _, err := c.Snapshot(ctx); err != nil {
 		t.Fatal(err)
 	}
-	copies := c.FullCopies()
+	copies, txid := c.FullCopies(), c.TXID()
 
 	err = c.checkpoint(ctx)
 	if err == nil || !failed.Load() {
 		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
 	}
+	for range 3 {
+		err := c.Sync(ctx)
+		var cut *CutError
+		if !errors.As(err, &cut) || !errors.Is(err, ErrCut) {
+			t.Fatalf("Sync after the cut: %v, want ErrCut", err)
+		}
+		if cut.TXID != txid || cut.Kept >= cut.Staged {
+			t.Fatalf("the cut: %+v, the last staged TXID %d", cut, txid)
+		}
+	}
+	if c.FullCopies() != copies || c.TXID() != txid {
+		t.Fatalf("%d full copies, TXID %d after the cut, was %d", c.FullCopies()-copies, c.TXID(), txid)
+	}
+	if _, ok, err := readFullMark(name); ok || err != nil {
+		t.Fatalf("the mark of a full copy after the cut: %v %v", ok, err)
+	}
+}
+
+// A failed sync of the WAL under synchronous=FULL cuts only the frames of
+// the commit it failed, which never joined the WAL, so none that was
+// staged, also when the cut is right where staging ended. Once the WAL
+// opens again, the capturer stages a full copy and goes on.
+func TestWALStoppedNotStaged(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(FULL)")
+	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	step(t, c)
+	copies := c.FullCopies()
+	failed := failNextSync(t, name+"-wal")
+	if _, err := db.Exec("INSERT INTO t VALUES (2)"); err == nil || !failed.Load() {
+		t.Fatalf("a commit whose sync failed: %v, sync failed %v", err, failed.Load())
+	}
 	ok := false
 	for range 10 {
-		c.Sync(ctx)
+		if err := c.Sync(ctx); errors.Is(err, ErrCut) {
+			t.Fatalf("Sync: %v", err)
+		}
 		if _, err := db.Exec("INSERT INTO t VALUES (3)"); err == nil {
 			ok = true
 			break
