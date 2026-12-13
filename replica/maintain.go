@@ -8,6 +8,7 @@ package replica
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -285,6 +286,9 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 // files it uploaded. They are not named yet.
 func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time) ([]history.File, error) {
 	var out []history.File
+	if err := r.cleanMerged(base); err != nil {
+		return nil, err
+	}
 	for _, level := range []int{history.L1, history.L2} {
 		if now.Before(r.mergeDue(base, level)) {
 			continue
@@ -384,14 +388,20 @@ func (r *replicator) snapshotDue(base history.Meta) (time.Time, bool) {
 // reads them.
 func mergeDir(name string) string { return filepath.Join(name+"-replica", "merge") }
 
+// mergedDir is the folder of the L1 files this process merged and
+// uploaded, named by their SHA-256, until an L2 holds them: the merges
+// into L2 read them there.
+func mergedDir(name string) string { return filepath.Join(name+"-replica", "merged") }
+
 // merge makes and uploads the file m, from the files base names. Each is
 // read from this disk when this process has it there and it has the
 // SHA-256 of what went up, else downloaded: a level 0 file this epoch
-// uploaded is read from its staged file, with the SHA-256 of its upload.
-// A file read here or downloaded must have its SHA-256 when it is known
-// (that of the upload, or of the manifest). lsr.Merge checks them page by
-// page as it merges, and the merged file must begin and end where m says.
-// It is not named yet.
+// uploaded is read from its staged file, with the SHA-256 of its upload,
+// and an L1 file from mergedDir, with the SHA-256 of the manifest. A file
+// read here or downloaded must have its SHA-256 when it is known.
+// lsr.Merge checks them page by page as it merges, and the merged file
+// must begin and end where m says. It is not named yet. An L1 file it
+// makes stays in mergedDir until an L2 holds it.
 func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Merge) (history.File, error) {
 	layout, epoch := r.com.Layout(), r.com.Epoch()
 	var ins []input
@@ -416,7 +426,7 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 	} else {
 		for _, f := range m.Files {
 			sum := f.SHA256
-			ins = append(ins, input{key: layout.Key(f.Key()), sum: &sum})
+			ins = append(ins, input{key: layout.Key(f.Key()), sum: &sum, local: mergedName(r.name, sum)})
 		}
 	}
 	dir := mergeDir(r.name)
@@ -477,6 +487,14 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 	}
 	if digest != history.Digest(sum.SHA256) {
 		return history.File{}, fmt.Errorf("replica: the file merged into %s changed on the disk before it went up", key)
+	}
+	if m.Level == history.L1 {
+		r.keepMerged(name, digest)
+	} else {
+		// The L2 holds them: no merge reads them again.
+		for _, f := range m.Files {
+			os.Remove(mergedName(r.name, f.SHA256))
+		}
 	}
 	return history.File{Epoch: epoch, Level: m.Level, Min: m.Min, Max: m.Max, N: n, Full: h.Full, Pre: h.Pre, Post: sum.Post,
 		Time: h.Time, Made: r.sched.now().UnixMilli(), Size: sum.Size, SHA256: digest}, nil
@@ -548,6 +566,49 @@ func fileSHA256(name string) (history.Digest, error) {
 		return history.Digest{}, err
 	}
 	return history.Digest(h.Sum(nil)), nil
+}
+
+// mergedName is the file in mergedDir of the L1 file of SHA-256 sum.
+func mergedName(name string, sum history.Digest) string {
+	return filepath.Join(mergedDir(name), hex.EncodeToString(sum[:])+".lsr")
+}
+
+// keepMerged moves the L1 file name, uploaded with the SHA-256 sum, into
+// mergedDir. A failure is told, and the merge into L2 downloads it.
+func (r *replicator) keepMerged(name string, sum history.Digest) {
+	err := os.MkdirAll(mergedDir(r.name), 0o700)
+	if err == nil {
+		err = os.Rename(name, mergedName(r.name, sum))
+	}
+	if err != nil {
+		r.report(fmt.Errorf("replica: keeping the merged file for the next merge: %w", err))
+	}
+}
+
+// cleanMerged removes from mergedDir the files that are not of the L1
+// files of base no L2 holds yet: those the merges into L2 read.
+func (r *replicator) cleanMerged(base history.Meta) error {
+	entries, err := os.ReadDir(mergedDir(r.name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	keep := map[string]bool{}
+	start := base.MergeStart(history.L2)
+	for _, f := range base.Manifest.Files {
+		if f.Level == history.L1 && f.Min > start {
+			keep[filepath.Base(mergedName(r.name, f.SHA256))] = true
+		}
+	}
+	for _, e := range entries {
+		if !keep[e.Name()] {
+			if err := os.Remove(filepath.Join(mergedDir(r.name), e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // opener opens the file name for lsr.Merge.

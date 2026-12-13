@@ -1034,9 +1034,10 @@ func TestCommitsWakeMaintenance(t *testing.T) {
 	}
 }
 
-// The merges into L1 read the level 0 files this process staged and
-// uploaded from its disk, where they stay until an L1 holds them, each
-// checked against the SHA-256 of what went up first. A file changed on the disk
+// The merges read the files this process has on its disk: the level 0
+// files it staged and uploaded, which stay until an L1 holds them, and the
+// L1 files it merged, which stay until an L2 holds them. Each is checked
+// against the SHA-256 of what went up first. A file changed on the disk
 // is downloaded. What stays on disk is bounded.
 func TestMergesReadLocal(t *testing.T) {
 	cfg, cnt := countingStore(t, testConfig(t))
@@ -1090,13 +1091,16 @@ func TestMergesReadLocal(t *testing.T) {
 		}
 	}
 	mu.Unlock()
-	t.Logf("downloaded %d level 0 and %d L1 files, at most %d files staged", len(l0), len(l1), most)
-	if len(l0) != 1 {
+	t.Logf("downloaded %d level 0 and %d L1 files, at most %d files staged, %d merged files kept", len(l0), len(l1), most, files(mergedDir(m.name)))
+	if len(l0) != 1 || len(l1) != 0 {
 		t.Fatalf("downloaded level 0 files %v, L1 files %v", l0, l1)
 	}
 	// Commits every 20 seconds, merged each minute.
 	if most > 10 {
 		t.Fatalf("%d files staged", most)
+	}
+	if n := files(mergedDir(m.name)); n > 60 {
+		t.Fatalf("%d merged files kept", n)
 	}
 	for _, f := range v.Manifest.Files {
 		if f.Level == history.L1 && f.Max%3 == 0 {
