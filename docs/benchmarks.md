@@ -384,27 +384,27 @@ Commit `d75c3b2`, Go 1.27.4, cgo with clang version 23.1.5 (https://github.com/l
 
 [Replication](replication.md) copies each commit inside the program, so it costs CPU in the program's process. `BenchmarkGroupCommit` in `replica` inserts one row per call from 8 or 64 goroutines at once (WAL, `synchronous=NORMAL`), with replication off and on. The store is a MinIO on another core of the same machine, so that its work does not fall on the benchmark's, as a store on another machine's would not.
 
-Go 1.27.4, AMD EPYC 7B13 (4 cores, no SMT), Linux 7.0.0-1017-gcp. The one-core run is of commit `a3d6bc1` on 2026-12-02, load average 0.00 before and 1.22 after. The three-core run is of commit `8671819` on 2026-11-20, 0.00 before and 2.42 after. 6 runs each, compared with benchstat (`~` is no difference it can tell from noise). The raw output is in [bench/published/replica/](../bench/published/replica/).
+Go 1.27.4, AMD EPYC 7B13 (4 cores, no SMT), Linux 7.0.0-1018-gcp. Both runs are of commit `dbc106d` on 2026-12-13, one after the other. Load average before and after: 0.19 and 1.15 for one core, 1.15 and 1.68 for three. 6 runs each, compared with benchstat (`~` is no difference it can tell from noise). The raw output is in [bench/published/replica/](../bench/published/replica/).
 
 One core (`GOMAXPROCS=1` on core 0, MinIO on core 3):
 
 ```
               replica off    replica on
-g=8           23.82µ ± 2%    24.15µ ± 1%   +1.39% (p=0.002 n=6)
-g=64          22.08µ ± 1%    23.13µ ± 0%   +4.78% (p=0.002 n=6)
-geomean       22.93µ         23.64µ        +3.07%
+g=8           24.09µ ± 7%    24.49µ ± 1%        ~ (p=0.065 n=6)
+g=64          22.92µ ± 8%    23.08µ ± 1%        ~ (p=0.485 n=6)
+geomean       23.50µ         23.77µ        +1.16%
 ```
 
 Three cores (`GOMAXPROCS=3` on cores 0 to 2, MinIO on core 3):
 
 ```
               replica off    replica on
-g=8           12.20µ ±  2%   12.33µ ±  2%        ~ (p=0.180 n=6)
-g=64           4.154µ ± 4%    4.098µ ± 10%       ~ (p=0.937 n=6)
-geomean        7.118µ         7.107µ        -0.15%
+g=8           10.28µ ± 8%    11.01µ ± 6%   +7.09% (p=0.026 n=6)
+g=64          3.276µ ± 3%    3.636µ ± 7%  +11.01% (p=0.002 n=6)
+geomean       5.804µ         6.328µ        +9.03%
 ```
 
-So an insert costs about 5% more with replication on, and on three cores no difference shows. Run it with a MinIO binary, pinned away from the benchmark (on linux, `MINIO` can name a script that runs `taskset -c 3 minio "$@"`, and the test runs under `taskset -c 0`):
+So an insert costs the same with replication on when one core does all the work (no difference benchstat can tell from noise), and 7% to 11% more on three cores. Run it with a MinIO binary, pinned away from the benchmark (on linux, `MINIO` can name a script that runs `taskset -c 3 minio "$@"`, and the test runs under `taskset -c 0`):
 
 ```sh
 MINIO=<minio> go test ./replica -run '^$' -bench GroupCommit -benchtime 3s -count 6
