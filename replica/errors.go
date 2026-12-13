@@ -199,7 +199,7 @@ type DivergedError struct {
 func (e *DivergedError) Error() string {
 	switch {
 	case e.Cut:
-		return fmt.Sprintf("%v: a failed sync of the WAL of %s cut writes it had up to TXID %d (%s), which %s holds or was to get: %s ends at TXID %d (%s). Replication stopped, and writes are refused until the program starts again. Then Start says where the database and the replica are, with the token to keep the database",
+		return fmt.Sprintf("%v: a failed sync of the WAL of %s cut writes it had up to TXID %d (%s), which %s holds or was to get: %s ends at TXID %d (%s). Replication stopped, and writes are refused until the program starts again. Then Start says the TXID of each side, and how to take either: the one at the later TXID holds more",
 			ErrDiverged, e.Path, e.Local.TXID, when(e.Local.Time), e.URL, e.URL, e.End.TXID, when(e.End.Time))
 	case e.Written:
 		return fmt.Sprintf("%v: another program wrote to %s while %s was restored into it: nothing was copied over it. Stop that program, and start again", ErrDiverged, e.Path, e.URL)
@@ -207,7 +207,7 @@ func (e *DivergedError) Error() string {
 		return fmt.Sprintf("%v: %s is empty, and its staging folder %s-replica holds writes that do not go on from %s at TXID %d. To restore the replica into it, call replica.RemoveLocal, then start again",
 			ErrDiverged, e.Path, e.Path, e.URL, e.End.TXID)
 	}
-	return fmt.Sprintf("%v: %s is at TXID %d (%s), and %s ends at TXID %d (%s), which the database does not go on from. To keep the database and put it after the replica, start with replica.AcceptLocal(%q); to take the replica's instead, call replica.RemoveLocal and start again",
+	return fmt.Sprintf("%v: %s is at TXID %d (%s), and %s ends at TXID %d (%s), which the database does not go on from. After a power loss or a failed sync, a replica that ends at the later TXID holds writes the database lost: take it with replica.RemoveLocal, then start again. To keep the database as it is and put it after the replica, start with replica.AcceptLocal(%q)",
 		ErrDiverged, e.Path, e.Local.TXID, when(e.Local.Time), e.URL, e.End.TXID, when(e.End.Time), e.Token)
 }
 
