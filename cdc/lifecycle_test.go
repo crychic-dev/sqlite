@@ -217,10 +217,10 @@ func TestMigrationInSteps(t *testing.T) {
 
 // A table renamed takes its triggers with it, which would write changes of
 // it under the old name. The package drops them: Consume ends with an
-// error, and Watch of the old name says the table may have been renamed.
-// Unwatch of the old name removes what is left of it, and the table
-// watched under its new name, or a new table of the old name, are watched
-// afresh.
+// error, and Watch of the old name says the table may have been renamed,
+// until Unwatch of the old name removes what is left of it. A new table of
+// the old name made before the triggers were found, as by a migration, is
+// watched with a Missed message, and the table under its new name afresh.
 func TestRename(t *testing.T) {
 	db, _ := openDB(t)
 	q := watch(t, db, "orders")
@@ -237,8 +237,11 @@ func TestRename(t *testing.T) {
 	if n := kept(t, db, "orders"); n != 0 {
 		t.Fatalf("%d changes of archive as orders", n)
 	}
-	if _, err := Watch(t.Context(), db, "orders"); err == nil || !strings.Contains(err.Error(), "no such table") {
+	if _, err := Watch(t.Context(), db, "orders"); err == nil || !strings.Contains(err.Error(), "renamed") {
 		t.Fatalf("Watch of the old name: %v", err)
+	}
+	if err := Unwatch(t.Context(), db, "orders"); err != nil {
+		t.Fatal(err)
 	}
 
 	// Watch of the old name finds the triggers first.
@@ -263,7 +266,9 @@ func TestRename(t *testing.T) {
 	}
 	mustExec(t, db, `INSERT INTO archive (id) VALUES (2)`)
 	mustExec(t, db, `INSERT INTO orders (id) VALUES (7)`)
-	if got := ids(t, start(t, q, nil).wait(t, 1)); !slices.Equal(got, []int64{7}) {
+	r = start(t, q, nil)
+	r.waitLost(t, 1)
+	if got := ids(t, r.wait(t, 1)); !slices.Equal(got, []int64{7}) {
 		t.Fatalf("changes of rows %v", got)
 	}
 
@@ -381,5 +386,179 @@ func TestUnwatchPlan(t *testing.T) {
 	t.Log(p)
 	if strings.Contains(p, "SCAN main.") || !strings.Contains(p, "_liustack_queue_log (queue=? AND id<?)") {
 		t.Fatalf("Unwatch does not find the changes by the index of their queue:\n%s", p)
+	}
+}
+
+// A Watch of the table under its new name, or of any table, drops the
+// triggers the table took with it, which write the queue of the old name.
+// The queue of the old name still ends with the error that says the table
+// may have been renamed, and Watch of the old name says so too, until
+// Unwatch of the old name.
+func TestRenameThenWatch(t *testing.T) {
+	db, _ := openDB(t)
+	q, err := Watch(t.Context(), db, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := q.Last(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, `ALTER TABLE orders RENAME TO archive`)
+	watch(t, db, "archive")
+	if tr := triggersOf(t, db); len(tr) != 3 || tr[triggerName("orders", Insert)] != "" {
+		t.Fatalf("triggers %v", tr)
+	}
+	mustExec(t, db, `INSERT INTO archive (id) VALUES (1)`)
+	if n := kept(t, db, "orders"); n != 0 {
+		t.Fatalf("%d changes of archive as orders", n)
+	}
+	nop := func([]*queue.Message, queue.Pos) error { return nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := q.Follow(ctx, pos, nop); err == nil || !strings.Contains(err.Error(), "renamed") || !strings.Contains(err.Error(), `"archive"`) {
+		t.Fatalf("Follow of the old name: %v", err)
+	}
+	for range 2 {
+		if _, err := Watch(t.Context(), db, "orders"); err == nil || !strings.Contains(err.Error(), "renamed") {
+			t.Fatalf("Watch of the old name: %v", err)
+		}
+	}
+	if err := Unwatch(t.Context(), db, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Watch(t.Context(), db, "orders"); err == nil || !strings.Contains(err.Error(), "no such table") {
+		t.Fatalf("Watch of the old name after its Unwatch: %v", err)
+	}
+
+	// The old name is a table without a primary key now: the triggers on
+	// the table renamed go all the same, with Watch of another table.
+	mustExec(t, db, `CREATE TABLE stock (id INTEGER PRIMARY KEY)`)
+	watch(t, db, "stock")
+	mustExec(t, db, `ALTER TABLE stock RENAME TO stock_old`)
+	mustExec(t, db, `CREATE TABLE stock (name TEXT)`)
+	watch(t, db, "archive")
+	if tr := triggersOf(t, db); tr[triggerName("stock", Insert)] != "" {
+		t.Fatalf("triggers %v", tr)
+	}
+	mustExec(t, db, `INSERT INTO stock_old (id) VALUES (1)`)
+	if n := kept(t, db, "stock"); n != 0 {
+		t.Fatalf("%d changes of stock_old as stock", n)
+	}
+}
+
+// missed is how many Missed messages the queue of table has.
+func missed(t *testing.T, db *sql.DB, table string) int {
+	t.Helper()
+	return count(t, db, `SELECT count(*) FROM _liustack_queue WHERE queue = ? AND CAST(body AS TEXT) = ?`, queueName(lower(table)), missedBody)
+}
+
+// RENAME COLUMN rewrites the triggers to read the column under its new
+// name, while the change still names it as before: a column of the same
+// name added then is not what the change says, and a When reads the other
+// column. The triggers are not what the options of the record make: Watch
+// and the check of Consume make them again, with a Missed message before
+// them, as the changes since may be wrong or missing.
+func TestRenameColumn(t *testing.T) {
+	db, _ := openDB(t)
+	renameStatus := func(db interface {
+		Exec(string, ...any) (sql.Result, error)
+	}) {
+		mustExec(t, db, `ALTER TABLE orders RENAME COLUMN status TO old_status`)
+		mustExec(t, db, `ALTER TABLE orders ADD COLUMN status TEXT`)
+	}
+	opts := []Option{Columns("status")}
+	q := watch(t, db, "orders", opts...)
+	renameStatus(db)
+	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (1, 'old', 'new')`)
+	q = watch(t, db, "orders", opts...)
+	if n := missed(t, db, "orders"); n != 1 {
+		t.Fatalf("%d Missed messages after Watch made the triggers again", n)
+	}
+	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (2, 'old', 'new')`)
+	r := start(t, q, nil)
+	// The change of row 1 has the column renamed, which the Missed message
+	// after it says.
+	r.waitLost(t, 1)
+	if got := r.wait(t, 2); string(got[0].New) != `{"id":1,"status":"old"}` || string(got[1].New) != `{"id":2,"status":"new"}` {
+		t.Fatalf("changes %s and %s", got[0].New, got[1].New)
+	}
+
+	// A When, and the check of a Consume that runs. The Consume above ends
+	// first: it consumes the same subscription, and would take the Missed
+	// message of the table made again, which the Watch below or its own
+	// check writes, before the Consume below starts.
+	r.stop(t)
+	mustExec(t, db, `DROP TABLE orders`)
+	mustExec(t, db, `CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)`)
+	opts = []Option{On(Insert), When("NEW.status IS NOT NULL")}
+	q = watch(t, db, "orders", opts...)
+	r = start(t, q, nil)
+	r.waitLost(t, 1)
+	before := missed(t, db, "orders")
+	// Row 3 commits with the rename, so that no check runs in between: the
+	// trigger SQLite rewrote reads the When of old_status, which is NULL,
+	// and writes no change of it.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	renameStatus(tx)
+	mustExec(t, tx, `INSERT INTO orders (id, old_status, status) VALUES (3, NULL, 'new')`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r.waitLost(t, 2)
+	if n := missed(t, db, "orders"); n != before+1 {
+		t.Fatalf("%d Missed messages after the check made the triggers again, want %d", n, before+1)
+	}
+	mustExec(t, db, `INSERT INTO orders (id, old_status, status) VALUES (4, NULL, 'new')`)
+	if got := ids(t, r.wait(t, 1)); !slices.Equal(got, []int64{4}) {
+		t.Fatalf("changes of rows %v", got)
+	}
+}
+
+// The record keeps the options as Watch was given them, and the check
+// makes the triggers of a table made again from them: a column of Columns
+// that was in the primary key is carried once it is no longer.
+func TestOptionsAsGiven(t *testing.T) {
+	db, _ := openDB(t)
+	q := watch(t, db, "orders", Columns("ID"))
+	r := start(t, q, nil)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, tx, `DROP TABLE orders`)
+	mustExec(t, tx, `CREATE TABLE orders (id INTEGER, status TEXT PRIMARY KEY)`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r.waitLost(t, 1)
+	mustExec(t, db, `INSERT INTO orders VALUES (1, 'v')`)
+	if got := r.wait(t, 1); string(got[0].New) != `{"status":"v","id":1}` {
+		t.Fatalf("change after the migration: %s", got[0].New)
+	}
+}
+
+// List gives the name of the table as the schema has it, also when the
+// check made its triggers again on a table made again in another case.
+func TestListAfterRepair(t *testing.T) {
+	db, _ := openDB(t)
+	q := watch(t, db, "orders")
+	r := start(t, q, nil)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, tx, `DROP TABLE orders`)
+	mustExec(t, tx, `CREATE TABLE "Orders" (id INTEGER PRIMARY KEY)`)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	r.waitLost(t, 1)
+	watch(t, db, "orders")
+	if l, err := List(t.Context(), db); err != nil || len(l) != 1 || l[0].Table != "Orders" {
+		t.Fatalf("List: %+v, %v", l, err)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite/internal/powerloss"
 	"github.com/liustack/sqlite/internal/vfs"
@@ -358,6 +359,13 @@ func TestPowerLoss(t *testing.T) {
 	}
 }
 
+// plCall is an insert of TestPowerLossGroupCommit: of row k, from from to to.
+type plCall struct {
+	k        int
+	from, to time.Time
+	err      error
+}
+
 // Eight goroutines insert one row each at a time, their inserts merged into
 // transactions by group commit. After a power loss at any moment the
 // database is sound, each row has the bytes it wrote, no row of a goroutine
@@ -377,15 +385,33 @@ func TestPowerLossGroupCommit(t *testing.T) {
 			db = mOpen(t, dsn)
 			db.SetMaxOpenConns(goroutines + 1)
 			db.SetMaxIdleConns(goroutines + 1)
+			// The inserts wait for each other, and a failure says what
+			// they waited for.
+			rec := &record{}
+			rec.Beat(t)
+			rec.IO(t, dir)
 			l := walLock(t, db)
+			began := time.Now()
 			release := holdWrites(t, db)
+			var mu sync.Mutex
+			var failed []plCall
+			var slowest plCall // of those that returned
 			var wg sync.WaitGroup
 			for g := range goroutines {
 				wg.Go(func() {
 					for i := range each {
 						k := g*each + i
-						if _, err := db.Exec(`INSERT INTO g VALUES (?, ?)`, k, plBlob(k, 0, 700)); err != nil {
-							t.Error(err)
+						from := time.Now()
+						_, err := db.Exec(`INSERT INTO g VALUES (?, ?)`, k, plBlob(k, 0, 700))
+						c := plCall{k, from, time.Now(), err}
+						mu.Lock()
+						if err != nil {
+							failed = append(failed, c)
+						} else if c.to.Sub(c.from) > slowest.to.Sub(slowest.from) {
+							slowest = c
+						}
+						mu.Unlock()
+						if err != nil {
 							return
 						}
 						r.acked(k)
@@ -393,14 +419,25 @@ func TestPowerLossGroupCommit(t *testing.T) {
 				})
 			}
 			release(goroutines)
+			released := time.Now()
 			wg.Wait()
-			merged := l.stats.merged.Load()
 			db.Close()
+			rec.Pauses(began)
+			merged := l.stats.merged.Load()
+			stats := fmt.Sprintf("%d batches committed of %d, %d inserts merged, the commits of the batches took %v in all. The slowest insert that returned took %v, begun %v after the test took the write lock",
+				l.stats.commits.Load(), l.stats.batches.Load(), merged, time.Duration(l.stats.commitTime.Load()), slowest.to.Sub(slowest.from), slowest.from.Sub(began))
+			if len(failed) > 0 {
+				c := failed[0]
+				t.Errorf("%d inserts failed. The first, of row %d, begun %v after the test took the write lock, failed after %v: %v. Reads, writes and syncs of the files over 5ms ran for %v of that time. %s. What happened while it ran:\n%s",
+					len(failed), c.k, c.from.Sub(began), c.to.Sub(c.from), c.err, rec.IODuring(c.from, c.to), stats, rec.During(c.from, c.to))
+			}
 			if t.Failed() {
+				t.Logf("The test held the write lock %v until the inserts waited for it. %s. What happened while it held it:\n%s",
+					released.Sub(began), stats, rec.During(began, released))
 				return
 			}
 			if merged == 0 {
-				t.Fatal("no insert was merged")
+				t.Fatalf("no insert was merged: %s", stats)
 			}
 			plPlay(t, tc, start, r, func(db *sql.DB, before []plEvent) error {
 				have := map[int]bool{}

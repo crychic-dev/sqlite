@@ -161,7 +161,7 @@ func TestNewWritesNothing(t *testing.T) {
 	mustExec(t, tx, `INSERT INTO orders (id) VALUES (1)`)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if _, err := Watch(ctx, db, "ORDERS", Columns("status", "id")); err != nil {
+	if _, err := Watch(ctx, db, "ORDERS", Columns("STATUS", "status")); err != nil {
 		t.Fatalf("Watch with the same options, while another holds the write lock: %v", err)
 	}
 	if _, err := Watch(ctx, db, "orders", Columns("note")); err == nil {
@@ -291,5 +291,62 @@ func TestTableCase(t *testing.T) {
 	}
 	if n := len(triggersOf(t, db)); n != 3 {
 		t.Fatalf("%d triggers after Stop, want the 3 of Ünits", n)
+	}
+}
+
+// Watch leaves alone the triggers of the program on the table, also those
+// whose names start as the names of the triggers of the package do.
+func TestOtherTriggers(t *testing.T) {
+	db, _ := openDB(t)
+	mustExec(t, db, `CREATE TABLE audit (x)`)
+	names := []string{
+		"_liustack_cdc_audit",
+		triggerName("orders", Insert) + "_x",
+		triggerPrefix + "6f7264657_ins",
+		triggerPrefix + "zz_ins",
+		triggerPrefix + "_ins",
+	}
+	for _, n := range names {
+		mustExec(t, db, `CREATE TRIGGER `+ident(n)+` AFTER INSERT ON orders BEGIN INSERT INTO audit VALUES (`+literal(n)+`); END`)
+	}
+	q := watch(t, db, "orders")
+	mustExec(t, db, `INSERT INTO orders (id) VALUES (1)`)
+	if n := count(t, db, `SELECT count(*) FROM audit`); n != len(names) {
+		t.Fatalf("%d of the %d triggers of the program ran", n, len(names))
+	}
+	start(t, q, nil).wait(t, 1)
+	if err := Unwatch(t.Context(), db, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, db, `SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'orders'`); n != len(names) {
+		t.Fatalf("%d triggers left on orders after Unwatch, want the %d of the program", n, len(names))
+	}
+}
+
+// A first Watch that fails changes nothing in the database: no table of the
+// queues, and no row of the queue of the table once they are there.
+func TestFailedWatchChangesNothing(t *testing.T) {
+	db, _ := openDB(t)
+	schema := func() string {
+		var s string
+		if err := db.QueryRow(`SELECT group_concat(type || ' ' || name || ' ' || coalesce(sql, ''), char(10)) FROM sqlite_schema`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := schema()
+	if _, err := Watch(t.Context(), db, "orders", When("no_such_function()")); err == nil {
+		t.Fatal("Watch with a When that does not compile: no error")
+	}
+	if after := schema(); after != before {
+		t.Fatalf("a Watch that failed changed the schema to\n%s", after)
+	}
+	mustExec(t, db, `CREATE TABLE stock (id INTEGER PRIMARY KEY)`)
+	watch(t, db, "stock")
+	if _, err := Watch(t.Context(), db, "orders", When("no_such_function()")); err == nil {
+		t.Fatal("Watch with a When that does not compile: no error")
+	}
+	if n := count(t, db, `SELECT count(*) FROM _liustack_queue_queues WHERE queue = ?`, queueName("orders")); n != 0 {
+		t.Fatalf("a Watch that failed left %d rows of its queue", n)
 	}
 }

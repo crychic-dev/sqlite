@@ -10,6 +10,7 @@ package queuecdc
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 )
@@ -70,3 +71,15 @@ func (a *Absent) Unwrap() error { return a.Err }
 // Option gives the queue.Option that makes a queue one of package cdc, with
 // c, which the queue keeps.
 var Option func(c *Config) any
+
+// Ready checks, writing nothing, what queue.New checks of db before it
+// writes: a database file opened with github.com/liustack/sqlite, whose
+// connections a queue can use.
+var Ready func(ctx context.Context, db *sql.DB) error
+
+// SetUp makes in tx what queue.New of the queue name with c makes in the
+// database: the tables of the queues when they are not there, and the row
+// of the queue. So Watch makes them in the transaction of the triggers,
+// and a Watch that fails leaves none of them: queue.New after it finds
+// them there, and writes nothing.
+var SetUp func(ctx context.Context, tx *sql.Tx, name string, c *Config) error

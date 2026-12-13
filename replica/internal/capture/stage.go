@@ -18,6 +18,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -303,16 +304,31 @@ func syncUp(path string) error {
 // slices out of range): that is an error here, as the file may come from
 // the store.
 func Verify(r io.Reader) (h ltx.Header, t ltx.Trailer, err error) {
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
-			h, t, err = ltx.Header{}, ltx.Trailer{}, fmt.Errorf("ltx: a damaged file: %v", p)
+		if !returned {
+			h, t, err = ltx.Header{}, ltx.Trailer{}, fmt.Errorf("ltx: a damaged file: %v", panicked(recover()))
 		}
 	}()
 	dec := ltx.NewDecoder(bufio.NewReaderSize(r, 1<<20))
-	if err := dec.Verify(); err != nil {
+	err = dec.Verify()
+	returned = true
+	if err != nil {
 		return ltx.Header{}, ltx.Trailer{}, err
 	}
 	return dec.Header(), dec.Trailer(), nil
+}
+
+// panicked gives what a function that did not return panicked with, as
+// recover gave it: for a panic(nil) that recover gives as nil
+// (GODEBUG=panicnil=1), the *runtime.PanicNilError it is by default. A
+// panic is told by a flag set once the function returned, never by what
+// recover gives.
+func panicked(p any) any {
+	if p == nil {
+		return new(runtime.PanicNilError)
+	}
+	return p
 }
 
 // ErrStagedElsewhere is the error of TryLockStaging, and under the error

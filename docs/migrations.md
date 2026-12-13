@@ -131,7 +131,7 @@ func rebuildUsers(ctx context.Context, db *sql.DB) error {
 
 Close that connection for two reasons. Once a connection runs a `PRAGMA` that sets a value, the driver no longer merges writes on it ([group-commit.md](group-commit.md)), and returning it to the pool would leave foreign keys off. Closing it gives the pool a fresh connection with your settings. The same code is in the driver's [package documentation](../sqlite.go).
 
-The same SQLite page lists the step order and what to rebuild afterwards: the old table's indexes, triggers, and views. Read them with `SELECT type, sql FROM sqlite_schema WHERE tbl_name = 'users'` before you drop the table.
+The same SQLite page lists the step order and what to rebuild afterwards: the old table's indexes, triggers, and views. Read them with `SELECT type, sql FROM sqlite_schema WHERE tbl_name = 'users'` before you drop the table. Leave out the triggers whose names start with `_liustack_cdc_`, which [cdc](cdc.md) put on a watched table: do not make them again by hand. `cdc.Watch`, or the next check of a `Consume` or `Follow` of the table, makes them again, and first writes the message that says changes may be lost, since writes between the drop and then have no change.
 
 ## The WAL and the replica
 

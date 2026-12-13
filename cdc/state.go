@@ -21,7 +21,7 @@ import (
 
 // record is the row of a table watched in the table of records.
 type record struct {
-	table    string // as Watch was last given it
+	table    string // as the schema had it when its triggers were last made
 	cfg      config
 	triggers []string
 	since    time.Time
@@ -35,13 +35,20 @@ type record struct {
 	// another, and a position of the queue read before has a lower
 	// watermark. Unwatch sets it to 0 as it drops the triggers.
 	gen int64
+	// renamed are the tables the triggers of the table were found on, and
+	// dropped from (dropMoved): the table may have been renamed to one of
+	// them. While the table is not there, the watch has ended (renamedError).
+	// Watch of the table once it is there again makes the triggers again,
+	// and the record forgets them.
+	renamed []string
 }
 
 // recordSQL makes the table of records: one row for each table watched,
 // with what Watch was last given, the names of the triggers it made, and
 // when the table was first watched. stopping is set once Unwatch dropped
 // the triggers, to the ID of the last change it deletes, and the record
-// goes once they are deleted.
+// goes once they are deleted. options also holds, under "renamed", the
+// tables the triggers were found on, when they were (dropMoved).
 const recordSQL = `CREATE TABLE IF NOT EXISTS main.` + recordTable + ` (
 	name       TEXT    NOT NULL PRIMARY KEY,
 	tbl        TEXT    NOT NULL,
@@ -88,19 +95,24 @@ func readRecord(ctx context.Context, q querier, low string) (*record, error) {
 	if err := json.Unmarshal([]byte(trigs), &r.triggers); err != nil {
 		return nil, fmt.Errorf("cdc: the triggers of table %q in %s: %w", r.table, recordTable, err)
 	}
+	var mark struct {
+		Renamed []string `json:"renamed"`
+	}
+	if err := json.Unmarshal([]byte(opts), &mark); err != nil {
+		return nil, fmt.Errorf("cdc: the options of table %q in %s: %w", r.table, recordTable, err)
+	}
+	r.renamed = mark.Renamed
 	r.since = time.UnixMilli(since)
 	r.gen = gen.Int64
 	return &r, nil
 }
 
-// readTriggers gives the triggers named for the table whose name in lower
-// case is low, wherever they are, and the triggers of the package on the
-// table name, those made for another name too.
-func readTriggers(ctx context.Context, q querier, low, name string) ([]trigger, error) {
-	names := triggerNames(low)
+// readTriggers gives the triggers of the package in the database, on any
+// table. A trigger of the package has a name of the form triggerName gives
+// (tableOf): the others are of the program.
+func readTriggers(ctx context.Context, q querier) ([]trigger, error) {
 	rows, err := q.QueryContext(ctx, `SELECT name, tbl_name, sql FROM main.sqlite_schema WHERE type = 'trigger'
-		AND (name IN (?1, ?2, ?3) OR substr(name, 1, ?4) = ?5 AND tbl_name = ?6 COLLATE NOCASE) ORDER BY name`,
-		names[0], names[1], names[2], len(triggerPrefix), triggerPrefix, name)
+		AND substr(name, 1, ?1) = ?2 ORDER BY name`, len(triggerPrefix), triggerPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -111,16 +123,27 @@ func readTriggers(ctx context.Context, q querier, low, name string) ([]trigger, 
 		if err := rows.Scan(&t.name, &t.table, &t.sql); err != nil {
 			return nil, err
 		}
-		out = append(out, t)
+		var ok bool
+		if t.of, ok = tableOf(t.name); ok {
+			out = append(out, t)
+		}
 	}
 	return out, rows.Err()
 }
 
 // state is how a table and its watch stand in the database.
 type state struct {
-	rec   *record
-	tbl   *table // nil when the table is not there
+	rec *record
+	tbl *table // nil when the table is not there, or cannot be watched
+	// bad is the error of a table that is there and cannot be watched.
+	bad error
+	// trigs are the triggers of the package on the table, named for it.
 	trigs []trigger
+	// moved are the triggers of the package, in the whole database, that
+	// are on a table other than the one they are named for: a table
+	// renamed took them with it, and they write its changes to the queue
+	// of the old name. dropMoved drops them.
+	moved []trigger
 }
 
 // loadState is readState in a read transaction of db, so that its queries
@@ -137,39 +160,82 @@ func loadState(ctx context.Context, db *sql.DB, low, name string) (*state, error
 }
 
 // readState reads how the table name, whose name in lower case is low,
-// stands. A table that is there and cannot be watched is an error.
+// stands.
 func readState(ctx context.Context, q querier, low, name string) (*state, error) {
 	var s state
 	var err error
 	if s.rec, err = readRecord(ctx, q, low); err != nil {
 		return nil, err
 	}
-	if s.tbl, err = readTable(ctx, q, name); err != nil && !errors.Is(err, errNoTable) {
+	if s.tbl, err = readTable(ctx, q, name); err != nil {
+		var te *tableError
+		switch {
+		case errors.As(err, &te):
+			s.bad = err
+		case !errors.Is(err, errNoTable):
+			return nil, err
+		}
+	}
+	all, err := readTriggers(ctx, q)
+	if err != nil {
 		return nil, err
 	}
-	if s.trigs, err = readTriggers(ctx, q, low, name); err != nil {
-		return nil, err
+	for _, t := range all {
+		switch {
+		case t.of != lower(t.table):
+			s.moved = append(s.moved, t)
+		case t.of == low:
+			s.trigs = append(s.trigs, t)
+		}
 	}
 	return &s, nil
 }
 
-// elsewhere gives the tables other than the table, whose name in lower
-// case is low, that triggers named for it are on: the table was renamed
-// to one of them.
-func (s *state) elsewhere(low string) []string {
-	var out []string
-	for _, t := range s.trigs {
-		if slices.Contains(triggerNames(low), t.name) && lower(t.table) != low && !slices.Contains(out, t.table) {
-			out = append(out, t.table)
+// dropMoved drops, in tx, the triggers of the package that are on a table
+// other than the one they are named for, and writes in the record of each
+// table they are named for the tables they were on, unless Unwatch stops
+// it: the table may have been renamed to one of them, and its watch ends
+// while no table has its name (renamedError).
+func dropMoved(ctx context.Context, tx *sql.Tx, moved []trigger) error {
+	to := map[string][]string{}
+	for _, t := range moved {
+		if _, err := tx.ExecContext(ctx, `DROP TRIGGER main.`+ident(t.name)); err != nil {
+			return err
+		}
+		if !slices.Contains(to[t.of], t.table) {
+			to[t.of] = append(to[t.of], t.table)
 		}
 	}
-	return out
+	for _, low := range slices.Sorted(maps.Keys(to)) {
+		rec, err := readRecord(ctx, tx, low)
+		if err != nil {
+			return err
+		}
+		if rec == nil || rec.stopping.Valid {
+			continue
+		}
+		tables := rec.renamed
+		for _, t := range to[low] {
+			if !slices.Contains(tables, t) {
+				tables = append(tables, t)
+			}
+		}
+		b, err := json.Marshal(tables)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET options = json_set(options, '$.renamed', json(?2)) WHERE name = ?1`, low, string(b)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // matches says whether the triggers of the table are want and no other,
 // and the record says so.
 func (s *state) matches(want map[string]trigger, cfg *config) bool {
-	if s.rec == nil || s.rec.stopping.Valid || !s.rec.cfg.equal(cfg) || !slices.Equal(s.rec.triggers, slices.Sorted(maps.Keys(want))) {
+	if s.rec == nil || s.rec.stopping.Valid || s.rec.renamed != nil || len(s.moved) > 0 || s.rec.table != s.tbl.name ||
+		!s.rec.cfg.equal(cfg) || !slices.Equal(s.rec.triggers, slices.Sorted(maps.Keys(want))) {
 		return false
 	}
 	if len(s.trigs) != len(want) {
@@ -183,20 +249,31 @@ func (s *state) matches(want map[string]trigger, cfg *config) bool {
 	return true
 }
 
-// missing gives the triggers that the record says the table has, and that
-// it does not have: the table was dropped and made again, as by a
-// migration, and the writes to it since were not seen.
-func (s *state) missing(low string) []string {
+// lost says whether writes to the table, whose name in lower case is low,
+// may have changes that are missing or wrong: a trigger the record says
+// the table has is not there, as when a migration dropped the table and
+// made it again, or is not what the options of the record make on the
+// table now. SQLite changed it then, as RENAME COLUMN does: the trigger
+// reads the column under its new name while the change names it as
+// before, and so does a When. Watch with other options finds the
+// triggers of the options before, and loses nothing.
+func (s *state) lost(low string) bool {
 	if s.rec == nil {
-		return nil
+		return false
 	}
-	var out []string
+	want, err := wanted(low, s.tbl, &s.rec.cfg)
+	if err != nil {
+		// The options of the record make no trigger on the table now, as
+		// when a column they name was renamed: those there are not theirs.
+		return len(s.rec.triggers) > 0
+	}
 	for _, name := range s.rec.triggers {
-		if !slices.ContainsFunc(s.trigs, func(t trigger) bool { return t.name == name && lower(t.table) == low }) {
-			out = append(out, name)
+		i := slices.IndexFunc(s.trigs, func(t trigger) bool { return t.name == name })
+		if i < 0 || want[name].sql != s.trigs[i].sql {
+			return true
 		}
 	}
-	return out
+	return false
 }
 
 // renamedError is the error of a table that is not there, whose triggers
@@ -240,18 +317,23 @@ func begin(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 // own functions. Unless keep is set, it writes the record with them, and
 // when the table has none, makes it with a new generation (newGen). With
 // keep it leaves the record as it is, as when the check of the queue makes
-// the triggers of the record again. It drops the triggers of the package
-// that are on the table and not wanted, and those named for it that are
-// on another table. When the record names triggers that the table does not
-// have, the writes made without them have no change: it writes a Missed
-// message to the queue first, which goes where the changes go.
+// the triggers of the record again, but for the name of the table as the
+// schema has it now, and the tables it was renamed to, which it forgets.
+// It drops the triggers of the package that are on the
+// table and not wanted, and those on a table they are not named for
+// (dropMoved). When writes made since the record was written may have
+// changes missing or wrong (lost), it writes a Missed message to the
+// queue first, which goes where the changes go.
 func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config, keep bool) error {
 	want, err := wanted(low, s.tbl, cfg)
 	if err != nil {
 		return err
 	}
+	if err := dropMoved(ctx, tx, s.moved); err != nil {
+		return err
+	}
 	names := slices.Sorted(maps.Keys(want))
-	if len(s.missing(low)) > 0 {
+	if s.lost(low) {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+queuecdc.Table+` (queue, body, published_at, run_at)
 			VALUES (?1, CAST(?2 AS BLOB), `+nowMS+`, `+nowMS+`)`, queueName(low), missedBody); err != nil {
 			return err
@@ -273,7 +355,7 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 	}
 	// What SQLite keeps is the statement as it was made: a When that ends
 	// the trigger and starts another statement would make it otherwise.
-	made, err := readTriggers(ctx, tx, low, s.tbl.name)
+	made, err := readTriggers(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -301,6 +383,8 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 				return err
 			}
 		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE main.`+recordTable+` SET tbl = ?2, options = json_remove(options, '$.renamed') WHERE name = ?1`, low, s.tbl.name); err != nil {
+		return err
 	}
 	return check(ctx, tx, low, s.tbl, cfg)
 }
@@ -319,7 +403,12 @@ func newGen(ctx context.Context, tx *sql.Tx, low string) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE main.sqlite_sequence SET seq = seq + 1 WHERE name = ?1 COLLATE NOCASE`, queuecdc.Table); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE main.`+queuesTable+` SET gen = (SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE) WHERE queue = ?2`,
+	// The messages up to gen are of the generations before: the queue
+	// drops them (trimmed_to), with a new trim_nonce, so that a position
+	// read before a change gives ErrGap in a copy of the database that
+	// reached the same gen in another history.
+	_, err := tx.ExecContext(ctx, `UPDATE main.`+queuesTable+` SET gen = (SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE),
+		trimmed_to = max(trimmed_to, (SELECT seq FROM main.sqlite_sequence WHERE name = ?1 COLLATE NOCASE)), trim_nonce = random() WHERE queue = ?2`,
 		queuecdc.Table, queueName(low))
 	return err
 }

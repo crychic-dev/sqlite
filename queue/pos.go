@@ -28,10 +28,12 @@ var ErrGap = errors.New("queue: the messages after the position are not all ther
 
 // Pos is a position in the messages of a queue, or of queues read
 // together, as Last, Follow and Message.Pos give it: Follow from it hands
-// over the messages after it. It also knows the last message it saw, so
-// that Follow tells a database that went back to an earlier state from the
-// one it was read from (ErrGap). A position is good for the queues it was
-// read from, in any order, and only them.
+// over the messages after it. It also knows the last message it saw, or
+// the last time the queues dropped messages when that came after (a
+// cleanup, Retain turned on, ResetPositions), so that Follow tells a
+// database that went back to an earlier state from the one it was read
+// from (ErrGap). A position is good for the queues it was read from, in
+// any order, and only them.
 //
 // The zero Pos is no position: Last gives the first. String and ParsePos
 // let a program keep a position or hand it to another process.
@@ -39,7 +41,9 @@ type Pos struct {
 	// w is the watermark: every message of the queues up to it was read.
 	w int64
 	// id and nonce are of the last message of the queues up to w, the one
-	// the position saw last, 0 when it saw none.
+	// the position saw last, 0 when it saw none. When a queue dropped
+	// messages after it, they are the trimmed_to and trim_nonce of that
+	// queue instead, the last drop.
 	id, nonce int64
 	// group is a hash of the queues the position is of, never 0.
 	group uint64

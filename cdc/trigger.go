@@ -55,6 +55,25 @@ func triggerName(low string, op Op) string {
 	return triggerPrefix + hex.EncodeToString([]byte(low)) + suffixes[op]
 }
 
+// tableOf gives the name in lower case of the table that the trigger of the
+// package named name is for, and false for a name triggerName gives for no
+// table, which is a trigger of the program.
+func tableOf(name string) (string, bool) {
+	rest, ok := strings.CutPrefix(name, triggerPrefix)
+	if !ok || len(rest) <= len("_ins") {
+		return "", false
+	}
+	b, err := hex.DecodeString(rest[:len(rest)-len("_ins")])
+	if err != nil || len(b) == 0 {
+		return "", false
+	}
+	low := string(b)
+	if slices.Contains(triggerNames(low), name) {
+		return low, true
+	}
+	return "", false
+}
+
 // triggerNames are the names of the triggers the table whose name in lower
 // case is low may have, one for each Op.
 func triggerNames(low string) []string {
@@ -195,8 +214,9 @@ func updateOf(t *table, cfg *config) ([]string, error) {
 }
 
 // trigger is a trigger of the package: its name, its table and its SQL as
-// sqlite_schema has them.
-type trigger struct{ name, table, sql string }
+// sqlite_schema has them, and the name in lower case of the table it is
+// named for (tableOf).
+type trigger struct{ name, table, sql, of string }
 
 // nowMS is the time in milliseconds since 1970, in SQL that SQLite 3.38
 // runs, as the other programs that write the table may be that old.
@@ -204,11 +224,15 @@ const nowMS = `CAST(round((julianday('now') - 2440587.5) * 86400000.0) AS INTEGE
 
 // encode gives SQL for the value of a column of a row (ref, such as
 // NEW."id") that json_object writes as JSON: as it is, but a BLOB, which
-// json_object refuses or takes for JSON, and an infinite REAL, which it
-// writes as 9.0e+999, which is not JSON.
+// json_object refuses or takes for JSON, an infinite REAL, which it
+// writes as 9.0e+999, which is not JSON, and a TEXT, which it takes for
+// JSON when a JSON function of SQLite made it (the subtype of the value,
+// which NEW keeps): || makes a value of its own, with no subtype, in
+// every SQLite.
 func encode(ref string) string {
 	return `CASE typeof(` + ref + `) WHEN 'blob' THEN json_object('$blob', hex(` + ref + `)) ` +
 		`WHEN 'real' THEN CASE ` + ref + ` WHEN 9e999 THEN json_object('$real', 'inf') WHEN -9e999 THEN json_object('$real', '-inf') ELSE ` + ref + ` END ` +
+		`WHEN 'text' THEN ` + ref + ` || '' ` +
 		`ELSE ` + ref + ` END`
 }
 
@@ -280,7 +304,7 @@ func wanted(low string, t *table, cfg *config) (map[string]trigger, error) {
 			return nil, err
 		}
 		name := triggerName(low, op)
-		out[name] = trigger{name: name, table: t.name, sql: s}
+		out[name] = trigger{name: name, table: t.name, sql: s, of: low}
 	}
 	return out, nil
 }

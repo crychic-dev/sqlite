@@ -22,6 +22,29 @@ func init() {
 	queuecdc.Option = func(c *queuecdc.Config) any {
 		return Option(func(cfg *config) { cfg.cdc = c })
 	}
+	queuecdc.Ready = func(ctx context.Context, db *sql.DB) error {
+		return (&Queue{db: db}).signal(ctx)
+	}
+	queuecdc.SetUp = setUpCDC
+}
+
+// setUpCDC is queuecdc.SetUp: what New makes of the queue name of package
+// cdc with c, in tx.
+func setUpCDC(ctx context.Context, tx *sql.Tx, name string, c *queuecdc.Config) error {
+	there, err := tablesThere(ctx, tx, defaultTable)
+	if err != nil {
+		return err
+	}
+	if !there {
+		if err := makeTables(ctx, tx, defaultTable); err != nil {
+			return err
+		}
+	}
+	q := &Queue{name: name, queues: "main." + defaultTable + "_queues", cdc: c}
+	if err := q.addQueue(ctx, tx, defaultTable); err != nil {
+		return err
+	}
+	return q.setRetain(ctx, tx, defaultTable, c.Retain)
 }
 
 // ErrStopped is under the error of Consume, Follow, Last and Subscribe of

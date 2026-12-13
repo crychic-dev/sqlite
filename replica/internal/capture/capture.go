@@ -1305,14 +1305,16 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 	// (stageLocked).
 	var refused error
 	locked := func() (err error) {
+		returned := false
 		defer func() {
-			if p := recover(); p != nil {
-				refused = fmt.Errorf("capture: staging the WAL for a RESTART panicked: %v", p)
+			if !returned {
+				refused = fmt.Errorf("capture: staging the WAL for a RESTART panicked: %v", panicked(recover()))
 				c.lose(refused)
 				err = refused
 			}
 		}()
 		refused = c.stageLocked()
+		returned = true
 		return refused
 	}
 	if staging {

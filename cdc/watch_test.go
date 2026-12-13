@@ -449,3 +449,34 @@ func TestRenameFollow(t *testing.T) {
 		t.Fatalf("Follow of a table renamed: %v", err)
 	}
 }
+
+// After Unwatch, Consume and Follow of the queue return queue.ErrStopped
+// also when a table of the name is there and cannot be watched: that the
+// watch stopped comes before what the table is now.
+func TestUnwatchThenTableNoKey(t *testing.T) {
+	db, _ := openDB(t)
+	q, err := Watch(t.Context(), db, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := q.Last(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := q.Subscribe(t.Context(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Unwatch(t.Context(), db, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, `DROP TABLE orders`)
+	mustExec(t, db, `CREATE TABLE orders (status TEXT)`)
+	nop := func([]*queue.Message, queue.Pos) error { return nil }
+	if err := q.Follow(t.Context(), pos, nop); !errors.Is(err, queue.ErrStopped) {
+		t.Fatalf("Follow after Unwatch: %v, want ErrStopped", err)
+	}
+	if err := s.Consume(t.Context(), func(context.Context, *queue.Message) error { return nil }); !errors.Is(err, queue.ErrStopped) {
+		t.Fatalf("Consume after Unwatch: %v, want ErrStopped", err)
+	}
+}

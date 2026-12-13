@@ -9,12 +9,14 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -343,4 +345,46 @@ func rowIDs(t *testing.T, db *sql.DB) []int64 {
 		t.Fatal(err)
 	}
 	return out
+}
+
+// A TEXT made by a JSON function of SQLite is a TEXT like any other: the
+// change has it as a JSON string, not as the JSON it holds, in a column
+// written, a generated column, and a primary key, in New and in Old alike.
+// The generated columns read no value a JSON function made: SQLite computes
+// a VIRTUAL one again on each read, with or without the subtype its
+// argument had in the statement that wrote it.
+func TestJSONText(t *testing.T) {
+	db, _ := openDB(t)
+	mustExec(t, db, `CREATE TABLE docs (k TEXT PRIMARY KEY, v TEXT,
+		g TEXT GENERATED ALWAYS AS (json_array(length(v))) VIRTUAL,
+		s TEXT GENERATED ALWAYS AS (json_object('$blob', hex(v))) STORED) WITHOUT ROWID`)
+	q := watch(t, db, "docs", Columns("v", "g", "s"))
+	// The row as the table has it, each column a TEXT.
+	read := func() map[string]any {
+		var k, v, g, s string
+		if err := db.QueryRow(`SELECT k, v, g, s FROM docs WHERE typeof(k) || typeof(v) || typeof(g) || typeof(s) = 'texttexttexttext'`).Scan(&k, &v, &g, &s); err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"k": k, "v": v, "g": g, "s": s}
+	}
+	mustExec(t, db, `INSERT INTO docs (k, v) VALUES (json_array(1, 2), json_object('$blob', '41'))`)
+	inserted := read()
+	mustExec(t, db, `UPDATE docs SET v = json('null')`)
+	updated := read()
+	mustExec(t, db, `DELETE FROM docs`)
+	got := start(t, q, nil).wait(t, 3)
+	want := []struct{ new, old map[string]any }{{inserted, nil}, {updated, inserted}, {nil, updated}}
+	for i, c := range got {
+		for _, side := range []struct {
+			row  json.RawMessage
+			want map[string]any
+		}{{c.New, want[i].new}, {c.Old, want[i].old}} {
+			if side.want == nil {
+				continue
+			}
+			if v, err := Values(side.row); err != nil || !reflect.DeepEqual(v, side.want) {
+				t.Errorf("change %d: %s decoded as %#v, %v, want %#v", i, side.row, v, err, side.want)
+			}
+		}
+	}
 }

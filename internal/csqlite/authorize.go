@@ -111,12 +111,15 @@ func host_authorize(sp, op, a, b, db, trigger uintptr) (ret uintptr) {
 
 // authorize runs the program's authorizer, a panic in it made an error.
 func authorize(f Authorizer, op int, a, b, db, trigger string) (r int, err error) {
+	returned := false
 	defer func() {
-		if e := recover(); e != nil {
-			r, err = authDeny, fmt.Errorf("panic in the authorizer: %v", e)
+		if !returned {
+			r, err = authDeny, fmt.Errorf("panic in the authorizer: %v", panicked(recover()))
 		}
 	}()
-	return f(op, a, b, db, trigger)
+	r, err = f(op, a, b, db, trigger)
+	returned = true
+	return r, err
 }
 
 // RollbackUnasked runs ROLLBACK without asking the authorizer of the
