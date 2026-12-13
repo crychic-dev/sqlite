@@ -209,14 +209,14 @@ Closing another `*sql.DB` of the same file does not end replication: only the on
 
 A single failed disk is handled by the RAID or replicated volume under your VPS. This replica covers the rarer case where the whole machine and its disks are lost: a new machine takes the replica over ([a new machine](#a-new-machine)) and restores the database with every commit up to about the last second. Any commits from that final second are the ones not uploaded yet.
 
-Measured with `TestLostOnKill` ([bench/README.md](../bench/README.md)) on the previous format of the replica, which uploaded one object per round where this one uploads two: a process replicates to Cloudflare R2 with default settings while goroutines insert rows, then gets SIGKILL so uploads stop immediately, just as when a machine is lost. The replica is restored on the same machine and compared against every write the process had acknowledged. Setup: Apple M4, home internet to R2, 10 s of writes before each kill:
+Measured with `TestLostOnKill` ([bench/README.md](../bench/README.md)): a process replicates to Cloudflare R2 with default settings while goroutines insert rows, then gets SIGKILL so uploads stop immediately, just as when a machine is lost. The replica is restored on the same machine and compared against every write the process had acknowledged. Setup: Apple M4, home internet to R2, 10 s of writes before each kill:
 
 | Writes a second | Kills | Acknowledged writes missing | Newest write in the replica, before the kill | Restore |
 | --: | --: | --: | --: | --: |
-| 100 | 5 | 84 to 94, and 290 once | 0.86 to 0.95 s, and 2.9 s once | 4.0 to 5.6 s |
-| 1,000 | 5 | 867 to 951 | 0.87 to 0.95 s | 6.7 to 7.3 s |
+| 100 | 5 | 106 to 306 | 1.08 to 3.07 s | 3.4 to 4.1 s |
+| 1,000 | 5 | 2,089 to 3,202 | 2.09 to 3.20 s | 3.9 to 4.4 s |
 
-The single longer gap came from one slow upload. The one-second window holds only while uploads keep up with writes: at 1,000 small rows a second, the WAL grows by about 0.1 MB/s. At full speed across 64 goroutines (250,000 to 330,000 rows a second, 30 to 40 MB/s), the home connection fell behind, 300 to 390 MB was still waiting at SIGKILL, and nearly all 10 s of writes were lost. A VPS has more bandwidth to its store than a home connection, but the store still needs to keep up with the write rate.
+The one-second window holds only while uploads keep up with writes: at 1,000 small rows a second, the WAL grows by about 0.1 MB/s. At full speed across 64 goroutines (250,000 to 330,000 rows a second, 30 to 40 MB/s), the home connection fell behind, 300 to 390 MB was still waiting at SIGKILL, and nearly all 10 s of writes were lost. A VPS has more bandwidth to its store than a home connection, but the store still needs to keep up with the write rate.
 
 For comparison, managed Postgres in its default setup:
 
