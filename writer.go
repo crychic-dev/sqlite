@@ -976,8 +976,8 @@ type outcome int
 
 const (
 	// skipped: the statement never stepped, and the transaction is still
-	// open. Its context ended, or its prepare or its bind failed: r.err
-	// says which. It is answered alone.
+	// open. Its context ended, its bind failed, or its prepare ran out of
+	// memory or failed an I/O: r.err says which. It is answered alone.
 	skipped outcome = iota
 	// notHere: c does not run it as the caller's connection would. It did
 	// nothing, and goes back to the queue.
@@ -1020,7 +1020,21 @@ func (c *conn) runOne(r *request) (outcome, error) {
 			r.err = c.abandon(err)
 			return ended, r.err
 		}
-		return skipped, nil
+		if c.c.Spent() {
+			// SQLite ran out of memory or failed an I/O on c as it
+			// prepared it: that is the error of the request.
+			return skipped, nil
+		}
+		// Its caller prepared it, so c does not prepare it as the caller's
+		// connection does. A connection keeps the schema it last read
+		// until it steps a statement, and c may have stepped none since
+		// another connection changed the schema: SQLite then fails some
+		// statements as it prepares them against the old schema (an
+		// INSERT with a count of values that fits the old table and not
+		// the new), without reading it again. Run on its caller's
+		// connection, it gets what it would get alone.
+		r.err = nil
+		return notHere, nil
 	}
 	sort := func() (outcome, error) {
 		err := s.s.Sort()
