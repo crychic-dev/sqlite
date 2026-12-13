@@ -26,6 +26,7 @@ import (
 
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
 func TestReplicate(t *testing.T) {
@@ -679,54 +680,64 @@ func TestHeadDeleted(t *testing.T) {
 	}
 }
 
-// A staged file damaged on the local disk before its upload (one byte of
-// its pages changed, its header and trailer as they were) is never
-// uploaded: the database as it is goes up as a full copy in its place,
-// told as one (Status, EventFullCopy), Sync returns nil, and the replica
-// restores to the database. The damage hits the first file of a round, or
-// one after a good one.
+// A staged file damaged on the local disk before its upload is never
+// uploaded: one byte of its pages changed (its header and trailer as they
+// were), the file cut shorter than a header and a trailer, or a byte of its
+// header changed. The database as it is goes up as a full copy in its
+// place, told as one (Status, EventFullCopy), Sync returns nil, and the
+// replica restores to the database. The damage hits the first file of a
+// round, or one after a good one.
 func TestDamagedStagedFile(t *testing.T) {
-	for _, before := range []int{0, 1} {
-		t.Run(fmt.Sprintf("%d good before", before), func(t *testing.T) {
-			cfg := testConfig(t)
-			cfg.manual = true // only Sync and Close upload
-			name := filepath.Join(t.TempDir(), "x.db")
-			r := newReplica(t, name, cfg)
-			db := openDB(t, name)
-			run(t, db, "CREATE TABLE t(x)")
-			syncNow(t, r)
-			ctx := context.Background()
-			for range before {
+	damages := []struct {
+		name   string
+		damage func([]byte) []byte
+	}{
+		{"pages", func(b []byte) []byte { b[len(b)/2] ^= 0x10; return b }},
+		{"cut", func(b []byte) []byte { return b[:lsr.HeaderSize+lsr.TrailerSize-1] }},
+		{"header", func(b []byte) []byte { b[20] ^= 1; return b }},
+	}
+	for _, d := range damages {
+		for _, before := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, %d good before", d.name, before), func(t *testing.T) {
+				cfg := testConfig(t)
+				cfg.manual = true // only Sync and Close upload
+				name := filepath.Join(t.TempDir(), "x.db")
+				r := newReplica(t, name, cfg)
+				db := openDB(t, name)
+				run(t, db, "CREATE TABLE t(x)")
+				syncNow(t, r)
+				ctx := context.Background()
+				for range before {
+					run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
+					if err := r.c.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
 				run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
 				if err := r.c.Sync(ctx); err != nil {
 					t.Fatal(err)
 				}
-			}
-			run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
-			if err := r.c.Sync(ctx); err != nil {
-				t.Fatal(err)
-			}
-			f, err := capture.ReadStaged(name, r.c.Durable())
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, err := os.ReadFile(f.Name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			b[len(b)/2] ^= 0x10
-			if err := os.WriteFile(f.Name, b, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
-			if err := r.Sync(ctx); err != nil {
-				t.Fatalf("Sync: %v", err)
-			}
-			if s := r.Status(); s.FullCopies != 1 || s.Err != nil {
-				t.Fatalf("%d full copies, error %v: want one full copy", s.FullCopies, s.Err)
-			}
-			sameAs(t, cfg, name)
-		})
+				f, err := capture.ReadStaged(name, r.c.Durable())
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := os.ReadFile(f.Name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(f.Name, d.damage(b), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				run(t, db, "INSERT INTO t VALUES (randomblob(4096))")
+				if err := r.Sync(ctx); err != nil {
+					t.Fatalf("Sync: %v", err)
+				}
+				if s := r.Status(); s.FullCopies != 1 || s.Err != nil {
+					t.Fatalf("%d full copies, error %v: want one full copy", s.FullCopies, s.Err)
+				}
+				sameAs(t, cfg, name)
+			})
+		}
 	}
 }
 

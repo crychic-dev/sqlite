@@ -174,13 +174,25 @@ func (r *replicator) uploadAll(ctx context.Context, maint bool) (err error) {
 // roundFiles or roundBytes at most, and writes a version of the head that
 // appends them.
 func (r *replicator) round(ctx context.Context, to uint64) error {
-	end := r.com.Base().Head.End.TXID
+	end := r.com.Base().Head.End
 	var files []capture.StagedFile
 	var size int64
-	for t := end + 1; t <= to && len(files) < roundFiles; t++ {
-		f, err := capture.ReadStaged(r.name, t)
-		if err != nil {
-			return err
+	for t := end.TXID + 1; t <= to && len(files) < roundFiles; t++ {
+		// A file uploaded in a round before goes as it was uploaded.
+		f, ok := r.uploaded[t]
+		if !ok {
+			var err error
+			f, err = capture.ReadStaged(r.name, t)
+			switch {
+			case errors.Is(err, lsr.ErrCorrupt) && len(files) > 0:
+				// The files before it go up first: the next round finds it.
+				return r.commitRound(ctx, files)
+			case errors.Is(err, lsr.ErrCorrupt):
+				// Cut short, or a header that does not check.
+				return r.restage(ctx, end, fmt.Errorf("%w: %w", errDamaged, err))
+			case err != nil:
+				return err
+			}
 		}
 		if len(files) > 0 && size+f.Size > roundBytes {
 			break
@@ -188,8 +200,26 @@ func (r *replicator) round(ctx context.Context, to uint64) error {
 		files = append(files, f)
 		size += f.Size
 	}
+	return r.commitRound(ctx, files)
+}
+
+// commitRound is commitFiles, for a round.
+func (r *replicator) commitRound(ctx context.Context, files []capture.StagedFile) error {
 	_, err := r.commitFiles(ctx, files)
 	return err
+}
+
+// restage has the capturer stage a full copy of the database after at, in
+// place of the staged file after it, which is damaged (why, under
+// errDamaged), and gives errRestaged: uploads go on from at.
+func (r *replicator) restage(ctx context.Context, at history.Point, why error) error {
+	if r.c == nil {
+		return why
+	}
+	if err := r.c.Damaged(ctx, capture.Point{TXID: at.TXID, State: at.State, Time: at.Time}, why); err != nil {
+		return errors.Join(why, err)
+	}
+	return fmt.Errorf("%w: %w", errRestaged, why)
 }
 
 // commitFiles uploads files, the staged files right after the end of the
@@ -214,7 +244,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		// uploaded: the staged file may read otherwise by now.
 		up, uploaded := r.uploaded[t]
 		if !uploaded {
-			up = uploadedFile{Header: f.Header, Post: f.Post}
+			up = f
 		}
 		if up.Header.MinTXID != t || up.Header.MaxTXID != t {
 			return 0, fmt.Errorf("replica: the staged file %s holds TXIDs %d to %d, and the replica goes on at TXID %d", f.Name, up.Header.MinTXID, up.Header.MaxTXID, t)
@@ -227,14 +257,10 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 				switch {
 				case errors.Is(err, headcas.ErrTakenOver):
 					return 0, r.halt(err)
-				case errors.Is(err, errDamaged) && r.c != nil:
+				case errors.Is(err, errDamaged):
 					// The files before it in this round are uploaded, and
 					// it goes on from the last: staging goes on from there.
-					at := capture.Point{TXID: h.End.TXID, State: h.End.State, Time: h.End.Time}
-					if derr := r.c.Damaged(ctx, at, err); derr != nil {
-						return 0, errors.Join(err, derr)
-					}
-					return 0, fmt.Errorf("%w: %w", errRestaged, err)
+					return 0, r.restage(ctx, h.End, err)
 				}
 				return 0, err
 			}
@@ -467,11 +493,4 @@ func (r *replicator) halt(why error) *StoppedError {
 	}
 	r.saveState()
 	return st
-}
-
-// An uploadedFile is a level 0 file of this epoch as it was checked and
-// uploaded (putFile): its header and the state after it.
-type uploadedFile struct {
-	Header lsr.Header
-	Post   lsr.State
 }
