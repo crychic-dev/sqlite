@@ -117,9 +117,11 @@ func (c config) with(opts ...Option) config {
 // testConfig is a config for a replica of its own on the test store, which
 // stages nothing in the background: the tests call Sync. The work on the
 // replica is quiet: the tests of it set a schedule of their own. The store is the
-// one of package s3test when one is set, else a store in memory.
+// one of package s3test when one is set, else a store in memory. t ends as
+// the end of its process would (processEnds).
 func testConfig(t testing.TB) config {
 	t.Helper()
+	processEnds(t)
 	cfg := config{
 		SyncInterval: time.Hour,
 		OnError:      func(err error) { t.Logf("replica: %v", err) },

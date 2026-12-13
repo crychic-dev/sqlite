@@ -26,6 +26,7 @@ import (
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica"
+	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/s3test"
 )
 
@@ -51,6 +52,10 @@ func docStore(t *testing.T) (url string, store replica.Store) {
 		t.Skip("the examples run against a store on this machine")
 	}
 	machine(t)
+	// The locks a replication that stopped keeps until the process ends go
+	// before the folders of the test are removed: windows removes no open
+	// file.
+	t.Cleanup(capture.LetKeptGo)
 	return url, replica.Store{URL: url}
 }
 

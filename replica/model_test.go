@@ -151,6 +151,7 @@ type synced struct {
 }
 
 func newModel(t *testing.T, seed uint64) *model {
+	processEnds(t)
 	clock := newClock()
 	mem := s3mem.New()
 	mem.SetNow(clock.Now)
