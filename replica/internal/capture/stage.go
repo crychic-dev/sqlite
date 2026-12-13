@@ -324,6 +324,23 @@ func (l *StagingLock) Keep() {
 	}
 }
 
+// LetKeptGo lets go of every lock Keep kept, as the end of the process
+// does. It is for tests, which end a replication that stopped while the
+// process goes on, and then remove its staging folder: windows removes no
+// open file.
+func LetKeptGo() {
+	kept.Lock()
+	locks := kept.locks
+	kept.locks = nil
+	for _, l := range locks {
+		l.kept = false
+	}
+	kept.Unlock()
+	for _, l := range locks {
+		l.Unlock()
+	}
+}
+
 // Ready takes the ready lock, then lets go of the lock of the start: the
 // process that holds the lock of the staging is ready, and its state file
 // says so.
