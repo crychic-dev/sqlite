@@ -474,8 +474,17 @@ func (l *writeLock) release(c *conn) {
 	}
 	l.mu.Lock()
 	// An empty queue first: canMerge asks SQLite about every statement of
-	// c, which one writer alone need not pay for.
-	if c != nil && len(l.queue) > 0 && c.canMerge() {
+	// c, which one writer alone need not pay for. It runs without l.mu,
+	// which every writer that comes waits for: it reads only c, which no
+	// one else uses while c holds the lock. The queue may change meanwhile,
+	// and take finds what is there then.
+	merge := c != nil && len(l.queue) > 0
+	if merge {
+		l.mu.Unlock()
+		merge = c.canMerge()
+		l.mu.Lock()
+	}
+	if merge {
 		if batch := l.take(c, nil); len(batch) > 0 {
 			l.mu.Unlock()
 			back := c.runBatch(batch)
@@ -809,6 +818,10 @@ func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, er
 	return r, nil
 }
 
+// mergeCheck is nil but in tests (canmerge_test.go), which set it to see
+// where canMerge runs.
+var mergeCheck func(c *conn)
+
 // canMerge says c may run statements of other connections of its key: it
 // runs them exactly as theirs would, since no connection of the key that
 // changed itself (conn.private) ever joins the queue.
@@ -821,6 +834,9 @@ func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, er
 // merged statement that comes as the statement ends is let go by the next
 // statement the batch starts, once no other statement of c runs.
 func (c *conn) canMerge() bool {
+	if mergeCheck != nil {
+		mergeCheck(c)
+	}
 	return !c.private() && !c.closed && !c.bad && !c.readOnlyTx && !c.c.Broken() && !c.c.Spent() && c.c.AutoCommit() && !c.c.InTx() && !c.c.Active()
 }
 
