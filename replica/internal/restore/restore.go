@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"time"
 
@@ -42,6 +43,8 @@ type Store interface {
 	GetObject(ctx context.Context, key string, limit int64) (body []byte, etag string, err error)
 	Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error)
 	Head(ctx context.Context, key string) (s3.Info, error)
+	// List is for Verify, which lists the files of the replica once.
+	List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error]
 }
 
 // Config is where a restore reads and writes.

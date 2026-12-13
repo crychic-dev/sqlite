@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"sync"
@@ -190,6 +191,20 @@ type hooked struct {
 	// onObject is called by GetObject, which reads the head and the
 	// manifests.
 	onObject func(key string) error
+	// onList is called by List, before the store lists.
+	onList func(prefix string) error
+}
+
+func (h *hooked) List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error] {
+	h.mu.Lock()
+	f := h.onList
+	h.mu.Unlock()
+	if f != nil {
+		if err := f(prefix); err != nil {
+			return func(yield func(s3.Object, error) bool) { yield(s3.Object{}, err) }
+		}
+	}
+	return h.Store.List(ctx, prefix, startAfter)
 }
 
 func (h *hooked) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -26,15 +27,53 @@ func verifyEnv(t *testing.T) *env {
 	return e
 }
 
+// withListing runs f with Verify asking with HEAD alone, then with Verify
+// listing first.
+func withListing(t *testing.T, f func(t *testing.T, list bool)) {
+	for _, list := range []bool{false, true} {
+		t.Run(map[bool]string{false: "heads", true: "listed"}[list], func(t *testing.T) {
+			if list {
+				old := headsPerPage
+				headsPerPage = 0
+				t.Cleanup(func() { headsPerPage = old })
+			}
+			f(t, list)
+		})
+	}
+}
+
 func TestVerify(t *testing.T) {
+	withListing(t, testVerify)
+}
+
+func testVerify(t *testing.T, list bool) {
 	ctx := context.Background()
 	t.Run("whole", func(t *testing.T) {
 		e := verifyEnv(t)
+		h := &hooked{Store: e.store}
+		e.cfg.Store = h
+		var heads, lists atomic.Int32
+		h.onHead = func(string) error {
+			heads.Add(1)
+			return nil
+		}
+		h.onList = func(string) error {
+			lists.Add(1)
+			return nil
+		}
 		v, err := Verify(ctx, e.cfg)
 		must(t, err)
 		// The snapshot, the L1 and the level 0 files 6 to 8.
 		if v.Point != e.b.Meta().Head.End || v.Read != 5 || v.Checked != 4 || v.Skipped != 0 {
 			t.Errorf("verified %+v", v)
+		}
+		// A HEAD for each file the restore did not read, or one LIST.
+		wantHeads, wantLists := int32(4), int32(0)
+		if list {
+			wantHeads, wantLists = 0, 1
+		}
+		if heads.Load() != wantHeads || lists.Load() != wantLists {
+			t.Errorf("%d HEADs and %d LISTs", heads.Load(), lists.Load())
 		}
 		e.clean()
 	})
@@ -56,13 +95,20 @@ func TestVerify(t *testing.T) {
 		e.cfg.Store = h
 		var once sync.Once
 		var hookErr error
-		h.onHead = func(string) error {
+		drop := func() {
 			once.Do(func() {
 				hookErr = e.b.DropL0(1, 6)
 				if hookErr == nil {
 					_, hookErr = e.b.Sweep()
 				}
 			})
+		}
+		h.onHead = func(string) error {
+			drop()
+			return nil
+		}
+		h.onList = func(string) error {
+			drop()
 			return nil
 		}
 		v, err := Verify(ctx, e.cfg)
@@ -84,12 +130,35 @@ func TestVerify(t *testing.T) {
 		}
 		e.clean()
 	})
+	t.Run("short", func(t *testing.T) {
+		// With a snapshot at the end the restore reads no L1: the HEAD or
+		// the list must give it at the size the manifest says.
+		e := verifyEnv(t)
+		must(t, e.b.Snapshot(e.b.End()))
+		var key string
+		for _, f := range e.b.Meta().Manifest.Files {
+			if f.Level == history.L1 {
+				key = e.b.Layout().Key(f.Key())
+			}
+		}
+		raw := e.b.Object(key)
+		must(t, e.b.Replace(key, raw[:len(raw)-1]))
+		_, err := Verify(ctx, e.cfg)
+		if !errors.Is(err, ErrBadFile) || !strings.Contains(err.Error(), key) {
+			t.Fatalf("verify of a short file: %v", err)
+		}
+		e.clean()
+	})
 }
 
 // TestVerifyManifestMoved: the writer moves on and deletes the manifest
 // Verify read, as Verify reads the head again after the restore, or as it
 // reads it for a file that is gone. Verify goes on from the new version.
 func TestVerifyManifestMoved(t *testing.T) {
+	withListing(t, func(t *testing.T, _ bool) { testVerifyManifestMoved(t) })
+}
+
+func testVerifyManifestMoved(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// n is the read of the manifest that finds it gone.
@@ -120,7 +189,7 @@ func TestVerifyManifestMoved(t *testing.T) {
 			}
 			if tc.drop {
 				var once sync.Once
-				h.onHead = func(string) error {
+				drop := func(string) error {
 					once.Do(func() {
 						mu.Lock()
 						defer mu.Unlock()
@@ -132,6 +201,7 @@ func TestVerifyManifestMoved(t *testing.T) {
 					})
 					return nil
 				}
+				h.onHead, h.onList = drop, drop
 			}
 			v, err := Verify(context.Background(), e.cfg)
 			must(t, err)

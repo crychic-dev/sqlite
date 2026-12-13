@@ -171,7 +171,8 @@ func RestoreFile(ctx context.Context, name string, store Store, opts ...RestoreO
 // Verify restores the latest state of the replica into a temporary file,
 // with every check RestoreFile makes, and removes it. Then it reads the
 // head again and checks that each object it names and the restore did not
-// read is in the store (HEAD requests, never a listing). It reads the
+// read is in the store: one listing of the replica, and a HEAD request
+// for each object the listing did not give. It reads the
 // replica only, and needs free space for one database in os.TempDir. A
 // backup never restored is not known to be one: run it now and then. opts
 // may hold DriverOptions. At and AtTXID are refused: Verify checks the
