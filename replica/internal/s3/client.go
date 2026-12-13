@@ -109,7 +109,7 @@ func New(cfg Config) (*Client, error) {
 		region:    cfg.Region,
 		creds:     cfg.Credentials,
 		now:       time.Now,
-		partSize:  64 << 20,
+		partSize:  defaultPartSize,
 		idle:      time.Minute,
 		retryWait: 500 * time.Millisecond,
 		http: &http.Client{
@@ -414,6 +414,36 @@ func checkKey(key string) error {
 		return fmt.Errorf("s3: %q is not an object key", key)
 	}
 	return nil
+}
+
+// A Summed body knows the SHA-256 of some ranges of its bytes, as its
+// caller computed it when it read them: Put signs a request of such a
+// range with it, and reads the bytes only to send them. The store refuses
+// a request whose bytes are not those of its SHA-256, so a body that
+// changed since, or a wrong SHA-256, fails the request. The parts of a
+// multipart upload are PartSize bytes from the start.
+type Summed interface {
+	io.ReaderAt
+	// SHA256 is the SHA-256 of n bytes from off, false when not known.
+	SHA256(off, n int64) ([32]byte, bool)
+}
+
+// PartSize is the size of the parts of an object of size bytes that a
+// client sends in parts, all but the last: the object goes in one PUT when
+// it is no larger.
+func PartSize(size int64) int64 { return max(defaultPartSize, (size+9999)/10000) }
+
+const defaultPartSize = 64 << 20
+
+// sumOf is the hex SHA-256 of size bytes of r from off: as a Summed body
+// knows it, else read.
+func sumOf(r io.ReaderAt, off, size int64) (string, error) {
+	if s, ok := r.(Summed); ok {
+		if sum, ok := s.SHA256(off, size); ok {
+			return hex.EncodeToString(sum[:]), nil
+		}
+	}
+	return hashOf(r, off, size)
 }
 
 // hashOf is the hex SHA-256 of size bytes of r from off.

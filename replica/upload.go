@@ -401,8 +401,8 @@ var errRestaged = errors.New("replica: staged again after a damaged file")
 // staged: the SHA-256 its trailer holds of the bytes before it, and its
 // size, header and the state after it as they were listed (f). A file
 // that fails is never uploaded: errDamaged. The upload reads the file
-// again, and the store refuses bytes that changed since (the SHA-256 is
-// the payload hash of the request).
+// again only to send it, and the store refuses bytes that changed since:
+// the SHA-256 of this pass is the payload hash of each request (fileSums).
 func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFile) (history.Digest, error) {
 	file, err := os.Open(f.Name)
 	if err != nil {
@@ -420,20 +420,12 @@ func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFi
 	if size != f.Size || size < lsr.HeaderSize+lsr.TrailerSize {
 		return history.Digest{}, damaged("%d bytes, %d staged", size, f.Size)
 	}
-	h := sha256.New()
-	body := size - sha256.Size
-	if _, err := io.Copy(h, io.NewSectionReader(file, 0, body)); err != nil {
+	sums, err := sumFile(file, size)
+	if err != nil {
 		return history.Digest{}, err
 	}
-	var inner, tail [sha256.Size]byte
-	h.Sum(inner[:0])
-	if _, err := file.ReadAt(tail[:], body); err != nil {
-		return history.Digest{}, err
-	}
-	h.Write(tail[:])
-	sum := history.Digest(h.Sum(nil))
-	if inner != tail {
-		return history.Digest{}, damaged("its trailer says SHA-256 %x, its bytes have %x", tail, inner)
+	if sums.inner != sums.tail {
+		return history.Digest{}, damaged("its trailer says SHA-256 %x, its bytes have %x", sums.tail, sums.inner)
 	}
 	hdr, post, err := lsr.ReadEnds(file, size)
 	if err != nil {
@@ -442,7 +434,78 @@ func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFi
 	if hdr != f.Header || post != f.Post {
 		return history.Digest{}, damaged("its header and end are not those staged")
 	}
-	return sum, r.put(ctx, key, file, size, sum)
+	return sums.whole, r.put(ctx, key, sums, size, sums.whole)
+}
+
+// fileSums is a file of the replica to upload and the SHA-256 sumFile
+// computed of it in one read: of its bytes before its trailer, of its
+// trailer (its last 32 bytes, as read), of the whole file, and of each
+// part when it goes up in parts (s3.PartSize). The upload signs its
+// requests with them (s3.Summed): it reads the file only to send it, and
+// the store refuses bytes that changed since they were checked.
+type fileSums struct {
+	io.ReaderAt
+	size        int64
+	inner, tail [sha256.Size]byte
+	whole       history.Digest
+	part        int64 // 0 when it goes in one PUT
+	parts       [][sha256.Size]byte
+}
+
+// SHA256 is s3.Summed.
+func (s *fileSums) SHA256(off, n int64) ([sha256.Size]byte, bool) {
+	if s.part == 0 {
+		return s.whole, off == 0 && n == s.size
+	}
+	i := off / s.part
+	if off%s.part != 0 || i >= int64(len(s.parts)) || n != min(s.part, s.size-off) {
+		return [sha256.Size]byte{}, false
+	}
+	return s.parts[i], true
+}
+
+// sumFile reads the size bytes of r once, and gives their SHA-256.
+func sumFile(r io.ReaderAt, size int64) (*fileSums, error) {
+	s := &fileSums{ReaderAt: r, size: size}
+	if ps := s3.PartSize(size); size > ps {
+		s.part = ps
+	}
+	h, ph := sha256.New(), sha256.New()
+	body := size - sha256.Size
+	buf := make([]byte, min(size, 256<<10))
+	for off := int64(0); off < size; {
+		// A read stops at the trailer and at the end of a part.
+		n := min(int64(len(buf)), size-off)
+		if off < body {
+			n = min(n, body-off)
+		}
+		if s.part > 0 {
+			n = min(n, s.part-off%s.part)
+		}
+		if k, err := r.ReadAt(buf[:n], off); int64(k) < n {
+			if err == nil || errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		h.Write(buf[:n])
+		if from := max(off, body); from < off+n {
+			copy(s.tail[from-body:], buf[from-off:n])
+		}
+		off += n
+		if off == body {
+			h.Sum(s.inner[:0])
+		}
+		if s.part > 0 {
+			ph.Write(buf[:n])
+			if off%s.part == 0 || off == size {
+				s.parts = append(s.parts, [sha256.Size]byte(ph.Sum(nil)))
+				ph.Reset()
+			}
+		}
+	}
+	s.whole = history.Digest(h.Sum(nil))
+	return s, nil
 }
 
 // put puts size bytes of body, whose SHA-256 is sum, at key with
@@ -452,6 +515,9 @@ func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFi
 // lost its answer (404 NoSuchUpload) is the same: the key has this
 // object, or nothing, and then it goes again.
 func (r *replicator) put(ctx context.Context, key string, body io.ReaderAt, size int64, sum history.Digest) error {
+	if _, ok := body.(s3.Summed); !ok {
+		body = &fileSums{ReaderAt: body, size: size, whole: sum}
+	}
 	digest := hex.EncodeToString(sum[:])
 	opt := s3.PutOptions{IfNoneMatch: true, Metadata: map[string]string{metaSHA256: digest}}
 	for again := false; ; again = true {

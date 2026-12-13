@@ -99,7 +99,7 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, si
 	if multipart {
 		return c.putParts(ctx, key, body, size, opt.IfNoneMatch, opt.Once, h)
 	}
-	hash, err := hashOf(body, 0, size)
+	hash, err := sumOf(body, 0, size)
 	if err != nil {
 		return "", fmt.Errorf("s3: PUT %s: reading the body: %w", key, err)
 	}
@@ -156,7 +156,7 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 	for off := int64(0); off < size; off += partSize {
 		n := min(partSize, size-off)
 		num := len(parts) + 1
-		hash, err := hashOf(body, off, n)
+		hash, err := sumOf(body, off, n)
 		if err != nil {
 			return "", fmt.Errorf("s3: UploadPart %s: reading the body: %w", key, err)
 		}
