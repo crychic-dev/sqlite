@@ -830,3 +830,128 @@ func plHeadFile(t *testing.T, path string, b []byte, url string) error {
 	}
 	return nil
 }
+
+// A power loss with synchronous=NORMAL once staging stopped at the limit:
+// the database can lose commits the replica holds, the WAL not synced
+// since. Start must then refuse it (ErrDiverged), as it does without the
+// stop, and write nothing: a full copy after the staged files would make
+// the end of the replica an older state. With nothing lost, Start goes on
+// with a full copy, and the replica holds every commit.
+func TestPowerLossStagingStopped(t *testing.T) {
+	for _, lost := range []bool{true, false} {
+		t.Run(map[bool]string{true: "lost", false: "kept"}[lost], func(t *testing.T) {
+			cfg, cnt := countingStore(t, testConfig(t))
+			cfg.StagingLimit = 1
+			cfg.manual = true // only Sync and Close upload
+			cfg.DSN = "_pragma=synchronous(NORMAL)"
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := filepath.Join(dir, "x.db")
+			outside(t, name, "CREATE TABLE t(x)")
+			disk, err := powerloss.Start(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var mu sync.Mutex
+			seq := 0
+			vfs.SetTrace(func(c vfs.Change) {
+				if filepath.Dir(c.Path) != dir {
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if err := disk.Apply(seq, c); err != nil {
+					t.Error(err)
+				}
+				seq++
+			})
+			t.Cleanup(func() { vfs.SetTrace(nil) })
+			ctx := context.Background()
+			r, err := startReplica(ctx, name, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run(t, r.db, "INSERT INTO t VALUES (1)")
+			syncNow(t, r)
+			run(t, r.db, "INSERT INTO t VALUES (2)")
+			if err := r.c.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.c.Sync(ctx); !errors.Is(err, capture.ErrStagingFull) {
+				t.Fatalf("staging past the limit: %v, want ErrStagingFull", err)
+			}
+			before := head(t, cfg)
+
+			// The power loss: what the files of the database hold, and the
+			// staging folder, all of it synced. The process ends after it,
+			// and nothing of it reaches the store.
+			vfs.SetTrace(nil)
+			kind := powerloss.All
+			if lost {
+				kind = powerloss.None
+			}
+			mu.Lock()
+			files := disk.Crash(kind, false, rand.New(rand.NewPCG(1, 2)))
+			mu.Unlock()
+			kept := filepath.Join(t.TempDir(), "replica")
+			if err := os.CopyFS(kept, os.DirFS(name+"-replica")); err != nil {
+				t.Fatal(err)
+			}
+			cnt.down.Store(1)
+			r.Close()
+			capture.LetKeptGo()
+			cnt.down.Store(0)
+			if err := os.RemoveAll(name + "-replica"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.CopyFS(name+"-replica", os.DirFS(kept)); err != nil {
+				t.Fatal(err)
+			}
+			// In place: the database file stays the file the mark of the
+			// full copy was written for.
+			for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+				b, ok := files[filepath.Base(name+suffix)]
+				if suffix == "-shm" || !ok {
+					if suffix == "" {
+						t.Fatal("no database file")
+					}
+					if err := os.Remove(name + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+						t.Fatal(err)
+					}
+					continue
+				}
+				if err := os.WriteFile(name+suffix, b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			r, err = startReplica(ctx, name, cfg)
+			if lost {
+				if err == nil {
+					r.Close()
+				}
+				if !errors.Is(err, ErrDiverged) {
+					t.Fatalf("Start on a database that lost commits of the replica: %v, want ErrDiverged", err)
+				}
+				if after := head(t, cfg); after.Version != before.Version || after.End != before.End {
+					t.Fatalf("the head went from version %d at TXID %d to version %d at TXID %d",
+						before.Version, before.End.TXID, after.Version, after.End.TXID)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer r.Close()
+			run(t, r.db, "INSERT INTO t VALUES (3)")
+			syncNow(t, r)
+			out, _ := rebuild(t, cfg)
+			if got, want := dump(t, out), "CREATE TABLE t(x)\nt 31,32,33\n"; got != want {
+				t.Fatalf("the replica holds\n%s\nwant\n%s", got, want)
+			}
+			sameAs(t, cfg, name)
+		})
+	}
+}

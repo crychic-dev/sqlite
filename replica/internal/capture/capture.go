@@ -75,6 +75,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -161,8 +162,9 @@ type Local struct {
 	// GoesOn says the database is where the last staged file ends, from
 	// its file and the frames of the WAL up to where that file stopped
 	// (Plan.GoOn stages the frames after). Lost says a mark, written for
-	// this database file, says the WAL was lost after the last staged file:
-	// the next stage is a full copy, which goes on from it all the same.
+	// this database file, says the WAL was lost after the last staged file,
+	// and the WAL did not lose frames that file staged (walCut): the next
+	// stage is a full copy, which goes on from it all the same.
 	GoesOn, Lost bool
 	// Fill is the mark of a copy into the database (WriteFill), nil for
 	// none, and FillReached says the database is its state but for page 1.
@@ -551,9 +553,21 @@ func (c *Capturer) local() (Local, error) {
 		}
 		l.Lost, other = same, !same
 	}
-	if last, ok, err := lastStaged(c.dir); err != nil {
+	last, ok, err := lastStaged(c.dir)
+	switch {
+	case err != nil:
 		return l, err
-	} else if ok && !l.Lost && !other {
+	case ok && l.Lost:
+		// The mark says the WAL was lost after the last staged file, not
+		// that the database holds what that file staged: with
+		// synchronous=NORMAL a power loss takes the frames written since
+		// the WAL was last synced, staged or not.
+		cut, err := c.walCut(last)
+		if err != nil {
+			return l, err
+		}
+		l.Lost = !cut
+	case ok && !other:
 		if c.resuming, err = c.prepareResume(last, all); err != nil {
 			return l, err
 		}
@@ -2132,6 +2146,44 @@ func (c *Capturer) dropFullMark() error {
 	}
 	c.fullMarked = false
 	return nil
+}
+
+// walCut says whether the WAL file lost frames the staged file last staged
+// from it: it still starts with the header of their generation, and its
+// frames of that generation, as SQLite's recovery checks them, end before
+// the last one staged. SQLite syncs the header of a generation before its
+// first frame, and starts a new generation, or truncates or deletes the
+// WAL, only once every frame is copied into the database and the database
+// synced (with synchronous NORMAL or FULL). So a WAL of another generation,
+// or none, says the database file holds every frame of that one.
+func (c *Capturer) walCut(last StagedFile) (bool, error) {
+	if last.Header.FrameTo == 0 {
+		return false, nil
+	}
+	wal, err := os.Open(c.path + "-wal")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	defer wal.Close()
+	wh, err := readWALHeader(wal)
+	var pe *fs.PathError
+	switch {
+	case errors.As(err, &pe):
+		return false, err
+	case err != nil:
+		// Not a whole header: the header of a new generation that a
+		// power loss cut.
+		return false, nil
+	case wh.salt != last.Header.WALSalt || wh.pageSize != c.pageSize:
+		return false, nil
+	}
+	_, err = scanFrames(wal, wh, 0, last.Header.FrameTo, wh.cksum, func(*frame) error { return nil })
+	if errors.Is(err, errFrame) {
+		return true, nil
+	}
+	return false, err
 }
 
 // A resumption is what prepareResume found: the database pinned goes on
