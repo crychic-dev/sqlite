@@ -539,7 +539,9 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 }
 
 func (c *conn) execAll(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	var res result
+	// res is the result of the last statement, given as it is: a copy
+	// would escape, and cost every Exec an allocation.
+	var res *result
 	whole := query
 	for first := true; ; first = false {
 		if !first && csqlite.NoStatement(query) {
@@ -602,14 +604,18 @@ func (c *conn) execAll(ctx context.Context, query string, args []driver.NamedVal
 			}
 			return nil, err
 		}
-		res = *r
+		res = r
 		args = args[n:]
 		query = tail
 	}
 	if len(args) > 0 {
 		return nil, errors.New("sqlite: more arguments than parameters")
 	}
-	return &res, nil
+	if res == nil {
+		// The query holds no statement.
+		return &result{}, nil
+	}
+	return res, nil
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
