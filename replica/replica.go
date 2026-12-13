@@ -267,9 +267,10 @@ type replicator struct {
 	// busy holds a value while the replicator writes to the replica: one
 	// round of the commit path at a time.
 	busy chan struct{}
-	// Under busy: the level 0 files this epoch uploaded, by TXID, with the
-	// state after each, and those a confirmed version named.
-	uploaded  map[uint64]lsr.State
+	// Under busy: the level 0 files this epoch uploaded, by TXID, as they
+	// were checked and uploaded, and the state after those a confirmed
+	// version named.
+	uploaded  map[uint64]uploadedFile
 	confirmed map[uint64]lsr.State
 	// n counts the objects of this epoch with a number in their key
 	// (manifests, merged files, snapshots).
@@ -545,7 +546,7 @@ func errWrittenBefore(name string) error {
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
 	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
-		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]lsr.State{}, confirmed: map[uint64]lsr.State{},
+		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]uploadedFile{}, confirmed: map[uint64]lsr.State{},
 		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{})}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)

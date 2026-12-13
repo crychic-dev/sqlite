@@ -210,13 +210,19 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 	appended := make([]history.Appended, 0, len(files))
 	for _, f := range files {
 		t := h.End.TXID + 1
-		if f.Min() != t || f.TXID() != t {
-			return 0, fmt.Errorf("replica: the staged file %s holds TXIDs %d to %d, and the replica goes on at TXID %d", f.Name, f.Min(), f.TXID(), t)
+		// A file uploaded in a round before is named as it was checked and
+		// uploaded: the staged file may read otherwise by now.
+		up, uploaded := r.uploaded[t]
+		if !uploaded {
+			up = uploadedFile{Header: f.Header, Post: f.Post}
 		}
-		if f.Header.Pre != h.End.State {
-			return 0, fmt.Errorf("replica: the staged file %s goes on from the state %v, and the replica is at %v", f.Name, f.Header.Pre, h.End.State)
+		if up.Header.MinTXID != t || up.Header.MaxTXID != t {
+			return 0, fmt.Errorf("replica: the staged file %s holds TXIDs %d to %d, and the replica goes on at TXID %d", f.Name, up.Header.MinTXID, up.Header.MaxTXID, t)
 		}
-		if _, ok := r.uploaded[t]; !ok {
+		if up.Header.Pre != h.End.State {
+			return 0, fmt.Errorf("replica: the staged file %s goes on from the state %v, and the replica is at %v", f.Name, up.Header.Pre, h.End.State)
+		}
+		if !uploaded {
 			if _, err := r.putFile(ctx, layout.L0(epoch, t), f); err != nil {
 				switch {
 				case errors.Is(err, headcas.ErrTakenOver):
@@ -232,9 +238,9 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 				}
 				return 0, err
 			}
-			r.uploaded[t] = f.Post
+			r.uploaded[t] = up
 		}
-		if f.Header.Full {
+		if up.Header.Full {
 			marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Full: true})
 			if err != nil {
 				return 0, r.halt(fmt.Errorf("%w: %w", headcas.ErrCheck, err))
@@ -242,9 +248,9 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 			h.Marks = marks
 		}
 		run := &h.Runs[len(h.Runs)-1]
-		run.Hi, run.Post = t, f.Post
-		h.End = history.Point{TXID: t, State: f.Post, Time: f.Header.Time}
-		appended = append(appended, history.Appended{Header: f.Header, Post: f.Post})
+		run.Hi, run.Post = t, up.Post
+		h.End = history.Point{TXID: t, State: up.Post, Time: up.Header.Time}
+		appended = append(appended, history.Appended{Header: up.Header, Post: up.Post})
 	}
 	// The work on the replica goes with the version: when its part fails
 	// the checks, a bug, the version goes without it (R2).
@@ -283,7 +289,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 	r.maintConfirmed(conf)
 	confEnd := conf.Meta.Head.End.TXID
 	for t := base.Head.End.TXID + 1; t <= confEnd; t++ {
-		r.confirmed[t] = r.uploaded[t]
+		r.confirmed[t] = r.uploaded[t].Post
 	}
 	r.setLatest(conf.Meta)
 	if confEnd > base.Head.End.TXID {
@@ -461,4 +467,11 @@ func (r *replicator) halt(why error) *StoppedError {
 	}
 	r.saveState()
 	return st
+}
+
+// An uploadedFile is a level 0 file of this epoch as it was checked and
+// uploaded (putFile): its header and the state after it.
+type uploadedFile struct {
+	Header lsr.Header
+	Post   lsr.State
 }

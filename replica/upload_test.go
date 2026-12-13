@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -136,6 +139,48 @@ func TestNoReupload(t *testing.T) {
 		if key := l0Key(t, cfg, txid); s.count(key) != 1 {
 			t.Errorf("%s put %d times", key, s.count(key))
 		}
+	}
+	sameAs(t, cfg, name)
+}
+
+// A level 0 file uploaded in a round whose write of the head failed is
+// named by a later round as it was uploaded, not as the staged file reads
+// by then: the end of the staged file changed on the local disk in
+// between, and the replica restores.
+func TestNoReuploadStagedChanged(t *testing.T) {
+	cfg, s := hookStore(t, testConfig(t))
+	cfg.manual = true // only Sync uploads
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	s.setPut(func(key string) (bool, error) {
+		if strings.HasSuffix(key, "/head") {
+			return false, &s3.Error{Op: "PUT", Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}
+		}
+		return true, nil
+	})
+	if err := r.Sync(context.Background()); err == nil {
+		t.Fatal("Sync with every write of the head failing returned nil")
+	}
+	s.setPut(nil)
+	f, err := capture.ReadStaged(name, r.c.Durable())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(f.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A bit of the state after the file, in its trailer.
+	b[len(b)-lsr.TrailerSize+8] ^= 1
+	if err := os.WriteFile(f.Name, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if g, err := capture.ReadStaged(name, r.c.Durable()); err != nil || g.Post == f.Post {
+		t.Fatalf("the staged file reads %v, %v after the change", g.Post, err)
+	}
+	if err := r.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
 	}
 	sameAs(t, cfg, name)
 }
