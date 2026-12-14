@@ -145,8 +145,11 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 			if err == nil {
 				err = fmt.Errorf("replica: %s was made while RemoveLocal ran: stop every process that opens it before RemoveLocal", name)
 			}
+			// The note goes under the lock: a RemoveLocal that takes the lock
+			// next must not go on from it.
+			err = errors.Join(err, dropIntent(name, dir))
 			lk.Unlock()
-			return Removal{}, errors.Join(err, dropIntent(name, dir))
+			return Removal{}, err
 		}
 	}
 	if rm.Why == nil {
