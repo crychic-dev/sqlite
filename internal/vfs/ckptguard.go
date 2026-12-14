@@ -105,8 +105,14 @@ var CheckpointGuard func(name string) (done func(), ok bool)
 // ShmLock locks or unlocks n slots of the wal-index from offset, as the
 // xShmLock of os_unix and os_win (shmLock), asks CheckpointGuard first for
 // the checkpoint lock, runs onWriteLock once it took the write lock, and
-// onRestart before it asks to start the WAL over.
+// onRestart before it asks to start the WAL over. The function of SetShmLockHook runs
+// before each lock.
 func (f *File) ShmLock(offset, n, flags int) int {
+	if flags&ShmLock != 0 {
+		if p := shmLockHook.Load(); p != nil {
+			(*p)(offset, n, flags)
+		}
+	}
 	if offset == walReadLock0+1 && n == walReaders-1 && flags == ShmLock|ShmExclusive && f.onRestart != nil {
 		if err := f.restarting(); err != nil {
 			return IOErrShmLock
