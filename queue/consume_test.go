@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/testrecord"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -1364,8 +1365,21 @@ func TestNowMS(t *testing.T) {
 // take that waited for the write lock longer than the hold still holds its
 // messages, and another Consume neither takes them nor makes them dead
 // before the first gets them.
+//
+// The take that waited gives its message back, as its hold would end
+// before a renewal (afterTake), and the next take runs the handler. A disk
+// or a process too slow for the hold of the test (300ms) can make every take
+// give it back: the failure tells what the Consumes did and what kept
+// them waiting.
 func TestTakeWaits(t *testing.T) {
 	db := openDB(t)
+	var rec testrecord.Record
+	var file string
+	if err := db.QueryRow(`SELECT file FROM pragma_database_list WHERE name = 'main'`).Scan(&file); err != nil {
+		t.Fatal(err)
+	}
+	rec.IO(t, filepath.Dir(file))
+	rec.Beat(t)
 	q := newQueue(t, db, "jobs")
 	publish(t, q, "x")
 	tx, err := db.Begin() // holds the write lock
@@ -1376,16 +1390,33 @@ func TestTakeWaits(t *testing.T) {
 	short := timed(func(t *timing) { t.lease, t.renew = 300*time.Millisecond, 100*time.Millisecond })
 	handled := make(chan struct{}, 2)
 	h := func(ctx context.Context, m *Message) error {
+		rec.Add(time.Now(), time.Now(), "a handler runs message %d, attempt %d", m.ID, m.Attempt)
 		handled <- struct{}{}
 		return nil
 	}
-	consume(t, q, h, short, MaxAttempts(1))
-	consume(t, q, h, short, MaxAttempts(1))
+	traced := func(name string) ConsumeOption {
+		return consumeFunc(func(c *consumeConfig) {
+			c.trace = func(step string, start time.Time, d time.Duration) {
+				// The pace of the renewals is left out, their statements kept.
+				if step != "sleep" && step != "deadline" && step != "renew" {
+					rec.Add(start, start.Add(d), "step %s of Consume %s", step, name)
+				}
+			}
+		})
+	}
+	consume(t, q, h, short, MaxAttempts(1), traced("A"))
+	consume(t, q, h, short, MaxAttempts(1), traced("B"))
 	time.Sleep(800 * time.Millisecond) // both take and wait for the lock
+	committed := time.Now()
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	recv(t, handled, "the message is handled")
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		rec.Pauses(committed)
+		t.Fatalf("not within 5s: the message is handled. What happened from the commit that let the takes go on:\n%s", rec.During(committed, time.Now()))
+	}
 	eventually(t, 5*time.Second, "the table is empty", func() bool { return count(t, db, `SELECT count(*) FROM `+view(defaultTable)) == 0 })
 	select {
 	case <-handled:
