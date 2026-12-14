@@ -66,6 +66,9 @@ type shm struct {
 	h      windows.Handle
 	shared uint16 // slots locked shared
 	excl   uint16 // slots locked exclusive
+	// reserved says the File holds WAL_WRITE_LOCK, and SQLite does not
+	// know it yet (ReserveWriteLock).
+	reserved bool
 	// The length of each exclusive lock, by its first slot. Windows
 	// unlocks only the exact range that was locked.
 	exclN [ShmNLock]uint8

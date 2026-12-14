@@ -105,8 +105,9 @@ var CheckpointGuard func(name string) (done func(), ok bool)
 // ShmLock locks or unlocks n slots of the wal-index from offset, as the
 // xShmLock of os_unix and os_win (shmLock), asks CheckpointGuard first for
 // the checkpoint lock, runs onWriteLock once it took the write lock, and
-// onRestart before it asks to start the WAL over. The function of SetShmLockHook runs
-// before each lock.
+// onRestart before it asks to start the WAL over. SQLite that asks for the
+// write lock the File reserved for it gets it at once (ReserveWriteLock).
+// The function of SetShmLockHook runs before each lock.
 func (f *File) ShmLock(offset, n, flags int) int {
 	if flags&ShmLock != 0 {
 		if p := shmLockHook.Load(); p != nil {
@@ -122,6 +123,13 @@ func (f *File) ShmLock(offset, n, flags int) int {
 		return f.shmLock(offset, n, flags)
 	}
 	if offset == walWriteLock {
+		if f.shm.reserved && flags&ShmExclusive != 0 {
+			f.shm.reserved = false
+			if flags&ShmLock != 0 {
+				// SQLite takes the lock the File reserved for it.
+				return OK
+			}
+		}
 		rc := f.shmLock(offset, n, flags)
 		if rc == OK && flags == ShmLock|ShmExclusive && f.onWriteLock != nil {
 			if err := f.writeLocked(); err != nil {
@@ -152,6 +160,47 @@ func (f *File) ShmLock(offset, n, flags int) int {
 	}
 	f.ckptDone = done
 	return rc
+}
+
+// ReserveWriteLock takes WAL_WRITE_LOCK of the wal-index for the File before
+// SQLite asks for it, and reports whether it did. SQLite starts a read of
+// the WAL by reading the header of the index, taking a read slot, and
+// reading the header again: when another process committed in between, it
+// tries again, and after a few tries it sleeps longer each time, up to a
+// third of a second. Beside a process that commits more often than a try
+// takes, it can lose every try. While the File holds the lock no process
+// commits, and the next try starts the read. When SQLite asks for the lock
+// next, it gets it with no wait, and from then on holds it as any lock it
+// took. The File refuses when it holds the lock already, reserved or taken
+// by SQLite, or has no wal-index. It lets go of a lock SQLite did not take
+// with DropReservedWriteLock, or as it detaches from the index. SQLite
+// built with SQLITE_ENABLE_SETLK_TIMEOUT takes the lock before the read in
+// the same way, blocking for it, when a writer begins with no transaction
+// open. Only the goroutine that runs the C of the File's connection may
+// call it.
+func (f *File) ReserveWriteLock() bool {
+	s := f.shm
+	if s == nil || s.reserved || s.excl&(1<<walWriteLock) != 0 {
+		return false
+	}
+	if f.ShmLock(walWriteLock, 1, ShmLock|ShmExclusive) != OK {
+		return false
+	}
+	s.reserved = true
+	return true
+}
+
+// MapsShm says whether the File has its wal-index mapped. Only the goroutine
+// that runs the C of the File's connection may call it.
+func (f *File) MapsShm() bool { return f.shm != nil }
+
+// DropReservedWriteLock lets go of the lock ReserveWriteLock took, when
+// SQLite did not take it. Only the goroutine that runs the C of the File's
+// connection may call it.
+func (f *File) DropReservedWriteLock() {
+	if s := f.shm; s != nil && s.reserved {
+		f.ShmLock(walWriteLock, 1, ShmUnlock|ShmExclusive)
+	}
 }
 
 // ckptLetGo runs what CheckpointGuard gave for the checkpoint lock the

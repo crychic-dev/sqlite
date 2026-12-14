@@ -885,6 +885,63 @@ func watchClose(t *testing.T) {
 	}
 }
 
+// A File that reserved WAL_WRITE_LOCK holds it against every other File, of
+// the process or not, until SQLite takes it as its own or the File lets it
+// go. SQLite then asks for it and gets it at once, and lets it go as any
+// lock it took.
+func TestReserveWriteLock(t *testing.T) {
+	a, b, _ := twoFiles(t)
+	shmMapT(t, a, 0, true)
+	shmMapT(t, b, 0, true)
+	t.Cleanup(func() { a.ShmUnmap(false); b.ShmUnmap(false) })
+
+	if !a.ReserveWriteLock() {
+		t.Fatal("a: ReserveWriteLock = false, want true")
+	}
+	if a.ReserveWriteLock() {
+		t.Error("a: ReserveWriteLock with the lock reserved = true, want false")
+	}
+	lockT(t, "b WRITE", b.ShmLock(0, 1, ShmLock|ShmExclusive), Busy)
+	if b.ReserveWriteLock() {
+		t.Error("b: ReserveWriteLock while a holds it = true, want false")
+	}
+	// SQLite takes it, and later lets it go.
+	lockT(t, "a WRITE", a.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	a.DropReservedWriteLock() // SQLite holds it now: nothing to let go
+	lockT(t, "b WRITE while SQLite holds it in a", b.ShmLock(0, 1, ShmLock|ShmExclusive), Busy)
+	lockT(t, "a WRITE unlock", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+	lockT(t, "b WRITE", b.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE unlock", b.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+
+	// One SQLite never takes goes as the File lets it go.
+	if !a.ReserveWriteLock() {
+		t.Fatal("a: ReserveWriteLock again = false, want true")
+	}
+	a.DropReservedWriteLock()
+	lockT(t, "b WRITE after the drop", b.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE unlock", b.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+
+	// SQLite holding it already: there is nothing to reserve.
+	lockT(t, "a WRITE", a.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	if a.ReserveWriteLock() {
+		t.Error("a: ReserveWriteLock while SQLite holds the lock = true, want false")
+	}
+	lockT(t, "a WRITE unlock", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+
+	// The detach from the wal-index lets go of a reservation, and a File
+	// that maps the index again has none.
+	if !a.ReserveWriteLock() {
+		t.Fatal("a: ReserveWriteLock before the detach = false, want true")
+	}
+	a.ShmUnmap(false)
+	lockT(t, "b WRITE after a detached", b.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE unlock", b.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+	shmMapT(t, a, 0, true)
+	lockT(t, "a WRITE after it mapped again", a.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE while a holds it", b.ShmLock(0, 1, ShmLock|ShmExclusive), Busy)
+	lockT(t, "a WRITE unlock", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+}
+
 // SetShmLockHook is told of each lock of the wal-index, and of no unlock.
 func TestShmLockHook(t *testing.T) {
 	a, _, _ := twoFiles(t)
