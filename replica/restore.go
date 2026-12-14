@@ -171,11 +171,12 @@ func RestoreFile(ctx context.Context, name string, store Store, opts ...RestoreO
 // Verify restores the latest state of the replica into a temporary file,
 // with every check RestoreFile makes, and removes it. Then it reads the
 // head again and checks that each object it names and the restore did not
-// read is in the store: one listing of the replica, and a HEAD request
-// for each object the listing did not give. It reads the
-// replica only, and needs free space for one database in os.TempDir. A
-// backup never restored is not known to be one: run it now and then. opts
-// may hold DriverOptions. At and AtTXID are refused: Verify checks the
+// read is in the store. On AWS S3 and R2, whose listings show each delete
+// at once, that is one listing of the replica and a HEAD request for each
+// object the listing did not give. Elsewhere it is a HEAD request for
+// each object. It reads the replica only, and needs free space for one
+// database in os.TempDir. A backup never restored is not known to be one:
+// run it now and then. opts may hold DriverOptions. At and AtTXID are refused: Verify checks the
 // latest state.
 func Verify(ctx context.Context, store Store, opts ...RestoreOption) (Point, error) {
 	o, err := restoreOpts(opts)
@@ -194,7 +195,7 @@ func Verify(ctx context.Context, store Store, opts ...RestoreOption) (Point, err
 		return Point{}, err
 	}
 	defer os.RemoveAll(dir)
-	v, err := restore.Verify(ctx, restore.Config{Store: client, Path: path, Beside: filepath.Join(dir, "verify.db"), Schema: o.schema})
+	v, err := restore.Verify(ctx, restore.Config{Store: client, Path: path, Beside: filepath.Join(dir, "verify.db"), Schema: o.schema, ListsDeletes: store.listsDeletes()})
 	if err != nil {
 		return Point{}, restoreErr(err)
 	}

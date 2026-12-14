@@ -193,6 +193,9 @@ type hooked struct {
 	onObject func(key string) error
 	// onList is called by List, before the store lists.
 	onList func(prefix string) error
+	// stale is what List gives after what the store holds, as a listing
+	// that still shows keys deleted.
+	stale []s3.Object
 }
 
 func (h *hooked) List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error] {
@@ -204,7 +207,21 @@ func (h *hooked) List(ctx context.Context, prefix, startAfter string) iter.Seq2[
 			return func(yield func(s3.Object, error) bool) { yield(s3.Object{}, err) }
 		}
 	}
-	return h.Store.List(ctx, prefix, startAfter)
+	h.mu.Lock()
+	stale := h.stale
+	h.mu.Unlock()
+	return func(yield func(s3.Object, error) bool) {
+		for o, err := range h.Store.List(ctx, prefix, startAfter) {
+			if !yield(o, err) || err != nil {
+				return
+			}
+		}
+		for _, o := range stale {
+			if !yield(o, nil) {
+				return
+			}
+		}
+	}
 }
 
 func (h *hooked) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {

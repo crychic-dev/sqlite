@@ -28,12 +28,14 @@ type Verified struct {
 // cfg.Beside, with every check, and removes it. Then it reads the head
 // and its manifest again and looks for each object that version names and
 // the restore did not read: a file of the manifest must have its size, a
-// level 0 file must be there. When there are more of them than HEAD
-// requests cost as much as the listing (headsPerPage), it lists the
-// files of the replica once, and asks with HEAD only for an object the
-// list did not give: an object counts as there only when the store said
-// so after the head was read, as a HEAD would. An object that is gone fails Verify with ErrMissing
-// unless the head, read again, no longer names it.
+// level 0 file must be there. When the store's listings show each delete
+// (cfg.ListsDeletes) and there are more of these objects than HEAD
+// requests that cost as much as the listing (headsPerPage), it lists the
+// files of the replica once and asks with HEAD only for an object the
+// listing did not give. Otherwise it asks for each with HEAD. Either way
+// an object counts as there only when the store said so after the head
+// was read. An object that is gone fails Verify with ErrMissing unless
+// the head, read again, no longer names it.
 // A manifest gone or another as it is read, with the head moved on, makes
 // it read the head again and go on from the new version.
 func Verify(ctx context.Context, cfg Config) (*Verified, error) {
@@ -57,7 +59,7 @@ func Verify(ctx context.Context, cfg Config) (*Verified, error) {
 		}
 	}
 	sizes := map[string]int64{}
-	if len(unread) > headsPerPage*(len(files)/1000+1) {
+	if cfg.ListsDeletes && len(unread) > headsPerPage*(len(files)/1000+1) {
 		for o, err := range cfg.Store.List(ctx, cfg.layout(m.Head.Replica).Epochs(), "") {
 			if err != nil {
 				return nil, fmt.Errorf("restore: list the replica: %w", err)

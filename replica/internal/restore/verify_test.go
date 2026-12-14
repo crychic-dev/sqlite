@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
 // verifyEnv is a replica of TXIDs 1 to 8 with an L1 of 2 to 5 whose level
@@ -24,18 +25,23 @@ func verifyEnv(t *testing.T) *env {
 	e := newEnv(t, d).synthetic()
 	must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12), with(d, 5, 13), with(d, 4, 14), with(d, 1, 15), with(d, 2, 16)))
 	must(t, e.b.Merge(history.L1, 2, 5))
+	e.cfg.ListsDeletes = listsDeletes
 	return e
 }
 
+// listsDeletes is the ListsDeletes of the stores verifyEnv gives.
+var listsDeletes bool
+
 // withListing runs f with Verify asking with HEAD alone, then with Verify
 // listing first.
+// In the second, verifyEnv gives a store whose listings show each delete.
 func withListing(t *testing.T, f func(t *testing.T, list bool)) {
 	for _, list := range []bool{false, true} {
 		t.Run(map[bool]string{false: "heads", true: "listed"}[list], func(t *testing.T) {
 			if list {
 				old := headsPerPage
-				headsPerPage = 0
-				t.Cleanup(func() { headsPerPage = old })
+				headsPerPage, listsDeletes = 0, true
+				t.Cleanup(func() { headsPerPage, listsDeletes = old, false })
 			}
 			f(t, list)
 		})
@@ -214,5 +220,35 @@ func testVerifyManifestMoved(t *testing.T) {
 			}
 			e.clean()
 		})
+	}
+}
+
+// TestVerifyStaleList: a listing that still shows an object deleted, which
+// a store need not avoid, does not make Verify take the object as there,
+// unless the store says its listings show each delete (ListsDeletes).
+func TestVerifyStaleList(t *testing.T) {
+	old := headsPerPage
+	headsPerPage = 0
+	t.Cleanup(func() { headsPerPage = old })
+	ctx := context.Background()
+	for _, trust := range []bool{false, true} {
+		e := verifyEnv(t)
+		h := &hooked{Store: e.store}
+		e.cfg.Store, e.cfg.ListsDeletes = h, trust
+		key, _ := e.b.L0Key(3)
+		info, err := e.store.Head(ctx, key)
+		must(t, err)
+		must(t, e.store.Delete(ctx, key))
+		h.stale = []s3.Object{{Key: key, Size: info.Size}}
+		_, err = Verify(ctx, e.cfg)
+		switch {
+		case !trust && (!errors.Is(err, ErrMissing) || !strings.Contains(err.Error(), key)):
+			t.Errorf("verify with a stale listing: %v", err)
+		case trust && err != nil:
+			// The store promised its listings show each delete: the stale
+			// entry is the store's fault, as a HEAD that lied would be.
+			t.Errorf("verify trusting the listing: %v", err)
+		}
+		e.clean()
 	}
 }

@@ -62,6 +62,11 @@ type Config struct {
 	// collations of the program, which its indexes may need. Nil gives
 	// none. The check itself is never relaxed.
 	Schema func(*csqlite.Conn) error
+	// ListsDeletes says the store documents that a listing no longer shows
+	// a key once its DELETE returned, as S3 and R2 do. Verify takes an
+	// object a listing gives as there only then: otherwise it asks for each
+	// with HEAD.
+	ListsDeletes bool
 
 	// noCheck leaves integrity_check out, for the tests whose pages are
 	// not a database of SQLite.

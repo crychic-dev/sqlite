@@ -58,3 +58,37 @@ func parseURL(raw string) (s3.Config, string, error) {
 	}
 	return cfg, path, nil
 }
+
+// listsDeletes says whether the store at endpoint documents that a listing
+// no longer shows a key once its DELETE returned: AWS S3 ("A process
+// deletes an existing object and immediately lists keys within its
+// bucket. The object does not appear in the listing.",
+// https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel)
+// and the S3 API of R2 (deletes and listings strongly consistent,
+// https://developers.cloudflare.com/r2/reference/consistency/). MinIO
+// and Tigris document no such thing for listings. Verify trusts the
+// listings of S3 and R2 alone. Another host, a proxy in front of them too,
+// gets a HEAD for each object, which needs no such promise.
+func listsDeletes(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, suffix := range []string{".amazonaws.com", ".amazonaws.com.cn", ".r2.cloudflarestorage.com"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// listsDeletes is listsDeletes of the endpoint of s, false for the store
+// in memory of the tests.
+func (s Store) listsDeletes() bool {
+	if s.mem != nil {
+		return false
+	}
+	cfg, _, err := parseURL(s.URL)
+	return err == nil && listsDeletes(cfg.Endpoint)
+}
