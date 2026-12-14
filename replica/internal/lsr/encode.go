@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"sync"
 
 	"github.com/pierrec/lz4/v4"
 )
@@ -30,9 +31,15 @@ type Encoder struct {
 	size  int64
 	sum   Hash // of the pages so far, of a full file
 	buf   []byte
-	lz    lz4.Compressor
+	lz    *lz4.Compressor // from compressors, given back by Finish
 	err   error
 }
+
+// compressors are the LZ4 compressors of encoders, about 136 KB each, so
+// that each small file does not make and clear one of its own. A
+// compressor clears its table at each block: it gives the same bytes
+// whatever it compressed before.
+var compressors = sync.Pool{New: func() any { return new(lz4.Compressor) }}
 
 // NewEncoder checks h and writes it to w.
 func NewEncoder(w io.Writer, h Header) (*Encoder, error) {
@@ -42,6 +49,7 @@ func NewEncoder(w io.Writer, h Header) (*Encoder, error) {
 	e := &Encoder{
 		w: w, h: h, rules: newPageRules(h), sha: sha256.New(),
 		buf: make([]byte, recordSize+lz4.CompressBlockBound(int(h.PageSize))),
+		lz:  compressors.Get().(*lz4.Compressor),
 	}
 	if err := e.write(h.marshal()); err != nil {
 		return nil, err
@@ -109,6 +117,8 @@ func (e *Encoder) Finish(sum Hash) (Summary, error) {
 		return Summary{}, e.err
 	}
 	e.err = errFinished
+	compressors.Put(e.lz)
+	e.lz = nil
 	if err := e.rules.end(); err != nil {
 		return Summary{}, err
 	}

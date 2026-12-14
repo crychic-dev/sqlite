@@ -11,6 +11,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"iter"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/s3"
@@ -996,5 +999,257 @@ func TestSnapshotTime(t *testing.T) {
 	out, got := restoreTo(t, m.cfg, restoreAt{At: staged.Add(time.Second)})
 	if got != txid || dump(t, out) != m.dumps[txid] {
 		t.Fatalf("the restore of a second after TXID %d was staged gives TXID %d", txid, got)
+	}
+}
+
+// A commit wakes the work on the replica only when the end moving can
+// make work due: none while the next merge and snapshot are only waiting
+// for their time.
+func TestCommitsWakeMaintenance(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.SyncInterval = time.Hour
+	var passes atomic.Int64
+	cfg.Options = append(cfg.Options, func(o *options) { o.passHook = func() { passes.Add(1) } })
+	cfg.schedule = func(s *schedule) {
+		s.l1, s.l2, s.snapshots = time.Hour, 24*time.Hour, 24*time.Hour
+	}
+	r := newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	// The first commits make a merge and a snapshot possible: the work on
+	// the replica looks again.
+	for deadline := time.Now().Add(10 * time.Second); passes.Load() < 2; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d passes after the first commit", passes.Load())
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	before := passes.Load()
+	for i := range 50 {
+		run(t, r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		syncNow(t, r)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := passes.Load() - before; n > 1 {
+		t.Fatalf("%d passes of the work on the replica for 50 commits", n)
+	}
+}
+
+// The merges read the files this process has on its disk: the level 0
+// files it staged and uploaded, which stay until an L1 holds them, and the
+// L1 files it merged, which stay until an L2 holds them. Each is checked
+// against the SHA-256 of what went up first. A file changed on the disk
+// is downloaded. What stays on disk is bounded.
+func TestMergesReadLocal(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	var mu sync.Mutex
+	gets := map[string]int{}
+	get := func(key string) {
+		mu.Lock()
+		gets[key]++
+		mu.Unlock()
+	}
+	cnt.get.Store(&get)
+	m := newMaintained(t, cfg)
+	stage := capture.StageDir(m.name)
+	files := func(dir string) int {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	most := 0
+	for i := range 200 {
+		m.commit(i, 20*time.Second)
+		most = max(most, files(stage))
+		if i == 150 {
+			// A level 0 file changed on the disk after its upload goes
+			// down from the store.
+			name := filepath.Join(stage, capture.FileName(m.r.Status().Uploaded, m.r.Status().Uploaded))
+			b, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b[len(b)/2] ^= 1
+			if err := os.WriteFile(name, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	v := meta(t, m.cfg)
+	if lv := levels(v); lv[1] < 30 || lv[2] < 1 {
+		t.Fatalf("files by level %v", lv)
+	}
+	var l0, l1 []string
+	mu.Lock()
+	for k := range gets {
+		switch {
+		case strings.Contains(k, "/0/"):
+			l0 = append(l0, k)
+		case strings.Contains(k, "/1/"):
+			l1 = append(l1, k)
+		}
+	}
+	mu.Unlock()
+	t.Logf("downloaded %d level 0 and %d L1 files, at most %d files staged, %d merged files kept", len(l0), len(l1), most, files(mergedDir(m.name)))
+	if len(l0) != 1 || len(l1) != 0 {
+		t.Fatalf("downloaded level 0 files %v, L1 files %v", l0, l1)
+	}
+	// Commits every 20 seconds, merged each minute.
+	if most > 10 {
+		t.Fatalf("%d files staged", most)
+	}
+	if n := files(mergedDir(m.name)); n > 60 {
+		t.Fatalf("%d merged files kept", n)
+	}
+	for _, f := range v.Manifest.Files {
+		if f.Level == history.L1 && f.Max%3 == 0 {
+			m.restores(f.Max)
+		}
+	}
+	sameAs(t, m.cfg, m.name)
+}
+
+// listedStore remembers the keys each LIST gave the replicator.
+type listedStore struct {
+	storeAPI
+	mu     sync.Mutex
+	listed []string
+}
+
+func (s *listedStore) List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error] {
+	return func(yield func(s3.Object, error) bool) {
+		for o, err := range s.storeAPI.List(ctx, prefix, startAfter) {
+			if err == nil {
+				s.mu.Lock()
+				s.listed = append(s.listed, o.Key)
+				s.mu.Unlock()
+			}
+			if !yield(o, err) {
+				return
+			}
+		}
+	}
+}
+
+// The sweep of the orphans reads the keys of the epochs before this one,
+// and stops at the first key of this epoch: the keys are in the order of
+// their epochs.
+func TestOrphanSweepStopsAtEpoch(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("looks at what the store in memory lists")
+	}
+	ls := &listedStore{storeAPI: cfg.api}
+	cfg.api = ls
+	m := newMaintained(t, cfg)
+	for i := range 5 {
+		m.commit(i, time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	for i := range 20 {
+		m.commit(i, time.Second)
+	}
+	epoch := m.r.com.Epoch()
+	ls.mu.Lock()
+	ls.listed = nil
+	ls.mu.Unlock()
+	m.clock.Add(11 * time.Minute)
+	m.maintain()
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	l := m.r.com.Layout()
+	before, this := 0, 0
+	for _, k := range ls.listed {
+		key, err := l.Parse(k)
+		switch {
+		case err != nil:
+		case key.Epoch < epoch:
+			before++
+		default:
+			this++
+		}
+	}
+	t.Logf("listed %d keys of the epochs before %d, %d of it", before, epoch, this)
+	if before == 0 || this > 1 {
+		t.Fatalf("listed %d keys of the epochs before %d, %d of it", before, epoch, this)
+	}
+}
+
+// With every upload of an L2 refused, the L1 files kept for the merges
+// into L2 stay within their bounds, by count and by bytes (StagingLimit),
+// and the snapshot due still goes up.
+func TestMergedBoundedL2Fails(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int64
+	}{
+		{"by count", 0},
+		{"by bytes", 48 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			if cfg.mem == nil {
+				t.Skip("makes the store in memory refuse the L2 files")
+			}
+			cfg = cfg.with(Retention(2 * time.Hour))
+			if tc.limit > 0 {
+				cfg = cfg.with(StagingLimit(tc.limit))
+			}
+			cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
+				if q.Op == "PUT" && strings.Contains(q.Key, "/2/") {
+					return s3mem.Fault{Action: s3mem.Fail, Status: 400, Code: "EntityTooLarge"}
+				}
+				return s3mem.Fault{}
+			})
+			m := newMaintained(t, cfg)
+			dir := mergedDir(m.name)
+			start := m.clock.Now()
+			most, mostBytes := 0, int64(0)
+			for i := range 200 {
+				run(t, m.r.db, fmt.Sprintf("INSERT INTO t VALUES (randomblob(%d))", 200+i%7*40))
+				syncNow(t, m.r)
+				m.clock.Add(time.Minute)
+				m.r.maintain(context.Background()) // fails at each merge into L2
+				entries, err := os.ReadDir(dir)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				var bytes int64
+				for _, e := range entries {
+					info, err := e.Info()
+					if err != nil {
+						t.Fatal(err)
+					}
+					bytes += info.Size()
+				}
+				most, mostBytes = max(most, len(entries)), max(mostBytes, bytes)
+			}
+			v := meta(t, m.cfg)
+			t.Logf("at most %d merged files kept, %d bytes, files by level %v", most, mostBytes, levels(v))
+			// More L1 files than mergedKept wait for an L2, so the bound is what
+			// holds the folder. How many depends on the hour the clock starts:
+			// snapshots come on even hours of UTC, so from an odd hour the
+			// snapshot of minute 60 is past Retention at minute 200, and the first
+			// snapshot goes with the 60 L1 files only it needs (140 stay). From
+			// an even hour all 200 stay.
+			if lv := levels(v); lv[1] <= mergedKept || lv[2] != 0 {
+				t.Fatalf("files by level %v", lv)
+			}
+			if most > mergedKept+2 {
+				t.Fatalf("%d merged files kept", most)
+			}
+			if tc.limit > 0 && mostBytes > tc.limit+8<<10 {
+				t.Fatalf("%d bytes of merged files kept, the limit is %d", mostBytes, tc.limit)
+			}
+			snaps := v.Snapshots()
+			if newest := snaps[len(snaps)-1]; time.UnixMilli(newest.Made).Before(start.Add(time.Hour)) {
+				t.Fatalf("no snapshot since %v while the L2 files failed: the newest was made %v", start, time.UnixMilli(newest.Made))
+			}
+		})
 	}
 }

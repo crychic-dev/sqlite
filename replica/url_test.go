@@ -40,3 +40,24 @@ func TestParseURL(t *testing.T) {
 		}
 	}
 }
+
+func TestListsDeletes(t *testing.T) {
+	for endpoint, want := range map[string]bool{
+		"https://s3.us-east-1.amazonaws.com":                  true,
+		"https://s3.cn-north-1.amazonaws.com.cn":              true,
+		"https://0123abcd.r2.cloudflarestorage.com":           true,
+		"https://0123abcd.eu.r2.cloudflarestorage.com":        true,
+		"https://0123abcd.R2.CloudflareStorage.com":           true,
+		"http://localhost:9000":                               false,
+		"https://fly.storage.tigris.dev":                      false,
+		"https://minio.example.com":                           false,
+		"https://r2.cloudflarestorage.com.example.com":        false,
+		"https://evil-amazonaws.com":                          false,
+		"https://storage.googleapis.com":                      false,
+		"https://s3.us-east-1.amazonaws.com.attacker.example": false,
+	} {
+		if got := listsDeletes(endpoint); got != want {
+			t.Errorf("listsDeletes(%s) = %v", endpoint, got)
+		}
+	}
+}

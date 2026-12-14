@@ -63,7 +63,6 @@ import (
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
-	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/restore"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
@@ -131,6 +130,7 @@ type options struct {
 	closeHook        func()              // set by tests: runs as db.Close ends replication, once the capturer closed and before the last upload
 	schedule         func(*schedule)     // set by tests: changes when the work on the replica runs
 	maintHook        func(*history.Meta) // set by tests: changes each version the work on the replica changed, before its checks
+	passHook         func()              // set by tests: runs as each pass of the work on the replica begins
 	boundHook        func()              // set by tests: runs once Start found the file of db, before db.Close is told to end what Start begins
 }
 
@@ -272,8 +272,10 @@ type replicator struct {
 	// Under busy: the level 0 files this epoch uploaded, by TXID, as they
 	// were checked and uploaded (their header and the state after them),
 	// and the state after those a confirmed version named.
-	uploaded  map[uint64]capture.StagedFile
-	confirmed map[uint64]lsr.State
+	uploaded  map[uint64]uploadedL0
+	confirmed map[uint64]confirmedL0
+	// confirmedLow is the lowest TXID confirmed may hold.
+	confirmedLow uint64
 	// n counts the objects of this epoch with a number in their key
 	// (manifests, merged files, snapshots).
 	n atomic.Uint64
@@ -548,7 +550,7 @@ func errWrittenBefore(name string) error {
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
 	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
-		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]capture.StagedFile{}, confirmed: map[uint64]lsr.State{},
+		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]uploadedL0{}, confirmed: map[uint64]confirmedL0{},
 		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{})}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
@@ -707,6 +709,11 @@ func (n *node) follow(ctx context.Context) error {
 // and at the lock, as it waits for the holder to be ready or to go.
 const readyPoll = 100 * time.Millisecond
 
+// takeoverPoll is how often a process that follows tries the lock of the
+// staging, for as long as it follows. A takeover comes at most this late
+// after the holder goes, and each try opens two files.
+const takeoverPoll = time.Second
+
 // wait waits for the lock of the staging while this process follows, and
 // takes over once it gets it, until db.Close. A takeover that fails lets
 // the lock go, and is tried again later. The takeover starts as a
@@ -715,7 +722,7 @@ const readyPoll = 100 * time.Millisecond
 // frames of this process too, which no one checkpointed.
 func (n *node) wait() {
 	defer close(n.waited)
-	every := readyPoll
+	every := takeoverPoll
 	for {
 		select {
 		case <-n.stop.Done():

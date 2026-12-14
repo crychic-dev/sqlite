@@ -8,6 +8,8 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -750,5 +753,89 @@ func TestPutObjectEmptyIfMatch(t *testing.T) {
 	})
 	if _, err := c.PutObject(context.Background(), "k", strings.NewReader("x"), 1, PutOptions{IfMatch: new("")}); err == nil || n.Load() != 0 {
 		t.Errorf("If-Match with no ETag: sent %d times, %v", n.Load(), err)
+	}
+}
+
+// summed is a body that knows the SHA-256 of some of its ranges, and
+// counts the bytes read from it.
+type summed struct {
+	data []byte
+	sums map[[2]int64][32]byte
+	read atomic.Int64
+}
+
+func (s *summed) ReadAt(p []byte, off int64) (int, error) {
+	n, err := bytes.NewReader(s.data).ReadAt(p, off)
+	s.read.Add(int64(n))
+	return n, err
+}
+
+func (s *summed) SHA256(off, n int64) ([32]byte, bool) {
+	sum, ok := s.sums[[2]int64{off, n}]
+	return sum, ok
+}
+
+// A body that knows the SHA-256 of a request's bytes is read once, to
+// send it, and the request is signed with that SHA-256. One that does not
+// is read to hash it first.
+func TestSummedBody(t *testing.T) {
+	var mu sync.Mutex
+	var hashes []string
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		switch q := r.URL.Query(); {
+		case q.Has("uploads"):
+			io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>`)
+			return
+		case r.Method == http.MethodPost:
+			io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"e"</ETag></CompleteMultipartUploadResult>`)
+			return
+		}
+		mu.Lock()
+		hashes = append(hashes, r.Header.Get("X-Amz-Content-Sha256"))
+		mu.Unlock()
+		w.Header().Set("ETag", `"e"`)
+	})
+	data := []byte("0123456789")
+	sum := func(off, n int64) [32]byte { return sha256.Sum256(data[off : off+n]) }
+	for _, tc := range []struct {
+		name     string
+		partSize int64
+		ranges   [][2]int64
+		read     int64
+	}{
+		{"one PUT", 64 << 20, [][2]int64{{0, 10}}, 10},
+		{"parts", 4, [][2]int64{{0, 4}, {4, 4}, {8, 2}}, 10},
+		{"other ranges", 4, [][2]int64{{0, 10}}, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hashes = nil
+			c.partSize = tc.partSize
+			b := &summed{data: data, sums: map[[2]int64][32]byte{}}
+			for _, r := range tc.ranges {
+				// Wrong on purpose: the client must take it as it is.
+				s := sum(r[0], r[1])
+				s[0] ^= 1
+				b.sums[r] = s
+			}
+			if err := c.Put(context.Background(), "k", b, 10, PutOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if n := b.read.Load(); n != tc.read {
+				t.Errorf("%d bytes read, want %d", n, tc.read)
+			}
+			var want []string
+			for off := int64(0); off < 10; off += tc.partSize {
+				n := min(tc.partSize, 10-off)
+				s, ok := b.sums[[2]int64{off, n}]
+				if !ok {
+					s = sum(off, n)
+				}
+				want = append(want, hex.EncodeToString(s[:]))
+			}
+			if fmt.Sprint(hashes) != fmt.Sprint(want) {
+				t.Errorf("signed with %v, want %v", hashes, want)
+			}
+		})
 	}
 }

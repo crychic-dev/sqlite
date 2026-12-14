@@ -523,6 +523,10 @@ func (c *conn) watch(ctx context.Context) (func(), error) {
 // ctxErr is the error of the context when it ended the statement, or its
 // wait for a lock: SQLite then says the file is locked.
 func ctxErr(ctx context.Context, err error) error {
+	if err == nil {
+		// Before errors.As, whose target would be allocated on every call.
+		return nil
+	}
 	var e *csqlite.Error
 	// SQLITE_INTERRUPT, and SQLITE_BUSY itself: SQLITE_BUSY_SNAPSHOT and
 	// the like are not the end of a wait.

@@ -62,7 +62,7 @@ func runOutside(t *testing.T, name string, queries ...string) {
 	}
 }
 
-func openApp(t *testing.T, name string) *sql.DB {
+func openApp(t testing.TB, name string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", name)
 	if err != nil {
@@ -72,7 +72,7 @@ func openApp(t *testing.T, name string) *sql.DB {
 	return db
 }
 
-func run(t *testing.T, db *sql.DB, queries ...string) {
+func run(t testing.TB, db *sql.DB, queries ...string) {
 	t.Helper()
 	for _, q := range queries {
 		if _, err := db.Exec(q); err != nil {
@@ -2326,5 +2326,52 @@ func TestFullMarkWALRewritten(t *testing.T) {
 	}
 	if got.Lost || got.GoesOn {
 		t.Fatalf("the start takes the database for one that goes on from the staged files: lost %v, goes on %v", got.Lost, got.GoesOn)
+	}
+}
+
+// A staged file kept after its upload was confirmed, only for a merge to
+// read, is not needed by a start: damaged, it does not stop the next one.
+func TestKeptDamagedStart(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	first := c.Durable()
+	for i := range 3 {
+		run(t, db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		step(t, c)
+	}
+	// All confirmed, all kept from first on.
+	if err := c.DoneKeeping(c.Durable(), first); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var kept string
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), FileName(first, first)) {
+			kept = filepath.Join(c.dir, e.Name())
+		}
+	}
+	if kept == "" {
+		t.Fatalf("the file of TXID %d is not kept", first)
+	}
+	if err := os.Truncate(kept, 10); err != nil {
+		t.Fatal(err)
+	}
+	txid := c.TXID()
+	c = open(t, name, testOptions(t))
+	if c.TXID() != txid {
+		t.Fatalf("TXID %d after the start, was %d", c.TXID(), txid)
+	}
+	if _, err := os.Stat(kept); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the kept file is still there after the start: %v", err)
 	}
 }

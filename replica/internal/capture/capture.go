@@ -81,6 +81,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -572,6 +573,9 @@ func (c *Capturer) open(ctx context.Context) error {
 // transaction the start pinned.
 func (c *Capturer) local() (Local, error) {
 	l := Local{PageSize: c.pageSize}
+	if err := dropKept(c.dir); err != nil {
+		return l, err
+	}
 	var err error
 	if l.Staged, err = stagedFiles(c.dir); err != nil {
 		return l, err
@@ -2188,7 +2192,7 @@ func (c *Capturer) stageFrames(wal *os.File, wh walHeader, last map[uint32]versi
 	for p := size + 1; p <= old; p++ {
 		sum = sum.Sub(c.sums[p-1]) // the database got shorter
 	}
-	placed, s, err := stageFile(c.dir, c.mode, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		for i, p := range pgnos {
 			v := last[p]
 			data, err := readFrame(wal, wh, v.n, v.prev, c.frame)
@@ -2286,7 +2290,7 @@ func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
 	hdr.Full = true
 	hdr.WALSalt, hdr.FrameFrom, hdr.FrameTo = h.Salt, h.MaxFrame, h.MaxFrame
 	page := make([]byte, c.pageSize)
-	placed, s, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		var sum lsr.Hash
 		for p := uint32(1); p <= size; p++ {
 			if p == lock {
@@ -2574,7 +2578,7 @@ func (c *Capturer) stagePages(page1 []byte, size uint32, h csqlite.WALHeader) er
 		hash = c.hasher.Page(1, page1)
 		sum = sum.Sub(c.sums[0]).Add(hash)
 	}
-	placed, s, err := stageFile(c.dir, c.mode, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		if page1 != nil {
 			return sum, put(1, page1)
 		}
@@ -2724,7 +2728,12 @@ func (c *Capturer) Pending() int64 { return c.pendingBytes.Load() }
 // Done records that the staged files up to txid are uploaded, or never
 // will be, and removes them but the last staged file, which the capturer
 // goes on from after a restart.
-func (c *Capturer) Done(txid uint64) error {
+func (c *Capturer) Done(txid uint64) error { return c.DoneKeeping(txid, txid+1) }
+
+// DoneKeeping is Done, but the staged files from TXID from on that Done
+// would remove take their KeptName instead: the caller reads them again,
+// and a start does not need them. A later call removes them.
+func (c *Capturer) DoneKeeping(txid, from uint64) error {
 	durable := c.Durable()
 	c.sizeMu.Lock()
 	if txid > c.acked {
@@ -2738,16 +2747,23 @@ func (c *Capturer) Done(txid uint64) error {
 		c.setOldest()
 	}
 	c.sizeMu.Unlock()
-	keep := min(txid, durable-1)
+	done := min(txid, durable-1)
+	keep := min(done, from-1)
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if _, max, ok := parseName(e.Name()); ok && max <= keep {
-			if err := remove(filepath.Join(c.dir, e.Name())); err != nil {
-				return err
-			}
+		name := filepath.Join(c.dir, e.Name())
+		if _, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix)); !ok || max > done {
+			continue
+		} else if max <= keep {
+			err = remove(name)
+		} else if !strings.HasSuffix(name, keptSuffix) {
+			err = rename(name, KeptName(name))
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

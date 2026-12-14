@@ -7,6 +7,8 @@ package replica
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,4 +231,128 @@ func TestSnapshotDoesNotBlockCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	sameAs(t, m.cfg, m.name)
+}
+
+// The tables of the level 0 files uploaded and confirmed keep only what a
+// later version can need: an upload confirmed leaves the first, and a
+// TXID merged into an L1 file leaves the second. A process that writes
+// for months would grow them without end.
+func TestUploadTablesShrink(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 120 {
+		m.commit(i, 20*time.Second)
+	}
+	var uploaded, confirmed int
+	if err := m.r.held(context.Background(), func() error {
+		uploaded, confirmed = len(m.r.uploaded), len(m.r.confirmed)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	end := m.r.Status().Uploaded
+	t.Logf("end %d, uploaded %d, confirmed %d", end, uploaded, confirmed)
+	if uploaded != 0 {
+		t.Fatalf("%d level 0 files uploaded and confirmed are still in the table", uploaded)
+	}
+	// Commits every 20 seconds, merged each minute: a few TXIDs at most
+	// are after the last L1 file.
+	if confirmed > 10 {
+		t.Fatalf("%d states confirmed are kept, of %d TXIDs", confirmed, end)
+	}
+	m.restores(end)
+}
+
+// summedStore checks that each PUT of a file of the replica gives the
+// client the SHA-256 the upload checked, which is that of its bytes: the
+// client signs the request with it and does not read the file to hash it.
+type summedStore struct {
+	storeAPI
+	t       *testing.T
+	checked atomic.Int64
+}
+
+func (s *summedStore) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
+	if strings.Contains(key, "/e/") && strings.HasSuffix(key, ".lsr") || strings.Contains(key, "/m/") {
+		sb, ok := body.(s3.Summed)
+		if !ok {
+			s.t.Errorf("PUT %s: the body gives no SHA-256", key)
+		} else {
+			b := make([]byte, size)
+			if _, err := body.ReadAt(b, 0); err != nil {
+				s.t.Error(err)
+			}
+			got, ok := sb.SHA256(0, size)
+			if !ok || got != sha256.Sum256(b) || opt.Metadata[metaSHA256] != hex.EncodeToString(got[:]) {
+				s.t.Errorf("PUT %s: the body gives SHA-256 %x %v", key, got, ok)
+			}
+			s.checked.Add(1)
+		}
+	}
+	return s.storeAPI.PutObject(ctx, key, body, size, opt)
+}
+
+func TestUploadGivesSHA256(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("looks at the PUTs of the store in memory")
+	}
+	s := &summedStore{storeAPI: cfg.api, t: t}
+	cfg.api = s
+	m := newMaintained(t, cfg)
+	for i := range 6 {
+		m.commit(i, 20*time.Second)
+	}
+	if s.checked.Load() < 7 {
+		t.Fatalf("%d PUTs looked at", s.checked.Load())
+	}
+}
+
+// pattern is size bytes that are a function of their offset.
+type pattern int64
+
+func (p pattern) ReadAt(b []byte, off int64) (int, error) {
+	n := 0
+	for ; n < len(b) && off+int64(n) < int64(p); n++ {
+		x := uint64(off + int64(n))
+		b[n] = byte(x*2654435761>>13) ^ byte(x>>9)
+	}
+	if n < len(b) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// sumFile gives, in one read, the SHA-256 each request of the upload of a
+// file is signed with: of the whole file in one PUT, of each part of
+// s3.PartSize in parts, and of the bytes before the trailer and of the
+// trailer, also with the end of a part inside the trailer.
+func TestSumFile(t *testing.T) {
+	for _, size := range []int64{lsr.HeaderSize + lsr.TrailerSize, 5 << 20, 2*s3.PartSize(1) + 10} {
+		p := pattern(size)
+		b := make([]byte, size)
+		p.ReadAt(b, 0)
+		s, err := sumFile(p, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.whole != sha256.Sum256(b) || s.inner != sha256.Sum256(b[:size-32]) || s.tail != [32]byte(b[size-32:]) {
+			t.Fatalf("%d bytes: the SHA-256 of the file or its trailer", size)
+		}
+		part := s3.PartSize(size)
+		if size <= part {
+			if sum, ok := s.SHA256(0, size); !ok || sum != s.whole {
+				t.Fatalf("%d bytes in one PUT: %v", size, ok)
+			}
+			continue
+		}
+		for off := int64(0); off < size; off += part {
+			n := min(part, size-off)
+			if sum, ok := s.SHA256(off, n); !ok || sum != sha256.Sum256(b[off:off+n]) {
+				t.Fatalf("%d bytes: the part from %d: %v", size, off, ok)
+			}
+		}
+		if _, ok := s.SHA256(0, size); ok {
+			t.Fatalf("%d bytes in parts: a SHA-256 of the whole as a request", size)
+		}
+	}
 }

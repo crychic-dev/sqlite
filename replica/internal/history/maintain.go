@@ -59,15 +59,7 @@ func (m Meta) Merges(level int, cuts []uint64) ([]Merge, error) {
 	for _, k := range h.Marks {
 		marks[k.TXID] = true
 	}
-	var start uint64
-	if s := m.snapshots(); len(s) > 0 {
-		start = s[0].Max
-	}
-	for _, f := range m.Manifest.Files {
-		if f.Level != Snapshot && f.Level >= level {
-			start = max(start, f.Max)
-		}
-	}
+	start := m.MergeStart(level)
 	var out []Merge
 	if level == L1 {
 		for t := start; t < cut; {
@@ -290,3 +282,21 @@ func (m Meta) StateAt(txid uint64) (lsr.State, bool) {
 
 // Snapshots are the snapshots m names, oldest first.
 func (m Meta) Snapshots() []File { return m.snapshots() }
+
+// MergeStart is the TXID the merges into level (L1 or L2) of m begin
+// after: the end of the last file of the level or above, or the oldest
+// snapshot when it is later, 0 with neither. Later versions only move it
+// on: the files that set it go at retention only, with the snapshots
+// before them.
+func (m Meta) MergeStart(level int) uint64 {
+	var start uint64
+	if s := m.snapshots(); len(s) > 0 {
+		start = s[0].Max
+	}
+	for _, f := range m.Manifest.Files {
+		if f.Level != Snapshot && f.Level >= level {
+			start = max(start, f.Max)
+		}
+	}
+	return start
+}

@@ -68,6 +68,7 @@ Each benchmark uses its own database file in `b.TempDir()` and one `*sql.DB`. Th
 | `DirectPoint`    | `Point` through `db.QueryRow` with the SQL text each call, not a prepared statement                 |
 | `DirectReadTx`   | A read-only transaction of three `Point` reads through `tx.QueryRow` with the SQL text             |
 | `DirectInsert`   | `Insert` through `db.Exec` with the SQL text each call                                             |
+| `DirectWriteTx`  | A write transaction of one `INSERT` through `tx.Exec` with the SQL text                            |
 | `Like`           | Count the 100k names that match `LIKE '%12%'`, with string functions on the rows that match        |
 | `NameIndex`      | `SELECT` one row by its 20-byte text key through an index, prepared                                |
 | `PointParallel`  | `Point` from `b.RunParallel` (GOMAXPROCS goroutines) on a pool of GOMAXPROCS*2 connections         |

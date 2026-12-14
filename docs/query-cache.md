@@ -2,7 +2,7 @@
 summary: 'Every rule of the prepared statements the driver keeps for its callers: which it keeps, when it lets them go, which writes are kept and why only those, and what a change to this code must keep'
 read_when:
   - Changing cache.go, prepare, QueryContext or ExecContext in conn.go, or Close of rows
-  - Changing cached or execCached in writer.go
+  - Changing cached, execCached or execControl in writer.go, or how conn.go begins and ends a transaction
   - Changing goClassify in engine/os.c, or adding a kind of statement that changes the connection
   - Asked why Query is faster than in other drivers, or whether the cache can read something stale
 audience: users
@@ -23,7 +23,9 @@ The driver decides this for its callers too. The rules below keep one promise: *
 | Query cache | `cache.go`, `conn.queries` | reads of `Query` and `QueryRow` | 64 |
 | Write cache | `cache.go`, `conn.writes` | writes of `Exec`, on a connection that never changed itself | 64 |
 | Batch cache | `cached` in `writer.go`, `conn.cache` | merged writes the connection runs for others | 64 |
-| Control statements | `execCached` in `writer.go`, `conn.control` | the few fixed statements `BEGIN IMMEDIATE`, `SAVEPOINT merge`, `COMMIT` and the like | no limit (there are only those) |
+| Control statements | `execControl` in `writer.go`, `conn.control` | the few fixed statements of a batch (`BEGIN IMMEDIATE`, `SAVEPOINT merge`, `COMMIT` and the like), and the `BEGIN`, `COMMIT` and `ROLLBACK` of a transaction of `database/sql` | no limit (there are only those) |
+
+A transaction of `database/sql` begins and ends with the control statements only on a connection that never changed itself (rule 6) and has no authorizer. SQLite puts the databases of the connection into a `BEGIN IMMEDIATE` as it prepares it, so after an `ATTACH` one kept from before would not lock the attached file: such a connection prepares its `BEGIN`, `COMMIT` and `ROLLBACK` each time, as does one with an authorizer, which is asked about each of them.
 
 A caller's own `*sql.Stmt` is not managed by the driver: the caller controls its lifetime, as with any driver.
 

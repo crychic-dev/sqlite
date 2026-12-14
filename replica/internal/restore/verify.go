@@ -27,10 +27,15 @@ type Verified struct {
 // Verify restores the latest state into a temporary file beside
 // cfg.Beside, with every check, and removes it. Then it reads the head
 // and its manifest again and looks for each object that version names and
-// the restore did not read, with HEAD, never LIST: a file of the manifest
-// must have its size, a level 0 file must be there (design 6.11). An
-// object that is gone fails Verify with ErrMissing unless the head, read
-// again, no longer names it.
+// the restore did not read: a file of the manifest must have its size, a
+// level 0 file must be there. When the store's listings show each delete
+// (cfg.ListsDeletes) and there are more of these objects than HEAD
+// requests that cost as much as the listing (headsPerPage), it lists the
+// files of the replica once and asks with HEAD only for an object the
+// listing did not give. Otherwise it asks for each with HEAD. Either way
+// an object counts as there only when the store said so after the head
+// was read. An object that is gone fails Verify with ErrMissing unless
+// the head, read again, no longer names it.
 // A manifest gone or another as it is read, with the head moved on, makes
 // it read the head again and go on from the new version.
 func Verify(ctx context.Context, cfg Config) (*Verified, error) {
@@ -46,11 +51,35 @@ func Verify(ctx context.Context, cfg Config) (*Verified, error) {
 	if err != nil {
 		return nil, err
 	}
-	var todo []string
 	files := named(cfg, m)
+	var unread []string
 	for key := range files {
 		if !res.read[key] {
+			unread = append(unread, key)
+		}
+	}
+	sizes := map[string]int64{}
+	if cfg.ListsDeletes && len(unread) > headsPerPage*(len(files)/1000+1) {
+		for o, err := range cfg.Store.List(ctx, cfg.layout(m.Head.Replica).Epochs(), "") {
+			if err != nil {
+				return nil, fmt.Errorf("restore: list the replica: %w", err)
+			}
+			if _, ok := files[o.Key]; ok {
+				sizes[o.Key] = o.Size
+			}
+		}
+	}
+	var todo []string
+	for _, key := range unread {
+		f := files[key]
+		size, ok := sizes[key]
+		switch {
+		case !ok:
 			todo = append(todo, key)
+		case f != nil && size != f.Size:
+			return nil, bad(key, "%d bytes, the manifest says %d", size, f.Size)
+		default:
+			v.Checked++
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -163,3 +192,10 @@ func readMetaSettled(ctx context.Context, cfg Config) (history.Meta, error) {
 	}
 	return history.Meta{}, fmt.Errorf("restore: the head moved on each of %d times its manifest was read: %w", 1+maxAgain, err)
 }
+
+// headsPerPage is how many HEAD requests cost as much as one page of a
+// listing (up to 1000 keys): a LIST is a class A request on R2 ($4.50 a
+// million) and a HEAD a class B one ($0.36), and on S3 $0.005 and $0.0004
+// a thousand. Verify lists only when it would ask for more objects than
+// that for each page it expects to list.
+var headsPerPage = 12

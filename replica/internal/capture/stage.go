@@ -36,6 +36,13 @@ func StageDir(path string) string { return filepath.Join(path+"-replica", "stage
 // FileName is the name of the staged file of TXIDs min to max.
 func FileName(min, max uint64) string { return fmt.Sprintf("%016x-%016x.lsr", min, max) }
 
+// KeptName is the name a staged file takes once its upload is confirmed,
+// when it stays only for a merge to read (DoneKeeping). Nothing that
+// lists the staged files reads it, and the next start removes it.
+func KeptName(name string) string { return name + keptSuffix }
+
+const keptSuffix = ".kept"
+
 // parseName reads the TXIDs of a name of FileName.
 func parseName(name string) (min, max uint64, ok bool) {
 	if len(name) != 16+1+16+4 || name[16] != '-' || !strings.HasSuffix(name, ".lsr") {
@@ -105,9 +112,10 @@ func lastStaged(dir string) (f StagedFile, ok bool, err error) {
 // stageFile writes the file of header h into dir: pages calls put for each
 // page in order and returns the sum of the database after it. The file is
 // written to a temporary name, synced, given the time of h, renamed and its
-// folder synced. placed is true once it has its name, even when the folder
+// folder synced. Without durable it is not synced, nor its folder: a file
+// that a crash need not keep. placed is true once it has its name, even when the folder
 // then fails to sync: the TXID is taken, and another file must not get it.
-func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
+func stageFile(dir string, mode os.FileMode, durable bool, h lsr.Header, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
 	name := filepath.Join(dir, FileName(h.MinTXID, h.MaxTXID))
 	tmp := name + ".tmp"
 	// A file of that name left by a write that failed is written over.
@@ -117,7 +125,12 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 	}
 	tell(ChangeCreate, tmp, "")
 	err = func() error {
-		w := bufio.NewWriterSize(writer(f), 1<<20)
+		w := stageBufs.Get().(*bufio.Writer)
+		w.Reset(writer(f))
+		defer func() {
+			w.Reset(nil)
+			stageBufs.Put(w)
+		}()
 		enc, err := lsr.NewEncoder(w, h)
 		if err != nil {
 			return err
@@ -133,6 +146,9 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 			return err
 		}
 		tell(ChangeWritten, tmp, "")
+		if !durable {
+			return nil
+		}
 		if err := syncFile(f); err != nil {
 			return err
 		}
@@ -153,8 +169,15 @@ func stageFile(dir string, mode os.FileMode, h lsr.Header, pages func(put func(p
 		remove(tmp)
 		return false, sum, err
 	}
+	if !durable {
+		return true, sum, nil
+	}
 	return true, sum, syncDir(dir)
 }
+
+// stageBufs are the buffers of 1 MiB stageFile writes through, so that
+// each small file does not make and clear one of its own.
+var stageBufs = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, 1<<20) }}
 
 // syncDir makes the names in dir durable. Tests make it fail.
 var syncDir = syncDirFS
@@ -733,4 +756,21 @@ func readHeader(name string) (lsr.Header, error) {
 		return lsr.Header{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
 	return h, nil
+}
+
+// dropKept removes the files of dir kept for a merge (KeptName): a start
+// needs none of them.
+func dropKept(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), keptSuffix) {
+			if err := remove(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

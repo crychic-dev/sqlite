@@ -6,8 +6,10 @@
 package replica
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -89,6 +91,12 @@ type maintenance struct {
 	deletes []deletion
 	// sweepAt is when the sweep of the orphans runs next (6.9 (ii)).
 	sweepAt time.Time
+	// wakeOnEnd says the work on the replica waits for the end to move:
+	// the next commit wakes it (wakeMaint).
+	wakeOnEnd bool
+	// reading is the first TXID of the staged files a merge into L1 reads,
+	// 0 when none does: they stay on disk (keepFrom). Set under busy.
+	reading uint64
 }
 
 type deletion struct {
@@ -186,9 +194,19 @@ type maintView struct {
 	next    time.Time       // of the deletes and the sweep
 }
 
-func (r *replicator) view(ctx context.Context, now time.Time) (v maintView, err error) {
+// view reads what a pass of the work on the replica reads. With arm, it
+// also says whether the next commit wakes the work: when no merge into L1
+// is possible, or no snapshot due, until the end moves. Other work comes
+// due with time alone, or with the files the work made itself.
+func (r *replicator) view(ctx context.Context, now time.Time, arm bool) (v maintView, err error) {
 	err = r.held(ctx, func() error {
 		m := &r.maint
+		if arm {
+			base := r.com.Base()
+			snaps := base.Snapshots()
+			m.wakeOnEnd = base.MergeStart(history.L1) >= base.Head.End.TXID ||
+				len(snaps) > 0 && r.c.Durable() <= snaps[len(snaps)-1].Max
+		}
 		v = maintView{base: cloneMeta(r.com.Base()), queued: len(m.queue), off: m.off != nil, pending: map[string]bool{}}
 		for _, d := range m.deletes {
 			v.pending[d.key] = true
@@ -220,8 +238,11 @@ func earliest(a, b time.Time) time.Time {
 // what it made and takes off the lists what is due. It returns when work
 // is due next, zero when none is until the end moves.
 func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
+	if r.opt.passHook != nil {
+		r.opt.passHook()
+	}
 	now := r.sched.now()
-	v, err := r.view(ctx, now)
+	v, err := r.view(ctx, now, false)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -263,40 +284,57 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 }
 
 // make runs the merges and the snapshot due at now on base, and gives the
-// files it uploaded. They are not named yet.
+// files it uploaded. They are not named yet. A merge that fails stops the
+// merges after it. The snapshot due is still taken when a file went up
+// before the failure, so that a merge the store keeps refusing does not
+// hold back the snapshots. With nothing up, the store may be down, and
+// the snapshot, a read of the whole database, waits for the next pass.
 func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time) ([]history.File, error) {
 	var out []history.File
+	if err := r.cleanMerged(base); err != nil {
+		return nil, err
+	}
+	mergeErr := r.mergesDue(ctx, base, now, &out)
+	if mergeErr != nil && len(out) == 0 {
+		return out, mergeErr
+	}
+	if due, ok := r.snapshotDue(base); ok && !now.Before(due) {
+		f, err := r.snapshot(ctx, base)
+		if err != nil {
+			return out, errors.Join(mergeErr, err)
+		}
+		if f.Max > 0 {
+			out = append(out, f)
+		}
+	}
+	return out, mergeErr
+}
+
+// mergesDue runs the merges due at now on base, adding each file it
+// uploads to out, until one fails.
+func (r *replicator) mergesDue(ctx context.Context, base history.Meta, now time.Time, out *[]history.File) error {
 	for _, level := range []int{history.L1, history.L2} {
 		if now.Before(r.mergeDue(base, level)) {
 			continue
 		}
 		merges, err := base.Merges(level, nil)
 		if err != nil {
-			return out, err
+			return err
 		}
 		for _, m := range merges {
 			f, err := r.merge(ctx, base, m)
 			if err != nil {
-				return out, err
+				return err
 			}
-			out = append(out, f)
+			*out = append(*out, f)
 		}
 	}
-	if due, ok := r.snapshotDue(base); ok && !now.Before(due) {
-		f, err := r.snapshot(ctx, base)
-		if err != nil {
-			return out, err
-		}
-		if f.Max > 0 {
-			out = append(out, f)
-		}
-	}
-	return out, nil
+	return nil
 }
 
 // nextDue is when work is due next, from what the replica holds now.
 func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, error) {
-	v, err := r.view(ctx, now)
+	v, err := r.view(ctx, now, true)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -365,25 +403,46 @@ func (r *replicator) snapshotDue(base history.Meta) (time.Time, bool) {
 // reads them.
 func mergeDir(name string) string { return filepath.Join(name+"-replica", "merge") }
 
-// merge makes and uploads the file m, from the files base names: each is
-// downloaded and checked against its SHA-256 when the manifest gives one,
+// mergedDir is the folder of the L1 files this process merged and
+// uploaded, named by their SHA-256, until an L2 holds them: the merges
+// into L2 read them there.
+func mergedDir(name string) string { return filepath.Join(name+"-replica", "merged") }
+
+// merge makes and uploads the file m, from the files base names. Each is
+// read from this disk when this process has it there and it has the
+// SHA-256 of what went up, else downloaded: a level 0 file this epoch
+// uploaded is read from its staged file, with the SHA-256 of its upload,
+// and an L1 file from mergedDir, with the SHA-256 of the manifest. A file
+// read here or downloaded must have its SHA-256 when it is known.
 // lsr.Merge checks them page by page as it merges, and the merged file
-// must begin and end where m says. It is not named yet.
+// must begin and end where m says. It is not named yet. An L1 file it
+// makes stays in mergedDir until an L2 holds it.
 func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Merge) (history.File, error) {
 	layout, epoch := r.com.Layout(), r.com.Epoch()
-	type input struct {
-		key string
-		sum *history.Digest
-	}
 	var ins []input
 	if m.Level == history.L1 {
+		sums, err := r.readStaged(ctx, m, epoch)
+		if err != nil {
+			return history.File{}, err
+		}
+		if sums != nil {
+			defer r.held(context.WithoutCancel(ctx), func() error {
+				r.maint.reading = 0
+				return nil
+			})
+		}
 		for t := m.Min; t <= m.Max; t++ {
-			ins = append(ins, input{key: layout.L0(m.Epoch, t)})
+			in := input{key: layout.L0(m.Epoch, t)}
+			if sum, ok := sums[t]; ok {
+				staged := filepath.Join(capture.StageDir(r.name), capture.FileName(t, t))
+				in.sum, in.local = &sum, []string{capture.KeptName(staged), staged}
+			}
+			ins = append(ins, in)
 		}
 	} else {
 		for _, f := range m.Files {
 			sum := f.SHA256
-			ins = append(ins, input{key: layout.Key(f.Key()), sum: &sum})
+			ins = append(ins, input{key: layout.Key(f.Key()), sum: &sum, local: []string{mergedName(r.name, sum)}})
 		}
 	}
 	dir := mergeDir(r.name)
@@ -407,13 +466,9 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 	for i, part := 0, 0; i < len(ins); part++ {
 		batch := acc
 		for ; i < len(ins) && len(batch) < maxMergeInputs; i++ {
-			in := filepath.Join(dir, fmt.Sprintf("in-%d.lsr", i))
-			digest, err := r.download(ctx, ins[i].key, in)
+			in, digest, err := r.fetch(ctx, ins[i], filepath.Join(dir, fmt.Sprintf("in-%d.lsr", i)))
 			if err != nil {
 				return history.File{}, err
-			}
-			if ins[i].sum != nil && digest != *ins[i].sum {
-				return history.File{}, fmt.Errorf("replica: %s is not the file the replica names: its SHA-256 differs", ins[i].key)
 			}
 			batch = append(batch, lsr.Input{Open: opener(in), SHA256: digest})
 		}
@@ -449,8 +504,153 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 	if digest != history.Digest(sum.SHA256) {
 		return history.File{}, fmt.Errorf("replica: the file merged into %s changed on the disk before it went up", key)
 	}
+	if m.Level == history.L1 {
+		r.keepMerged(name, digest)
+	} else {
+		// The L2 holds them: no merge reads them again.
+		for _, f := range m.Files {
+			os.Remove(mergedName(r.name, f.SHA256))
+		}
+	}
 	return history.File{Epoch: epoch, Level: m.Level, Min: m.Min, Max: m.Max, N: n, Full: h.Full, Pre: h.Pre, Post: sum.Post,
 		Time: h.Time, Made: r.sched.now().UnixMilli(), Size: sum.Size, SHA256: digest}, nil
+}
+
+// An input is a file a merge reads: its key, its SHA-256 when it is known,
+// and where this disk may hold it.
+type input struct {
+	key   string
+	sum   *history.Digest
+	local []string // with sum, the names it may have, in order
+}
+
+// readStaged gives the SHA-256 of the level 0 files of m, a merge into L1,
+// that the merge reads from their staged files: those of this epoch whose
+// upload a confirmed version names, by the SHA-256 of their upload. They
+// stay on disk until the merge clears reading (keepFrom). nil for none.
+func (r *replicator) readStaged(ctx context.Context, m history.Merge, epoch uint64) (map[uint64]history.Digest, error) {
+	if m.Epoch != epoch {
+		return nil, nil
+	}
+	var sums map[uint64]history.Digest
+	err := r.held(ctx, func() error {
+		for t := m.Min; t <= m.Max; t++ {
+			if c, ok := r.confirmed[t]; ok {
+				if sums == nil {
+					sums = map[uint64]history.Digest{}
+				}
+				sums[t] = c.sum
+			}
+		}
+		if sums != nil {
+			r.maint.reading = m.Min
+		}
+		return nil
+	})
+	return sums, err
+}
+
+// fetch gives the file of in to merge at name, and its SHA-256: a hard
+// link to the first of in.local that holds the bytes of in.sum, so that
+// the file stays as the merge reads it whatever happens to the name it
+// had, else the object downloaded, which must have the SHA-256 in.sum
+// when there is one.
+func (r *replicator) fetch(ctx context.Context, in input, name string) (string, history.Digest, error) {
+	for _, local := range in.local {
+		// Gone, renamed, or changed on the disk: the next, or a download.
+		if os.Link(local, name) != nil {
+			continue
+		}
+		if sum, err := fileSHA256(name); err == nil && sum == *in.sum {
+			return name, sum, nil
+		}
+		if err := os.Remove(name); err != nil {
+			return "", history.Digest{}, err
+		}
+	}
+	digest, err := r.download(ctx, in.key, name)
+	if err != nil {
+		return "", history.Digest{}, err
+	}
+	if in.sum != nil && digest != *in.sum {
+		return "", history.Digest{}, fmt.Errorf("replica: %s is not the file the replica names: its SHA-256 differs", in.key)
+	}
+	return name, digest, nil
+}
+
+// fileSHA256 is the SHA-256 of the file name.
+func fileSHA256(name string) (history.Digest, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return history.Digest{}, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return history.Digest{}, err
+	}
+	return history.Digest(h.Sum(nil)), nil
+}
+
+// mergedKept is the most L1 files mergedDir keeps, two hours of them: past
+// it, or past StagingLimit bytes, the oldest go, and the merge into L2
+// downloads them.
+const mergedKept = 120
+
+// mergedName is the file in mergedDir of the L1 file of SHA-256 sum.
+func mergedName(name string, sum history.Digest) string {
+	return filepath.Join(mergedDir(name), hex.EncodeToString(sum[:])+".lsr")
+}
+
+// keepMerged moves the L1 file name, uploaded with the SHA-256 sum, into
+// mergedDir. A failure is told, and the merge into L2 downloads it.
+func (r *replicator) keepMerged(name string, sum history.Digest) {
+	err := os.MkdirAll(mergedDir(r.name), 0o700)
+	if err == nil {
+		err = os.Rename(name, mergedName(r.name, sum))
+	}
+	if err != nil {
+		r.report(fmt.Errorf("replica: keeping the merged file for the next merge: %w", err))
+	}
+}
+
+// cleanMerged removes from mergedDir the files that are not of the L1
+// files of base no L2 holds yet, those the merges into L2 read, and of
+// these the oldest past mergedKept files or StagingLimit bytes, so that a
+// merge into L2 that keeps failing does not fill the disk.
+func (r *replicator) cleanMerged(base history.Meta) error {
+	entries, err := os.ReadDir(mergedDir(r.name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	var wanted []history.File
+	start := base.MergeStart(history.L2)
+	for _, f := range base.Manifest.Files {
+		if f.Level == history.L1 && f.Min > start {
+			wanted = append(wanted, f)
+		}
+	}
+	// Newest first: the oldest go past the bounds.
+	slices.SortFunc(wanted, func(a, b history.File) int { return cmp.Compare(b.Min, a.Min) })
+	keep := map[string]bool{}
+	var bytes int64
+	for _, f := range wanted {
+		if len(keep) == mergedKept || bytes+f.Size > r.opt.stagingLimit {
+			break
+		}
+		keep[filepath.Base(mergedName(r.name, f.SHA256))] = true
+		bytes += f.Size
+	}
+	for _, e := range entries {
+		if !keep[e.Name()] {
+			if err := os.Remove(filepath.Join(mergedDir(r.name), e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // opener opens the file name for lsr.Merge.
@@ -458,16 +658,15 @@ func opener(name string) func() (io.ReadCloser, error) {
 	return func() (io.ReadCloser, error) { return os.Open(name) }
 }
 
-// mergeInto merges in into the new file name, synced.
+// mergeInto merges in into the new file name. It is not synced: it is
+// uploaded and removed, the folder is removed before the next merge, and
+// the upload checks it against the SHA-256 the merge computed.
 func mergeInto(name string, in []lsr.Input, marks []uint64) (lsr.Header, lsr.Summary, error) {
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return lsr.Header{}, lsr.Summary{}, err
 	}
 	h, sum, err := lsr.Merge(f, in, marks)
-	if err == nil {
-		err = f.Sync()
-	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -584,7 +783,12 @@ func (r *replicator) sweepOrphans(ctx context.Context, now time.Time) error {
 			break
 		}
 		k, err := layout.Parse(o.Key)
-		if err != nil || k.Epoch >= epoch || named[o.Key] || pending[o.Key] {
+		if err == nil && k.Epoch >= epoch {
+			// The epoch is in the key in 16 hex digits, and a list is in
+			// the order of the keys: no key after it is of an epoch before.
+			break
+		}
+		if err != nil || named[o.Key] || pending[o.Key] {
 			continue
 		}
 		errs = append(errs, r.client.Delete(ctx, o.Key))
@@ -623,6 +827,14 @@ func namedKeys(l history.Layout, m history.Meta) map[string]bool {
 func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, []history.File) {
 	if r.maint.off != nil {
 		return next, false, nil
+	}
+	rules := r.sched.rules(r.wall)
+	if len(r.maint.queue) == 0 {
+		// Most versions: nothing to name, and nothing due to come off the
+		// lists by TrimAt, which Trim never runs ahead of.
+		if at, ok := next.TrimAt(rules); !ok || rules.Now.Before(at) {
+			return next, false, nil
+		}
 	}
 	n := cloneMeta(next)
 	h := &n.Head
@@ -677,7 +889,7 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 		n.Manifest.Files = append(n.Manifest.Files, f)
 		added = true
 	}
-	trimmed, cut := n.Trim(r.sched.rules(r.wall))
+	trimmed, cut := n.Trim(rules)
 	if !added && !cut {
 		return next, false, void
 	}

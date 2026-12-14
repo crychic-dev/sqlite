@@ -457,7 +457,8 @@ func TestCheckFirst(t *testing.T) {
 		"end 2": func(m *Meta) {
 			appendTo(m, 2)
 		},
-		"no snapshot": func(m *Meta) { m.Head.Manifest = nil; m.Manifest = Manifest{}; m.Head.Marks = nil },
+		"no snapshot":       func(m *Meta) { m.Head.Manifest = nil; m.Manifest = Manifest{}; m.Head.Marks = nil },
+		"no manifest named": func(m *Meta) { m.Head.Manifest = nil },
 		"a level 0 file": func(m *Meta) {
 			m.Head.Runs[0] = Run{Epoch: 1, Lo: 1, Hi: 1, Pre: st(1), Post: st(1)}
 		},

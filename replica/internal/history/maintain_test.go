@@ -228,7 +228,7 @@ func TestTrimAt(t *testing.T) {
 // sim is a writer of made up states, which merges, takes snapshots and
 // trims as the replicator does, every version checked by CheckNext.
 type sim struct {
-	t     *testing.T
+	t     testing.TB
 	m     Meta
 	r     Rules
 	now   time.Time
@@ -241,7 +241,7 @@ type sim struct {
 	l1 map[uint64]int64
 }
 
-func newSim(t *testing.T, seed uint64) *sim {
+func newSim(t testing.TB, seed uint64) *sim {
 	now := time.UnixMilli(1_800_000_000_000).Truncate(time.Hour)
 	s0 := st(1)
 	snap := File{Epoch: 1, Level: Snapshot, Min: 1, Max: 1, N: 1, Full: true, Pre: lsr.Empty(4096), Post: s0,
@@ -388,8 +388,14 @@ func (s *sim) snapshot() {
 	s.write(next, nil)
 }
 
+// trim takes off the lists what is due. TrimAt must say it is due when it
+// is: a writer that sees nothing due by TrimAt does not trim.
 func (s *sim) trim() {
-	next, changed := s.m.Trim(s.rules(nil))
+	r := s.rules(nil)
+	next, changed := s.m.Trim(r)
+	if at, ok := s.m.TrimAt(r); changed && (!ok || r.Now.Before(at)) {
+		s.t.Fatalf("at %v: Trim takes something, TrimAt says %v %v", r.Now, at, ok)
+	}
 	if changed {
 		s.write(next, nil)
 	}

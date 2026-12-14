@@ -179,7 +179,8 @@ func (r *replicator) round(ctx context.Context, to uint64) error {
 	var size int64
 	for t := end.TXID + 1; t <= to && len(files) < roundFiles; t++ {
 		// A file uploaded in a round before goes as it was uploaded.
-		f, ok := r.uploaded[t]
+		u, ok := r.uploaded[t]
+		f := u.StagedFile
 		if !ok {
 			var err error
 			f, err = capture.ReadStaged(r.name, t)
@@ -235,14 +236,15 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 	}
 	base := r.com.Base()
 	layout, epoch := r.com.Layout(), r.com.Epoch()
-	next := cloneMeta(base)
+	next := cloneHead(base)
 	h := &next.Head
 	appended := make([]history.Appended, 0, len(files))
 	for _, f := range files {
 		t := h.End.TXID + 1
 		// A file uploaded in a round before is named as it was checked and
 		// uploaded: the staged file may read otherwise by now.
-		up, uploaded := r.uploaded[t]
+		u, uploaded := r.uploaded[t]
+		up := u.StagedFile
 		if !uploaded {
 			up = f
 		}
@@ -253,7 +255,8 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 			return 0, fmt.Errorf("replica: the staged file %s goes on from the state %v, and the replica is at %v", f.Name, up.Header.Pre, h.End.State)
 		}
 		if !uploaded {
-			if _, err := r.putFile(ctx, layout.L0(epoch, t), f); err != nil {
+			sum, err := r.putFile(ctx, layout.L0(epoch, t), f)
+			if err != nil {
 				switch {
 				case errors.Is(err, headcas.ErrTakenOver):
 					return 0, r.halt(err)
@@ -264,7 +267,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 				}
 				return 0, err
 			}
-			r.uploaded[t] = up
+			r.uploaded[t] = uploadedL0{up, sum}
 		}
 		if up.Header.Full {
 			marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Full: true})
@@ -314,26 +317,105 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 	}
 	r.maintConfirmed(conf)
 	confEnd := conf.Meta.Head.End.TXID
-	for t := base.Head.End.TXID + 1; t <= confEnd; t++ {
-		r.confirmed[t] = r.uploaded[t].Post
-	}
+	r.noteConfirmed(base.Head.End.TXID, conf.Meta)
 	r.setLatest(conf.Meta)
-	if confEnd > base.Head.End.TXID {
+	if confEnd > base.Head.End.TXID && r.maint.wakeOnEnd {
+		r.maint.wakeOnEnd = false
 		r.wakeMaint()
 	}
 	if r.c != nil {
-		if err := r.c.Done(confEnd); err != nil {
+		if err := r.c.DoneKeeping(confEnd, r.keepFrom(conf.Meta)); err != nil {
 			return int(confEnd - base.Head.End.TXID), err
 		}
 	}
 	return int(confEnd - base.Head.End.TXID), nil
 }
 
+// noteConfirmed moves the level 0 files after TXID from that the confirmed
+// version m names from the table of uploads to the table of states
+// confirmed: no round uploads or names them again. It then takes off the
+// second the TXIDs no later version can name a new state at: a new merged
+// file ends after the start of the merges into L1 (history.Meta.Merges),
+// and a new snapshot at a TXID staged after the merges that came before
+// it, which is not before that start. With the work on the
+// replica stopped, no version names a new state but at the files it
+// appends, which the checks hold to how they were staged. Under busy.
+func (r *replicator) noteConfirmed(from uint64, m history.Meta) {
+	end := m.Head.End.TXID
+	for t := from + 1; t <= end; t++ {
+		if len(r.confirmed) == 0 {
+			r.confirmedLow = t
+		}
+		u := r.uploaded[t]
+		r.confirmed[t] = confirmedL0{u.Post, u.sum}
+		delete(r.uploaded, t)
+	}
+	floor := m.MergeStart(history.L1)
+	if r.maint.off != nil {
+		floor = end + 1
+	}
+	for ; r.confirmedLow < floor && len(r.confirmed) > 0; r.confirmedLow++ {
+		delete(r.confirmed, r.confirmedLow)
+	}
+}
+
+// An uploadedL0 is a level 0 file this epoch uploaded, as it was checked
+// and uploaded, and the SHA-256 of what went up.
+type uploadedL0 struct {
+	capture.StagedFile
+	sum history.Digest
+}
+
+// A confirmedL0 is a level 0 file this epoch uploaded that a confirmed
+// version names: the state after it, and the SHA-256 of what went up.
+type confirmedL0 struct {
+	post lsr.State
+	sum  history.Digest
+}
+
+// keptStaged is the most staged files uploaded that stay on disk for the
+// merges into L1 to read (keepFrom): 30 minutes of them at the default
+// SyncInterval. Past it a merge downloads them.
+const keptStaged = 1800
+
+// keepFrom is the first TXID whose staged file stays on disk once
+// uploaded, once m is confirmed: those after the start of the merges into
+// L1, which read them there (merge), keptStaged of them at most, and those
+// of a merge that reads from earlier. With the work on the replica
+// stopped, none. Under busy, which merge holds as it says what it reads.
+func (r *replicator) keepFrom(m history.Meta) uint64 {
+	end := m.Head.End.TXID
+	if r.maint.off != nil {
+		return end + 1
+	}
+	from := m.MergeStart(history.L1) + 1
+	if end > keptStaged {
+		from = max(from, end-keptStaged+1)
+	}
+	if t := r.maint.reading; t != 0 {
+		from = min(from, t)
+	}
+	return from
+}
+
 // confirmedState is headcas.Change.Confirmed: the state after the level 0
 // file of txid this epoch uploaded, once a confirmed version named it.
 func (r *replicator) confirmedState(txid uint64) (lsr.State, bool) {
-	s, ok := r.confirmed[txid]
-	return s, ok
+	c, ok := r.confirmed[txid]
+	return c.post, ok
+}
+
+// cloneHead is a copy of m whose head can change. It shares the files of
+// its manifest with m: no one changes those in place, a change goes to a
+// copy (cloneMeta).
+func cloneHead(m history.Meta) history.Meta {
+	m.Head.Runs = slices.Clone(m.Head.Runs)
+	m.Head.Marks = slices.Clone(m.Head.Marks)
+	if p := m.Head.Manifest; p != nil {
+		c := *p
+		m.Head.Manifest = &c
+	}
+	return m
 }
 
 // cloneMeta is a copy of m whose lists can change.
@@ -362,8 +444,8 @@ var errRestaged = errors.New("replica: staged again after a damaged file")
 // staged: the SHA-256 its trailer holds of the bytes before it, and its
 // size, header and the state after it as they were listed (f). A file
 // that fails is never uploaded: errDamaged. The upload reads the file
-// again, and the store refuses bytes that changed since (the SHA-256 is
-// the payload hash of the request).
+// again only to send it, and the store refuses bytes that changed since:
+// the SHA-256 of this pass is the payload hash of each request (fileSums).
 func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFile) (history.Digest, error) {
 	file, err := os.Open(f.Name)
 	if err != nil {
@@ -381,20 +463,12 @@ func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFi
 	if size != f.Size || size < lsr.HeaderSize+lsr.TrailerSize {
 		return history.Digest{}, damaged("%d bytes, %d staged", size, f.Size)
 	}
-	h := sha256.New()
-	body := size - sha256.Size
-	if _, err := io.Copy(h, io.NewSectionReader(file, 0, body)); err != nil {
+	sums, err := sumFile(file, size)
+	if err != nil {
 		return history.Digest{}, err
 	}
-	var inner, tail [sha256.Size]byte
-	h.Sum(inner[:0])
-	if _, err := file.ReadAt(tail[:], body); err != nil {
-		return history.Digest{}, err
-	}
-	h.Write(tail[:])
-	sum := history.Digest(h.Sum(nil))
-	if inner != tail {
-		return history.Digest{}, damaged("its trailer says SHA-256 %x, its bytes have %x", tail, inner)
+	if sums.inner != sums.tail {
+		return history.Digest{}, damaged("its trailer says SHA-256 %x, its bytes have %x", sums.tail, sums.inner)
 	}
 	hdr, post, err := lsr.ReadEnds(file, size)
 	if err != nil {
@@ -403,7 +477,78 @@ func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFi
 	if hdr != f.Header || post != f.Post {
 		return history.Digest{}, damaged("its header and end are not those staged")
 	}
-	return sum, r.put(ctx, key, file, size, sum)
+	return sums.whole, r.put(ctx, key, sums, size, sums.whole)
+}
+
+// fileSums is a file of the replica to upload and the SHA-256 sumFile
+// computed of it in one read: of its bytes before its trailer, of its
+// trailer (its last 32 bytes, as read), of the whole file, and of each
+// part when it goes up in parts (s3.PartSize). The upload signs its
+// requests with them (s3.Summed): it reads the file only to send it, and
+// the store refuses bytes that changed since they were checked.
+type fileSums struct {
+	io.ReaderAt
+	size        int64
+	inner, tail [sha256.Size]byte
+	whole       history.Digest
+	part        int64 // 0 when it goes in one PUT
+	parts       [][sha256.Size]byte
+}
+
+// SHA256 is s3.Summed.
+func (s *fileSums) SHA256(off, n int64) ([sha256.Size]byte, bool) {
+	if s.part == 0 {
+		return s.whole, off == 0 && n == s.size
+	}
+	i := off / s.part
+	if off%s.part != 0 || i >= int64(len(s.parts)) || n != min(s.part, s.size-off) {
+		return [sha256.Size]byte{}, false
+	}
+	return s.parts[i], true
+}
+
+// sumFile reads the size bytes of r once, and gives their SHA-256.
+func sumFile(r io.ReaderAt, size int64) (*fileSums, error) {
+	s := &fileSums{ReaderAt: r, size: size}
+	if ps := s3.PartSize(size); size > ps {
+		s.part = ps
+	}
+	h, ph := sha256.New(), sha256.New()
+	body := size - sha256.Size
+	buf := make([]byte, min(size, 256<<10))
+	for off := int64(0); off < size; {
+		// A read stops at the trailer and at the end of a part.
+		n := min(int64(len(buf)), size-off)
+		if off < body {
+			n = min(n, body-off)
+		}
+		if s.part > 0 {
+			n = min(n, s.part-off%s.part)
+		}
+		if k, err := r.ReadAt(buf[:n], off); int64(k) < n {
+			if err == nil || errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		h.Write(buf[:n])
+		if from := max(off, body); from < off+n {
+			copy(s.tail[from-body:], buf[from-off:n])
+		}
+		off += n
+		if off == body {
+			h.Sum(s.inner[:0])
+		}
+		if s.part > 0 {
+			ph.Write(buf[:n])
+			if off%s.part == 0 || off == size {
+				s.parts = append(s.parts, [sha256.Size]byte(ph.Sum(nil)))
+				ph.Reset()
+			}
+		}
+	}
+	s.whole = history.Digest(h.Sum(nil))
+	return s, nil
 }
 
 // put puts size bytes of body, whose SHA-256 is sum, at key with
@@ -413,6 +558,9 @@ func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFi
 // lost its answer (404 NoSuchUpload) is the same: the key has this
 // object, or nothing, and then it goes again.
 func (r *replicator) put(ctx context.Context, key string, body io.ReaderAt, size int64, sum history.Digest) error {
+	if _, ok := body.(s3.Summed); !ok {
+		body = &fileSums{ReaderAt: body, size: size, whole: sum}
+	}
 	digest := hex.EncodeToString(sum[:])
 	opt := s3.PutOptions{IfNoneMatch: true, Metadata: map[string]string{metaSHA256: digest}}
 	for again := false; ; again = true {

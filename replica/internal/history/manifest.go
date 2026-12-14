@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/liustack/sqlite/replica/internal/lsr"
 )
@@ -86,7 +87,9 @@ func EncodeManifest(m Manifest) ([]byte, Digest, error) {
 	if err != nil {
 		return nil, Digest{}, err
 	}
-	return b, sha256.Sum256(b), nil
+	sum := Digest(sha256.Sum256(b))
+	sums.add(m, sum)
+	return b, sum, nil
 }
 
 func encodeManifest(m Manifest) ([]byte, error) {
@@ -120,5 +123,62 @@ func DecodeManifest(b []byte, sum Digest) (Manifest, error) {
 	if err != nil || !bytes.Equal(again, b) {
 		return Manifest{}, fmt.Errorf("%w: manifest: not in its byte form", ErrCorrupt)
 	}
+	sums.add(m, sum)
 	return m, nil
+}
+
+// sums is the manifests whose SHA-256 the package computed last, each
+// with a copy of its files of its own. The byte form is a function of the
+// manifest, so a manifest equal to one here has its SHA-256: a version of
+// the head that names the manifest of the version before, as most do, is
+// not encoded and hashed again (Meta.Validate). It keeps a few, for the
+// replicas of one process.
+var sums = sumCache{m: map[Digest]Manifest{}}
+
+const sumsKept = 8
+
+type sumCache struct {
+	mu sync.Mutex
+	m  map[Digest]Manifest // never changed once in
+}
+
+// add notes that sum is the SHA-256 of the byte form of m.
+func (c *sumCache) add(m Manifest, sum Digest) {
+	m.Files = slices.Clone(m.Files)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.m[sum]; ok {
+		return
+	}
+	for k := range c.m {
+		if len(c.m) < sumsKept {
+			break
+		}
+		delete(c.m, k)
+	}
+	c.m[sum] = m
+}
+
+// has says sum is the SHA-256 of the byte form of m, as computed before.
+// False says nothing.
+func (c *sumCache) has(m Manifest, sum Digest) bool {
+	c.mu.Lock()
+	k, ok := c.m[sum]
+	c.mu.Unlock()
+	return ok && k.Format == m.Format && k.Replica == m.Replica && slices.Equal(k.Files, m.Files)
+}
+
+// sumOf is the SHA-256 of the byte form of m. It encodes m unless m is
+// a manifest computed before whose SHA-256 is want.
+func sumOf(m Manifest, want Digest) (Digest, error) {
+	if sums.has(m, want) {
+		return want, nil
+	}
+	b, err := encodeManifest(m)
+	if err != nil {
+		return Digest{}, err
+	}
+	sum := Digest(sha256.Sum256(b))
+	sums.add(m, sum)
+	return sum, nil
 }
