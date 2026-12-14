@@ -52,6 +52,16 @@ import (
 // frame that the cut drops. When what was copied cannot be told, the WAL is
 // not cut and stays stopped as long as the process runs.
 //
+// A process knows only its own syncs. Another process that committed since
+// the last good sync of this one may have synced the WAL, the frames of this
+// one with it, and been told its commit is on disk: a cut at the first byte
+// this process wrote would take that commit. So the WAL is not cut then, and
+// opens as it is, as SQLite's own VFS leaves it. Such a commit shows in the
+// header of the WAL index, which SQLite writes only under WAL_WRITE_LOCK and
+// which every commit changes: the node keeps the header as the process lets
+// that lock go, and looks again as the process takes it
+// (shmNode.foreignCommit) and at the failure (learn).
+//
 // While another process has the -shm open, the WAL stays as it is and stays
 // stopped here: that process goes on as with SQLite's own VFS. Once it is
 // gone, the cut is made if the WAL, its index and the database are as the
@@ -89,6 +99,10 @@ type wal struct {
 	// dirty is the first byte written since the last good sync, clean when
 	// none was.
 	dirty atomic.Int64
+	// foreign says a connection of the process found, as it took
+	// WAL_WRITE_LOCK, that another process committed since the last good
+	// sync (shmNode.foreignCommit). Sync takes it with dirty.
+	foreign atomic.Bool
 	// failed says a sync failed. It is set with io held alone, under wals.
 	failed atomic.Bool
 	// settled says the stopped WAL is fit to open again: it was cut, or it
@@ -279,9 +293,11 @@ func kept(x *index, frames uint32, wal int) (off int64, ok bool) {
 // learn takes down what the failed sync left of the WAL name, of the
 // descriptor fd, dirty being the first byte written since its last good
 // sync, and cuts the WAL when no other process has the database open.
-// reindex is stopped.reindex. settled says the WAL is fit to open again. s
-// is nil when what was left could not be learned.
-func learn(name string, fd int, dirty int64, reindex bool) (s *stopped, settled bool) {
+// foreign says another process committed since the last good sync, as far as
+// the process saw, and live is where more is noted (wal.foreign). reindex
+// is stopped.reindex. settled says the WAL is fit to open again. s is nil
+// when what was left could not be learned.
+func learn(name string, fd int, dirty int64, foreign bool, live *atomic.Bool, reindex bool) (s *stopped, settled bool) {
 	s = &stopped{at: dirty, reindex: reindex}
 	db := strings.TrimSuffix(name, "-wal")
 	if unix.Stat(db, &s.db) != nil {
@@ -309,13 +325,30 @@ func learn(name string, fd int, dirty int64, reindex bool) (s *stopped, settled 
 		return nil, false
 	}
 	s.shared = true
+	// Under the mutex of WAL_WRITE_LOCK: a connection of the process that
+	// holds it, or EXCLUSIVE on the database, noted as it took it what
+	// another process committed before, and no other process commits while
+	// it holds it. Without one, the header of the index tells: the one read
+	// here is the one settle holds the WAL to later.
+	node.slots[0].mu.Lock()
+	held := node.slots[0].state.Load()&slotExcl != 0 || node.excl
 	var ok bool
-	if s.idx, ok = readIndex(node.fd); !ok {
+	s.idx, ok = readIndex(node.fd)
+	foreign = foreign || live.Load() || ok && !held && (!node.lastOK || node.last != s.idx.hdr)
+	node.slots[0].mu.Unlock()
+	if !ok {
 		return nil, false
 	}
 	// With nothing written since the last good sync there is nothing to
 	// cut, whatever a checkpoint copied.
 	if dirty != clean {
+		if foreign {
+			// Another process committed since the last good sync, and may
+			// have synced the WAL: a cut could take a commit it was told is
+			// durable. Nothing is cut, and the WAL opens as it is, as when
+			// another process writes after the failure (settle).
+			return s, true
+		}
 		frames := max(s.idx.nBackfill, s.idx.attempted)
 		if node.slots[shmCkptSlot].state.Load()&slotExcl != 0 || node.excl {
 			// A connection of the process may be at a checkpoint, and then
@@ -627,9 +660,9 @@ func (w *wal) wrote(off int64) {
 // fail stops the WAL after a sync failed, dirty being the first byte written
 // since the last good sync of the WAL, and cuts it there when it can. fd is
 // a descriptor of the WAL, -1 when there is none: the WAL then stays stopped
-// as long as the process runs. reindex is stopped.reindex. w.io is held
-// alone.
-func (w *wal) fail(fd int, dirty int64, reindex bool) {
+// as long as the process runs. foreign is wal.foreign as the sync began.
+// reindex is stopped.reindex. w.io is held alone.
+func (w *wal) fail(fd int, dirty int64, foreign, reindex bool) {
 	wals.Lock()
 	w.failed.Store(true)
 	stoppedWALs.Add(1)
@@ -641,7 +674,7 @@ func (w *wal) fail(fd int, dirty int64, reindex bool) {
 	w.settling = true
 	wals.Unlock()
 	// Without wals: on a disk that fails the cut may take long.
-	s, settled := learn(w.name, fd, dirty, reindex)
+	s, settled := learn(w.name, fd, dirty, foreign || w.foreign.Load(), &w.foreign, reindex)
 	wals.Lock()
 	w.stop, w.settled, w.settling = s, settled, false
 	wals.Unlock()
@@ -686,7 +719,7 @@ func (f *File) stopWAL() {
 		unix.Close(fd)
 		fd = -1
 	}
-	w.fail(fd, clean, true)
+	w.fail(fd, clean, false, true)
 	if fd >= 0 {
 		unix.Close(fd)
 	}
@@ -695,3 +728,17 @@ func (f *File) stopWAL() {
 // syncCut syncs the WAL of the descriptor fd after its cut. A test makes it
 // fail.
 var syncCut = func(fd int) error { return fullFsync(fd, true) }
+
+// foreignWAL notes in the WAL name, open in the process, that another
+// process committed to it since its last good sync (wal.foreign). A WAL no
+// File of the process has open holds nothing written by it.
+func foreignWAL(name string) {
+	wals.Lock()
+	defer wals.Unlock()
+	for _, w := range wals.m {
+		// A stopped WAL too: learn may be about to look at it.
+		if w.name == name && w.nRef > 0 {
+			w.foreign.Store(true)
+		}
+	}
+}

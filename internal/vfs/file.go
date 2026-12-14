@@ -510,9 +510,10 @@ func (f *File) Sync(flags int) int {
 		return IOErrFsync
 	}
 	dirty := w.dirty.Swap(clean)
+	foreign := w.foreign.Swap(false)
 	rc := f.sync(flags)
 	if rc != OK {
-		w.fail(f.fd, dirty, false)
+		w.fail(f.fd, dirty, foreign, false)
 	}
 	return rc
 }

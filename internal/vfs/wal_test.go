@@ -251,8 +251,18 @@ func sharedWAL(t *testing.T, idx []byte) (db *File, wal string) {
 	name := filepath.Join(t.TempDir(), "test.db")
 	db = openT(t, name, mainDB)
 	shmMapT(t, db, 0, true)
-	writeAt(t, name+"-shm", idx, 0)
+	writeIndex(t, db, name+"-shm", idx)
 	return db, name + "-wal"
+}
+
+// writeIndex writes idx at the start of the -shm shm of db under
+// WAL_WRITE_LOCK, as SQLite builds the WAL index: the header is then the one
+// this process left, not a commit of another process.
+func writeIndex(t *testing.T, db *File, shm string, idx []byte) {
+	t.Helper()
+	lockT(t, "WAL_WRITE_LOCK", db.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	writeAt(t, shm, idx, 0)
+	lockT(t, "WAL_WRITE_LOCK unlock", db.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
 }
 
 // writeAt writes b at off in the file name, which is there.
@@ -471,7 +481,7 @@ func TestWALCutKeepsCopied(t *testing.T) {
 					lockT(t, "EXCLUSIVE", db.Lock(LockExclusive), OK)
 					// The first to open the -shm empties it.
 					shmMapT(t, db, 0, true)
-					writeAt(t, strings.TrimSuffix(name, "-wal")+"-shm", c.index, 0)
+					writeIndex(t, db, strings.TrimSuffix(name, "-wal")+"-shm", c.index)
 				default:
 					lockT(t, "checkpoint lock", db.ShmLock(1, 1, ShmLock|ShmExclusive), OK)
 				}

@@ -1250,3 +1250,47 @@ func TestDatabaseSyncStopsWALOtherProcess(t *testing.T) {
 		t.Errorf("%d of 100 rows of u", n)
 	}
 }
+
+// A stopped WAL is not cut when another process committed since the last
+// good sync of this process: that process may have synced the WAL, the
+// frames of this process with it, and been told its commit is there. The
+// WAL opens as it is.
+func TestStoppedWALKeepsOtherProcessSync(t *testing.T) {
+	for _, kind := range peerKinds() {
+		t.Run(kind, func(t *testing.T) { stoppedWALKeepsOtherProcessSync(t, kind, false) })
+		// This process writes again after the other process committed: it
+		// finds that commit as it takes the write lock.
+		t.Run(kind+"/write after", func(t *testing.T) { stoppedWALKeepsOtherProcessSync(t, kind, true) })
+	}
+}
+
+func stoppedWALKeepsOtherProcessSync(t *testing.T, kind string, after bool) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)")
+	db.SetMaxOpenConns(1)
+	mExec(t, db, `CREATE TABLE t(v); CREATE TABLE u(v)`)
+	mExec(t, db, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	// Not synced here.
+	mExec(t, db, `INSERT INTO t VALUES (1)`)
+
+	p := startPeerDSN(t, kind, path, "file:"+path+"?_pragma=synchronous(FULL)")
+	p.want(`PRAGMA wal_autocheckpoint=0`, "0")
+	p.want(`PRAGMA synchronous=FULL`, "")
+	// Its commit syncs the WAL, the frame of t too.
+	p.want(`INSERT INTO u VALUES (1)`, "")
+	p.stop()
+	if after {
+		mExec(t, db, `INSERT INTO t VALUES (2)`)
+	}
+
+	failed := failSyncOnce(t, "-wal")
+	if _, err := db.Exec(`PRAGMA wal_checkpoint`); err == nil || !failed() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed())
+	}
+	db.Close()
+
+	db = mOpen(t, "file:"+path)
+	if n := mCount(t, db, `SELECT count(*) FROM u`); n != 1 {
+		t.Fatalf("%d rows in u, want the 1 another process committed with synchronous=FULL", n)
+	}
+}
