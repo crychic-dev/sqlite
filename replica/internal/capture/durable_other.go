@@ -24,3 +24,14 @@ func fsyncDir(dir string) error {
 	}
 	return err
 }
+
+// keepFS gives the file from the name to, which must not be taken: a link,
+// then the removal of from. A crash in between leaves both names of one
+// file, which a start sorts out (dropKept). A name taken fails with an
+// error that is fs.ErrExist.
+func keepFS(from, to string) error {
+	if err := os.Link(from, to); err != nil {
+		return err
+	}
+	return os.Remove(from)
+}

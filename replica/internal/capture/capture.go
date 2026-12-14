@@ -462,6 +462,12 @@ type Capturer struct {
 	// pending, in Unix milliseconds, 0 for none (Lag).
 	pendingBytes atomic.Int64
 	oldest       atomic.Int64
+
+	// kept are the kept files this run made (DoneKeeping), by name: the only
+	// ones it removes. taken are the staged files whose kept name another
+	// file took, told once.
+	keptMu      sync.Mutex
+	kept, taken map[string]bool
 }
 
 // Open starts staging the changes of the database name, which the driver
@@ -487,7 +493,7 @@ func Open(ctx context.Context, name string, opt Options) (*Capturer, error) {
 		}
 		return nil, err
 	}
-	c := &Capturer{opt: opt, conn: conn, hasher: lsr.NewHasher(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1)}
+	c := &Capturer{opt: opt, conn: conn, hasher: lsr.NewHasher(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1), kept: map[string]bool{}, taken: map[string]bool{}}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	// A write of the driver after Attach waits for the capturer to be open.
 	c.mu.Lock()
@@ -2859,7 +2865,11 @@ func (c *Capturer) Done(txid uint64) error { return c.DoneKeeping(txid, txid+1) 
 
 // DoneKeeping is Done, but the staged files from TXID from on that Done
 // would remove take their KeptName instead: the caller reads them again,
-// and a start does not need them. A later call removes them.
+// and a start does not need them. A later call removes them. A kept name
+// that is taken already is never written over: the staged file keeps its
+// name, and OnError is told. Only the kept files this run made are ever
+// removed: a file at a kept name it did not make, such as another
+// branch's copy of the TXID put there by hand, stays.
 func (c *Capturer) DoneKeeping(txid, from uint64) error {
 	durable := c.Durable()
 	c.sizeMu.Lock()
@@ -2882,12 +2892,44 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 	}
 	for _, e := range entries {
 		name := filepath.Join(c.dir, e.Name())
-		if _, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix)); !ok || max > done {
-			continue
-		} else if max <= keep {
-			err = remove(name)
-		} else if !strings.HasSuffix(name, keptSuffix) {
-			err = rename(name, KeptName(name))
+		kept := strings.HasSuffix(name, keptSuffix)
+		_, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix))
+		switch {
+		case !ok || max > done:
+		case kept && max <= keep:
+			c.keptMu.Lock()
+			ours := c.kept[name]
+			c.keptMu.Unlock()
+			if ours {
+				if err = remove(name); err == nil {
+					c.keptMu.Lock()
+					delete(c.kept, name)
+					c.keptMu.Unlock()
+				}
+			}
+		case kept:
+		case max <= keep:
+			if err = remove(name); err == nil {
+				c.keptMu.Lock()
+				delete(c.taken, name)
+				c.keptMu.Unlock()
+			}
+		default:
+			err = keepName(name)
+			if errors.Is(err, fs.ErrExist) {
+				c.keptMu.Lock()
+				told := c.taken[name]
+				c.taken[name] = true
+				c.keptMu.Unlock()
+				if !told {
+					c.report(fmt.Errorf("capture: %s stays as it is: %s is there, which this run did not make (%w)", name, KeptName(name), err))
+				}
+				err = nil
+			} else if err == nil {
+				c.keptMu.Lock()
+				c.kept[KeptName(name)] = true
+				c.keptMu.Unlock()
+			}
 		}
 		if err != nil {
 			return err

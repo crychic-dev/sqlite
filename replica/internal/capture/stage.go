@@ -759,7 +759,12 @@ func readHeader(name string) (lsr.Header, error) {
 }
 
 // dropKept removes the files of dir kept for a merge (KeptName): a start
-// needs none of them.
+// needs none of them. It also leaves one name of a staged file that a
+// crash left with two (keepFS). It goes by the name alone: a file put at a
+// kept name by hand while no process replicated, such as the last copy of
+// another branch, goes too. Removing only files whose content the replica
+// holds needs the SHA-256 of each level 0 file in the history, which the
+// head does not hold yet: it comes with the protocol of sequential keys.
 func dropKept(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
