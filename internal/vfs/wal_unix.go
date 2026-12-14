@@ -442,6 +442,10 @@ func (s *stopped) cut(name string, fd, shm int) bool {
 // MaxFrame is then the frames it counted as committed in the generation of
 // the header, 0 when the index was of the one before (a writer wrote the
 // header of a new generation and did not commit under it).
+// Partial says the cut left part of a frame: SQLite synced inside the
+// frames that repeat the last frame of a commit up to a sector boundary
+// (psow=0, synchronous=FULL), and wrote the rest after the sync, so the
+// frames cut may be only those repeats.
 type WALCut struct {
 	Salt     [8]byte
 	Frames   uint32
@@ -449,6 +453,7 @@ type WALCut struct {
 	Before   uint32
 	Index    bool
 	MaxFrame uint32
+	Partial  bool
 }
 
 // walCuts are the cuts made in the process and not taken yet, by the name
@@ -485,6 +490,7 @@ func noteCut(name string, fd int, size, at int64, idx *index) WALCut {
 	c.Header, c.Salt = true, [8]byte(hdr[16:24])
 	if at > 32 {
 		c.Frames = uint32((at - 32) / (24 + page))
+		c.Partial = (at-32)%(24+page) != 0
 	}
 	if size > 32 {
 		c.Before = uint32((size - 32) / (24 + page))

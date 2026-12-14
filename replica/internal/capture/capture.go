@@ -1327,15 +1327,16 @@ func (c *Capturer) checkCuts() error {
 }
 
 // checkCut notes the commits cut took (cutLost), from what the cut says
-// and what was staged. Staged ones: of the
-// generation staged, fewer frames than were staged. A header that did not
-// read cannot tell which generation was cut: the TXIDs staged from the last
-// generation staged may have been. Commits not staged: the WAL index
-// counted more frames of the generation cut than the cut kept and than were
-// staged from it (none when it is another than the one staged, as after
-// staging stopped at the limit and the WAL started over). With no index,
-// the frames the file held past those may have been, and with no header,
-// any.
+// and what was staged. Staged ones: of the generation staged, fewer frames
+// than were staged, maybe only when the cut left part of a frame, as the
+// frames cut may only repeat the last commit (vfs.WALCut.Partial). A
+// header that did not read cannot tell which generation was cut: the TXIDs
+// staged from the last generation staged may have been. Commits not
+// staged: the WAL index counted more frames of the generation cut than the
+// cut kept and than were staged from it (none when it is another than the
+// one staged, as after staging stopped at the limit and the WAL started
+// over). With no index, the frames the file held past those may have been,
+// and with no header, any.
 // The database lost those commits, as synchronous=NORMAL allows, and the
 // staged files hold the staged ones: the full copy that follows goes after
 // them, and names them. Staging is taken to end where the cut left the
@@ -1355,7 +1356,12 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 		if cut.Salt == c.gen {
 			end = c.pos
 		}
-		if cut.Frames < end {
+		switch {
+		case cut.Frames >= end:
+		case cut.Partial:
+			// The frames cut may only repeat the last commit staged.
+			staged = LossMaybe
+		default:
 			staged = LossCut
 		}
 		switch kept := max(cut.Frames, end); {

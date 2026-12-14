@@ -19,6 +19,7 @@ type WALCut struct {
 	Before   uint32
 	Index    bool
 	MaxFrame uint32
+	Partial  bool
 }
 
 // TakeWALCuts gives the cuts of the WAL of the database name: none on

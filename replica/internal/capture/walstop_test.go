@@ -392,3 +392,49 @@ func TestCutHeaderUnreadableMaybe(t *testing.T) {
 		t.Fatalf("the cut noted: %+v, want TXIDs %d to %d maybe cut, and commits not staged maybe", cut, from, to)
 	}
 }
+
+// With synchronous=FULL and no powersafe overwrite, SQLite syncs a commit
+// in the middle of the frames that repeat its last frame up to a sector
+// boundary, and writes the rest of them after. A failed sync after that
+// cuts the WAL inside a frame, and maybe only the repeats: the commits
+// staged after the frames kept are told maybe lost, not lost.
+func TestCutInsideFrameMaybe(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, "file:"+name+"?psow=0&_pragma=synchronous(FULL)")
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+	step(t, c)
+	before, err := os.Stat(name + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame := int64(24 + c.pageSize); (before.Size()-32)%frame != 0 || before.Size() <= 32+2*frame {
+		t.Fatalf("the WAL holds %d bytes: no whole frames that repeat the commit", before.Size())
+	}
+	failed := failNextSync(t, name+"-wal")
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = raw.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+	raw.Close()
+	if err == nil || !failed.Load() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
+	}
+	writesAgain(t, c, db, "INSERT INTO t VALUES (2)")
+	step(t, c)
+	if after, err := os.Stat(name + "-wal"); err != nil {
+		t.Fatal(err)
+	} else {
+		t.Logf("the WAL held %d bytes, the cut left %d", before.Size(), after.Size())
+	}
+	if full := fullCopyTold(t, c); full.Cut == nil || full.Cut.Staged != LossMaybe {
+		t.Fatalf("the full copy tells %v, want the staged commits maybe lost", full.Cut)
+	}
+	sameAs(t, c, name)
+}
