@@ -13,9 +13,12 @@ func WALStopped(name string) bool { return false }
 
 // A WALCut is a cut of a stopped WAL. Windows cuts none: see wal_unix.go.
 type WALCut struct {
-	Salt   [8]byte
-	Frames uint32
-	Header bool
+	Salt     [8]byte
+	Frames   uint32
+	Header   bool
+	Before   uint32
+	Index    bool
+	MaxFrame uint32
 }
 
 // TakeWALCuts gives the cuts of the WAL of the database name: none on

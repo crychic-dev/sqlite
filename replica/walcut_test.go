@@ -91,7 +91,7 @@ func TestWALCutStaged(t *testing.T) {
 	if s := r.Status(); !errors.As(s.Err, &cut) {
 		t.Fatalf("Status.Err after the cut: %v, want a *CutError", s.Err)
 	}
-	if cut.From.TXID != first || cut.To.TXID != last || cut.Path != name || cut.URL != cfg.URL {
+	if cut.Staged != Lost || cut.From.TXID != first || cut.To.TXID != last || cut.Path != name || cut.URL != cfg.URL {
 		t.Fatalf("the cut: %+v, want TXID %d to %d", cut, first, last)
 	}
 	syncNow(t, r)

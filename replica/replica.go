@@ -215,8 +215,8 @@ type State struct {
 	// Err is what keeps the replica behind, nil when nothing does: the
 	// error of the last upload, under ErrStagingFull while staging is
 	// stopped, a *StoppedError once replication stopped for good. After a
-	// failed sync of the WAL cut commits that were staged, it holds the
-	// *CutError that names them until the next upload.
+	// failed sync of the WAL cut commits, or may have, it holds the
+	// *CutError that says which until the next upload.
 	Err error
 	// Fork, once another machine took the replica over, is where the
 	// history of this machine leaves it.
@@ -1042,7 +1042,7 @@ func (r *replicator) succeeded() bool {
 // until the next upload.
 func (r *replicator) fullCopy(p Point, why error, cut *capture.CutError) {
 	if cut != nil {
-		c := &CutError{Path: r.name, URL: r.store.URL, From: localPoint(cut.From), To: localPoint(cut.To)}
+		c := &CutError{Path: r.name, URL: r.store.URL, Staged: lossOf(cut.Staged), From: localPoint(cut.From), To: localPoint(cut.To), Unstaged: lossOf(cut.Unstaged)}
 		if why == nil {
 			why = c
 		} else {
@@ -1257,4 +1257,15 @@ func (r *replicator) setLatest(m history.Meta) {
 		s.Version = m.Head.Version
 		s.Lineage = r.com.Lineage().String()
 	})
+}
+
+// lossOf is the Loss of l.
+func lossOf(l capture.Loss) Loss {
+	switch l {
+	case capture.LossCut:
+		return Lost
+	case capture.LossMaybe:
+		return MaybeLost
+	}
+	return NotLost
 }

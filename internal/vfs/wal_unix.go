@@ -409,7 +409,11 @@ func (s *stopped) cut(name string, fd, shm int) bool {
 	if faultOn(name, OpTruncate) != OK {
 		return false
 	}
-	c := noteCut(name, fd, s.at)
+	var idx *index
+	if s.shared {
+		idx = &s.idx
+	}
+	c := noteCut(name, fd, st.Size, s.at, idx)
 	if retry(func() error { return unix.Ftruncate(fd, s.at) }) != nil || fullFsync(fd, true) != nil {
 		return false
 	}
@@ -419,11 +423,19 @@ func (s *stopped) cut(name string, fd, shm int) bool {
 
 // A WALCut is a cut of a stopped WAL (TakeWALCuts): the salts in the header
 // of the WAL as it was cut, and the frames the cut kept. Header is false
-// when the header did not read as a WAL header: then neither is known.
+// when the header did not read as a WAL header: then neither is known, nor
+// Before. Before is the whole frames the WAL file held before the cut,
+// committed or not. Index says the WAL index was read as the sync failed:
+// MaxFrame is then the frames it counted as committed in the generation of
+// the header, 0 when the index was of the one before (a writer wrote the
+// header of a new generation and did not commit under it).
 type WALCut struct {
-	Salt   [8]byte
-	Frames uint32
-	Header bool
+	Salt     [8]byte
+	Frames   uint32
+	Header   bool
+	Before   uint32
+	Index    bool
+	MaxFrame uint32
 }
 
 // walCuts are the cuts made in the process and not taken yet, by the name
@@ -446,9 +458,10 @@ func TakeWALCuts(name string) []WALCut {
 	return cuts
 }
 
-// noteCut notes the cut of the WAL name, of the descriptor fd, at the
-// offset at, read before it is made.
-func noteCut(name string, fd int, at int64) WALCut {
+// noteCut notes the cut of the WAL name, of the descriptor fd and size
+// bytes, at the offset at, read before it is made. idx is the WAL index as
+// the sync failed, nil when it is not in the -shm.
+func noteCut(name string, fd int, size, at int64, idx *index) WALCut {
 	var c WALCut
 	var hdr [32]byte
 	n, err := unix.Pread(fd, hdr[:], 0)
@@ -459,6 +472,16 @@ func noteCut(name string, fd int, at int64) WALCut {
 	c.Header, c.Salt = true, [8]byte(hdr[16:24])
 	if at > 32 {
 		c.Frames = uint32((at - 32) / (24 + page))
+	}
+	if size > 32 {
+		c.Before = uint32((size - 32) / (24 + page))
+	}
+	if idx != nil {
+		c.Index = true
+		if idx.salts() == c.Salt {
+			// mxFrame of the header of the index (struct WalIndexHdr).
+			c.MaxFrame = binary.NativeEndian.Uint32(idx.hdr[16:])
+		}
 	}
 	return c
 }

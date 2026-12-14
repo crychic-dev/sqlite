@@ -285,16 +285,43 @@ func (e *FullCopyError) Unwrap() []error {
 }
 
 // A CutError is why a full copy follows when a failed sync of the WAL cut
-// commits that were staged (internal/vfs cuts the WAL at the first byte
-// written since its last good sync, which synchronous=NORMAL allows): the
-// database lost the commits of TXID From to To, and the staged files hold
-// them. The full copy goes after them, as the database is.
+// commits (internal/vfs cuts the WAL at the first byte written since its
+// last good sync, which synchronous=NORMAL allows). Staged says whether the
+// cut took commits that were staged, those of TXID From to To, which the
+// staged files hold, and Unstaged whether it took commits not staged yet,
+// which have no TXID and are in no staged file. Each is LossMaybe where
+// what the cut took cannot be told. The full copy goes after them, as the
+// database is.
 type CutError struct {
+	Staged   Loss
 	From, To Point
+	Unstaged Loss
 }
 
+// A Loss says whether a cut of the WAL took commits.
+type Loss int
+
+const (
+	LossNone  Loss = iota // it took none
+	LossCut               // it took some
+	LossMaybe             // it may have: what it took cannot be told
+)
+
 func (e *CutError) Error() string {
-	return fmt.Sprintf("a failed sync of the WAL cut the commits of TXID %d to %d, which were staged: the database lost them", e.From.TXID, e.To.TXID)
+	var took []string
+	switch e.Staged {
+	case LossCut:
+		took = append(took, fmt.Sprintf("cut the commits of TXID %d to %d, which were staged", e.From.TXID, e.To.TXID))
+	case LossMaybe:
+		took = append(took, fmt.Sprintf("may have cut the commits of TXID %d to %d, which were staged", e.From.TXID, e.To.TXID))
+	}
+	switch e.Unstaged {
+	case LossCut:
+		took = append(took, "cut commits not staged yet")
+	case LossMaybe:
+		took = append(took, "may have cut commits not staged yet")
+	}
+	return "a failed sync of the WAL " + strings.Join(took, ", and ") + ": the database lost what was cut"
 }
 
 // ErrStagingFull is under the error reported when staging stops at
@@ -363,7 +390,7 @@ type Capturer struct {
 	// cutCheck says a failed sync stopped the WAL: until the cuts of the WAL
 	// are checked and the WAL opens again, nothing is staged, checkpointed
 	// or marked (checkCuts). cuts are those taken and not checked yet.
-	// cutLost, when not nil, is the commits a cut took that were staged:
+	// cutLost, when not nil, is the commits the cuts took, staged or not:
 	// the next full copy names them.
 	cutCheck bool
 	cuts     []vfs.WALCut
@@ -1271,7 +1298,7 @@ func (c *Capturer) step() error {
 var errCloseBusy = errors.New("a write transaction held the write lock as replication ended, and what it committed after was not staged")
 
 // errWALStopped is why a full copy follows after a failed sync stopped the
-// WAL. When the cut took commits that were staged, the full copy names them
+// WAL. When the cut took commits, the full copy names them
 // (FullCopyError.Cut).
 var errWALStopped = errors.New("a failed sync of the WAL or the database stopped the WAL, which may have cut commits not staged yet")
 
@@ -1293,17 +1320,49 @@ func (c *Capturer) checkCuts() error {
 	return nil
 }
 
-// checkCut notes the commits cut took that were staged: of the generation
-// staged, fewer frames than were staged, or a header that did not read
-// (then all of the generation). A cut right where staging ended took none.
+// checkCut notes the commits cut took (cutLost), from what the cut says
+// and what was staged. Staged ones: of the
+// generation staged, fewer frames than were staged. A header that did not
+// read cannot tell which generation was cut: the TXIDs staged from the last
+// generation staged may have been. Commits not staged: the WAL index
+// counted more frames of the generation cut than the cut kept and than were
+// staged from it (none when it is another than the one staged, as after
+// staging stopped at the limit and the WAL started over). With no index,
+// the frames the file held past those may have been, and with no header,
+// any.
 // The database lost those commits, as synchronous=NORMAL allows, and the
-// staged files hold them: the full copy that follows goes after them, and
-// names them (cutLost). Staging is taken to end where the cut left the
+// staged files hold the staged ones: the full copy that follows goes after
+// them, and names them. Staging is taken to end where the cut left the
 // WAL, so that the mark of the full copy, written or rewritten now, holds
 // to the WAL as it is: a start after a crash stages the full copy, as this
 // process would have.
 func (c *Capturer) checkCut(cut vfs.WALCut) error {
-	if c.pos == 0 || cut.Header && (cut.Salt != c.gen || cut.Frames >= c.pos) {
+	var staged, unstaged Loss
+	var end uint32 // the last frame staged of the generation cut
+	switch {
+	case !cut.Header:
+		if c.pos > 0 {
+			staged = LossMaybe
+		}
+		unstaged = LossMaybe
+	default:
+		if cut.Salt == c.gen {
+			end = c.pos
+		}
+		if cut.Frames < end {
+			staged = LossCut
+		}
+		switch kept := max(cut.Frames, end); {
+		case cut.Index && cut.MaxFrame > kept:
+			unstaged = LossCut
+		case !cut.Index && cut.Before > kept:
+			unstaged = LossMaybe
+		}
+	}
+	if unstaged != LossNone {
+		c.cutLost = c.cutLost.merge(&CutError{Unstaged: unstaged})
+	}
+	if staged == LossNone {
 		return nil
 	}
 	// The commits lost are those past the frames the cut kept. Staging is
@@ -1327,11 +1386,7 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 	if c.endsGen != c.gen || i == len(c.ends) {
 		return fmt.Errorf("capture: no staged TXID ends past frame %d of the WAL, where a cut left it, and frame %d was staged", named, c.pos)
 	}
-	from := Point{TXID: c.ends[i].txid, Time: c.ends[i].time}
-	if c.cutLost != nil && c.cutLost.From.TXID < from.TXID {
-		from = c.cutLost.From
-	}
-	c.cutLost = &CutError{From: from, To: Point{TXID: c.txid, Time: c.time}}
+	c.cutLost = c.cutLost.merge(&CutError{Staged: staged, From: Point{TXID: c.ends[i].txid, Time: c.ends[i].time}, To: Point{TXID: c.txid, Time: c.time}})
 	c.ends = c.ends[:i]
 	c.pos, c.cksum = kept, cksum
 	if !c.fullMarked {
@@ -1340,6 +1395,41 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 	// The mark holds to frames the WAL no longer has.
 	c.fullMarked = false
 	return c.markFull()
+}
+
+// merge is the commits e and f say were cut, both, e or f nil for none.
+// The staged TXIDs are those of both, surely cut only when both say so.
+// Commits not staged were surely cut when either says so.
+func (e *CutError) merge(f *CutError) *CutError {
+	switch {
+	case e == nil:
+		return f
+	case f == nil:
+		return e
+	}
+	m := *e
+	switch {
+	case f.Staged == LossNone:
+	case m.Staged == LossNone:
+		m.Staged, m.From, m.To = f.Staged, f.From, f.To
+	default:
+		if m.Staged != f.Staged {
+			m.Staged = LossMaybe
+		}
+		if f.From.TXID < m.From.TXID {
+			m.From = f.From
+		}
+		if f.To.TXID > m.To.TXID {
+			m.To = f.To
+		}
+	}
+	switch {
+	case m.Unstaged == LossCut || f.Unstaged == LossCut:
+		m.Unstaged = LossCut
+	case f.Unstaged == LossMaybe:
+		m.Unstaged = LossMaybe
+	}
+	return &m
 }
 
 // walSum gives the checksum of frame n of the WAL file, of generation
@@ -1388,7 +1478,7 @@ func (c *Capturer) moved() {
 }
 
 // withCut is why, the reason of a full copy as its mark says it, with the
-// commits a cut took that were staged (cutLost) named, if any.
+// commits the cuts took (cutLost) named, if any.
 func (c *Capturer) withCut(why error) error {
 	switch {
 	case c.cutLost == nil || why == nil:
@@ -1404,7 +1494,7 @@ func (c *Capturer) withCut(why error) error {
 // connection that has it open is closed (internal/vfs). A failed sync of the
 // WAL may have cut frames, and a failed sync of the database stops the WAL
 // too and cuts nothing: a full copy follows either way, which names the
-// commits the cut took that were staged (checkCut). A snapshot under way
+// commits the cut took (checkCut). A snapshot under way
 // keeps its connection until a step after it.
 func (c *Capturer) walStopped() error {
 	c.lose(errWALStopped)
@@ -2865,10 +2955,16 @@ func (c *Capturer) damaged(at Point, why error) error {
 		for n := len(c.ends); n > 0 && c.ends[n-1].txid > at.TXID; n-- {
 			c.ends = c.ends[:n-1]
 		}
-		if c.cutLost != nil && c.cutLost.From.TXID > at.TXID {
+		switch cut := c.cutLost; {
+		case cut == nil || cut.Staged == LossNone:
+		case cut.From.TXID > at.TXID:
+			// Commits not staged that a cut took stay told.
 			c.cutLost = nil
-		} else if c.cutLost != nil && c.cutLost.To.TXID > at.TXID {
-			c.cutLost.To = Point{TXID: at.TXID, Time: at.Time}
+			if cut.Unstaged != LossNone {
+				c.cutLost = &CutError{Unstaged: cut.Unstaged}
+			}
+		case cut.To.TXID > at.TXID:
+			cut.To = Point{TXID: at.TXID, Time: at.Time}
 		}
 	})
 	if !took {
