@@ -6,6 +6,7 @@
 package replica
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,15 +14,19 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/testrecord"
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
-// dirSize is the size of the files in dir.
+// dirSize is the size of the files in the staging folder dir that
+// StagingLimit bounds: all but those kept after their upload for the merges
+// (capture.KeptName), which went up already and stay by a rule of their own.
 func dirSize(t *testing.T, dir string) int64 {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -30,6 +35,9 @@ func dirSize(t *testing.T, dir string) int64 {
 	}
 	var n int64
 	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), capture.KeptName("")) {
+			continue
+		}
 		if info, err := e.Info(); err == nil {
 			n += info.Size()
 		}
@@ -37,7 +45,8 @@ func dirSize(t *testing.T, dir string) int64 {
 	return n
 }
 
-// While the store is down under writes, the writes take as long as before,
+// While the store is down under writes, the writes take as long as before
+// (not counting the time the race detector holds every thread),
 // the WAL and the staging folder stay bounded, requests back off, and once
 // the store is back the replica restores to the database.
 func TestOutage(t *testing.T) {
@@ -46,6 +55,21 @@ func TestOutage(t *testing.T) {
 	cfg.SyncInterval = 20 * time.Millisecond
 	cfg.StagingLimit = 2 << 20
 	cfg.checkpointFrames = 1000
+	// What held the commits, for their bound and its failure: the stalls of
+	// the process, resets of the race detector among them, the calls on the
+	// files of the database and the staging over 5ms, the pauses of the
+	// collector and the requests to the store over 20ms.
+	var rec testrecord.Record
+	rec.Beat(t)
+	began := time.Now()
+	if cfg.api == nil {
+		api, _, err := cfg.store().open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.api = api
+	}
+	cfg.api = timedStore{cfg.api, &rec}
 	var stops atomic.Int64
 	cfg.OnError = func(err error) {
 		if errors.Is(err, ErrStagingFull) {
@@ -54,6 +78,9 @@ func TestOutage(t *testing.T) {
 		t.Logf("replica: %v", err)
 	}
 	name := filepath.Join(t.TempDir(), "x.db")
+	rec.IO(t, filepath.Dir(name))
+	capture.SetIOWatch(rec.IOWatch(filepath.Dir(name)))
+	t.Cleanup(func() { capture.SetIOWatch(nil, nil) })
 	r := newReplica(t, name, cfg)
 	db := openDB(t, name)
 	run(t, db, "CREATE TABLE t(x)")
@@ -61,7 +88,11 @@ func TestOutage(t *testing.T) {
 	// Writers, each commit timed, in phases.
 	var mu sync.Mutex
 	phase := 0
-	took := map[int][]time.Duration{}
+	type commit struct {
+		start time.Time
+		d     time.Duration
+	}
+	took := map[int][]commit{}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	var once sync.Once
@@ -85,7 +116,7 @@ func TestOutage(t *testing.T) {
 				}
 				d := time.Since(start)
 				mu.Lock()
-				took[phase] = append(took[phase], d)
+				took[phase] = append(took[phase], commit{start, d})
 				mu.Unlock()
 				time.Sleep(500 * time.Microsecond)
 			}
@@ -123,6 +154,7 @@ func TestOutage(t *testing.T) {
 		t.Fatalf("staging stopped %d times with the store up", n)
 	}
 	setPhase(1)
+	down := time.Now()
 	before := cnt.n.Load()
 	cnt.down.Store(1)
 	for i := range 30 {
@@ -158,15 +190,33 @@ func TestOutage(t *testing.T) {
 		s := r.Status()
 		t.Fatalf("staging never stopped at the limit: %d commits in the first 3s of the outage and %d after, %d before it, %d bytes pending, %d bytes in the staging folder", len(took[1]), len(took[3]), len(took[0]), s.Pending, dirSize(t, capture.StageDir(name)))
 	}
-	p99 := func(p int) time.Duration {
-		d := slices.Clone(took[p])
+	// A commit is timed without the time the race detector held the process
+	// as it reset its memory (testrecord.Beat), which holds every writer. It
+	// does so after a number of synchronizing events of the process, so the
+	// 3s of the outage, three times as long as the 1s before it and with more
+	// commits, get more of them. Without the race detector, there are none.
+	bare := func(c commit) time.Duration { return c.d - rec.ResetDuring(c.start, c.start.Add(c.d)) }
+	whole := func(c commit) time.Duration { return c.d }
+	p99 := func(p int, of func(commit) time.Duration) time.Duration {
+		d := make([]time.Duration, len(took[p]))
+		for i, c := range took[p] {
+			d[i] = of(c)
+		}
 		slices.Sort(d)
 		return d[len(d)*99/100]
 	}
-	t.Logf("p99 of a commit: %v up (%d), %v in the first 3s down (%d), %v back (%d); %d requests in those 3s, %d commits down after them until staging stopped",
-		p99(0), len(took[0]), p99(1), len(took[1]), p99(2), len(took[2]), requests, len(took[3]))
-	if p99(1) > 3*p99(0)+5*time.Millisecond {
-		t.Fatalf("p99 of a commit: %v with the store down, %v up", p99(1), p99(0))
+	t.Logf("p99 of a commit: %v up (%d), %v in the first 3s down (%d), %v back (%d); %d requests in those 3s, %d commits down after them until staging stopped; without the resets of the race detector: %v up, %v down",
+		p99(0, whole), len(took[0]), p99(1, whole), len(took[1]), p99(2, whole), len(took[2]), requests, len(took[3]), p99(0, bare), p99(1, bare))
+	if bound := 3*p99(0, bare) + 5*time.Millisecond; p99(1, bare) > bound {
+		rec.Pauses(began)
+		slow := slices.Clone(took[1])
+		slices.SortFunc(slow, func(a, b commit) int { return cmp.Compare(bare(b), bare(a)) })
+		var b strings.Builder
+		for _, c := range slow[:min(len(slow), 8)] {
+			fmt.Fprintf(&b, "\na commit %s into the outage took %s, %s without resets, during which:\n%s",
+				testrecord.MS(c.start.Sub(down)), testrecord.MS(c.d), testrecord.MS(bare(c)), rec.During(c.start, c.start.Add(c.d)))
+		}
+		t.Fatalf("p99 of a commit without the resets of the race detector: %v with the store down, %v up, over %v. The slowest down:%s", p99(1, bare), p99(0, bare), bound, b.String())
 	}
 	// Back: a Sync uploads what was staged, then the full copy that follows
 	// it, while the uploads in the background still wait to try again.

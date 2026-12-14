@@ -67,8 +67,9 @@ type event struct {
 	longest, gap time.Duration
 	// io says it is a read, write, sync or truncate of a file that took
 	// over 5ms (IO): IODuring counts it. under says it had not returned
-	// when last heard of (Receive).
-	io, under bool
+	// when last heard of (Receive). reset says it is a stall in which the
+	// race detector reset its memory (Beat): ResetDuring counts it.
+	io, under, reset bool
 }
 
 // Add adds an event from from to to.
@@ -156,9 +157,21 @@ func (r *Record) During(from, to time.Time) string {
 // counted: the time of a close or a detach holds waits for locks of the
 // process, and in WAL mode a commit or a checkpoint deletes no file.
 func (r *Record) IODuring(from, to time.Time) time.Duration {
+	return r.during(from, to, func(e event) bool { return e.io })
+}
+
+// ResetDuring is how much of the time from from to to the race detector
+// held the process as it reset its memory (Beat), each moment counted once.
+func (r *Record) ResetDuring(from, to time.Time) time.Duration {
+	return r.during(from, to, func(e event) bool { return e.reset })
+}
+
+// during is how much of the time from from to to the events that keep
+// were under way, each moment counted once however many were.
+func (r *Record) during(from, to time.Time, keep func(event) bool) time.Duration {
 	var in []event
 	for _, e := range r.all(time.Now()) {
-		if e.io && e.to.After(from) && e.from.Before(to) {
+		if keep(e) && e.to.After(from) && e.from.Before(to) {
 			in = append(in, e)
 		}
 	}
@@ -195,7 +208,9 @@ func MS(d time.Duration) string {
 // waited for a CPU as long as the span, is one in which the system did not
 // run the process. In one in which it ran, the Go runtime did not run the
 // heartbeat: the collector stopped every goroutine, or a timer came late.
-// It runs until t ends.
+// With the race detector on, a stall in which the memory of the process in
+// RAM fell by resetFall or more is one in which the race detector reset
+// its memory (linux only): ResetDuring counts it. It runs until t ends.
 func (r *Record) Beat(t testing.TB) {
 	t.Cleanup(r.StartBeat())
 }
@@ -214,6 +229,7 @@ func (r *Record) StartBeat() (stop func()) {
 		}
 		last, cpu := time.Now(), read(procstat.CPU)
 		waitAt, wait := last, read(procstat.Wait)
+		res := resident()
 		for {
 			select {
 			case <-done:
@@ -239,9 +255,18 @@ func (r *Record) StartBeat() (stop func()) {
 					}
 				}
 				waitAt, wait = now, waited
-				r.Add(last.Add(step), now, "the heartbeat stalled, %s (it used %s of CPU on %d procs, its threads waited for a CPU %s)", ran, c, procs, w)
+				e := event{from: last.Add(step), to: now, what: fmt.Sprintf("the heartbeat stalled, %s (it used %s of CPU on %d procs, its threads waited for a CPU %s)", ran, c, procs, w)}
+				was := res
+				if res = resident(); was >= 0 && res >= 0 && was-res >= resetFall {
+					e.what += fmt.Sprintf(", and its memory in RAM fell by %dMB: the race detector reset its shadow memory", (was-res)>>20)
+					e.reset = true
+				}
+				r.mu.Lock()
+				r.events = append(r.events, e)
+				r.mu.Unlock()
 			} else if now.Sub(waitAt) >= 10*time.Millisecond {
 				waitAt, wait = now, read(procstat.Wait)
+				res = resident()
 			}
 			last, cpu = now, used
 		}
@@ -251,6 +276,31 @@ func (r *Record) StartBeat() (stop func()) {
 		<-stopped
 	}
 }
+
+// resident is the memory of the process in RAM (procstat.Resident) with
+// the race detector on, -1 without it or when it cannot be read: Beat reads
+// it only to tell the stalls of the race detector.
+func resident() int64 {
+	if !raceBuild {
+		return -1
+	}
+	n, err := procstat.Resident()
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// resetFall is how far the memory of the process in RAM falls in a stall
+// for Beat to take it for a reset of the race detector. The race detector
+// (ThreadSanitizer) resets its clocks once they run out, after a number of
+// synchronizing events of the program: it maps its shadow memory anew,
+// which drops it from RAM, while the other threads wait for it. In TestOutage
+// on linux, amd64 with 4 cores, a reset held the process 25 to 75ms and
+// dropped 210 to 620MB. Other drops seen there were under 120MB, and out of
+// stalls: the collector gives memory back in the background, a little at a
+// time, and SQLite unmaps its spans of 256 KiB one by one.
+const resetFall = 128 << 20
 
 // ClockStep is how far apart readings of the clock of Go are at least: a
 // few nanoseconds on most systems, a tick of the system's timer (up to
