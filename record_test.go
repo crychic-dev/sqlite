@@ -30,6 +30,7 @@ type busyRecord struct {
 // connWaits is the run of waits a connection is in: those that follow each
 // other within 2ms are one, for one statement.
 type connWaits struct {
+	who      string // the connection, for the record
 	from, to time.Time
 	n        int
 	other    bool // its waits polled: another process held SQLite's lock
@@ -49,7 +50,7 @@ func recordBusy(t *testing.T, db *sql.DB, n int, rec *record) *busyRecord {
 			t.Fatal(err)
 		}
 		conns[i] = sc
-		w := &connWaits{}
+		w := &connWaits{who: "a connection of this process"}
 		b.conns = append(b.conns, w)
 		sc.Raw(func(dc any) error {
 			c := dc.(*conn)
@@ -84,9 +85,9 @@ func (w *connWaits) flush(rec *record) {
 		return
 	}
 	if w.other {
-		rec.Add(w.from, w.to, "a connection of this process holding its write lock was kept out by another process, %d waits", w.n)
+		rec.Add(w.from, w.to, "%s holding its write lock was kept out by another process, %d waits", w.who, w.n)
 	} else {
-		rec.Add(w.from, w.to, "a connection of this process waited in the busy handler for one of this process, %d waits", w.n)
+		rec.Add(w.from, w.to, "%s waited in the busy handler for one of its process, %d waits", w.who, w.n)
 	}
 	w.n = 0
 }

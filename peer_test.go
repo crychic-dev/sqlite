@@ -15,10 +15,14 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/internal/testrecord"
+	"github.com/liustack/sqlite/internal/vfs"
 )
 
 // The peer helper runs the statements it reads from its standard input, one
@@ -30,10 +34,18 @@ import (
 // watch the checkpoints the driver runs in its process (watchCheckpoints),
 // and each prints how many it saw and the longest, in nanoseconds, joined
 // by "|".
+//
+// With peerRecordEnv set, the helper sends what happened in it as it runs
+// (testrecord), mixed with what it prints: the waits of its connection in the
+// busy handler, its checkpoints, its calls on the files of the database over 5ms, the
+// stalls of the process and the pauses of the collector. The line
+// peerRecordEnd sends what is left, and the helper sends no more.
 const (
 	peerEnv         = "SQLITE_TEST_PEER_DB"
+	peerRecordEnv   = "SQLITE_TEST_PEER_RECORD"
 	peerDone        = "--done--"
 	peerCheckpoints = "--checkpoints--"
+	peerRecordEnd   = "--record-end--"
 )
 
 // PeerEnv and PeerHelper are for TestMain, which is in the other test package.
@@ -43,6 +55,10 @@ var PeerHelper = peerHelper
 
 func peerHelper(dsn string) int {
 	ctx := context.Background()
+	var rec *peerRecord
+	if os.Getenv(peerRecordEnv) != "" {
+		rec = startPeerRecord(dsn)
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		fmt.Println(err)
@@ -52,12 +68,23 @@ func peerHelper(dsn string) int {
 	var watch *checkpointWatch
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
-		if in.Text() == peerCheckpoints {
+		switch in.Text() {
+		case peerCheckpoints:
 			if watch == nil {
 				watch = watchCheckpoints("")
+				if rec != nil {
+					watch.recordTo(&rec.Record)
+				}
 			}
 			c := watch.now()
 			fmt.Printf("%d|%d\n%s\n", c.n, int64(c.longest), peerDone)
+			continue
+		case peerRecordEnd:
+			if rec != nil {
+				rec.end()
+				rec = nil
+			}
+			fmt.Println(peerDone)
 			continue
 		}
 		// A connection that failed is dropped by database/sql: the next
@@ -67,6 +94,9 @@ func peerHelper(dsn string) int {
 				fmt.Printf("error: %v\n%s\n", err, peerDone)
 				conn = nil
 				continue
+			}
+			if rec != nil {
+				rec.watch(conn)
 			}
 		}
 		if err := peerRun(ctx, conn, in.Text()); err != nil {
@@ -78,6 +108,47 @@ func peerHelper(dsn string) int {
 	}
 	return 0
 }
+
+// A peerRecord is what the peer helper sends of what happened in it
+// (peerRecordEnv).
+type peerRecord struct {
+	testrecord.Record
+	stop func()
+}
+
+// startPeerRecord starts the record of the peer helper of dsn: the stalls of
+// the process, the calls on the files in the directory of the database, and
+// what is added later, sent on the standard output each 5ms.
+func startPeerRecord(dsn string) *peerRecord {
+	r := &peerRecord{}
+	name, _, _ := strings.Cut(strings.TrimPrefix(dsn, "file:"), "?")
+	vfs.SetIOWatch(r.IOWatch(filepath.Dir(name)))
+	stopBeat := r.StartBeat()
+	stopSend := r.SendAs(os.Stdout, "the other process: ")
+	r.stop = func() {
+		stopBeat()
+		stopSend()
+	}
+	return r
+}
+
+// watch has the record tell of the waits of sc in the busy handler.
+func (r *peerRecord) watch(sc *sql.Conn) {
+	w := &connWaits{who: "its connection"}
+	sc.Raw(func(dc any) error {
+		c := dc.(*conn)
+		c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+			start := time.Now()
+			again, polled := c.busyWait(sleep, late, interrupted)
+			w.note(&r.Record, start, time.Now(), polled)
+			return again, polled
+		}, c.noteLock)
+		return nil
+	})
+}
+
+// end sends what is left, and stops the record.
+func (r *peerRecord) end() { r.stop() }
 
 func peerRun(ctx context.Context, conn *sql.Conn, q string) error {
 	rows, err := conn.QueryContext(ctx, q)
@@ -114,6 +185,9 @@ type peer struct {
 	in      io.WriteCloser
 	out     *bufio.Reader
 	stopped bool
+	// rec, when not nil, gets what the peer sends of what happened in it
+	// (startPeerRecorded).
+	rec *record
 }
 
 // peerKinds are the peers the machine has.
@@ -134,6 +208,23 @@ func startPeer(t *testing.T, kind, path string) *peer {
 // startPeerDSN starts a peer that opens path, the driver with dsn.
 func startPeerDSN(t *testing.T, kind, path, dsn string) *peer {
 	t.Helper()
+	return startPeerEnv(t, kind, path, dsn)
+}
+
+// startPeerRecorded starts a peer of this driver that opens dsn, with env
+// added to its environment, and sends rec what happened in it
+// (peerRecordEnv), each event told as of the other process.
+func startPeerRecorded(t *testing.T, path, dsn string, rec *record, env ...string) *peer {
+	t.Helper()
+	p := startPeerEnv(t, "driver", path, dsn, append(env, peerRecordEnv+"=1")...)
+	p.rec = rec
+	return p
+}
+
+// startPeerEnv starts a peer that opens path, the driver with dsn and env
+// added to its environment.
+func startPeerEnv(t *testing.T, kind, path, dsn string, env ...string) *peer {
+	t.Helper()
 	var cmd *exec.Cmd
 	if kind == "sqlite3" {
 		// It waits for a lock as long as this driver does by default (5 s):
@@ -149,6 +240,7 @@ func startPeerDSN(t *testing.T, kind, path, dsn string) *peer {
 		cmd = exec.Command(exe)
 		// Every goroutine in the dump of a peer that hangs (stop).
 		cmd.Env = append(os.Environ(), peerEnv+"="+dsn, "GOTRACEBACK=all")
+		cmd.Env = append(cmd.Env, env...)
 	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -183,12 +275,21 @@ func (p *peer) do(q string) string {
 		if err != nil {
 			p.t.Fatalf("peer: %s: %v after %q", q, err, b.String())
 		}
+		if p.rec != nil && p.rec.Receive(strings.TrimSuffix(line, "\n")) {
+			continue
+		}
 		if line == peerDone+"\n" {
 			break
 		}
 		b.WriteString(line)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// endRecord has the peer send the rest of its record, and no more.
+func (p *peer) endRecord() {
+	p.t.Helper()
+	p.want(peerRecordEnd, "")
 }
 
 // many runs q n times in the peer with no pause in between: they are sent
@@ -219,6 +320,9 @@ func (p *peer) many(q string, n int) (printed []string, slowest time.Duration) {
 			line, err := p.out.ReadString('\n')
 			if err != nil {
 				p.t.Fatalf("peer: %s, %d of %d: %v after %q", q, i, n, err, b.String())
+			}
+			if p.rec != nil && p.rec.Receive(strings.TrimSuffix(line, "\n")) {
+				continue
 			}
 			if line == peerDone+"\n" {
 				break
