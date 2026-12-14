@@ -210,6 +210,8 @@ type stopped struct {
 	reindex bool
 	// wiped says settle emptied the -shm before a cut that then failed.
 	wiped bool
+	// truncated says the cut was made and noted, and only its sync failed.
+	truncated bool
 }
 
 // index is what the cut needs of a WAL index: its header, which every commit
@@ -385,6 +387,10 @@ func (s *stopped) settle(name string, fd int) bool {
 // there is none or a node of the process maps it: the node empties it when
 // it closes.
 func (s *stopped) cut(name string, fd, shm int) bool {
+	if s.truncated {
+		// The cut is made and noted: only its sync is left.
+		return syncCut(fd) == nil
+	}
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil {
 		return false
@@ -414,11 +420,18 @@ func (s *stopped) cut(name string, fd, shm int) bool {
 		idx = &s.idx
 	}
 	c := noteCut(name, fd, st.Size, s.at, idx)
-	if retry(func() error { return unix.Ftruncate(fd, s.at) }) != nil || fullFsync(fd, true) != nil {
+	if retry(func() error { return unix.Ftruncate(fd, s.at) }) != nil {
 		return false
 	}
+	// The frames are gone from the file as from the page cache: the cut is
+	// noted now, once, whether its sync works or is tried again.
+	s.truncated = true
 	addCut(name, c)
-	return true
+	// settle then knows the WAL as the cut left it.
+	if unix.Fstat(fd, &s.wal) != nil {
+		return false
+	}
+	return syncCut(fd) == nil
 }
 
 // A WALCut is a cut of a stopped WAL (TakeWALCuts): the salts in the header
@@ -672,3 +685,7 @@ func (f *File) stopWAL() {
 		unix.Close(fd)
 	}
 }
+
+// syncCut syncs the WAL of the descriptor fd after its cut. A test makes it
+// fail.
+var syncCut = func(fd int) error { return fullFsync(fd, true) }

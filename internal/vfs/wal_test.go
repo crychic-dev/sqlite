@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -523,5 +524,58 @@ func TestWALCutKeepsCopied(t *testing.T) {
 				t.Fatalf("Size = %d, %d, want %d", n, rc, c.size)
 			}
 		})
+	}
+}
+
+// A cut whose sync fails is noted once, as the truncate made it, and the
+// sync is tried again before the WAL opens.
+func TestWALCutSyncFailsThenWorks(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "test.db-wal")
+	db := strings.TrimSuffix(name, "-wal")
+	f, rc := openWAL(t, name)
+	if rc != OK {
+		t.Fatalf("Open = %d", rc)
+	}
+	f.WriteAt(bytes.Repeat([]byte{1}, 100), 0)
+	if rc := f.Sync(SyncNormal); rc != OK {
+		t.Fatalf("Sync = %d", rc)
+	}
+	f.WriteAt(bytes.Repeat([]byte{2}, 50), 100)
+	TakeWALCuts(db)
+
+	var syncs atomic.Int32
+	old := syncCut
+	syncCut = func(fd int) error {
+		if syncs.Add(1) == 1 {
+			return unix.EIO
+		}
+		return old(fd)
+	}
+	t.Cleanup(func() { syncCut = old })
+	SetFault(func(path string, op Op) int {
+		if op == OpSync {
+			return IOErrFsync
+		}
+		return OK
+	})
+	rc = f.Sync(SyncNormal)
+	SetFault(nil)
+	if rc != IOErrFsync {
+		t.Fatalf("Sync = %d", rc)
+	}
+	f.Close()
+	g, rc := openWAL(t, name)
+	if rc != OK {
+		t.Fatalf("Open once the sync of the cut works = %d", rc)
+	}
+	defer g.Close()
+	if n, rc := g.Size(); rc != OK || n != 100 {
+		t.Fatalf("Size = %d, %d, want the WAL cut at 100", n, rc)
+	}
+	if n := syncs.Load(); n != 2 {
+		t.Errorf("the cut was synced %d times, want 2: once that failed, once again", n)
+	}
+	if cuts := TakeWALCuts(db); len(cuts) != 1 {
+		t.Errorf("%d cuts noted, want 1", len(cuts))
 	}
 }
