@@ -531,6 +531,13 @@ func (c *Capturer) open(ctx context.Context) error {
 	if err := os.MkdirAll(c.dir, 0o755); err != nil {
 		return err
 	}
+	// A file staged by a process killed before it synced the folder has a
+	// name that a power loss may still take, and the folders may be new.
+	// The start may upload what is staged (an empty database fills after
+	// it): the names are synced first.
+	if err := syncUp(c.path); err != nil {
+		return err
+	}
 	// A snapshot left by an earlier process is not uploaded: after a
 	// restart its TXIDs may name other states.
 	if err := os.RemoveAll(SnapshotDir(c.path)); err != nil {
@@ -558,11 +565,6 @@ func (c *Capturer) open(ctx context.Context) error {
 	c.started = err == nil
 	c.unpin()
 	if err != nil {
-		return err
-	}
-	// The last staged file may be from before a crash that left its name
-	// unsynced, and the folders may be new.
-	if err := syncUp(c.path); err != nil {
 		return err
 	}
 	c.setDurable(c.txid)
