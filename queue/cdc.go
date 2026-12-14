@@ -80,6 +80,12 @@ func (q *Queue) gen() int64 {
 	return q.cdc.Gen
 }
 
+// genSQL is the expression of a statement that gives the generation of the
+// queue ?1 in the table of queues, 0 when it has no row.
+func (q *Queue) genSQL() string {
+	return `coalesce((SELECT gen FROM ` + q.queues + ` WHERE queue = ?1), 0)`
+}
+
 // stoppedError is the error of a queue of package cdc no longer watched
 // with the generation it was given.
 func (q *Queue) stoppedError() error {
@@ -96,7 +102,7 @@ func (q *Queue) stopped(ctx context.Context, db interface {
 		return nil
 	}
 	var gen int64
-	err := db.QueryRowContext(ctx, `SELECT coalesce((SELECT gen FROM `+q.queues+` WHERE queue = ?1), 0)`, q.name).Scan(&gen)
+	err := db.QueryRowContext(ctx, `SELECT `+q.genSQL(), q.name).Scan(&gen)
 	switch {
 	case err != nil:
 		return err

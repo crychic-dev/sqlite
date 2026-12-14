@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -112,32 +113,41 @@ func (q *Queue) Subscription(ctx context.Context, name string) (*Subscription, e
 // default one may while the queue has no named subscription and is not
 // one without a default subscription. Neither may on the queue of a table
 // that package cdc no longer watches (ErrStopped).
+//
+// One statement reads the generation of the queue and its subscriptions,
+// so that both are of one state of the database. Unwatch of package cdc
+// stops the watch in one transaction and removes the subscriptions in a
+// later one: read apart, the watch could look on and the subscription
+// removed, and check would blame Unsubscribe.
 func (s *Subscription) check(ctx context.Context) (gone, err error) {
 	q := s.q
-	if err := q.stopped(ctx, q.db); err != nil {
-		if errors.Is(err, ErrStopped) {
-			return err, nil
-		}
-		return nil, err
-	}
-	if s.name != "" {
-		var there bool
-		if err := q.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3)`,
-			q.name, s.name, s.declared).Scan(&there); err != nil {
-			return nil, err
-		}
-		if !there {
-			return fmt.Errorf("queue: subscription %q of queue %q was removed (Unsubscribe)", s.name, q.name), nil
-		}
-		return nil, nil
-	}
+	var gen int64
+	var there bool
 	var named sql.NullString
 	var noDefault int
-	if err := q.db.QueryRowContext(ctx, `SELECT (SELECT group_concat(sub, ', ' ORDER BY sub) FROM `+q.subs+` WHERE queue = ?1),
-		coalesce((SELECT no_default FROM `+q.queues+` WHERE queue = ?1), 0)`, q.name).Scan(&named, &noDefault); err != nil {
+	if s.name != "" {
+		err = q.db.QueryRowContext(ctx, `SELECT `+q.genSQL()+`,
+			EXISTS (SELECT 1 FROM `+q.subs+` WHERE queue = ?1 AND sub = ?2 AND declared_at = ?3)`,
+			q.name, s.name, s.declared).Scan(&gen, &there)
+	} else {
+		err = q.db.QueryRowContext(ctx, `SELECT `+q.genSQL()+`,
+			(SELECT group_concat(sub, ', ' ORDER BY sub) FROM `+q.subs+` WHERE queue = ?1),
+			coalesce((SELECT no_default FROM `+q.queues+` WHERE queue = ?1), 0)`,
+			q.name).Scan(&gen, &named, &noDefault)
+	}
+	if err != nil {
 		return nil, err
 	}
+	if h := checkHook.Load(); h != nil {
+		(*h)()
+	}
 	switch {
+	case q.cdc != nil && gen != q.cdc.Gen:
+		return q.stoppedError(), nil
+	case s.name != "" && !there:
+		return fmt.Errorf("queue: subscription %q of queue %q was removed (Unsubscribe)", s.name, q.name), nil
+	case s.name != "":
+		return nil, nil
 	case noDefault != 0:
 		return fmt.Errorf("queue: queue %q has no default subscription: Subscribe gives a subscription to handle", q.name), nil
 	case named.Valid:
@@ -145,6 +155,9 @@ func (s *Subscription) check(ctx context.Context) (gone, err error) {
 	}
 	return nil, nil
 }
+
+// checkHook, when set by a test, is called by check after its statement.
+var checkHook atomic.Pointer[func()]
 
 // usable fails when the subscription may not be used (check).
 func (s *Subscription) usable(ctx context.Context) error {
