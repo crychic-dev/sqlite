@@ -1294,3 +1294,42 @@ func stoppedWALKeepsOtherProcessSync(t *testing.T, kind string, after bool) {
 		t.Fatalf("%d rows in u, want the 1 another process committed with synchronous=FULL", n)
 	}
 }
+
+// A process that opens a WAL with frames in it, as after a crash, builds
+// the WAL index itself: that is no commit of another process, and a failed
+// sync after its own commits still cuts them.
+func TestStoppedWALCutAfterRecovery(t *testing.T) {
+	path := mPath(t)
+	db := mOpen(t, "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(0)")
+	mExec(t, db, `CREATE TABLE t(v)`)
+	mExec(t, db, `INSERT INTO t VALUES (1)`)
+	// As a crash leaves them: the WAL with its frames, no WAL index.
+	crashed := filepath.Join(t.TempDir(), "c.db")
+	for _, suffix := range []string{"", "-wal"} {
+		b, err := os.ReadFile(path + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(crashed+suffix, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	db = mOpen(t, "file:"+crashed+"?_pragma=synchronous(NORMAL)&_pragma=wal_autocheckpoint(0)")
+	db.SetMaxOpenConns(1)
+	if n := mCount(t, db, `SELECT count(*) FROM t`); n != 1 {
+		t.Fatalf("%d rows after the crash, want 1", n)
+	}
+	// Not synced.
+	mExec(t, db, `INSERT INTO t VALUES (2)`)
+	failed := failSyncOnce(t, "-wal")
+	if _, err := db.Exec(`PRAGMA wal_checkpoint`); err == nil || !failed() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed())
+	}
+	db.Close()
+	db = mOpen(t, "file:"+crashed)
+	if n := mCount(t, db, `SELECT count(*) FROM t`); n != 1 {
+		t.Fatalf("%d rows, want the 1 synced: the commit since the last good sync was not cut", n)
+	}
+}

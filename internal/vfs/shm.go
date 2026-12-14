@@ -77,15 +77,10 @@ type shmNode struct {
 		salts     [8]byte
 		attempted uint32
 	}
-	// last is the header of the WAL index (its first 48 bytes) as the
-	// process last let WAL_WRITE_LOCK go, or as it mapped the index first:
-	// SQLite writes that header only under WAL_WRITE_LOCK, and every commit
-	// changes it. lastOK says it was read whole. Under slots[0].mu. See
-	// foreignCommit.
-	last   [48]byte
-	lastOK bool
-	// wal is the name of the WAL of the database.
-	wal string
+	// trust is what the process knows of the commits to the WAL of the
+	// database, kept as long as the WAL or a node of the database is in the
+	// process. See foreignCommit.
+	trust *walTrust
 	// index is the start of region 0 once it is mapped: the two copies of
 	// the header of the WAL index. It stays mapped until the node closes.
 	index atomic.Pointer[[96]byte]
@@ -328,10 +323,8 @@ func (node *shmNode) mapRegions(want, size, perMap int, extend bool) int {
 		node.maps = append(node.maps, m)
 		if len(node.maps) == 1 {
 			node.index.Store((*[96]byte)(p))
-			// A commit of another process from now on is told from the
-			// header as it is now.
 			node.slots[0].mu.Lock()
-			node.last, node.lastOK = node.header()
+			node.trust.mapped(node.header())
 			node.slots[0].mu.Unlock()
 		}
 		for i := range perMap {
@@ -377,7 +370,7 @@ func newShmNode(f *File, id fileID) (*shmNode, int) {
 		return nil, IOErrFstat
 	}
 	mode := uint32(f.st.Mode) & 0777
-	node := &shmNode{id: id, path: f.path + "-shm", wal: f.path + "-wal", fd: -1}
+	node := &shmNode{id: id, path: f.path + "-shm", fd: -1}
 
 	// As os_unix, readonly_shm=1 opens it for reading only at once, and
 	// one that cannot be written is opened for reading only.
@@ -404,6 +397,7 @@ func newShmNode(f *File, id fileID) (*shmNode, int) {
 		return nil, rc
 	}
 	node.unlocked = rc == ReadOnlyCantInit
+	node.trust = holdTrust(id)
 	node.timer = time.AfterFunc(time.Hour, node.releaseIdle)
 	node.timer.Stop()
 	return node, rc
@@ -695,7 +689,7 @@ func (node *shmNode) writeLockAsExclusive(held bool) {
 	case held:
 		node.foreignCommit()
 	default:
-		node.last, node.lastOK = node.header()
+		node.trust.left(node.header())
 	}
 }
 
@@ -813,7 +807,7 @@ func (node *shmNode) unlockExcl(mask uint16) (first error) {
 		}
 		if lo == 0 {
 			// WAL_WRITE_LOCK, before another process can take it.
-			node.last, node.lastOK = node.header()
+			node.trust.left(node.header())
 		}
 		typ, state := int16(unix.F_UNLCK), int32(0)
 		if hi-lo == 1 && shmReadSlots&(1<<lo) != 0 && !node.others.Load() {
@@ -988,9 +982,11 @@ func (f *File) ShmUnmap(remove bool) int {
 		node.timer.Stop()
 	}
 	node.mu.Unlock()
+	node.index.Store(nil)
 	for _, m := range node.maps {
 		unix.MunmapPtr(m.addr, m.size)
 	}
+	node.trust.release()
 	if node.alone {
 		// To 3 bytes, as the first process to open it does (see lockDMS):
 		// a process that was about to take the DMS lock for reading, having
@@ -1044,14 +1040,8 @@ func (node *shmNode) header() (h [48]byte, ok bool) {
 
 // foreignCommit looks, as a connection of the process takes
 // WAL_WRITE_LOCK, whether another process committed since the process last
-// let it go: the header of the WAL index is not as it was then, or either
-// was not read. It notes that in the WAL of the process (wal.foreign): a
-// failed sync then cuts nothing (learn in wal_unix.go). slots[0].mu is
-// held, and the lock is had in the kernel.
+// let it go (walTrust.took). slots[0].mu is held, and the lock is had in
+// the kernel.
 func (node *shmNode) foreignCommit() {
-	h, ok := node.header()
-	if ok && node.lastOK && h == node.last {
-		return
-	}
-	foreignWAL(node.wal)
+	node.trust.took(node.header())
 }

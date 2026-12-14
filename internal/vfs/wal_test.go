@@ -463,6 +463,17 @@ func TestWALCutKeepsCopied(t *testing.T) {
 			if rc != OK {
 				t.Fatalf("Open = %d", rc)
 			}
+			if c.own == "exclusive first" {
+				// Before the frames not synced: a WAL index the process maps
+				// again and finds empty then may hold commits of another
+				// process, and nothing would be cut.
+				db.ShmUnmap(false)
+				lockT(t, "SHARED", db.Lock(LockShared), OK)
+				lockT(t, "EXCLUSIVE", db.Lock(LockExclusive), OK)
+				// The first to open the -shm empties it.
+				shmMapT(t, db, 0, true)
+				writeIndex(t, db, strings.TrimSuffix(name, "-wal")+"-shm", c.index)
+			}
 			// The header and one frame are synced, two more frames are not.
 			f.WriteAt(hdr, 0)
 			f.WriteAt(make([]byte, frame), 32)
@@ -476,12 +487,6 @@ func TestWALCutKeepsCopied(t *testing.T) {
 					lockT(t, "SHARED", db.Lock(LockShared), OK)
 					lockT(t, "EXCLUSIVE", db.Lock(LockExclusive), OK)
 				case "exclusive first":
-					db.ShmUnmap(false)
-					lockT(t, "SHARED", db.Lock(LockShared), OK)
-					lockT(t, "EXCLUSIVE", db.Lock(LockExclusive), OK)
-					// The first to open the -shm empties it.
-					shmMapT(t, db, 0, true)
-					writeIndex(t, db, strings.TrimSuffix(name, "-wal")+"-shm", c.index)
 				default:
 					lockT(t, "checkpoint lock", db.ShmLock(1, 1, ShmLock|ShmExclusive), OK)
 				}
@@ -587,5 +592,120 @@ func TestWALCutSyncFailsThenWorks(t *testing.T) {
 	}
 	if cuts := TakeWALCuts(db); len(cuts) != 1 {
 		t.Errorf("%d cuts noted, want 1", len(cuts))
+	}
+}
+
+// A commit of another process is seen also when the WAL index of the
+// process is unmapped and mapped again while the WAL stays open with
+// frames not synced: the header the process left is kept with the WAL, not
+// with the mapping, and the WAL is not cut.
+func TestWALForeignAcrossShmNodes(t *testing.T) {
+	const frame = 24 + 512
+	hdr := walHeader("12345678")
+	db, name := sharedWAL(t, walIndex(hdr, 0, 0))
+	dbName := strings.TrimSuffix(name, "-wal")
+	f, rc := openWAL(t, name)
+	if rc != OK {
+		t.Fatalf("Open = %d", rc)
+	}
+	f.WriteAt(hdr, 0)
+	f.WriteAt(make([]byte, frame), 32)
+	if rc := f.Sync(SyncNormal); rc != OK {
+		t.Fatalf("Sync = %d", rc)
+	}
+	// Not synced: a commit of this process.
+	f.WriteAt(make([]byte, frame), 32+frame)
+	writeIndex(t, db, dbName+"-shm", walIndex(hdr, 0, 0))
+
+	// Another process commits, and keeps the -shm open.
+	gone := otherProcess(t, dbName)
+	other := walIndex(hdr, 0, 0)
+	other[8], other[48+8] = 7, 7 // iChange
+	writeAt(t, dbName+"-shm", other, 0)
+
+	// The last mapping of the process goes, and a new one comes, while
+	// the WAL stays open.
+	db.ShmUnmap(false)
+	db2 := openT(t, dbName, mainDB)
+	shmMapT(t, db2, 0, false)
+	gone()
+
+	SetFault(func(path string, op Op) int {
+		if op == OpSync {
+			return IOErrFsync
+		}
+		return OK
+	})
+	rc = f.Sync(SyncNormal)
+	SetFault(nil)
+	if rc != IOErrFsync {
+		t.Fatalf("Sync = %d", rc)
+	}
+	f.Close()
+	g, rc := openWAL(t, name)
+	if rc != OK {
+		t.Fatalf("Open = %d", rc)
+	}
+	defer g.Close()
+	if n, rc := g.Size(); rc != OK || n != 32+2*frame {
+		t.Fatalf("Size = %d, %d, want %d: the WAL was cut over a commit of another process", n, rc, 32+2*frame)
+	}
+}
+
+// On a file system that does not tell case, a database opened by two
+// names that differ in case has one WAL and one WAL index in the process:
+// a commit of another process that a connection of either name sees goes
+// to the WAL all the same.
+func TestWALForeignOtherCase(t *testing.T) {
+	const frame = 24 + 512
+	hdr := walHeader("12345678")
+	dir := t.TempDir()
+	name := filepath.Join(dir, "test.db-wal")
+	upper := filepath.Join(dir, "TEST.db")
+	f, rc := openWAL(t, name)
+	if rc != OK {
+		t.Fatalf("Open = %d", rc)
+	}
+	defer f.Close()
+	if _, err := os.Stat(upper); err != nil {
+		t.Skip("the file system tells case")
+	}
+	db := openT(t, upper, mainDB)
+	shmMapT(t, db, 0, true)
+	writeIndex(t, db, upper+"-shm", walIndex(hdr, 0, 0))
+	f.WriteAt(hdr, 0)
+	f.WriteAt(make([]byte, frame), 32)
+	if rc := f.Sync(SyncNormal); rc != OK {
+		t.Fatalf("Sync = %d", rc)
+	}
+	// Not synced: a commit of this process.
+	f.WriteAt(make([]byte, frame), 32+frame)
+	// Another process commits, and this process takes the write lock
+	// after it and lets it go.
+	other := walIndex(hdr, 0, 0)
+	other[8], other[48+8] = 7, 7 // iChange
+	writeAt(t, upper+"-shm", other, 0)
+	lockT(t, "WAL_WRITE_LOCK", db.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "WAL_WRITE_LOCK unlock", db.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+
+	SetFault(func(path string, op Op) int {
+		if op == OpSync {
+			return IOErrFsync
+		}
+		return OK
+	})
+	rc = f.Sync(SyncNormal)
+	SetFault(nil)
+	if rc != IOErrFsync {
+		t.Fatalf("Sync = %d", rc)
+	}
+	f.Close()
+	g, rc := openWAL(t, name)
+	if rc != OK {
+		t.Fatalf("Open = %d", rc)
+	}
+	defer g.Close()
+	if n, rc := g.Size(); rc != OK || n != 32+2*frame {
+		t.Fatalf("Size = %d, %d, want %d: the WAL was cut over a commit of another process", n, rc, 32+2*frame)
 	}
 }
