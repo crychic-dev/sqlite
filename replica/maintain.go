@@ -6,6 +6,7 @@
 package replica
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -283,38 +284,52 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 }
 
 // make runs the merges and the snapshot due at now on base, and gives the
-// files it uploaded. They are not named yet.
+// files it uploaded. They are not named yet. A merge that fails stops the
+// merges after it. The snapshot due is still taken when a file went up
+// before the failure, so that a merge the store keeps refusing does not
+// hold back the snapshots. With nothing up, the store may be down, and
+// the snapshot, a read of the whole database, waits for the next pass.
 func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time) ([]history.File, error) {
 	var out []history.File
 	if err := r.cleanMerged(base); err != nil {
 		return nil, err
 	}
+	mergeErr := r.mergesDue(ctx, base, now, &out)
+	if mergeErr != nil && len(out) == 0 {
+		return out, mergeErr
+	}
+	if due, ok := r.snapshotDue(base); ok && !now.Before(due) {
+		f, err := r.snapshot(ctx, base)
+		if err != nil {
+			return out, errors.Join(mergeErr, err)
+		}
+		if f.Max > 0 {
+			out = append(out, f)
+		}
+	}
+	return out, mergeErr
+}
+
+// mergesDue runs the merges due at now on base, adding each file it
+// uploads to out, until one fails.
+func (r *replicator) mergesDue(ctx context.Context, base history.Meta, now time.Time, out *[]history.File) error {
 	for _, level := range []int{history.L1, history.L2} {
 		if now.Before(r.mergeDue(base, level)) {
 			continue
 		}
 		merges, err := base.Merges(level, nil)
 		if err != nil {
-			return out, err
+			return err
 		}
 		for _, m := range merges {
 			f, err := r.merge(ctx, base, m)
 			if err != nil {
-				return out, err
+				return err
 			}
-			out = append(out, f)
+			*out = append(*out, f)
 		}
 	}
-	if due, ok := r.snapshotDue(base); ok && !now.Before(due) {
-		f, err := r.snapshot(ctx, base)
-		if err != nil {
-			return out, err
-		}
-		if f.Max > 0 {
-			out = append(out, f)
-		}
-	}
-	return out, nil
+	return nil
 }
 
 // nextDue is when work is due next, from what the replica holds now.
@@ -577,6 +592,11 @@ func fileSHA256(name string) (history.Digest, error) {
 	return history.Digest(h.Sum(nil)), nil
 }
 
+// mergedKept is the most L1 files mergedDir keeps, two hours of them: past
+// it, or past StagingLimit bytes, the oldest go, and the merge into L2
+// downloads them.
+const mergedKept = 120
+
 // mergedName is the file in mergedDir of the L1 file of SHA-256 sum.
 func mergedName(name string, sum history.Digest) string {
 	return filepath.Join(mergedDir(name), hex.EncodeToString(sum[:])+".lsr")
@@ -595,7 +615,9 @@ func (r *replicator) keepMerged(name string, sum history.Digest) {
 }
 
 // cleanMerged removes from mergedDir the files that are not of the L1
-// files of base no L2 holds yet: those the merges into L2 read.
+// files of base no L2 holds yet, those the merges into L2 read, and of
+// these the oldest past mergedKept files or StagingLimit bytes, so that a
+// merge into L2 that keeps failing does not fill the disk.
 func (r *replicator) cleanMerged(base history.Meta) error {
 	entries, err := os.ReadDir(mergedDir(r.name))
 	if errors.Is(err, os.ErrNotExist) {
@@ -603,12 +625,23 @@ func (r *replicator) cleanMerged(base history.Meta) error {
 	} else if err != nil {
 		return err
 	}
-	keep := map[string]bool{}
+	var wanted []history.File
 	start := base.MergeStart(history.L2)
 	for _, f := range base.Manifest.Files {
 		if f.Level == history.L1 && f.Min > start {
-			keep[filepath.Base(mergedName(r.name, f.SHA256))] = true
+			wanted = append(wanted, f)
 		}
+	}
+	// Newest first: the oldest go past the bounds.
+	slices.SortFunc(wanted, func(a, b history.File) int { return cmp.Compare(b.Min, a.Min) })
+	keep := map[string]bool{}
+	var bytes int64
+	for _, f := range wanted {
+		if len(keep) == mergedKept || bytes+f.Size > r.opt.stagingLimit {
+			break
+		}
+		keep[filepath.Base(mergedName(r.name, f.SHA256))] = true
+		bytes += f.Size
 	}
 	for _, e := range entries {
 		if !keep[e.Name()] {

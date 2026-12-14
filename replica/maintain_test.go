@@ -1179,3 +1179,71 @@ func TestOrphanSweepStopsAtEpoch(t *testing.T) {
 		t.Fatalf("listed %d keys of the epochs before %d, %d of it", before, epoch, this)
 	}
 }
+
+// With every upload of an L2 refused, the L1 files kept for the merges
+// into L2 stay within their bounds, by count and by bytes (StagingLimit),
+// and the snapshot due still goes up.
+func TestMergedBoundedL2Fails(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int64
+	}{
+		{"by count", 0},
+		{"by bytes", 48 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			if cfg.mem == nil {
+				t.Skip("makes the store in memory refuse the L2 files")
+			}
+			cfg = cfg.with(Retention(2 * time.Hour))
+			if tc.limit > 0 {
+				cfg = cfg.with(StagingLimit(tc.limit))
+			}
+			cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
+				if q.Op == "PUT" && strings.Contains(q.Key, "/2/") {
+					return s3mem.Fault{Action: s3mem.Fail, Status: 400, Code: "EntityTooLarge"}
+				}
+				return s3mem.Fault{}
+			})
+			m := newMaintained(t, cfg)
+			dir := mergedDir(m.name)
+			start := m.clock.Now()
+			most, mostBytes := 0, int64(0)
+			for i := range 200 {
+				run(t, m.r.db, fmt.Sprintf("INSERT INTO t VALUES (randomblob(%d))", 200+i%7*40))
+				syncNow(t, m.r)
+				m.clock.Add(time.Minute)
+				m.r.maintain(context.Background()) // fails at each merge into L2
+				entries, err := os.ReadDir(dir)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+				var bytes int64
+				for _, e := range entries {
+					info, err := e.Info()
+					if err != nil {
+						t.Fatal(err)
+					}
+					bytes += info.Size()
+				}
+				most, mostBytes = max(most, len(entries)), max(mostBytes, bytes)
+			}
+			v := meta(t, m.cfg)
+			t.Logf("at most %d merged files kept, %d bytes, files by level %v", most, mostBytes, levels(v))
+			if lv := levels(v); lv[1] < 150 || lv[2] != 0 {
+				t.Fatalf("files by level %v", lv)
+			}
+			if most > mergedKept+2 {
+				t.Fatalf("%d merged files kept", most)
+			}
+			if tc.limit > 0 && mostBytes > tc.limit+8<<10 {
+				t.Fatalf("%d bytes of merged files kept, the limit is %d", mostBytes, tc.limit)
+			}
+			snaps := v.Snapshots()
+			if newest := snaps[len(snaps)-1]; time.UnixMilli(newest.Made).Before(start.Add(time.Hour)) {
+				t.Fatalf("no snapshot since %v while the L2 files failed: the newest was made %v", start, time.UnixMilli(newest.Made))
+			}
+		})
+	}
+}
