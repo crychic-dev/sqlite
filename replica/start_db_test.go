@@ -1752,3 +1752,66 @@ func TestStartFillTakenOver(t *testing.T) {
 		t.Fatal("the lock of the staging folder went with the Start that found the takeover")
 	}
 }
+
+// A staged file whose name an earlier process left unsynced (killed before
+// the sync of the staging folder) is uploaded by the fill of an empty
+// database only once the folder is synced: before, a power loss could take
+// the name of a file the replica already names.
+func TestFillAfterKilledBeforeDirSync(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	r := newReplica(t, name, cfg)
+	dir := capture.StageDir(realPath(t, name))
+	run(t, r.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	cnt.down.Store(1)
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	if err := r.Sync(context.Background()); err == nil {
+		t.Fatal("Sync with the store down")
+	}
+	staged := r.c.Durable()
+	if staged <= r.Status().Uploaded {
+		t.Fatalf("staged %d, uploaded %d", staged, r.Status().Uploaded)
+	}
+	r.Close()
+	for _, s := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(name + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	var mu sync.Mutex
+	var seen []string
+	capture.SetTrace(func(c capture.Change) {
+		if c.Kind == capture.ChangeDirSync && c.Path == dir {
+			mu.Lock()
+			seen = append(seen, "sync")
+			mu.Unlock()
+		}
+	})
+	t.Cleanup(func() { capture.SetTrace(nil) })
+	suffix := fmt.Sprintf("/0/%016x.lsr", staged)
+	put := func(key string) {
+		if strings.HasSuffix(key, suffix) {
+			mu.Lock()
+			seen = append(seen, "put")
+			mu.Unlock()
+		}
+	}
+	cnt.put.Store(&put)
+	t.Cleanup(func() { cnt.put.Store(nil) })
+	cnt.down.Store(0)
+	s := newReplica(t, name, cfg)
+	if got := s.Status().Latest.TXID; got < staged {
+		t.Fatalf("the replica ends at %d, the staged file was %d", got, staged)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	i := slices.Index(seen, "put")
+	if i < 0 {
+		t.Fatalf("TXID %d was not uploaded: %v", staged, seen)
+	}
+	if !slices.Contains(seen[:i], "sync") {
+		t.Fatalf("TXID %d was uploaded before the staging folder was synced: %v", staged, seen)
+	}
+}

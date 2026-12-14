@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: e5494250133b
+translatedFrom: a600b1e9b4d6
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -146,7 +146,7 @@ err := replica.Start(ctx, db, store, replica.AlwaysTakeOver())
 - **写入从不等 S3。** 提交先复制进数据库旁边的暂存目录（`app.db-replica/`），再在后台上传。存储慢了或断了，写入既不变慢也不会失败。
 - **数据库保持 WAL 模式，检查点由复制器来做。** 复制运行期间，`PRAGMA wal_checkpoint`、设置 `wal_autocheckpoint`、WAL 以外的 `journal_mode` 和 `locking_mode=EXCLUSIVE` 都会报错，`Start` 之前就打开的连接和之前准备好的语句也一样。WAL 每增长 4000 帧（4 KiB 页约 16 MB），复制器做一次检查点。WAL 超过 `_wal_limit`（默认 64 MiB）后，检查点最多等读者 100 ms，好让 WAL 从头开始，和驱动对没开复制的数据库做的一样（[architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)）。读事务还在用的帧会留着，所以一个永远不结束的读会让 WAL 变长。复制器自己从这一次读 WAL 到下一次读之间一直开着一个读事务，这样帧在暂存之前不会离开 WAL。WAL 超过 `_wal_limit`、要等读者时，等所有帧都写回库文件，它把这个读事务换成一个只读库文件的读事务，暂存停下期间也不开，所以它不会挡着 WAL 从头开始。做整库拷贝时复制器会像别的读者一样把整个库读一遍，这期间的写入会让 WAL 变长。
 - **别的程序做检查点也丢不了变化。** 别的进程（比如 sqlite3 命令行或别的程序）的写入会和别的一起暂存、上传。因为复制器开着那个读事务，它们做的检查点只能把复制器已经暂存的帧写回库文件，WAL 也只有在里面的内容全都暂存过时才能从头开始。所以在那边跑 `PRAGMA wal_checkpoint(TRUNCATE)` 或 `(RESTART)` 通常会报 busy。只有复制器刚把整个 WAL 写回库文件、之后还没有新的写入时它才会成功，这时什么都不会丢：WAL 里的每个变化都已经暂存过了。如果复制器还是发现 WAL 的变化有它没看到的，它会暂存一份整库，并报告出来（`EventFullCopy`）。数据不会丢，但整个文件得重新上传一次。即便这样，也不要让别的程序对复制中的库做检查点：在一种很少见的先后顺序下，别的进程的检查点可能让复制器暂存一个从没存在过的状态。
-- **WAL 或数据库同步失败要传一份整库。** 在 linux 和 darwin 上，两种失败都会停掉 WAL（[architecture.zh-CN.md](architecture.zh-CN.md#wal-或数据库同步失败时)）。`synchronous=NORMAL` 下 WAL 同步失败时，驱动把上次同步成功之后的提交从 WAL 里截掉，和断电一样：`synchronous=NORMAL` 允许丢掉最后几次提交，`FULL` 不会，因为每次提交返回前都已经同步过。库现在的样子仍然算数：WAL 恢复后，复制器把它作为一份整库暂存在已经暂存的文件后面，写入和复制照常继续。截掉的提交里有已经暂存的，副本里就有它们，在 `Retention` 保留期内可以按 TXID 恢复：`OnEvent` 收到 `EventFullCopy`，带一个写明这些 TXID 的 `*replica.CutError`，`Status.Err` 也给出它，直到下一次上传。windows 上驱动保留 SQLite 自己的做法，不会停掉 WAL。
+- **WAL 或数据库同步失败要传一份整库。** 在 linux 和 darwin 上，两种失败都会停掉 WAL（[architecture.zh-CN.md](architecture.zh-CN.md#wal-或数据库同步失败时)）。`synchronous=NORMAL` 下 WAL 同步失败时，驱动把上次同步成功之后的提交从 WAL 里截掉，和断电一样：`synchronous=NORMAL` 允许丢掉最后几次提交，`FULL` 不会，因为每次提交返回前都已经同步过。库现在的样子仍然算数：WAL 恢复后，复制器把它作为一份整库暂存在已经暂存的文件后面，写入和复制照常继续。截掉了提交时，`OnEvent` 收到 `EventFullCopy`，带一个 `*replica.CutError`，`Status.Err` 也给出它，直到下一次上传。它的 `Staged` 说截掉的提交里有没有已经暂存的：有的话副本里有它们，在 `Retention` 保留期内可以按 TXID（`From` 到 `To`）恢复。它的 `Unstaged` 说有没有截掉还没暂存的提交，这些哪个副本里都没有。哪一项驱动分不出截掉了什么，哪一项就是 `replica.MaybeLost`。windows 上驱动保留 SQLite 自己的做法，不会停掉 WAL。
 - **暂存文件在本机磁盘上坏了要传一份整库。** 每个暂存文件读出来上传时，都要和写它时算的校验和对一遍。对不上的从不上传：库现在的样子作为整库拷贝顶替它传上去，`OnEvent` 收到带原因的 `EventFullCopy`（`Status.FullCopies` 也会计数）。数据不会丢，但会改动文件字节的磁盘已经在坏了：换掉它。
 - **别的机器接手了副本**（见[被接手](#被接手)），或者副本的头对象没了，写入就永久停下：这个进程里对这个库的每次写都报 `replica.ErrStopped`，读照常。只有新进程才能再写。
 - **同一时刻只有一个进程上传同一个数据库文件**（见[几个进程](#同一台机器上的几个进程)），一个进程里每个文件也只能 `Start` 一次：同一进程里的第二次会失败。
@@ -340,7 +340,7 @@ rm, err := replica.RemoveLocal(ctx, "app.db", store)
 
 它从头到尾锁着这个库，这期间没有进程能读写它。它带着恢复时的全部检查把副本的最新状态恢复出来，和本地的库逐页比对。它从不上传任何东西。只有完全一样时，才删掉库和它的 `-wal`、`-shm`、`-replica`。否则（库和副本走岔了，库里有从没上传过的写，副本恢复不出来，或者存储连不上），就把它们挪进库旁边一个新目录 `app.db.removed-<时间>`，并在返回的 `replica.Removal` 里说明：`MovedTo`，原因（`Why`），副本停在哪里（`End`），在这里暂存了、副本里没有的 TXID（`UnsentFrom` 到 `UnsentTo`），以及这台机器写过副本、又被别的机器接手时的分叉点（`Fork`）。什么都不会丢。
 
-删或挪任何东西之前，它先把这个目录名写进 `app.db.removing`，并把 WAL 里的提交全部写进库文件。从这时起直到它结束，用这个驱动的进程都打不开这个库：`sqlite.Open` 会报错，让你再跑一次 `RemoveLocal`。在这之前一瞬间（`RemoveLocal` 核对副本期间）打开了文件的连接会等锁，文件删掉或挪走之后，它再写就会报 disk I/O error：它写的东西一样都提交不了。所以检查和删除之间没有东西能写进库，删或挪到一半停下时（比如进程被杀），也不会有程序在原路径上建出一个新库。下一次 `RemoveLocal` 接着往同一个目录挪。有进程开着这个库或在复制它时，它会报错。它跟 SQLite 一样顺着符号链接走，路径里链接过去的文件夹后面跟着 `..` 也一样，所以它处理的就是 SQLite 按这个名字打开的那些文件，返回的文件夹也在它们旁边。
+删或挪任何东西之前，它先把这个目录名写进 `app.db.removing`，并把 WAL 里的提交全部写进库文件。从这时起直到它结束，用这个驱动的进程都打不开这个库：`sqlite.Open` 会报错，让你再跑一次 `RemoveLocal`。在这之前一瞬间（`RemoveLocal` 核对副本期间）打开了文件的连接会等锁，拿到锁时就报错：`RemoveLocal` 还在跑时说明文件在，文件删掉或挪走之后，这个路径也不再是它打开的那个文件，哪怕之后原路径上又建了新库。它写的东西一样都提交不了。所以检查和删除之间没有东西能写进库，删或挪到一半停下时（比如进程被杀），也不会有程序在原路径上建出一个新库。下一次 `RemoveLocal` 接着往同一个目录挪。有进程开着这个库或在复制它时，它会报错。它跟 SQLite 一样顺着符号链接走，路径里链接过去的文件夹后面跟着 `..` 也一样，所以它处理的就是 SQLite 按这个名字打开的那些文件，返回的文件夹也在它们旁边。
 
 暂存目录跟着库一起走了，所以这台机器下次 `Start` 时认不出这份副本：它报 `ErrOtherWriter`，带上它的令牌接手，照[从备份重来](#从备份重来)说的做。
 

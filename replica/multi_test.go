@@ -952,10 +952,7 @@ func TestStateWrittenAgain(t *testing.T) {
 	db := openApp(t, name)
 	var got events
 	r := startOn(t, db, cfg, OnEvent(got.add))
-	tmp := statePath(r.name) + ".tmp"
-	if err := os.Mkdir(tmp, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	tmp := blockStateFile(t, r)
 	run(t, db, "INSERT INTO t VALUES (1)")
 	p, err := Sync(context.Background(), db)
 	if err != nil {

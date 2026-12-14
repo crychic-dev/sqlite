@@ -84,6 +84,16 @@ func rename(from, to string) error {
 	return err
 }
 
+// keepName gives the staged file name its KeptName, never over a file there
+// (keepFS).
+func keepName(name string) error {
+	err := keepFS(name, KeptName(name))
+	if err == nil {
+		tell(ChangeRename, name, KeptName(name))
+	}
+	return err
+}
+
 // syncDirFS is syncDir: it syncs the folder dir.
 func syncDirFS(dir string) error {
 	if ioWatch.Load() != nil {

@@ -60,6 +60,29 @@ func TestResetDuring(t *testing.T) {
 	}
 }
 
+// ResetOrSyncDuring counts the stalls in which the race detector reset its
+// memory and the syncs over 5ms of the files named, each moment once, and
+// no other stall or call.
+func TestResetOrSyncDuring(t *testing.T) {
+	var r Record
+	at := time.Now()
+	ms := func(n int) time.Time { return at.Add(time.Duration(n) * time.Millisecond) }
+	r.events = append(r.events,
+		event{from: ms(0), to: ms(60), what: "the heartbeat stalled", reset: true},
+		event{from: ms(100), to: ms(200), what: "the heartbeat stalled"},
+	)
+	r.addIO("/d", "/d/a.db-wal", vfs.OpSync, ms(40), 40*time.Millisecond) // overlaps the reset
+	r.addIO("/d", "/d/a.db", vfs.OpSync, ms(300), 100*time.Millisecond)
+	r.addIO("/d", "/d/a.db", vfs.OpWrite, ms(500), 100*time.Millisecond)       // not a sync
+	r.addIO("/d", "/d/stage/1.lsr", vfs.OpSync, ms(700), 100*time.Millisecond) // not named
+	if got, want := r.ResetOrSyncDuring(ms(0), ms(1000), "a.db", "a.db-wal"), 180*time.Millisecond; got != want {
+		t.Errorf("ResetOrSyncDuring %v, want %v", got, want)
+	}
+	if got, want := r.ResetOrSyncDuring(ms(50), ms(350), "a.db", "a.db-wal"), 80*time.Millisecond; got != want {
+		t.Errorf("ResetOrSyncDuring of a part %v, want %v", got, want)
+	}
+}
+
 // A call under way counts in IODuring until now once it ran over 5ms, and
 // once it returned, as it took.
 func TestIODuringUnderWay(t *testing.T) {

@@ -74,6 +74,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -284,16 +285,43 @@ func (e *FullCopyError) Unwrap() []error {
 }
 
 // A CutError is why a full copy follows when a failed sync of the WAL cut
-// commits that were staged (internal/vfs cuts the WAL at the first byte
-// written since its last good sync, which synchronous=NORMAL allows): the
-// database lost the commits of TXID From to To, and the staged files hold
-// them. The full copy goes after them, as the database is.
+// commits (internal/vfs cuts the WAL at the first byte written since its
+// last good sync, which synchronous=NORMAL allows). Staged says whether the
+// cut took commits that were staged, those of TXID From to To, which the
+// staged files hold, and Unstaged whether it took commits not staged yet,
+// which have no TXID and are in no staged file. Each is LossMaybe where
+// what the cut took cannot be told. The full copy goes after them, as the
+// database is.
 type CutError struct {
+	Staged   Loss
 	From, To Point
+	Unstaged Loss
 }
 
+// A Loss says whether a cut of the WAL took commits.
+type Loss int
+
+const (
+	LossNone  Loss = iota // it took none
+	LossCut               // it took some
+	LossMaybe             // it may have: what it took cannot be told
+)
+
 func (e *CutError) Error() string {
-	return fmt.Sprintf("a failed sync of the WAL cut the commits of TXID %d to %d, which were staged: the database lost them", e.From.TXID, e.To.TXID)
+	var took []string
+	switch e.Staged {
+	case LossCut:
+		took = append(took, fmt.Sprintf("cut the commits of TXID %d to %d, which were staged", e.From.TXID, e.To.TXID))
+	case LossMaybe:
+		took = append(took, fmt.Sprintf("may have cut the commits of TXID %d to %d, which were staged", e.From.TXID, e.To.TXID))
+	}
+	switch e.Unstaged {
+	case LossCut:
+		took = append(took, "cut commits not staged yet")
+	case LossMaybe:
+		took = append(took, "may have cut commits not staged yet")
+	}
+	return "a failed sync of the WAL " + strings.Join(took, ", and ") + ": the database lost what was cut"
 }
 
 // ErrStagingFull is under the error reported when staging stops at
@@ -362,7 +390,7 @@ type Capturer struct {
 	// cutCheck says a failed sync stopped the WAL: until the cuts of the WAL
 	// are checked and the WAL opens again, nothing is staged, checkpointed
 	// or marked (checkCuts). cuts are those taken and not checked yet.
-	// cutLost, when not nil, is the commits a cut took that were staged:
+	// cutLost, when not nil, is the commits the cuts took, staged or not:
 	// the next full copy names them.
 	cutCheck bool
 	cuts     []vfs.WALCut
@@ -434,6 +462,12 @@ type Capturer struct {
 	// pending, in Unix milliseconds, 0 for none (Lag).
 	pendingBytes atomic.Int64
 	oldest       atomic.Int64
+
+	// kept are the kept files this run made (DoneKeeping), by name: the only
+	// ones it removes. taken are the staged files whose kept name another
+	// file took, told once.
+	keptMu      sync.Mutex
+	kept, taken map[string]bool
 }
 
 // Open starts staging the changes of the database name, which the driver
@@ -459,7 +493,7 @@ func Open(ctx context.Context, name string, opt Options) (*Capturer, error) {
 		}
 		return nil, err
 	}
-	c := &Capturer{opt: opt, conn: conn, hasher: lsr.NewHasher(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1)}
+	c := &Capturer{opt: opt, conn: conn, hasher: lsr.NewHasher(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1), kept: map[string]bool{}, taken: map[string]bool{}}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	// A write of the driver after Attach waits for the capturer to be open.
 	c.mu.Lock()
@@ -531,6 +565,13 @@ func (c *Capturer) open(ctx context.Context) error {
 	if err := os.MkdirAll(c.dir, 0o755); err != nil {
 		return err
 	}
+	// A file staged by a process killed before it synced the folder has a
+	// name that a power loss may still take, and the folders may be new.
+	// The start may upload what is staged (an empty database fills after
+	// it): the names are synced first.
+	if err := syncUp(c.path); err != nil {
+		return err
+	}
 	// A snapshot left by an earlier process is not uploaded: after a
 	// restart its TXIDs may name other states.
 	if err := os.RemoveAll(SnapshotDir(c.path)); err != nil {
@@ -558,11 +599,6 @@ func (c *Capturer) open(ctx context.Context) error {
 	c.started = err == nil
 	c.unpin()
 	if err != nil {
-		return err
-	}
-	// The last staged file may be from before a crash that left its name
-	// unsynced, and the folders may be new.
-	if err := syncUp(c.path); err != nil {
 		return err
 	}
 	c.setDurable(c.txid)
@@ -697,14 +733,48 @@ func (c *Capturer) readAll() (pinnedDB, error) {
 	return d, nil
 }
 
-// butPage1 says whether d is the state s but for page 1, which is page1 in
-// s, and gives the hash of page1.
+// butPage1 says whether d is what a copy of the state s into an empty
+// database leaves (Plan.Fill): s but for page 1, which is page1 in s, and
+// whose page 1 differs from page1 only in the fields SQLite's backup writes,
+// with the values a copy into an empty database in WAL mode leaves them at.
+// It gives the hash of page1.
 func (d pinnedDB) butPage1(c *Capturer, s lsr.State, page1 []byte) (lsr.Hash, bool) {
-	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize {
+	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize ||
+		!copiedPage1(d.page1, page1, d.state.Pages) {
 		return lsr.Hash{}, false
 	}
 	then := c.hasher.Page(1, page1)
 	return then, d.state.Sum.Sub(d.sums[0]).Add(then) == s.Sum
+}
+
+// copiedPage1 says whether now, page 1 of a database of pages pages, is
+// page1 as SQLite's backup copies it into an empty database in WAL mode
+// (engine/sqlite3.c): the file format versions at offsets 18 and 19 are 2
+// (sqlite3BtreeSetVersion), the page count at 28 is the database's
+// (backupOnePage), the schema cookie at 40 is 1, one more than the empty
+// database's (sqlite3_backup_step), and the commit sets the change counter
+// at 24, the same at 92, and the version number at 96
+// (pager_write_changecounter). Every other byte is page1's: a database whose
+// page 1 differs elsewhere, as one from before a change of the schema or of
+// a header field, is not the copy.
+func copiedPage1(now, page1 []byte, pages uint32) bool {
+	if len(now) != len(page1) || len(now) < 100 {
+		return false
+	}
+	if now[18] != 2 || now[19] != 2 || binary.BigEndian.Uint32(now[28:]) != pages ||
+		binary.BigEndian.Uint32(now[40:]) != 1 || !bytes.Equal(now[92:96], now[24:28]) {
+		return false
+	}
+	for i := range now {
+		switch {
+		case i == 18 || i == 19, i >= 24 && i < 32, i >= 40 && i < 44, i >= 92 && i < 100:
+			continue
+		}
+		if now[i] != page1[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // goLong says a long operation holds mu, until the function it returns.
@@ -1234,7 +1304,7 @@ func (c *Capturer) step() error {
 var errCloseBusy = errors.New("a write transaction held the write lock as replication ended, and what it committed after was not staged")
 
 // errWALStopped is why a full copy follows after a failed sync stopped the
-// WAL. When the cut took commits that were staged, the full copy names them
+// WAL. When the cut took commits, the full copy names them
 // (FullCopyError.Cut).
 var errWALStopped = errors.New("a failed sync of the WAL or the database stopped the WAL, which may have cut commits not staged yet")
 
@@ -1256,17 +1326,55 @@ func (c *Capturer) checkCuts() error {
 	return nil
 }
 
-// checkCut notes the commits cut took that were staged: of the generation
-// staged, fewer frames than were staged, or a header that did not read
-// (then all of the generation). A cut right where staging ended took none.
+// checkCut notes the commits cut took (cutLost), from what the cut says
+// and what was staged. Staged ones: of the generation staged, fewer frames
+// than were staged, maybe only when the cut left part of a frame, as the
+// frames cut may only repeat the last commit (vfs.WALCut.Partial). A
+// header that did not read cannot tell which generation was cut: the TXIDs
+// staged from the last generation staged may have been. Commits not
+// staged: the WAL index counted more frames of the generation cut than the
+// cut kept and than were staged from it (none when it is another than the
+// one staged, as after staging stopped at the limit and the WAL started
+// over). With no index, the frames the file held past those may have been,
+// and with no header, any.
 // The database lost those commits, as synchronous=NORMAL allows, and the
-// staged files hold them: the full copy that follows goes after them, and
-// names them (cutLost). Staging is taken to end where the cut left the
+// staged files hold the staged ones: the full copy that follows goes after
+// them, and names them. Staging is taken to end where the cut left the
 // WAL, so that the mark of the full copy, written or rewritten now, holds
 // to the WAL as it is: a start after a crash stages the full copy, as this
 // process would have.
 func (c *Capturer) checkCut(cut vfs.WALCut) error {
-	if c.pos == 0 || cut.Header && (cut.Salt != c.gen || cut.Frames >= c.pos) {
+	var staged, unstaged Loss
+	var end uint32 // the last frame staged of the generation cut
+	switch {
+	case !cut.Header:
+		if c.pos > 0 {
+			staged = LossMaybe
+		}
+		unstaged = LossMaybe
+	default:
+		if cut.Salt == c.gen {
+			end = c.pos
+		}
+		switch {
+		case cut.Frames >= end:
+		case cut.Partial:
+			// The frames cut may only repeat the last commit staged.
+			staged = LossMaybe
+		default:
+			staged = LossCut
+		}
+		switch kept := max(cut.Frames, end); {
+		case cut.Index && cut.MaxFrame > kept:
+			unstaged = LossCut
+		case !cut.Index && cut.Before > kept:
+			unstaged = LossMaybe
+		}
+	}
+	if unstaged != LossNone {
+		c.cutLost = c.cutLost.merge(&CutError{Unstaged: unstaged})
+	}
+	if staged == LossNone {
 		return nil
 	}
 	// The commits lost are those past the frames the cut kept. Staging is
@@ -1290,11 +1398,7 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 	if c.endsGen != c.gen || i == len(c.ends) {
 		return fmt.Errorf("capture: no staged TXID ends past frame %d of the WAL, where a cut left it, and frame %d was staged", named, c.pos)
 	}
-	from := Point{TXID: c.ends[i].txid, Time: c.ends[i].time}
-	if c.cutLost != nil && c.cutLost.From.TXID < from.TXID {
-		from = c.cutLost.From
-	}
-	c.cutLost = &CutError{From: from, To: Point{TXID: c.txid, Time: c.time}}
+	c.cutLost = c.cutLost.merge(&CutError{Staged: staged, From: Point{TXID: c.ends[i].txid, Time: c.ends[i].time}, To: Point{TXID: c.txid, Time: c.time}})
 	c.ends = c.ends[:i]
 	c.pos, c.cksum = kept, cksum
 	if !c.fullMarked {
@@ -1303,6 +1407,41 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 	// The mark holds to frames the WAL no longer has.
 	c.fullMarked = false
 	return c.markFull()
+}
+
+// merge is the commits e and f say were cut, both, e or f nil for none.
+// The staged TXIDs are those of both, surely cut only when both say so.
+// Commits not staged were surely cut when either says so.
+func (e *CutError) merge(f *CutError) *CutError {
+	switch {
+	case e == nil:
+		return f
+	case f == nil:
+		return e
+	}
+	m := *e
+	switch {
+	case f.Staged == LossNone:
+	case m.Staged == LossNone:
+		m.Staged, m.From, m.To = f.Staged, f.From, f.To
+	default:
+		if m.Staged != f.Staged {
+			m.Staged = LossMaybe
+		}
+		if f.From.TXID < m.From.TXID {
+			m.From = f.From
+		}
+		if f.To.TXID > m.To.TXID {
+			m.To = f.To
+		}
+	}
+	switch {
+	case m.Unstaged == LossCut || f.Unstaged == LossCut:
+		m.Unstaged = LossCut
+	case f.Unstaged == LossMaybe:
+		m.Unstaged = LossMaybe
+	}
+	return &m
 }
 
 // walSum gives the checksum of frame n of the WAL file, of generation
@@ -1351,7 +1490,7 @@ func (c *Capturer) moved() {
 }
 
 // withCut is why, the reason of a full copy as its mark says it, with the
-// commits a cut took that were staged (cutLost) named, if any.
+// commits the cuts took (cutLost) named, if any.
 func (c *Capturer) withCut(why error) error {
 	switch {
 	case c.cutLost == nil || why == nil:
@@ -1367,7 +1506,7 @@ func (c *Capturer) withCut(why error) error {
 // connection that has it open is closed (internal/vfs). A failed sync of the
 // WAL may have cut frames, and a failed sync of the database stops the WAL
 // too and cuts nothing: a full copy follows either way, which names the
-// commits the cut took that were staged (checkCut). A snapshot under way
+// commits the cut took (checkCut). A snapshot under way
 // keeps its connection until a step after it.
 func (c *Capturer) walStopped() error {
 	c.lose(errWALStopped)
@@ -2732,7 +2871,11 @@ func (c *Capturer) Done(txid uint64) error { return c.DoneKeeping(txid, txid+1) 
 
 // DoneKeeping is Done, but the staged files from TXID from on that Done
 // would remove take their KeptName instead: the caller reads them again,
-// and a start does not need them. A later call removes them.
+// and a start does not need them. A later call removes them. A kept name
+// that is taken already is never written over: the staged file keeps its
+// name, and OnError is told. Only the kept files this run made are ever
+// removed: a file at a kept name it did not make, such as another
+// branch's copy of the TXID put there by hand, stays.
 func (c *Capturer) DoneKeeping(txid, from uint64) error {
 	durable := c.Durable()
 	c.sizeMu.Lock()
@@ -2755,12 +2898,44 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 	}
 	for _, e := range entries {
 		name := filepath.Join(c.dir, e.Name())
-		if _, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix)); !ok || max > done {
-			continue
-		} else if max <= keep {
-			err = remove(name)
-		} else if !strings.HasSuffix(name, keptSuffix) {
-			err = rename(name, KeptName(name))
+		kept := strings.HasSuffix(name, keptSuffix)
+		_, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix))
+		switch {
+		case !ok || max > done:
+		case kept && max <= keep:
+			c.keptMu.Lock()
+			ours := c.kept[name]
+			c.keptMu.Unlock()
+			if ours {
+				if err = remove(name); err == nil {
+					c.keptMu.Lock()
+					delete(c.kept, name)
+					c.keptMu.Unlock()
+				}
+			}
+		case kept:
+		case max <= keep:
+			if err = remove(name); err == nil {
+				c.keptMu.Lock()
+				delete(c.taken, name)
+				c.keptMu.Unlock()
+			}
+		default:
+			err = keepName(name)
+			if errors.Is(err, fs.ErrExist) {
+				c.keptMu.Lock()
+				told := c.taken[name]
+				c.taken[name] = true
+				c.keptMu.Unlock()
+				if !told {
+					c.report(fmt.Errorf("capture: %s stays as it is: %s is there, which this run did not make (%w)", name, KeptName(name), err))
+				}
+				err = nil
+			} else if err == nil {
+				c.keptMu.Lock()
+				c.kept[KeptName(name)] = true
+				c.keptMu.Unlock()
+			}
 		}
 		if err != nil {
 			return err
@@ -2828,10 +3003,16 @@ func (c *Capturer) damaged(at Point, why error) error {
 		for n := len(c.ends); n > 0 && c.ends[n-1].txid > at.TXID; n-- {
 			c.ends = c.ends[:n-1]
 		}
-		if c.cutLost != nil && c.cutLost.From.TXID > at.TXID {
+		switch cut := c.cutLost; {
+		case cut == nil || cut.Staged == LossNone:
+		case cut.From.TXID > at.TXID:
+			// Commits not staged that a cut took stay told.
 			c.cutLost = nil
-		} else if c.cutLost != nil && c.cutLost.To.TXID > at.TXID {
-			c.cutLost.To = Point{TXID: at.TXID, Time: at.Time}
+			if cut.Unstaged != LossNone {
+				c.cutLost = &CutError{Unstaged: cut.Unstaged}
+			}
+		case cut.To.TXID > at.TXID:
+			cut.To = Point{TXID: at.TXID, Time: at.Time}
 		}
 	})
 	if !took {

@@ -207,19 +207,46 @@ func (e *DivergedError) Unwrap() error { return ErrDiverged }
 
 // A CutError is why a full copy follows (EventFullCopy, and Status.Err
 // until the next upload) when a failed sync of the WAL (linux, darwin) cut
-// commits the replicator had staged: with synchronous=NORMAL, the database
-// lost the commits of TXID From to To, as on a power loss. The replica
-// holds them, and they restore by their TXIDs while Retention keeps them.
-// The full copy puts the database as it is after them: replication and
-// writes go on.
+// commits, as a power loss does with synchronous=NORMAL. Staged says
+// whether the cut took commits the replicator had staged, those of TXID
+// From to To: the replica holds them, and they restore by their TXIDs while
+// Retention keeps them. Unstaged says whether it took commits not staged
+// yet, which have no TXID and are in no replica. Each is MaybeLost when
+// what the cut took cannot be told. The full copy puts the database as it
+// is after them: replication and writes go on.
 type CutError struct {
 	Path, URL string
+	Staged    Loss
 	From, To  Point
+	Unstaged  Loss
 }
 
+// A Loss says whether a cut of the WAL took commits (CutError).
+type Loss int
+
+const (
+	NotLost   Loss = iota // it took none
+	Lost                  // it took some
+	MaybeLost             // it may have: what it took cannot be told
+)
+
 func (e *CutError) Error() string {
-	return fmt.Sprintf("replica: a failed sync of the WAL of %s cut the commits of TXID %d (%s) to %d (%s), which the database lost: %s holds them, restorable by TXID, and a full copy of the database as it is follows them",
-		e.Path, e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL)
+	var took []string
+	switch e.Staged {
+	case Lost:
+		took = append(took, fmt.Sprintf("cut the commits of TXID %d (%s) to %d (%s), which the database lost: %s holds them, restorable by TXID",
+			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL))
+	case MaybeLost:
+		took = append(took, fmt.Sprintf("may have cut the commits of TXID %d (%s) to %d (%s): %s holds them, restorable by TXID",
+			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL))
+	}
+	switch e.Unstaged {
+	case Lost:
+		took = append(took, "cut commits not staged yet, which the database lost and no replica holds")
+	case MaybeLost:
+		took = append(took, "may have cut commits not staged yet, which no replica holds")
+	}
+	return fmt.Sprintf("replica: a failed sync of the WAL of %s %s. A full copy of the database as it is follows", e.Path, strings.Join(took, ", and it "))
 }
 
 func when(t time.Time) string {

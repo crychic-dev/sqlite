@@ -62,7 +62,7 @@ type EventKind int
 
 const (
 	EventRestored       EventKind = iota // Start restored the latest state into the database
-	EventFullCopy                        // a full copy was staged: Err says why, a *CutError when a failed sync of the WAL cut commits the replica holds
+	EventFullCopy                        // a full copy was staged: Err says why, a *CutError when a failed sync of the WAL cut commits
 	EventUploadFailed                    // the work in the background failed and is tried again: the first failure, then once a minute at most
 	EventUploadsResumed                  // uploads go through again
 	EventStagingFull                     // staging stopped at StagingLimit

@@ -328,9 +328,7 @@ func TestEventWithNoLockHeld(t *testing.T) {
 	}
 	r := startOn(t, db, cfg, OnEvent(handler))
 	// The state file cannot be written.
-	if err := os.Mkdir(statePath(r.name)+".tmp", 0o755); err != nil {
-		t.Fatal(err)
-	}
+	blockStateFile(t, r)
 	run(t, db, "INSERT INTO t VALUES (1)")
 	if _, err := Sync(context.Background(), db); err != nil {
 		t.Fatal(err)
@@ -373,4 +371,21 @@ func notifiers() int {
 		}
 		buf = make([]byte, 2*len(buf))
 	}
+}
+
+// blockStateFile makes a folder where r writes its state file before it
+// renames it into place, so that every write of the state file fails, and
+// gives its path. The first upload of the run loop, which the staging of
+// Start wakes, writes the state file too: the folder is made while no
+// upload runs, not in the middle of that write.
+func blockStateFile(t *testing.T, r *replicator) string {
+	t.Helper()
+	tmp := statePath(r.name) + ".tmp"
+	r.busy <- struct{}{}
+	err := os.Mkdir(tmp, 0o755)
+	<-r.busy
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tmp
 }

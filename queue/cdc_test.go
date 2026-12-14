@@ -385,3 +385,41 @@ func testCDCTakeOfAnotherWatch(t *testing.T, prefetch int) {
 	}
 	in(t, db, stateWaiting, id)
 }
+
+// A Consume that starts as Unwatch of package cdc runs returns ErrStopped,
+// also when Unwatch ends while Consume checks its subscription: Unwatch
+// stops the watch and, in a later transaction, removes the subscriptions,
+// so a check that saw the watch on before and the subscription gone after
+// would say the subscription was removed by Unsubscribe.
+func TestCDCConsumeAsUnwatchEnds(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "cdc:orders", cdcOpt(&queuecdc.Config{Gen: 5, Retain: time.Hour, Every: time.Hour,
+		Check: func(context.Context) error { return nil }}))
+	if _, err := db.Exec(`UPDATE `+defaultTable+`_queues SET gen = 5 WHERE queue = ?`, q.name); err != nil {
+		t.Fatal(err)
+	}
+	s, err := q.Subscribe(t.Context(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	h := func() {
+		once.Do(func() {
+			// As Unwatch does it, each in a transaction of its own.
+			for _, query := range []string{
+				`UPDATE ` + defaultTable + `_queues SET gen = 0 WHERE queue = ?`,
+				`DELETE FROM ` + defaultTable + `_subs WHERE queue = ?`,
+			} {
+				if _, err := db.Exec(query, q.name); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	checkHook.Store(&h)
+	t.Cleanup(func() { checkHook.Store(nil) })
+	r := consume(t, s, func(context.Context, *Message) error { return nil })
+	if err := r.wait(t, 10*time.Second); !errors.Is(err, ErrStopped) {
+		t.Fatalf("Consume as Unwatch ends: %v, want ErrStopped", err)
+	}
+}

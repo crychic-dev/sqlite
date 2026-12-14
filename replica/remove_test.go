@@ -7,6 +7,7 @@ package replica
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -402,4 +403,166 @@ func TestRemoveLocalLinkedFolder(t *testing.T) {
 func removeLocal(ctx context.Context, name string, s Store) (string, error) {
 	rm, err := RemoveLocal(ctx, name, s)
 	return rm.MovedTo, err
+}
+
+// A program that makes the database while RemoveLocal, which found staged
+// files and no database, is under way keeps it: RemoveLocal fails and
+// moves nothing, and the commit that program made is in the database at
+// its name.
+func TestRemoveLocalNoDbRacesCreate(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	replicated(t, name, cfg, "INSERT INTO t VALUES (1)")
+	for _, s := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(name + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	var db *sql.DB
+	noDBHook = func() {
+		db = openApp(t, name)
+		run(t, db, "CREATE TABLE mine(x)", "INSERT INTO mine VALUES (7)")
+	}
+	t.Cleanup(func() { noDBHook = nil })
+	movedTo, err := removeLocal(context.Background(), name, cfg.store())
+	if db == nil {
+		t.Fatal("RemoveLocal did not find the database missing")
+	}
+	if err == nil {
+		t.Errorf("RemoveLocal with a database made meanwhile: moved into %q, want an error", movedTo)
+	}
+	var x int
+	if err := db.QueryRow("SELECT x FROM mine").Scan(&x); err != nil || x != 7 {
+		t.Fatalf("the commit made meanwhile: %d %v", x, err)
+	}
+	if _, err := os.Stat(name); err != nil {
+		t.Fatalf("the database made meanwhile is gone from its name: %v", err)
+	}
+	if _, err := os.Stat(intentName(sqliteName(t, name))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the note of RemoveLocal stays: %v", err)
+	}
+}
+
+// lateCommit opens the database name as a short command would before
+// RemoveLocal writes its note, runs RemoveLocal with store, and has the
+// command take its first lock and commit, as a connection that waited for
+// the lock RemoveLocal held: the commit must fail. On unix it comes once
+// RemoveLocal removed the database or moved it aside, and after the call
+// after. Windows moves and removes no file open: RemoveLocal fails and
+// leaves its note, which refuses the commit, and once the command closed,
+// RemoveLocal again goes on, and after runs then. It gives where
+// RemoveLocal moved the files.
+func lateCommit(t *testing.T, name string, store Store, after func()) string {
+	t.Helper()
+	raw, err := openOutside(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	movedTo, rmErr := removeLocal(context.Background(), name, store)
+	t.Logf("RemoveLocal: %q %v", movedTo, rmErr)
+	windows := runtime.GOOS == "windows"
+	if windows {
+		if rmErr == nil {
+			t.Fatal("RemoveLocal with the database open returned nil")
+		}
+		if _, err := os.Stat(intentName(sqliteName(t, name))); err != nil {
+			t.Fatalf("the note of the RemoveLocal that failed: %v", err)
+		}
+	} else if after != nil {
+		after()
+	}
+	err = raw.Exec("INSERT INTO t VALUES (9)")
+	switch {
+	case err == nil:
+		t.Fatalf("a commit after RemoveLocal (%q, %v) returned nil", movedTo, rmErr)
+	case windows && !strings.Contains(err.Error(), "RemoveLocal"):
+		t.Fatalf("a commit while the note of RemoveLocal is there: %v, want it refused by the note", err)
+	}
+	t.Logf("the late commit: %v", err)
+	if windows {
+		raw.Close()
+		if movedTo, rmErr = removeLocal(context.Background(), name, store); rmErr != nil {
+			t.Fatalf("RemoveLocal again once the command closed: %v", rmErr)
+		}
+		if after != nil {
+			after()
+		}
+	}
+	return movedTo
+}
+
+// A connection opened before RemoveLocal wrote its note, that takes its
+// first lock once RemoveLocal removed the database, commits nothing.
+func TestRemoveLocalOpenDuringCompare(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	replicated(t, name, cfg, "INSERT INTO t VALUES (1)")
+	lateCommit(t, name, cfg.store(), nil)
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left beside the database removed: %v", left)
+	}
+}
+
+// Nor does one that takes its first lock once RemoveLocal moved the
+// database aside: the path no longer names the file it holds.
+func TestRemoveLocalMoveBranchLateLock(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	down := Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"}
+	movedTo := lateCommit(t, name, down, nil)
+	if movedTo == "" {
+		t.Fatal("RemoveLocal moved nothing aside")
+	}
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left beside the database moved: %v", left)
+	}
+	moved := openDB(t, filepath.Join(movedTo, "app.db"))
+	var n int
+	if err := moved.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the database moved aside holds %d rows (%v), want 1", n, err)
+	}
+}
+
+// Nor once a new database was made at the path after the move, as the
+// restore of the next Start makes it: the connection holds the file moved
+// aside, and the WAL at the path is the new database's.
+func TestRemoveLocalMoveBranchLateLockNewDb(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	down := Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"}
+	lateCommit(t, name, down, func() { setUp(t, name, "INSERT INTO t VALUES (2)") })
+	var x int
+	if err := openDB(t, name).QueryRow("SELECT group_concat(x) FROM t").Scan(&x); err != nil || x != 2 {
+		t.Fatalf("the new database holds %d (%v), want 2", x, err)
+	}
+}
+
+// A connection opened before the note of a RemoveLocal that did not end,
+// that takes its first lock once the note is there, commits nothing: on
+// windows, where no file open can be moved or removed, a connection that
+// took the lock between RemoveLocal's close and its removal would commit
+// into a database about to go.
+func TestFirstLockSeesRemoveNote(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	raw, err := openOutside(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := os.WriteFile(intentName(sqliteName(t, name)), []byte("app.db.removed-x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = raw.Exec("INSERT INTO t VALUES (2)")
+	if err == nil || !strings.Contains(err.Error(), "RemoveLocal") {
+		t.Fatalf("a commit while the note of RemoveLocal is there: %v", err)
+	}
+	if err := os.Remove(intentName(sqliteName(t, name))); err != nil {
+		t.Fatal(err)
+	}
+	// Once the note is gone, the same connection goes on.
+	if err := raw.Exec("INSERT INTO t VALUES (3)"); err != nil {
+		t.Fatal(err)
+	}
 }

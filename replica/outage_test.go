@@ -46,7 +46,8 @@ func dirSize(t *testing.T, dir string) int64 {
 }
 
 // While the store is down under writes, the writes take as long as before
-// (not counting the time the race detector holds every thread),
+// (not counting the time the race detector holds every thread, nor the
+// syncs of the database and its WAL over 5ms),
 // the WAL and the staging folder stay bounded, requests back off, and once
 // the store is back the replica restores to the database.
 func TestOutage(t *testing.T) {
@@ -195,7 +196,16 @@ func TestOutage(t *testing.T) {
 	// does so after a number of synchronizing events of the process, so the
 	// 3s of the outage, three times as long as the 1s before it and with more
 	// commits, get more of them. Without the race detector, there are none.
-	bare := func(c commit) time.Duration { return c.d - rec.ResetDuring(c.start, c.start.Add(c.d)) }
+	// Nor the syncs over 5ms of the database and its WAL, which a commit or
+	// a checkpoint makes with the store up or down: how long one takes is
+	// the disk's (the slowest commits of a run on linux/arm64 each waited
+	// for one of 11ms to 16ms, and nothing else over 5ms). The staging
+	// writes as much with the store down as up, and its calls over 5ms stay
+	// in the time of a commit, as do the waits for its locks.
+	base := filepath.Base(name)
+	bare := func(c commit) time.Duration {
+		return c.d - rec.ResetOrSyncDuring(c.start, c.start.Add(c.d), base, base+"-wal")
+	}
 	whole := func(c commit) time.Duration { return c.d }
 	p99 := func(p int, of func(commit) time.Duration) time.Duration {
 		d := make([]time.Duration, len(took[p]))
@@ -205,7 +215,7 @@ func TestOutage(t *testing.T) {
 		slices.Sort(d)
 		return d[len(d)*99/100]
 	}
-	t.Logf("p99 of a commit: %v up (%d), %v in the first 3s down (%d), %v back (%d); %d requests in those 3s, %d commits down after them until staging stopped; without the resets of the race detector: %v up, %v down",
+	t.Logf("p99 of a commit: %v up (%d), %v in the first 3s down (%d), %v back (%d); %d requests in those 3s, %d commits down after them until staging stopped; without the resets of the race detector and the syncs of the database over 5ms: %v up, %v down",
 		p99(0, whole), len(took[0]), p99(1, whole), len(took[1]), p99(2, whole), len(took[2]), requests, len(took[3]), p99(0, bare), p99(1, bare))
 	if bound := 3*p99(0, bare) + 5*time.Millisecond; p99(1, bare) > bound {
 		rec.Pauses(began)
@@ -213,10 +223,10 @@ func TestOutage(t *testing.T) {
 		slices.SortFunc(slow, func(a, b commit) int { return cmp.Compare(bare(b), bare(a)) })
 		var b strings.Builder
 		for _, c := range slow[:min(len(slow), 8)] {
-			fmt.Fprintf(&b, "\na commit %s into the outage took %s, %s without resets, during which:\n%s",
+			fmt.Fprintf(&b, "\na commit %s into the outage took %s, %s without resets and syncs, during which:\n%s",
 				testrecord.MS(c.start.Sub(down)), testrecord.MS(c.d), testrecord.MS(bare(c)), rec.During(c.start, c.start.Add(c.d)))
 		}
-		t.Fatalf("p99 of a commit without the resets of the race detector: %v with the store down, %v up, over %v. The slowest down:%s", p99(1, bare), p99(0, bare), bound, b.String())
+		t.Fatalf("p99 of a commit without the resets of the race detector and the syncs of the database over 5ms: %v with the store down, %v up, over %v. The slowest down:%s", p99(1, bare), p99(0, bare), bound, b.String())
 	}
 	// Back: a Sync uploads what was staged, then the full copy that follows
 	// it, while the uploads in the background still wait to try again.

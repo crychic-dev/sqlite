@@ -9,12 +9,14 @@ package capture
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -266,4 +268,173 @@ func TestWALCutMarked(t *testing.T) {
 	if !got.Lost {
 		t.Fatal("the start after the cut does not stage the full copy the mark says")
 	}
+}
+
+// writesAgain has the database of c, which a failed sync stopped, take
+// writes again: c closes its connections, and the WAL opens. It runs q.
+func writesAgain(t *testing.T, c *Capturer, db *sql.DB, q string) {
+	t.Helper()
+	for range 10 {
+		c.Sync(context.Background())
+		if _, err := db.Exec(q); err == nil {
+			return
+		}
+	}
+	t.Fatal("the database does not take writes again")
+}
+
+// A failed sync that cuts a commit that was staged and one that was not
+// says both: the staged TXIDs, and that commits not staged were cut too.
+func TestCutStagedAndUnstagedBothReported(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(NORMAL)")
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// X is staged, Y is committed after it and not staged.
+	run(t, db, "INSERT INTO t VALUES (1)")
+	step(t, c)
+	x := c.TXID()
+	run(t, db, "INSERT INTO t VALUES (2)")
+	// A checkpoint of another connection of the process syncs the WAL, and
+	// the sync fails.
+	failed := failNextSync(t, name+"-wal")
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = raw.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+	raw.Close()
+	if err == nil || !failed.Load() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
+	}
+	writesAgain(t, c, db, "INSERT INTO t VALUES (3)")
+	step(t, c)
+	full := fullCopyTold(t, c)
+	want := CutError{Staged: LossCut, From: Point{TXID: x}, To: Point{TXID: x}, Unstaged: LossCut}
+	if full.Cut == nil || full.Cut.Staged != want.Staged || full.Cut.From.TXID != x || full.Cut.To.TXID != x || full.Cut.Unstaged != want.Unstaged {
+		t.Fatalf("the cut told: %+v, want %+v", full.Cut, want)
+	}
+	sameAs(t, c, name)
+}
+
+// After staging stopped at the limit, the checkpoints go on and the WAL
+// starts over: a failed sync that cuts the new generation, none of whose
+// commits was staged, says it cut commits not staged.
+func TestCutNewGenerationUnstaged(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(NORMAL)")
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	c.mu.Lock()
+	c.opt.Limit = 1
+	c.mu.Unlock()
+	if err := c.Sync(ctx); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("staging past the limit: %v", err)
+	}
+	// The checkpoint of the stop starts the WAL over: the commit after it
+	// is the first of a new generation.
+	if err := c.checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
+	if wal, err := os.ReadFile(name + "-wal"); err != nil || len(wal) < 32 || [8]byte(wal[16:24]) == gen {
+		t.Fatalf("the WAL did not start over (%v)", err)
+	}
+	failed := failNextSync(t, name+"-wal")
+	if err := c.checkpoint(ctx); err == nil || !failed.Load() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
+	}
+	writesAgain(t, c, db, "INSERT INTO t VALUES (2)")
+	c.mu.Lock()
+	cut := c.cutLost
+	c.mu.Unlock()
+	if cut == nil || cut.Staged != LossNone || cut.Unstaged != LossCut {
+		t.Fatalf("the cut noted: %+v, want commits not staged cut", cut)
+	}
+}
+
+// A cut whose WAL header did not read may have cut the generation staged or
+// another: the TXIDs staged from that generation may have been cut, not
+// surely, and so may commits not staged.
+func TestCutHeaderUnreadableMaybe(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(NORMAL)")
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	step(t, c)
+	from := c.TXID()
+	run(t, db, "INSERT INTO t VALUES (2)")
+	step(t, c)
+	to := c.TXID()
+	c.mu.Lock()
+	from = c.ends[0].txid // the first staged from the generation
+	err := c.checkCut(vfs.WALCut{})
+	cut := c.cutLost
+	c.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cut == nil || cut.Staged != LossMaybe || cut.From.TXID != from || cut.To.TXID != to || cut.Unstaged != LossMaybe {
+		t.Fatalf("the cut noted: %+v, want TXIDs %d to %d maybe cut, and commits not staged maybe", cut, from, to)
+	}
+}
+
+// With synchronous=FULL and no powersafe overwrite, SQLite syncs a commit
+// in the middle of the frames that repeat its last frame up to a sector
+// boundary, and writes the rest of them after. A failed sync after that
+// cuts the WAL inside a frame, and maybe only the repeats: the commits
+// staged after the frames kept are told maybe lost, not lost.
+func TestCutInsideFrameMaybe(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, "file:"+name+"?psow=0&_pragma=synchronous(FULL)")
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+	step(t, c)
+	before, err := os.Stat(name + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frame := int64(24 + c.pageSize); (before.Size()-32)%frame != 0 || before.Size() <= 32+2*frame {
+		t.Fatalf("the WAL holds %d bytes: no whole frames that repeat the commit", before.Size())
+	}
+	failed := failNextSync(t, name+"-wal")
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = raw.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+	raw.Close()
+	if err == nil || !failed.Load() {
+		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
+	}
+	writesAgain(t, c, db, "INSERT INTO t VALUES (2)")
+	step(t, c)
+	if after, err := os.Stat(name + "-wal"); err != nil {
+		t.Fatal(err)
+	} else {
+		t.Logf("the WAL held %d bytes, the cut left %d", before.Size(), after.Size())
+	}
+	if full := fullCopyTold(t, c); full.Cut == nil || full.Cut.Staged != LossMaybe {
+		t.Fatalf("the full copy tells %v, want the staged commits maybe lost", full.Cut)
+	}
+	sameAs(t, c, name)
 }

@@ -11,7 +11,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
 // A copy into an empty database (Plan.Fill) that stops once copied, as a
@@ -156,5 +160,84 @@ func TestRestoreWindowWrite(t *testing.T) {
 	var tables string
 	if err := app.QueryRow("SELECT group_concat(name) FROM sqlite_schema").Scan(&tables); err != nil || tables != "theirs" {
 		t.Fatalf("tables %q %v", tables, err)
+	}
+}
+
+// fileOf makes the database file name, in rollback journal mode, with
+// queries, and gives its state and page 1.
+func fileOf(t *testing.T, name string, queries ...string) (lsr.State, []byte) {
+	t.Helper()
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range append([]string{"PRAGMA journal_mode=DELETE"}, queries...) {
+		if err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	page1 := make([]byte, 4096)
+	if _, err := f.ReadAt(page1, 0); err != nil {
+		t.Fatal(err)
+	}
+	return fileState(t, f, 4096), page1
+}
+
+// fillMarkOver says whether a start takes the database of before, put in
+// place while a mark of a copy of after into it was kept (a copy that
+// stopped before it staged page 1), for that copy (Local.FillReached).
+func fillMarkOver(t *testing.T, before, after []string) bool {
+	t.Helper()
+	dir := t.TempDir()
+	name := filepath.Join(dir, "app.db")
+	fileOf(t, name, before...)
+	post, page1 := fileOf(t, filepath.Join(dir, "then.db"), append(slices.Clone(before), after...)...)
+	var replica [16]byte
+	replica[0] = 1
+	if err := os.MkdirAll(realPath(t, name)+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFill(realPath(t, name), FillMark{Replica: replica, TXID: 7, State: post, Page1: page1}); err != nil {
+		t.Fatal(err)
+	}
+	var got Local
+	stop := errors.New("stop")
+	opt := testOptions(t)
+	opt.Start = func(l Local) (Plan, error) {
+		got = l
+		return Plan{}, stop
+	}
+	if _, err := Open(context.Background(), name, opt); !errors.Is(err, stop) {
+		t.Fatalf("Open: %v", err)
+	}
+	if got.Fill == nil {
+		t.Fatal("the mark of the copy was not found")
+	}
+	return got.FillReached
+}
+
+// A database from before a rename of a table, put back while the mark of a
+// copy of the state after it was kept, differs from that state in page 1
+// alone, in sqlite_schema: it is not the copy, and does not reach it.
+func TestFillMarkOldDbBeforeRename(t *testing.T) {
+	if fillMarkOver(t, []string{"CREATE TABLE foo(x)", "INSERT INTO foo VALUES (1)"}, []string{"ALTER TABLE foo RENAME TO bar"}) {
+		t.Fatal("a database from before a rename reaches the copy of the state after it")
+	}
+}
+
+// Nor does one from before a change of the header of page 1 alone, such as
+// PRAGMA schema_version: a copy into an empty database leaves the schema
+// cookie at 1.
+func TestFillMarkKnownOlderHeaderOnly(t *testing.T) {
+	if fillMarkOver(t, []string{"CREATE TABLE t(x)", "INSERT INTO t VALUES (1)", "PRAGMA schema_version = 7"}, []string{"PRAGMA schema_version = 8"}) {
+		t.Fatal("a database from before PRAGMA schema_version reaches the copy of the state after it")
 	}
 }

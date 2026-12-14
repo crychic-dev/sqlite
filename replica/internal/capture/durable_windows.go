@@ -53,3 +53,21 @@ func fsyncDir(dir string) error {
 	}
 	return nil
 }
+
+// keepFS gives the file from the name to, which must not be taken:
+// MoveFileEx without MOVEFILE_REPLACE_EXISTING. A name taken fails with an
+// error that is fs.ErrExist.
+func keepFS(from, to string) error {
+	f, err := windows.UTF16PtrFromString(from)
+	if err != nil {
+		return err
+	}
+	t, err := windows.UTF16PtrFromString(to)
+	if err != nil {
+		return err
+	}
+	if err := windows.MoveFileEx(f, t, windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
+	}
+	return nil
+}
