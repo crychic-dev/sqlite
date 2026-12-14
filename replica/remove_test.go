@@ -7,6 +7,7 @@ package replica
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -402,4 +403,42 @@ func TestRemoveLocalLinkedFolder(t *testing.T) {
 func removeLocal(ctx context.Context, name string, s Store) (string, error) {
 	rm, err := RemoveLocal(ctx, name, s)
 	return rm.MovedTo, err
+}
+
+// A program that makes the database while RemoveLocal, which found staged
+// files and no database, is under way keeps it: RemoveLocal fails and
+// moves nothing, and the commit that program made is in the database at
+// its name.
+func TestRemoveLocalNoDbRacesCreate(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	replicated(t, name, cfg, "INSERT INTO t VALUES (1)")
+	for _, s := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(name + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	var db *sql.DB
+	noDBHook = func() {
+		db = openApp(t, name)
+		run(t, db, "CREATE TABLE mine(x)", "INSERT INTO mine VALUES (7)")
+	}
+	t.Cleanup(func() { noDBHook = nil })
+	movedTo, err := removeLocal(context.Background(), name, cfg.store())
+	if db == nil {
+		t.Fatal("RemoveLocal did not find the database missing")
+	}
+	if err == nil {
+		t.Errorf("RemoveLocal with a database made meanwhile: moved into %q, want an error", movedTo)
+	}
+	var x int
+	if err := db.QueryRow("SELECT x FROM mine").Scan(&x); err != nil || x != 7 {
+		t.Fatalf("the commit made meanwhile: %d %v", x, err)
+	}
+	if _, err := os.Stat(name); err != nil {
+		t.Fatalf("the database made meanwhile is gone from its name: %v", err)
+	}
+	if _, err := os.Stat(intentName(sqliteName(t, name))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the note of RemoveLocal stays: %v", err)
+	}
 }

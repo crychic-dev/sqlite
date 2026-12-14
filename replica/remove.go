@@ -117,6 +117,8 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		lk.Unlock()
 		return Removal{}, err
+	} else if noDBHook != nil {
+		noDBHook()
 	}
 	if moving {
 		return Removal{MovedTo: dir, Why: errors.New("replica: a RemoveLocal that stopped half way moved the files aside")}, moveAside(name, dir, db, lk)
@@ -134,6 +136,18 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 		}
 		lk.Unlock()
 		return Removal{}, err
+	}
+	if db == nil {
+		// No lock kept a program from making the database since the look
+		// above: one that opened it before the note may have, and wrote.
+		// From the note on no other open comes, so a look now settles it.
+		if _, err := os.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+			if err == nil {
+				err = fmt.Errorf("replica: %s was made while RemoveLocal ran: stop every process that opens it before RemoveLocal", name)
+			}
+			lk.Unlock()
+			return Removal{}, errors.Join(err, dropIntent(name, dir))
+		}
 	}
 	if rm.Why == nil {
 		if removeChecked != nil {
@@ -304,6 +318,8 @@ func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) er
 var (
 	removeChecked func()
 	movingHook    func(string) error
+	// noDBHook runs once RemoveLocal found no database file.
+	noDBHook func()
 )
 
 // intentName is the file that holds the folder a move aside of the
@@ -453,4 +469,16 @@ func onlyLocks(dir string) bool {
 		}
 	}
 	return true
+}
+
+// dropIntent takes back the note of writeIntent and the empty folder dir it
+// made, durably: nothing was moved.
+func dropIntent(name, dir string) error {
+	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.Remove(intentName(name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return capture.SyncDir(filepath.Dir(name))
 }
