@@ -261,6 +261,11 @@ func host_lock(sp, f, level uintptr) (ret uintptr) {
 	file := files.get(f)
 	held, keeps := file.Holds(), file.KeepsOut()
 	r := file.Lock(i32(level))
+	if r == sqliteCantOpen {
+		if err := file.Refused(); err != nil {
+			openRefused(sp, err)
+		}
+	}
 	// Also when it failed: a File refused EXCLUSIVE keeps PENDING.
 	noteLock(sp, held, keeps, file.Holds(), file.KeepsOut())
 	return rc(r)

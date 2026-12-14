@@ -45,6 +45,10 @@ type File struct {
 	// exclDone lets go of what ExclusiveGuard took for the EXCLUSIVE lock
 	// this File holds, nil for none.
 	exclDone func()
+	// guarded says the File took a lock once and LockGuard let it keep it.
+	// refused is why LockGuard refused its last lock, until Refused takes it.
+	guarded bool
+	refused error
 	// onWriteLock runs once the File took WAL_WRITE_LOCK (SetOnWriteLock).
 	onWriteLock func() error
 	// onRestart runs before the File asks to start the WAL over

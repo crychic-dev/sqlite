@@ -442,3 +442,104 @@ func TestRemoveLocalNoDbRacesCreate(t *testing.T) {
 		t.Fatalf("the note of RemoveLocal stays: %v", err)
 	}
 }
+
+// lateCommit opens the database name as a short command would before
+// RemoveLocal writes its note, runs RemoveLocal with store, and only then
+// has the command take its first lock and commit, as a connection that
+// waited for the lock RemoveLocal held: the commit must fail, since the
+// database is removed or moved aside. It gives where RemoveLocal moved the
+// files.
+func lateCommit(t *testing.T, name string, store Store, after func()) string {
+	t.Helper()
+	raw, err := openOutside(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	movedTo, rmErr := removeLocal(context.Background(), name, store)
+	t.Logf("RemoveLocal: %q %v", movedTo, rmErr)
+	if after != nil {
+		after()
+	}
+	if err := raw.Exec("INSERT INTO t VALUES (9)"); err == nil {
+		t.Fatalf("a commit after RemoveLocal (%q, %v) returned nil", movedTo, rmErr)
+	} else {
+		t.Logf("the late commit: %v", err)
+	}
+	return movedTo
+}
+
+// A connection opened before RemoveLocal wrote its note, that takes its
+// first lock once RemoveLocal removed the database, commits nothing.
+func TestRemoveLocalOpenDuringCompare(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	replicated(t, name, cfg, "INSERT INTO t VALUES (1)")
+	lateCommit(t, name, cfg.store(), nil)
+	if left := localFiles(name); len(left) != 0 && runtime.GOOS != "windows" {
+		t.Fatalf("left beside the database removed: %v", left)
+	}
+}
+
+// Nor does one that takes its first lock once RemoveLocal moved the
+// database aside: the path no longer names the file it holds.
+func TestRemoveLocalMoveBranchLateLock(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	down := Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"}
+	movedTo := lateCommit(t, name, down, nil)
+	if movedTo == "" {
+		return
+	}
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left beside the database moved: %v", left)
+	}
+	moved := openDB(t, filepath.Join(movedTo, "app.db"))
+	var n int
+	if err := moved.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the database moved aside holds %d rows (%v), want 1", n, err)
+	}
+}
+
+// Nor once a new database was made at the path after the move, as the
+// restore of the next Start makes it: the connection holds the file moved
+// aside, and the WAL at the path is the new database's.
+func TestRemoveLocalMoveBranchLateLockNewDb(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	down := Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"}
+	lateCommit(t, name, down, func() { setUp(t, name, "INSERT INTO t VALUES (2)") })
+	var x int
+	if err := openDB(t, name).QueryRow("SELECT group_concat(x) FROM t").Scan(&x); err != nil || x != 2 {
+		t.Fatalf("the new database holds %d (%v), want 2", x, err)
+	}
+}
+
+// A connection opened before the note of a RemoveLocal that did not end,
+// that takes its first lock once the note is there, commits nothing: on
+// windows, where no file open can be moved or removed, a connection that
+// took the lock between RemoveLocal's close and its removal would commit
+// into a database about to go.
+func TestFirstLockSeesRemoveNote(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	raw, err := openOutside(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := os.WriteFile(intentName(sqliteName(t, name)), []byte("app.db.removed-x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = raw.Exec("INSERT INTO t VALUES (2)")
+	if err == nil || !strings.Contains(err.Error(), "RemoveLocal") {
+		t.Fatalf("a commit while the note of RemoveLocal is there: %v", err)
+	}
+	if err := os.Remove(intentName(sqliteName(t, name))); err != nil {
+		t.Fatal(err)
+	}
+	// Once the note is gone, the same connection goes on.
+	if err := raw.Exec("INSERT INTO t VALUES (3)"); err != nil {
+		t.Fatal(err)
+	}
+}

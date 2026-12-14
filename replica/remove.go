@@ -65,10 +65,10 @@ type Removal struct {
 // that folder in name.removing: from then on until it ends, no connection
 // of the driver opens the database, in any process (sqlite.Open fails,
 // naming RemoveLocal). A connection that opened it a moment before waits
-// for its lock, and once the files are gone, a write it tries fails:
-// nothing it writes commits. A removal or a move that stopped half way,
-// such as when the process was killed, goes on into the same folder the
-// next time RemoveLocal runs.
+// for its lock, and fails once it gets it: the note is there, or the path
+// no longer names the file it opened. Nothing it writes commits. A
+// removal or a move that stopped half way, such as when the process was
+// killed, goes on into the same folder the next time RemoveLocal runs.
 //
 // The staging folder goes with the database, and with it what this
 // machine knew of the replica: the next Start fails with ErrOtherWriter,
