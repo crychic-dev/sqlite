@@ -74,6 +74,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -699,14 +700,48 @@ func (c *Capturer) readAll() (pinnedDB, error) {
 	return d, nil
 }
 
-// butPage1 says whether d is the state s but for page 1, which is page1 in
-// s, and gives the hash of page1.
+// butPage1 says whether d is what a copy of the state s into an empty
+// database leaves (Plan.Fill): s but for page 1, which is page1 in s, and
+// whose page 1 differs from page1 only in the fields SQLite's backup writes,
+// with the values a copy into an empty database in WAL mode leaves them at.
+// It gives the hash of page1.
 func (d pinnedDB) butPage1(c *Capturer, s lsr.State, page1 []byte) (lsr.Hash, bool) {
-	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize {
+	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize ||
+		!copiedPage1(d.page1, page1, d.state.Pages) {
 		return lsr.Hash{}, false
 	}
 	then := c.hasher.Page(1, page1)
 	return then, d.state.Sum.Sub(d.sums[0]).Add(then) == s.Sum
+}
+
+// copiedPage1 says whether now, page 1 of a database of pages pages, is
+// page1 as SQLite's backup copies it into an empty database in WAL mode
+// (engine/sqlite3.c): the file format versions at offsets 18 and 19 are 2
+// (sqlite3BtreeSetVersion), the page count at 28 is the database's
+// (backupOnePage), the schema cookie at 40 is 1, one more than the empty
+// database's (sqlite3_backup_step), and the commit sets the change counter
+// at 24, the same at 92, and the version number at 96
+// (pager_write_changecounter). Every other byte is page1's: a database whose
+// page 1 differs elsewhere, as one from before a change of the schema or of
+// a header field, is not the copy.
+func copiedPage1(now, page1 []byte, pages uint32) bool {
+	if len(now) != len(page1) || len(now) < 100 {
+		return false
+	}
+	if now[18] != 2 || now[19] != 2 || binary.BigEndian.Uint32(now[28:]) != pages ||
+		binary.BigEndian.Uint32(now[40:]) != 1 || !bytes.Equal(now[92:96], now[24:28]) {
+		return false
+	}
+	for i := range now {
+		switch {
+		case i == 18 || i == 19, i >= 24 && i < 32, i >= 40 && i < 44, i >= 92 && i < 100:
+			continue
+		}
+		if now[i] != page1[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // goLong says a long operation holds mu, until the function it returns.
