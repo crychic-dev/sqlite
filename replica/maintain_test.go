@@ -1231,7 +1231,13 @@ func TestMergedBoundedL2Fails(t *testing.T) {
 			}
 			v := meta(t, m.cfg)
 			t.Logf("at most %d merged files kept, %d bytes, files by level %v", most, mostBytes, levels(v))
-			if lv := levels(v); lv[1] < 150 || lv[2] != 0 {
+			// More L1 files than mergedKept wait for an L2, so the bound is what
+			// holds the folder. How many depends on the hour the clock starts:
+			// snapshots come on even hours of UTC, so from an odd hour the
+			// snapshot of minute 60 is past Retention at minute 200, and the first
+			// snapshot goes with the 60 L1 files only it needs (140 stay). From
+			// an even hour all 200 stay.
+			if lv := levels(v); lv[1] <= mergedKept || lv[2] != 0 {
 				t.Fatalf("files by level %v", lv)
 			}
 			if most > mergedKept+2 {
