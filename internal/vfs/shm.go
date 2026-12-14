@@ -265,9 +265,12 @@ func (f *File) ShmMap(n, size int, extend bool) (uintptr, int) {
 	}
 	if f.lock >= LockExclusive && !node.excl && len(node.maps) > 0 {
 		// The File took EXCLUSIVE before it opened the WAL index, as a
-		// connection that leaves WAL mode without having read the WAL.
+		// connection that leaves WAL mode without having read the WAL. It
+		// is the take of EXCLUSIVE for the index (exclusive): SQLite takes
+		// no lock on the index from now on.
 		node.excl = true
 		node.noteCkpt()
+		node.writeLockAsExclusive(true)
 	}
 	var addr uintptr
 	if n < len(node.regions) {
