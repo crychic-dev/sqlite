@@ -444,11 +444,14 @@ func TestRemoveLocalNoDbRacesCreate(t *testing.T) {
 }
 
 // lateCommit opens the database name as a short command would before
-// RemoveLocal writes its note, runs RemoveLocal with store, and only then
-// has the command take its first lock and commit, as a connection that
-// waited for the lock RemoveLocal held: the commit must fail, since the
-// database is removed or moved aside. It gives where RemoveLocal moved the
-// files.
+// RemoveLocal writes its note, runs RemoveLocal with store, and has the
+// command take its first lock and commit, as a connection that waited for
+// the lock RemoveLocal held: the commit must fail. On unix it comes once
+// RemoveLocal removed the database or moved it aside, and after the call
+// after. Windows moves and removes no file open: RemoveLocal fails and
+// leaves its note, which refuses the commit, and once the command closed,
+// RemoveLocal again goes on, and after runs then. It gives where
+// RemoveLocal moved the files.
 func lateCommit(t *testing.T, name string, store Store, after func()) string {
 	t.Helper()
 	raw, err := openOutside(name)
@@ -458,13 +461,33 @@ func lateCommit(t *testing.T, name string, store Store, after func()) string {
 	defer raw.Close()
 	movedTo, rmErr := removeLocal(context.Background(), name, store)
 	t.Logf("RemoveLocal: %q %v", movedTo, rmErr)
-	if after != nil {
+	windows := runtime.GOOS == "windows"
+	if windows {
+		if rmErr == nil {
+			t.Fatal("RemoveLocal with the database open returned nil")
+		}
+		if _, err := os.Stat(intentName(sqliteName(t, name))); err != nil {
+			t.Fatalf("the note of the RemoveLocal that failed: %v", err)
+		}
+	} else if after != nil {
 		after()
 	}
-	if err := raw.Exec("INSERT INTO t VALUES (9)"); err == nil {
+	err = raw.Exec("INSERT INTO t VALUES (9)")
+	switch {
+	case err == nil:
 		t.Fatalf("a commit after RemoveLocal (%q, %v) returned nil", movedTo, rmErr)
-	} else {
-		t.Logf("the late commit: %v", err)
+	case windows && !strings.Contains(err.Error(), "RemoveLocal"):
+		t.Fatalf("a commit while the note of RemoveLocal is there: %v, want it refused by the note", err)
+	}
+	t.Logf("the late commit: %v", err)
+	if windows {
+		raw.Close()
+		if movedTo, rmErr = removeLocal(context.Background(), name, store); rmErr != nil {
+			t.Fatalf("RemoveLocal again once the command closed: %v", rmErr)
+		}
+		if after != nil {
+			after()
+		}
 	}
 	return movedTo
 }
@@ -476,7 +499,7 @@ func TestRemoveLocalOpenDuringCompare(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "app.db")
 	replicated(t, name, cfg, "INSERT INTO t VALUES (1)")
 	lateCommit(t, name, cfg.store(), nil)
-	if left := localFiles(name); len(left) != 0 && runtime.GOOS != "windows" {
+	if left := localFiles(name); len(left) != 0 {
 		t.Fatalf("left beside the database removed: %v", left)
 	}
 }
@@ -489,7 +512,7 @@ func TestRemoveLocalMoveBranchLateLock(t *testing.T) {
 	down := Store{URL: "s3://bucket/app.db?endpoint=http://127.0.0.1:1&region=us-east-1"}
 	movedTo := lateCommit(t, name, down, nil)
 	if movedTo == "" {
-		return
+		t.Fatal("RemoveLocal moved nothing aside")
 	}
 	if left := localFiles(name); len(left) != 0 {
 		t.Fatalf("left beside the database moved: %v", left)
