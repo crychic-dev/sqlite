@@ -309,6 +309,7 @@ func (c *Connector) setUp(conn *conn) (alone bool, err error) {
 		attached, conn.replGen = conn.wl.replOn, conn.wl.replGen.Load()
 		conn.wl.mu.Unlock()
 		cc.SetBusy(conn.busyWait, conn.noteLock)
+		cc.SetSleep(conn.sleepRead)
 	} else {
 		cc.SetBusy(conn.busyWait, nil)
 	}

@@ -212,3 +212,46 @@ func (l *writeLock) gapWait(sleep time.Duration, late bool, interrupted, done <-
 	}
 	return true, ok
 }
+
+// sleepRead is how the connection sleeps between two tries of SQLite to
+// start a read of the WAL (csqlite.SleepFunc). SQLite reads the header of
+// the WAL index, takes a read slot and reads the header again, and tries
+// again when another process committed in between, sleeping longer each
+// time after a few tries: 39 us times the square of the tries past 9, up to
+// a third of a second, and the busy handler is not asked. Beside a process
+// that commits more often than a try takes, as one that writes with no
+// pause does, a try mostly fails, and the read starts only once a sleep
+// happens to end in a pause of that process, such as its checkpoint: a
+// writer waited a second while the other process checkpointed six times.
+//
+// A connection that holds the write lock of its process will write once
+// the read has started, and the write waits for WAL_WRITE_LOCK, which no
+// process commits without. So while SQLite sleeps it tries for that lock
+// each millisecond (pollOther), as busyWait does, and stops sleeping once
+// it has it: no process can commit then, the next try starts the read, and
+// SQLite gets the lock as it asks for it (vfs.File.ReserveWriteLock). It
+// lets go of a lock SQLite did not take as it gives the write lock of its
+// process back (dropReserved). Any other connection sleeps as SQLite asks.
+func (c *conn) sleepRead(d time.Duration, reserve func() bool) {
+	if !c.writing && !c.leading {
+		time.Sleep(d)
+		return
+	}
+	// Another process committed: see busyWait.
+	c.wl.otherWrote.Store(true)
+	end := time.Now().Add(d)
+	for !reserve() {
+		left := time.Until(end)
+		if left <= 0 {
+			return
+		}
+		time.Sleep(min(left, pollOther))
+	}
+}
+
+// dropReserved lets go of WAL_WRITE_LOCK that sleepRead took and SQLite did
+// not, as c gives the write lock of its process back or closes: no other
+// connection of the process could write while c holds it.
+func (c *conn) dropReserved() {
+	c.c.DropReservedWriteLock()
+}

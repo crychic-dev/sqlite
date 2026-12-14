@@ -660,6 +660,22 @@ func (c *Conn) SetBusy(f BusyFunc, note LockNote) {
 	c.st.busy, c.st.lockNote = f, note
 }
 
+// SetSleep sets how the connection sleeps between two tries to start a read
+// of the WAL, nil to sleep as SQLite asks.
+func (c *Conn) SetSleep(f SleepFunc) { c.st.sleep = f }
+
+// DropReservedWriteLock lets go of WAL_WRITE_LOCK that a sleep of the
+// connection reserved (SleepFunc) and SQLite did not take, as when the read
+// was of a statement that does not write, or failed. Nothing is held
+// otherwise. It runs no C, and may be called after the connection broke
+// or closed.
+func (c *Conn) DropReservedWriteLock() {
+	if f := c.st.reserved; f != nil {
+		c.st.reserved = nil
+		f.DropReservedWriteLock()
+	}
+}
+
 // BusyTimeoutNow is the busy timeout of the connection in milliseconds, 0
 // for none, as PRAGMA busy_timeout reads it. ok is false when the
 // connection is broken. It runs no statement, so it also tells after a

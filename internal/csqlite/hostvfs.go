@@ -105,9 +105,48 @@ func host_randomness(sp, out, n uintptr) {
 	rand.Read(bytesAt(out, i32(n)))
 }
 
+// host_sleep is the xSleep of the VFS. SQLite calls it only as it tries
+// again to start a read of the WAL (walTryBeginRead): the busy handler is
+// the host's (host_busy), and the driver calls no sqlite3_sleep. The
+// connection sleeps as it set (Conn.SetSleep), or as asked.
 func host_sleep(sp, us uintptr) {
 	defer failQuiet(sp)
-	time.Sleep(time.Duration(i32(us)) * time.Microsecond)
+	d := time.Duration(i32(us)) * time.Microsecond
+	if v, ok := stacks.Load(stackBase(sp)); ok {
+		if st := v.(*stack); st.sleep != nil {
+			st.sleep(d, st.reserveWrite)
+			return
+		}
+	}
+	time.Sleep(d)
+}
+
+// SleepFunc sleeps for d, as SQLite asks between two tries to start a read
+// of the WAL, and may end the sleep early once reserve, called as often as
+// it likes, took WAL_WRITE_LOCK of the database for the connection
+// (vfs.File.ReserveWriteLock): the next try then starts the read. It runs on
+// the goroutine that called SQLite, inside the call.
+type SleepFunc func(d time.Duration, reserve func() bool)
+
+// reserveWrite reserves WAL_WRITE_LOCK of the one database of the
+// connection that has a wal-index, and reports whether it did. With
+// several, which one SQLite tries to read is not known here, and it
+// reserves none.
+func (st *stack) reserveWrite() bool {
+	var f *vfs.File
+	for _, h := range st.open {
+		if g := files.get(h); g.MapsShm() {
+			if f != nil {
+				return false
+			}
+			f = g
+		}
+	}
+	if f == nil || !f.ReserveWriteLock() {
+		return false
+	}
+	st.reserved = f
+	return true
 }
 
 // busyDelays are the times SQLite's own busy handler sleeps, in

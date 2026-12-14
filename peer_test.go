@@ -37,12 +37,19 @@ import (
 //
 // With peerRecordEnv set, the helper sends what happened in it as it runs
 // (testrecord), mixed with what it prints: the waits of its connection in the
-// busy handler, its checkpoints, its calls on the files of the database over 5ms, the
+// busy handler, the sleeps SQLite asks between tries to start a read of the
+// WAL, its checkpoints, its calls on the files of the database over 5ms, the
 // stalls of the process and the pauses of the collector. The line
 // peerRecordEnd sends what is left, and the helper sends no more.
+//
+// With peerShmDelayEnv set to a duration, the helper sleeps that long before
+// each shared lock of a read slot of the wal-index, as a busy machine may
+// hold a process between the two reads of the header of the index that start
+// a read of the WAL.
 const (
 	peerEnv         = "SQLITE_TEST_PEER_DB"
 	peerRecordEnv   = "SQLITE_TEST_PEER_RECORD"
+	peerShmDelayEnv = "SQLITE_TEST_PEER_SHM_DELAY"
 	peerDone        = "--done--"
 	peerCheckpoints = "--checkpoints--"
 	peerRecordEnd   = "--record-end--"
@@ -55,6 +62,13 @@ var PeerHelper = peerHelper
 
 func peerHelper(dsn string) int {
 	ctx := context.Background()
+	if d, err := time.ParseDuration(os.Getenv(peerShmDelayEnv)); err == nil {
+		vfs.SetShmLockHook(func(offset, n, flags int) {
+			if offset >= 3 && flags == vfs.ShmLock|vfs.ShmShared {
+				time.Sleep(d)
+			}
+		})
+	}
 	var rec *peerRecord
 	if os.Getenv(peerRecordEnv) != "" {
 		rec = startPeerRecord(dsn)
@@ -99,7 +113,11 @@ func peerHelper(dsn string) int {
 				rec.watch(conn)
 			}
 		}
-		if err := peerRun(ctx, conn, in.Text()); err != nil {
+		err := peerRun(ctx, conn, in.Text())
+		if rec != nil {
+			rec.sleeps.flush(&rec.Record)
+		}
+		if err != nil {
 			fmt.Printf("error: %v\n", err)
 			conn.Close()
 			conn = nil
@@ -113,7 +131,8 @@ func peerHelper(dsn string) int {
 // (peerRecordEnv).
 type peerRecord struct {
 	testrecord.Record
-	stop func()
+	stop   func()
+	sleeps sleepRun
 }
 
 // startPeerRecord starts the record of the peer helper of dsn: the stalls of
@@ -132,7 +151,8 @@ func startPeerRecord(dsn string) *peerRecord {
 	return r
 }
 
-// watch has the record tell of the waits of sc in the busy handler.
+// watch has the record tell of the waits of sc in the busy handler and of
+// the sleeps SQLite asks of it.
 func (r *peerRecord) watch(sc *sql.Conn) {
 	w := &connWaits{who: "its connection"}
 	sc.Raw(func(dc any) error {
@@ -143,12 +163,54 @@ func (r *peerRecord) watch(sc *sql.Conn) {
 			w.note(&r.Record, start, time.Now(), polled)
 			return again, polled
 		}, c.noteLock)
+		c.c.SetSleep(func(d time.Duration, reserve func() bool) {
+			start, took := time.Now(), false
+			c.sleepRead(d, func() bool {
+				ok := reserve()
+				took = took || ok
+				return ok
+			})
+			r.sleeps.note(&r.Record, start, time.Now(), took)
+		})
 		return nil
 	})
 }
 
 // end sends what is left, and stops the record.
-func (r *peerRecord) end() { r.stop() }
+func (r *peerRecord) end() {
+	r.sleeps.flush(&r.Record)
+	r.stop()
+}
+
+// A sleepRun is the run of sleeps SQLite asks of a connection between tries
+// to start a read of the WAL: those that follow each other within 5ms are
+// one, as a try between two takes the time of the locks it takes.
+type sleepRun struct {
+	from, to time.Time
+	n        int
+	longest  time.Duration
+	took     bool // the connection took WAL_WRITE_LOCK as it slept
+}
+
+func (s *sleepRun) note(rec *testrecord.Record, from, to time.Time, took bool) {
+	if s.n == 0 || from.Sub(s.to) >= 5*time.Millisecond {
+		s.flush(rec)
+		s.from = from
+	}
+	s.to, s.n, s.longest, s.took = to, s.n+1, max(s.longest, to.Sub(from)), s.took || took
+}
+
+func (s *sleepRun) flush(rec *testrecord.Record) {
+	if s.n == 0 {
+		return
+	}
+	what := ""
+	if s.took {
+		what = ", and its connection took WAL_WRITE_LOCK as it slept"
+	}
+	rec.Add(s.from, s.to, "SQLite slept %d times between tries to start a read of the WAL, the longest %s%s", s.n, testrecord.MS(s.longest), what)
+	*s = sleepRun{}
+}
 
 func peerRun(ctx context.Context, conn *sql.Conn, q string) error {
 	rows, err := conn.QueryContext(ctx, q)

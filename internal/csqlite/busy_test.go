@@ -8,6 +8,7 @@
 package csqlite
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -58,5 +59,66 @@ func TestBusyWaitsCountTheSleeps(t *testing.T) {
 	t.Logf("gave up after %v and %d calls", took, calls)
 	if calls != 9 {
 		t.Errorf("gave up at call %d, after %v, want 9 as SQLite", calls, took)
+	}
+}
+
+// A sleep SQLite asks between tries to start a read of the WAL goes to the
+// sleep of the connection, which can reserve WAL_WRITE_LOCK of its database
+// there. While it holds it no other connection writes, and SQLite takes it
+// as its own as the connection writes. One SQLite does not take goes with
+// DropReservedWriteLock.
+func TestSleepReservesTheWriteLock(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "r.db")
+	a, b := open(t, name), open(t, name)
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, `CREATE TABLE t(x)`} {
+		if err := a.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Exec(`SELECT * FROM t`); err != nil { // b maps the index
+		t.Fatal(err)
+	}
+	var asked time.Duration
+	reserved := false
+	a.SetSleep(func(d time.Duration, reserve func() bool) {
+		asked = d
+		reserved = reserve()
+	})
+	host_sleep(a.sp, 39)
+	if asked != 39*time.Microsecond || !reserved {
+		t.Fatalf("the sleep of the connection got %v and reserved %v, want 39us and true", asked, reserved)
+	}
+	if err := b.Exec(`INSERT INTO t VALUES (1)`); err == nil || err.(*Error).Code() != 5 {
+		t.Fatalf("b wrote while a held the write lock: %v", err)
+	}
+	// a writes: SQLite takes the lock a reserved, and lets it go as it
+	// commits.
+	if err := a.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	a.DropReservedWriteLock() // SQLite took it: nothing to let go
+	if err := b.Exec(`INSERT INTO t VALUES (2)`); err != nil {
+		t.Fatalf("b after a committed: %v", err)
+	}
+	// A reservation SQLite does not take stays until it is dropped.
+	host_sleep(a.sp, 39)
+	if !reserved {
+		t.Fatal("the second sleep did not reserve")
+	}
+	if err := a.Exec(`SELECT * FROM t`); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Exec(`INSERT INTO t VALUES (3)`); err == nil {
+		t.Fatal("b wrote while a held the write lock it reserved")
+	}
+	a.DropReservedWriteLock()
+	if err := b.Exec(`INSERT INTO t VALUES (3)`); err != nil {
+		t.Fatalf("b after a dropped the lock: %v", err)
+	}
+	// With no sleep set, SQLite sleeps as asked and nothing is reserved.
+	a.SetSleep(nil)
+	host_sleep(a.sp, 39)
+	if err := b.Exec(`INSERT INTO t VALUES (4)`); err != nil {
+		t.Fatalf("b with no sleep set on a: %v", err)
 	}
 }

@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/liustack/sqlite/internal/vfs"
 )
 
 // The shadow stack holds what the C keeps in memory on its stack: locals
@@ -121,6 +123,12 @@ type stack struct {
 	// of a wait for a lock. A token may be left from an interrupt with no
 	// wait: it ends one sleep early, and the lock is tried once more.
 	interrupted chan struct{}
+	// sleep is how the connection sleeps when SQLite asks the VFS to
+	// (Conn.SetSleep), nil to sleep as asked. reserved is the File whose
+	// WAL_WRITE_LOCK the last of those sleeps reserved, nil for none
+	// (reserveWrite). Only the goroutine that runs the C touches them.
+	sleep    SleepFunc
+	reserved *vfs.File
 }
 
 // stacks finds the stack of a shadow pointer, for a callback that must mark
