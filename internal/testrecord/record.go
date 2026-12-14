@@ -494,3 +494,15 @@ func (r *Record) Receive(line string) bool {
 	r.events = append(r.events, e)
 	return true
 }
+
+// ResetOrSyncDuring is how much of the time from from to to the race
+// detector held the process as it reset its memory (Beat), or a sync over
+// 5ms of one of the files of IO named ran, each moment counted once. names
+// are base names, such as "app.db" and "app.db-wal".
+func (r *Record) ResetOrSyncDuring(from, to time.Time, names ...string) time.Duration {
+	syncs := map[string]bool{}
+	for _, n := range names {
+		syncs[callName(n, vfs.OpSync)] = true
+	}
+	return r.during(from, to, func(e event) bool { return e.reset || syncs[e.what] })
+}
