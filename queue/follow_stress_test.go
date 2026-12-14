@@ -134,12 +134,15 @@ func TestFollowLastThenRead(t *testing.T) {
 }
 
 // auditLogged records in table audit every message ever logged, with its
-// queue, in the transaction that published it.
+// queue, in the transaction that published it: as its INSERT logged it,
+// as Publish does, or as the trigger _logged did.
 func auditLogged(t *testing.T, db *sql.DB) {
 	t.Helper()
 	for _, s := range []string{
 		`CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, queue TEXT NOT NULL)`,
 		`CREATE TRIGGER IF NOT EXISTS audit_logged AFTER UPDATE OF logged ON ` + defaultTable + `
+			WHEN NEW.logged BEGIN INSERT OR IGNORE INTO audit VALUES (NEW.id, NEW.queue); END`,
+		`CREATE TRIGGER IF NOT EXISTS audit_inserted AFTER INSERT ON ` + defaultTable + `
 			WHEN NEW.logged BEGIN INSERT OR IGNORE INTO audit VALUES (NEW.id, NEW.queue); END`,
 	} {
 		if _, err := db.Exec(s); err != nil {

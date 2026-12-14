@@ -85,3 +85,31 @@ func BenchmarkDirectInsert(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkDirectWriteTx is a short write transaction: one INSERT through
+// tx.Exec with the SQL text, between BEGIN and COMMIT.
+func BenchmarkDirectWriteTx(b *testing.B) {
+	db := open(b)
+	insertTable(b, db)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tx, err := db.Begin()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := tx.Exec(insertSQL, "name-0123456789abcd", 1.5, i); err != nil {
+			b.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			b.Fatal(err)
+		}
+		// As in BenchmarkDirectReadTx: let the goroutine database/sql
+		// started for the transaction run and end.
+		runtime.Gosched()
+	}
+	b.StopTimer()
+	if n := count(b, db, "t"); n != b.N {
+		b.Fatalf("%d rows, want %d", n, b.N)
+	}
+}

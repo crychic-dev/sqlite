@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite"
 )
@@ -30,7 +31,7 @@ import (
 
 var benchBody = make([]byte, 100)
 
-func benchQueue(b *testing.B) *Queue {
+func benchQueue(b *testing.B, opts ...Option) *Queue {
 	b.Helper()
 	mode := os.Getenv("QUEUE_BENCH_SYNC")
 	if mode == "" {
@@ -44,7 +45,7 @@ func benchQueue(b *testing.B) *Queue {
 		waitRounds()
 		db.Close()
 	})
-	q, err := New(b.Context(), db, "bench")
+	q, err := New(b.Context(), db, "bench", opts...)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -164,6 +165,15 @@ func BenchmarkPublish(b *testing.B) {
 // transaction.
 func BenchmarkPublishTx(b *testing.B) {
 	q := benchQueue(b)
+	b.ResetTimer()
+	fill(b, q, b.N)
+	perSecond(b, q, b.N)
+}
+
+// BenchmarkPublishTxRetain: as BenchmarkPublishTx, to a queue that keeps
+// its messages (Retain), whose messages are logged for Follow.
+func BenchmarkPublishTxRetain(b *testing.B) {
+	q := benchQueue(b, Retain(time.Hour))
 	b.ResetTimer()
 	fill(b, q, b.N)
 	perSecond(b, q, b.N)

@@ -256,7 +256,9 @@ func (s *state) matches(want map[string]trigger, cfg *config) bool {
 // table now. SQLite changed it then, as RENAME COLUMN does: the trigger
 // reads the column under its new name while the change names it as
 // before, and so does a When. Watch with other options finds the
-// triggers of the options before, and loses nothing.
+// triggers of the options before, and loses nothing. A trigger as Watch
+// made it before its INSERT set logged and nonce (wantedOf) writes the
+// same changes: it is made again, and nothing was lost.
 func (s *state) lost(low string) bool {
 	if s.rec == nil {
 		return false
@@ -269,7 +271,13 @@ func (s *state) lost(low string) bool {
 	}
 	for _, name := range s.rec.triggers {
 		i := slices.IndexFunc(s.trigs, func(t trigger) bool { return t.name == name })
-		if i < 0 || want[name].sql != s.trigs[i].sql {
+		if i < 0 {
+			return true
+		}
+		if want[name].sql == s.trigs[i].sql {
+			continue
+		}
+		if before, err := wantedOf(low, s.tbl, &s.rec.cfg, true); err != nil || before[name].sql != s.trigs[i].sql {
 			return true
 		}
 	}
@@ -334,8 +342,8 @@ func install(ctx context.Context, tx *sql.Tx, low string, s *state, cfg *config,
 	}
 	names := slices.Sorted(maps.Keys(want))
 	if s.lost(low) {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+queuecdc.Table+` (queue, body, published_at, run_at)
-			VALUES (?1, CAST(?2 AS BLOB), `+nowMS+`, `+nowMS+`)`, queueName(low), missedBody); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO main.`+queuecdc.Table+` (queue, body, published_at, run_at, logged, nonce)
+			VALUES (?1, CAST(?2 AS BLOB), `+nowMS+`, `+nowMS+`, `+queuecdc.LogValues("main."+queuecdc.Table+"_queues", "?1")+`)`, queueName(low), missedBody); err != nil {
 			return err
 		}
 	}
