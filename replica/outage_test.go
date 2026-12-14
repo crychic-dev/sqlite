@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,9 @@ import (
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
-// dirSize is the size of the files in dir.
+// dirSize is the size of the files in the staging folder dir that
+// StagingLimit bounds: all but those kept after their upload for the merges
+// (capture.KeptName), which went up already and stay by a rule of their own.
 func dirSize(t *testing.T, dir string) int64 {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -30,6 +33,9 @@ func dirSize(t *testing.T, dir string) int64 {
 	}
 	var n int64
 	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), capture.KeptName("")) {
+			continue
+		}
 		if info, err := e.Info(); err == nil {
 			n += info.Size()
 		}
