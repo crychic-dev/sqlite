@@ -40,6 +40,26 @@ func TestIODuring(t *testing.T) {
 	}
 }
 
+// ResetDuring counts the stalls in which the race detector reset its
+// memory, each moment once, and no other stall or call.
+func TestResetDuring(t *testing.T) {
+	var r Record
+	at := time.Now()
+	ms := func(n int) time.Time { return at.Add(time.Duration(n) * time.Millisecond) }
+	r.events = append(r.events,
+		event{from: ms(0), to: ms(60), what: "the heartbeat stalled", reset: true},
+		event{from: ms(40), to: ms(80), what: "the heartbeat stalled", reset: true}, // overlaps
+		event{from: ms(100), to: ms(200), what: "the heartbeat stalled"},
+	)
+	r.addIO("/d", "/d/a.db-wal", vfs.OpSync, ms(300), 100*time.Millisecond)
+	if got, want := r.ResetDuring(ms(0), ms(1000)), 80*time.Millisecond; got != want {
+		t.Errorf("ResetDuring %v, want %v", got, want)
+	}
+	if got, want := r.ResetDuring(ms(50), ms(150)), 30*time.Millisecond; got != want {
+		t.Errorf("ResetDuring of a part %v, want %v", got, want)
+	}
+}
+
 // A call under way counts in IODuring until now once it ran over 5ms, and
 // once it returned, as it took.
 func TestIODuringUnderWay(t *testing.T) {

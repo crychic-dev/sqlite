@@ -4,7 +4,9 @@
 // root of this repository.
 
 // Package procstat reads what the system counts of the process: the CPU
-// time it used and how long its threads waited for a CPU. The tests read
-// them to tell a time the system did not run the process from one in which
-// it ran (for the stalls they record). Only tests import it.
+// time it used, how long its threads waited for a CPU and how much of its
+// memory is in RAM. The tests read them to tell a time the system did not
+// run the process from one in which it ran, and a stall in which the race
+// detector reset its memory (for the stalls they record). Only tests import
+// it.
 package procstat
