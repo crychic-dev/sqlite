@@ -709,3 +709,73 @@ func TestWALForeignOtherCase(t *testing.T) {
 		t.Fatalf("Size = %d, %d, want %d: the WAL was cut over a commit of another process", n, rc, 32+2*frame)
 	}
 }
+
+// A commit of another process is seen also when a File of the process takes
+// EXCLUSIVE on the database before it maps the WAL index, as a connection
+// that leaves WAL mode does, after the last mapping of the process went:
+// SQLite then takes no lock on the index, and the WAL is not cut. With
+// "emptied" the other process is gone first and the File finds the index
+// empty, so nothing tells what came between.
+func TestWALForeignExclusiveFirst(t *testing.T) {
+	for _, emptied := range []bool{false, true} {
+		t.Run(fmt.Sprint("emptied=", emptied), func(t *testing.T) {
+			const frame = 24 + 512
+			hdr := walHeader("12345678")
+			db, name := sharedWAL(t, walIndex(hdr, 0, 0))
+			dbName := strings.TrimSuffix(name, "-wal")
+			f, rc := openWAL(t, name)
+			if rc != OK {
+				t.Fatalf("Open = %d", rc)
+			}
+			f.WriteAt(hdr, 0)
+			f.WriteAt(make([]byte, frame), 32)
+			if rc := f.Sync(SyncNormal); rc != OK {
+				t.Fatalf("Sync = %d", rc)
+			}
+			// Not synced: a commit of this process.
+			f.WriteAt(make([]byte, frame), 32+frame)
+			writeIndex(t, db, dbName+"-shm", walIndex(hdr, 0, 0))
+
+			// Another process commits.
+			gone := otherProcess(t, dbName)
+			other := walIndex(hdr, 0, 0)
+			other[8], other[48+8] = 7, 7 // iChange
+			writeAt(t, dbName+"-shm", other, 0)
+
+			// The last mapping of the process goes. A File of it takes
+			// EXCLUSIVE and then maps the index, and builds it again with
+			// no lock on it, as SQLite in exclusive mode.
+			db.ShmUnmap(false)
+			if emptied {
+				gone()
+			}
+			db2 := openT(t, dbName, mainDB)
+			lockT(t, "SHARED", db2.Lock(LockShared), OK)
+			lockT(t, "EXCLUSIVE", db2.Lock(LockExclusive), OK)
+			shmMapT(t, db2, 0, true)
+			writeAt(t, dbName+"-shm", walIndex(hdr, 0, 0), 0)
+			gone()
+
+			SetFault(func(path string, op Op) int {
+				if op == OpSync {
+					return IOErrFsync
+				}
+				return OK
+			})
+			rc = f.Sync(SyncNormal)
+			SetFault(nil)
+			if rc != IOErrFsync {
+				t.Fatalf("Sync = %d", rc)
+			}
+			f.Close()
+			g, rc := openWAL(t, name)
+			if rc != OK {
+				t.Fatalf("Open = %d", rc)
+			}
+			defer g.Close()
+			if n, rc := g.Size(); rc != OK || n != 32+2*frame {
+				t.Fatalf("Size = %d, %d, want %d: the WAL was cut over a commit of another process", n, rc, 32+2*frame)
+			}
+		})
+	}
+}

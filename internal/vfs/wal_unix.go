@@ -762,9 +762,11 @@ type walTrust struct {
 	id   fileID // of the database
 	nRef int    // under trusts
 
-	mu sync.Mutex
 	// last is the header as the process last let WAL_WRITE_LOCK go, or as
-	// it first mapped the index, and lastOK says it was read whole.
+	// it first mapped the index, and lastOK says it was read whole. They
+	// are read and written under slots[0].mu of the node of the database,
+	// which is one at a time (shmNodes): the mutex every take and release
+	// of WAL_WRITE_LOCK holds already.
 	last   [48]byte
 	lastOK bool
 	// foreign says another process committed since the last good sync, or
@@ -813,8 +815,6 @@ func (t *walTrust) release() {
 // another process from then on is told from it. Before that the process
 // wrote nothing, so every commit before is before its writes.
 func (t *walTrust) mapped(h [48]byte, ok bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	if !t.lastOK {
 		t.last, t.lastOK = h, ok
 	}
@@ -826,8 +826,6 @@ func (t *walTrust) mapped(h [48]byte, ok bool) {
 // builds the index it found empty, that is one only when the process
 // wrote since its last good sync: then what came between cannot be told.
 func (t *walTrust) took(h [48]byte, ok bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	if ok && t.lastOK {
 		if h != t.last {
 			t.foreign.Store(true)
@@ -840,15 +838,11 @@ func (t *walTrust) took(h [48]byte, ok bool) {
 // left takes down the header h, ok when read, as a connection of the
 // process lets WAL_WRITE_LOCK go, before another process can take it.
 func (t *walTrust) left(h [48]byte, ok bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.last, t.lastOK = h, ok
 }
 
 // changed says whether the header h is not the one the process left, or
 // that cannot be told: another process committed since.
 func (t *walTrust) changed(h [48]byte) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	return !t.lastOK || t.last != h
 }
