@@ -707,6 +707,51 @@ func TestMaintainCheckFails(t *testing.T) {
 	m.restores(m.r.Status().Uploaded)
 }
 
+// A pass that comes late, once the L1 files under an L2 may go and the
+// level 0 files of the last of them too (a process that was down, or a
+// pass that took long): the run of level 0 files starts inside the L2, and
+// the L1 files stay until it went past them. Taking them first left the
+// run with no way in, a version that failed its checks.
+func TestLatePassKeepsWayIntoRun(t *testing.T) {
+	cfg := testConfig(t)
+	var reported atomic.Pointer[error]
+	cfg.OnError = func(err error) {
+		t.Logf("replica: %v", err)
+		if strings.Contains(err.Error(), "bug") {
+			reported.Store(&err)
+		}
+	}
+	m := newMaintained(t, cfg)
+	start := m.clock.Now()
+	to := func(d time.Duration) { m.clock.Add(start.Add(d).Sub(m.clock.Now())) }
+	m.commit(0, time.Minute+time.Second) // the first L1
+	to(40 * time.Minute)
+	m.maintain() // its level 0 files leave the run
+	m.commit(1, time.Minute)
+	v := meta(t, m.cfg)
+	run := v.Head.Runs[len(v.Head.Runs)-1]
+	if lv := levels(v); lv[history.L1] != 2 || run.Lo != run.Hi {
+		t.Fatalf("files by level %v, runs %v", lv, v.Head.Runs)
+	}
+	to(61 * time.Minute)
+	m.maintain() // the L2 of both L1 files
+	if lv := levels(meta(t, m.cfg)); lv[history.L2] != 1 {
+		t.Fatalf("files by level %v", lv)
+	}
+	to(26 * time.Hour)
+	m.maintain()
+	m.maintain()
+	if p := reported.Load(); p != nil {
+		t.Fatal(*p)
+	}
+	v = meta(t, m.cfg)
+	if lv := levels(v); lv[history.L1] != 0 || lv[0] != 0 {
+		t.Fatalf("files by level %v, runs %v", lv, v.Head.Runs)
+	}
+	m.restores(m.r.Status().Uploaded)
+	sameAs(t, m.cfg, m.name)
+}
+
 // An idle database makes no requests once the work due is done, and the
 // work in the background merges, takes snapshots and deletes.
 func TestIdle(t *testing.T) {

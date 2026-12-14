@@ -500,6 +500,39 @@ func TestMaintainSim(t *testing.T) {
 	}
 }
 
+// A writer that trims late, once the L1 files under an L2 may go and the
+// level 0 files of the last of them too: the run starts inside the L2,
+// after the first L1, and must not lose its way in. The L1 files stay
+// until the run went past them, then go.
+func TestTrimLateKeepsWayIntoRun(t *testing.T) {
+	s := newSim(t, 0)
+	s.commit(3, false) // 2 to 4
+	s.merge(L1)
+	s.now = s.now.Add(31 * time.Minute)
+	s.trim()
+	if lo := s.m.Head.Runs[0].Lo; lo != 5 {
+		t.Fatalf("the run starts at %d, want 5", lo)
+	}
+	s.commit(3, false) // 5 to 7
+	s.merge(L1)
+	s.merge(L2)
+	// No trim for a day: the writer was down, or busy.
+	s.now = s.now.Add(25 * time.Hour)
+	s.trim()
+	s.check()
+	if r := s.m.Head.Runs[0]; r.Lo != 8 {
+		t.Fatalf("the run starts at %d after the trim, want 8", r.Lo)
+	}
+	s.trim()
+	s.check()
+	if lv := slices.IndexFunc(s.m.Manifest.Files, func(f File) bool { return f.Level == L1 }); lv >= 0 {
+		t.Fatalf("an L1 the L2 holds is kept: %v", keysOf(s.m))
+	}
+	if _, err := s.m.Plan(7); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Retention keeps the newest snapshot always, and takes the old ones only
 // once a newer one was made a retention ago.
 func TestTrimRetentionKeepsLatest(t *testing.T) {

@@ -130,7 +130,10 @@ func (m Meta) copyLists() Meta {
 //     stays.
 //   - The L1 files an L2 holds, all of them together once the youngest was
 //     made L1Keep ago: taking one of them only would leave the next with
-//     no way in (ErrStranded).
+//     no way in (ErrStranded). They stay while a run starts inside the L2,
+//     after the first of them: the TXID before the run is the end of one of
+//     them, and nothing else reaches it. The next step pushes the run past
+//     them, and the next version takes them.
 //   - The level 0 files that merged files made L0Keep ago hold, from the
 //     start of each run on: its lo goes past them. The run of a past epoch
 //     left with none goes, the run of the epoch stays empty.
@@ -175,7 +178,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	// The L1 files under an L2.
 	var drop []Key
 	for _, g := range n.Manifest.Files {
-		if g.Level != L2 {
+		if g.Level != L2 || runInside(g, h.Runs) {
 			continue
 		}
 		var under []Key
@@ -226,6 +229,12 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	return n, true
 }
 
+// runInside says a run starts inside the L2 g, after its first TXID: the
+// TXID before the run is the end of an L1 file g holds.
+func runInside(g File, runs []Run) bool {
+	return slices.ContainsFunc(runs, func(x Run) bool { return g.Min < x.Lo && x.Lo <= g.Max })
+}
+
 // TrimAt is when Trim takes something from m next, with no new file: a
 // time at or before r.Now when something is due now, false when nothing
 // ever is.
@@ -242,7 +251,9 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 		soon(s.Made + r.Retention.Milliseconds())
 	}
 	for _, g := range m.Manifest.Files {
-		if g.Level != L2 {
+		if g.Level != L2 || runInside(g, m.Head.Runs) {
+			// With a run inside, the L1 files go after the level 0 files,
+			// which come due below.
 			continue
 		}
 		var youngest int64
