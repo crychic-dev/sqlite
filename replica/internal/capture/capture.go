@@ -81,6 +81,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -572,6 +573,9 @@ func (c *Capturer) open(ctx context.Context) error {
 // transaction the start pinned.
 func (c *Capturer) local() (Local, error) {
 	l := Local{PageSize: c.pageSize}
+	if err := dropKept(c.dir); err != nil {
+		return l, err
+	}
 	var err error
 	if l.Staged, err = stagedFiles(c.dir); err != nil {
 		return l, err
@@ -2726,9 +2730,9 @@ func (c *Capturer) Pending() int64 { return c.pendingBytes.Load() }
 // goes on from after a restart.
 func (c *Capturer) Done(txid uint64) error { return c.DoneKeeping(txid, txid+1) }
 
-// DoneKeeping is Done, but it keeps the staged files from TXID from on,
-// uploaded or not: the caller reads them again. A later call removes
-// them.
+// DoneKeeping is Done, but the staged files from TXID from on that Done
+// would remove take their KeptName instead: the caller reads them again,
+// and a start does not need them. A later call removes them.
 func (c *Capturer) DoneKeeping(txid, from uint64) error {
 	durable := c.Durable()
 	c.sizeMu.Lock()
@@ -2743,16 +2747,23 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 		c.setOldest()
 	}
 	c.sizeMu.Unlock()
-	keep := min(txid, durable-1, from-1)
+	done := min(txid, durable-1)
+	keep := min(done, from-1)
 	entries, err := os.ReadDir(c.dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if _, max, ok := parseName(e.Name()); ok && max <= keep {
-			if err := remove(filepath.Join(c.dir, e.Name())); err != nil {
-				return err
-			}
+		name := filepath.Join(c.dir, e.Name())
+		if _, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix)); !ok || max > done {
+			continue
+		} else if max <= keep {
+			err = remove(name)
+		} else if !strings.HasSuffix(name, keptSuffix) {
+			err = rename(name, KeptName(name))
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

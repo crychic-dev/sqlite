@@ -36,6 +36,13 @@ func StageDir(path string) string { return filepath.Join(path+"-replica", "stage
 // FileName is the name of the staged file of TXIDs min to max.
 func FileName(min, max uint64) string { return fmt.Sprintf("%016x-%016x.lsr", min, max) }
 
+// KeptName is the name a staged file takes once its upload is confirmed,
+// when it stays only for a merge to read (DoneKeeping). Nothing that
+// lists the staged files reads it, and the next start removes it.
+func KeptName(name string) string { return name + keptSuffix }
+
+const keptSuffix = ".kept"
+
 // parseName reads the TXIDs of a name of FileName.
 func parseName(name string) (min, max uint64, ok bool) {
 	if len(name) != 16+1+16+4 || name[16] != '-' || !strings.HasSuffix(name, ".lsr") {
@@ -749,4 +756,21 @@ func readHeader(name string) (lsr.Header, error) {
 		return lsr.Header{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
 	return h, nil
+}
+
+// dropKept removes the files of dir kept for a merge (KeptName): a start
+// needs none of them.
+func dropKept(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), keptSuffix) {
+			if err := remove(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

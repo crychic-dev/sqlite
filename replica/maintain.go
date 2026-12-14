@@ -419,14 +419,15 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 		for t := m.Min; t <= m.Max; t++ {
 			in := input{key: layout.L0(m.Epoch, t)}
 			if sum, ok := sums[t]; ok {
-				in.sum, in.local = &sum, filepath.Join(capture.StageDir(r.name), capture.FileName(t, t))
+				staged := filepath.Join(capture.StageDir(r.name), capture.FileName(t, t))
+				in.sum, in.local = &sum, []string{capture.KeptName(staged), staged}
 			}
 			ins = append(ins, in)
 		}
 	} else {
 		for _, f := range m.Files {
 			sum := f.SHA256
-			ins = append(ins, input{key: layout.Key(f.Key()), sum: &sum, local: mergedName(r.name, sum)})
+			ins = append(ins, input{key: layout.Key(f.Key()), sum: &sum, local: []string{mergedName(r.name, sum)}})
 		}
 	}
 	dir := mergeDir(r.name)
@@ -505,7 +506,7 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 type input struct {
 	key   string
 	sum   *history.Digest
-	local string // with sum
+	local []string // with sum, the names it may have, in order
 }
 
 // readStaged gives the SHA-256 of the level 0 files of m, a merge into L1,
@@ -534,14 +535,22 @@ func (r *replicator) readStaged(ctx context.Context, m history.Merge, epoch uint
 	return sums, err
 }
 
-// fetch gives the file of in to merge, and its SHA-256: in.local when it
-// holds the bytes of in.sum, else the object downloaded to name, which
-// must have the SHA-256 in.sum when there is one.
+// fetch gives the file of in to merge at name, and its SHA-256: a hard
+// link to the first of in.local that holds the bytes of in.sum, so that
+// the file stays as the merge reads it whatever happens to the name it
+// had, else the object downloaded, which must have the SHA-256 in.sum
+// when there is one.
 func (r *replicator) fetch(ctx context.Context, in input, name string) (string, history.Digest, error) {
-	if in.local != "" {
-		// Gone, or changed on the disk: it is downloaded.
-		if sum, err := fileSHA256(in.local); err == nil && sum == *in.sum {
-			return in.local, sum, nil
+	for _, local := range in.local {
+		// Gone, renamed, or changed on the disk: the next, or a download.
+		if os.Link(local, name) != nil {
+			continue
+		}
+		if sum, err := fileSHA256(name); err == nil && sum == *in.sum {
+			return name, sum, nil
+		}
+		if err := os.Remove(name); err != nil {
+			return "", history.Digest{}, err
 		}
 	}
 	digest, err := r.download(ctx, in.key, name)
