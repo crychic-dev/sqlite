@@ -1014,6 +1014,19 @@ func TestCommitsWakeMaintenance(t *testing.T) {
 		s.l1, s.l2, s.snapshots = time.Hour, 24*time.Hour, 24*time.Hour
 	}
 	r := newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg)
+	// The first pass ends waiting for the end to move. A commit confirmed
+	// before it looks would only move the end it reads.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		r.busy <- struct{}{}
+		armed := r.maint.wakeOnEnd
+		<-r.busy
+		if armed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first pass does not wait for the end to move")
+		}
+	}
 	run(t, r.db, "CREATE TABLE t(x)")
 	syncNow(t, r)
 	// The first commits make a merge and a snapshot possible: the work on
