@@ -162,9 +162,11 @@ func TestCheckNextOpenEpochAdoptsTail(t *testing.T) {
 		"the open run of the start before kept": func(m *Meta) {
 			m.Head.Runs = append(m.Head.Runs[:len(m.Head.Runs)-1:len(m.Head.Runs)-1], Run{Epoch: 2}, Run{Epoch: 3})
 		},
-		"a start mark":    func(m *Meta) { addMark(t, m, Mark{TXID: 201, State: st(201), Start: Span{From: 1, To: 3}}) },
-		"a file named":    func(m *Meta) { addFiles(m, file(3, L1, 121, 180, 7)) },
-		"the floor moves": func(m *Meta) { m.Head.Runs[0] = m.Head.Runs[0].From(121, st(120)) },
+		"a start mark":            func(m *Meta) { addMark(t, m, Mark{TXID: 201, State: st(201), Start: Span{From: 1, To: 3}}) },
+		"a file named":            func(m *Meta) { addFiles(m, file(3, L1, 121, 180, 7)) },
+		"the floor moves":         func(m *Meta) { m.Head.Runs[0] = m.Head.Runs[0].From(121, st(120)) },
+		"the end at another time": func(m *Meta) { m.Head.End.Time++ },
+		"a new manifest":          func(m *Meta) { rename(m) },
 	}
 	for name, change := range bad {
 		n := good.clone()
@@ -175,6 +177,17 @@ func TestCheckNextOpenEpochAdoptsTail(t *testing.T) {
 	}
 	if err := checkTake(t, prev, good, objs[:1]); err == nil {
 		t.Errorf("a tail object left out: no error")
+	}
+	// The one write of a start of today takes no tail.
+	today := nextOf(t, sealed(example()))
+	today.Head.Epoch = 2
+	today.Head.Runs = append(today.Head.Runs, NewRun(2, today.Head.End))
+	addMark(t, &today, Mark{TXID: 200, State: st(200), Start: Span{From: 1, To: 2}})
+	if err := checkTake(t, example(), today, []Appended{}); err != nil {
+		t.Errorf("a start of today: %v", err)
+	}
+	if err := checkTake(t, example(), today, []Appended{l0(201, false)}); !errors.Is(err, ErrAppend) {
+		t.Errorf("a start of today with a tail: %v", err)
 	}
 }
 
