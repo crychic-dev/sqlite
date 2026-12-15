@@ -201,6 +201,12 @@ func (m Meta) WithTail(t Tail) (Meta, error) {
 	}
 	v := m
 	v.Head = h
+	v.times = make(map[uint64]int64, len(t.Objects))
+	for _, o := range t.Objects {
+		if !o.Fence {
+			v.times[o.TXID] = o.Time
+		}
+	}
 	if err := v.Validate(); err != nil {
 		return Meta{}, fmt.Errorf("the metadata with the tail: %w", err)
 	}

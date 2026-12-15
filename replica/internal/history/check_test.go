@@ -568,7 +568,7 @@ func TestCheckNextKeepsL1Reachable(t *testing.T) {
 	if err := CheckNext(prev, next, testRules()); !errors.Is(err, ErrStranded) {
 		t.Fatalf("an L1 with no way in: %v", err)
 	}
-	if _, err := next.PlanTime(time.UnixMilli(180_000), func(e, txid uint64) (int64, error) { return int64(txid) * 1000, nil }); err == nil {
+	if _, err := next.PlanTime(time.UnixMilli(180_000), func(e, _, txid uint64) (int64, error) { return int64(txid) * 1000, nil }); err == nil {
 		t.Fatal("the version the check refused restores the time of the L1 it strands")
 	}
 	prev = layered(old, old, old)

@@ -284,7 +284,7 @@ func plan(ctx context.Context, cfg Config, m history.Meta, target Target, used *
 		return m.Plan(target.txid)
 	case !target.at.IsZero():
 		l := cfg.layout(m.Head.Replica)
-		return m.PlanTime(target.at, func(epoch, txid uint64) (int64, error) {
+		return m.PlanTime(target.at, func(epoch, _, txid uint64) (int64, error) {
 			key := l.L0(epoch, txid)
 			*used = append(*used, read{epoch: epoch, txid: txid})
 			h, err := readHeader(ctx, cfg, key)

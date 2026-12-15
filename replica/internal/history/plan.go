@@ -371,15 +371,16 @@ func (p *planner) nearest() uint64 {
 }
 
 // PlanTime plans a restore of the last TXID staged by the time t, from the
-// metadata and the times of level 0 files, which only their headers hold:
-// l0Time gives the time of the level 0 file of a TXID of a run, and is
-// called only for the TXIDs between the last file of the manifest staged
-// by t and the first one after. Times are those the writer staged at, in
+// metadata and the times of data objects, which only their headers hold:
+// l0Time gives the time of the data object of a TXID of a run, at its
+// sequence number, and is called only for the TXIDs between the last file
+// of the manifest staged by t and the first one after, and not for those
+// of the tail of a reader's metadata, whose times it has (WithTail). Times are those the writer staged at, in
 // milliseconds, not when SQLite committed. The writer never stamps a file
 // before the one before it (it holds the time when its clock went back),
 // so between two files of the manifest it searches the times of the level
 // 0 files by halves, and gives the last TXID staged by t.
-func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, error)) (Plan, error) {
+func (m Meta) PlanTime(t time.Time, l0Time func(epoch, seq, txid uint64) (int64, error)) (Plan, error) {
 	if err := m.Validate(); err != nil {
 		return Plan{}, err
 	}
@@ -410,7 +411,7 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 	}
 	// The level 0 files of the TXIDs after lo and before hi, as one list.
 	type part struct {
-		epoch    uint64
+		run      Run
 		from, to uint64
 	}
 	var parts []part
@@ -418,17 +419,17 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 	for _, r := range h.Runs {
 		from, to := max(r.First(), lo+1), min(r.Last(), hi-1)
 		if from <= to {
-			parts = append(parts, part{r.Epoch, from, to})
+			parts = append(parts, part{r, from, to})
 			n += to - from + 1
 		}
 	}
-	at2 := func(i uint64) (uint64, uint64) {
+	at2 := func(i uint64) (Run, uint64) {
 		for _, p := range parts {
 			if k := p.to - p.from + 1; i >= k {
 				i -= k
 				continue
 			}
-			return p.epoch, p.from + i
+			return p.run, p.from + i
 		}
 		panic("history: past the level 0 files")
 	}
@@ -437,10 +438,13 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 	first, end := uint64(0), n
 	for first < end {
 		mid := first + (end-first)/2
-		e, txid := at2(mid)
-		ms, err := l0Time(e, txid)
-		if err != nil {
-			return Plan{}, err
+		r, txid := at2(mid)
+		ms, ok := m.times[txid]
+		if !ok {
+			var err error
+			if ms, err = l0Time(r.Epoch, r.Lo+txid-r.TXID, txid); err != nil {
+				return Plan{}, err
+			}
 		}
 		if ms > at {
 			end = mid

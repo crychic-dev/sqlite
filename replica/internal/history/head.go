@@ -232,10 +232,13 @@ type ManifestRef struct {
 }
 
 // Meta is one version of the history: a head and the manifest it names, or
-// the zero Manifest when it names none.
+// the zero Manifest when it names none. A reader's metadata (WithTail)
+// also holds the times of the data objects of the tail, which no head has.
 type Meta struct {
 	Head     Head
 	Manifest Manifest
+
+	times map[uint64]int64 // of the tail's data objects, by TXID
 }
 
 // The JSON of the head and the manifest. Fields go out in the order they

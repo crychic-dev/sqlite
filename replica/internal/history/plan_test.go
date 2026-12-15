@@ -216,7 +216,7 @@ func TestPlanTime(t *testing.T) {
 	// The time of the level 0 file of TXID t is t seconds, as file() gives
 	// the merged files.
 	var asked []uint64
-	l0 := func(epoch, txid uint64) (int64, error) {
+	l0 := func(epoch, _, txid uint64) (int64, error) {
 		asked = append(asked, txid)
 		return int64(txid) * 1000, nil
 	}
@@ -260,7 +260,7 @@ func TestPlanTime(t *testing.T) {
 		}
 	}
 	errNo := errors.New("no")
-	failing := func(epoch, txid uint64) (int64, error) { return 0, errNo }
+	failing := func(epoch, _, txid uint64) (int64, error) { return 0, errNo }
 	if _, err := ex.PlanTime(time.UnixMilli(150_500), failing); !errors.Is(err, errNo) {
 		t.Fatalf("the error of the time of a level 0 file: %v", err)
 	}
@@ -275,7 +275,7 @@ func TestPlanTimeHugeRun(t *testing.T) {
 	m.Head.End = Point{Seq: end - 1, TXID: end, State: st(end), Time: math.MaxInt64}
 	seal(&m)
 	calls := 0
-	l0 := func(epoch, txid uint64) (int64, error) {
+	l0 := func(epoch, _, txid uint64) (int64, error) {
 		calls++
 		if txid > 1<<40 {
 			return math.MaxInt64, nil

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 )
 
 // fence is the fence of epoch after TXID txid in the made up states of st.
@@ -645,5 +646,33 @@ func TestPlanTailFullMark(t *testing.T) {
 	}
 	if _, err := v.Plan(203); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestPlanTimeInTail: PlanTime on the reader's metadata takes the times of
+// the tail's data objects from the tail, and asks for the others by their
+// run, sequence number and TXID.
+func TestPlanTimeInTail(t *testing.T) {
+	m := sealed(example())
+	v, err := m.WithTail(tailOf(t, m.Head, []Appended{l0(201, false), l0(202, false), l0(203, false)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ at, want uint64 }{{202_500, 202}, {201_000, 201}, {200_500, 200}, {150_000, 150}, {203_000, 203}} {
+		asked := 0
+		p, err := v.PlanTime(time.UnixMilli(int64(c.at)), func(epoch, seq, txid uint64) (int64, error) {
+			asked++
+			if txid > 200 || seq != txid-1 || epoch != 1 {
+				t.Errorf("at %d: asked epoch %d, sequence number %d, TXID %d", c.at, epoch, seq, txid)
+			}
+			return int64(txid) * 1000, nil
+		})
+		if err != nil {
+			t.Errorf("at %d: %v", c.at, err)
+			continue
+		}
+		if p.Target != c.want {
+			t.Errorf("at %d: target %d, want %d", c.at, p.Target, c.want)
+		}
 	}
 }
