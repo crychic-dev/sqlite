@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,12 +78,16 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	}
 	// The bytes this disk holds, for E (design 2): of each file of the
 	// staging folder that checks, staged or kept.
-	held := map[history.Digest][16]byte{}
-	for _, e := range l.Entries {
-		if e.Err == nil {
-			held[history.Digest(e.SHA256)] = e.File.Header.Replica
+	var held map[history.Digest][16]byte
+	hold := func() {
+		held = map[history.Digest][16]byte{}
+		for _, e := range l.Entries {
+			if e.Err == nil {
+				held[history.Digest(e.SHA256)] = e.File.Header.Replica
+			}
 		}
 	}
+	hold()
 	local := headcas.Local{
 		Empty: l.Empty,
 		Held: func(replica history.ID, sum history.Digest) bool {
@@ -122,6 +127,28 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 				return 0, pageSizeError(r.name, int(m.Head.End.State.PageSize), l.PageSize)
 			}
 			return 0, fmt.Errorf("replica: the start of %s found %v", r.name, v.next)
+		},
+		// A takeover moves the staged files the verdict sends aside before
+		// its head one: wherever it is killed after, the next start does
+		// not find them, and they are not moved back when it stops. A
+		// Decide after it (a takeover that starts over) sees the files
+		// left.
+		TakeOver: func(context.Context) error {
+			if len(r.verdict.aside) == 0 {
+				return nil
+			}
+			m, err := l.MoveAside(r.verdict.aside)
+			if len(m.Files) > 0 {
+				r.asideAtStart = m.Dir
+				gone := func(name string) bool {
+					return slices.ContainsFunc(m.Files, func(a capture.Aside) bool { return a.Name == name })
+				}
+				l.Entries = slices.DeleteFunc(slices.Clone(l.Entries), func(e capture.Entry) bool { return gone(e.Name) })
+				l.Staged = slices.DeleteFunc(slices.Clone(l.Staged), func(f capture.StagedFile) bool { return gone(f.Name) })
+				hold()
+				r.verdict.aside = slices.DeleteFunc(r.verdict.aside, func(a capture.Aside) bool { return gone(a.Name) })
+			}
+			return err
 		},
 	}
 	opt := headcas.Options{TakeOver: r.opt.takeOver, AcceptLocal: r.opt.acceptLocal, AlwaysTakeOver: r.opt.alwaysTakeOver, Outcome: r.outcome}

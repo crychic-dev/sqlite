@@ -182,6 +182,13 @@ type Local struct {
 	// pinned, as TXID 1 of replica: a full file from the empty database.
 	// Plan.FromSnapshot goes on from it.
 	Snapshot func(replica [16]byte) (StagedFile, error)
+	// MoveAside moves the files of the staging folder named in files into
+	// a folder aside now, durable before it returns, and tells of the move
+	// (Options.OnMoved): a takeover moves the staged files that are not of
+	// the database it takes before it writes the head (design 5.3, S6).
+	// The files moved are no longer entries of the start. Moved says what
+	// moved, also when it fails half way.
+	MoveAside func(files []Aside) (Moved, error)
 }
 
 // How a Plan goes on.
@@ -679,7 +686,24 @@ func (c *Capturer) local() (Local, error) {
 		}
 	}
 	l.Snapshot = c.snapshotFirst
+	l.MoveAside = c.moveAsideNow
 	return l, nil
+}
+
+// moveAsideNow is Local.MoveAside.
+func (c *Capturer) moveAsideNow(files []Aside) (Moved, error) {
+	m, err := moveAside(c.path, c.dir, "start", files, c.opt.Now())
+	gone := func(e Entry) bool {
+		return slices.ContainsFunc(m.Files, func(a Aside) bool { return a.Name == e.Name })
+	}
+	c.entries = slices.DeleteFunc(slices.Clone(c.entries), gone)
+	if err != nil {
+		return m, err
+	}
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
+	}
+	return m, nil
 }
 
 // goesOnFrom is Local.GoesOnFrom. What it found of the last file it said

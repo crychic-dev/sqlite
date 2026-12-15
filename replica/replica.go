@@ -271,6 +271,10 @@ type replicator struct {
 	verdict    startVerdict    // what the start does with the database and its staging folder
 	newReplica *headcas.NewReplica
 
+	// asideAtStart is the folder a takeover moved staged files into before
+	// its head one, for the error of a start that fails after it.
+	asideAtStart string
+
 	closeOnce sync.Once
 	closeErr  error
 
@@ -563,6 +567,9 @@ func (n *node) begin(ctx context.Context) error {
 	case err == nil:
 		r := n.starting()
 		if err := r.open(ctx, lk); err != nil {
+			if d := r.asideAtStart; d != "" {
+				err = fmt.Errorf("%w (the staged files that were not of the database this machine took over are in %s, and stay there)", err, d)
+			}
 			return err
 		}
 		n.mu.Lock()
