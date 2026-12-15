@@ -298,6 +298,26 @@ func TestValidateRunsSeq(t *testing.T) {
 		"TXIDs past the largest": func(h *Head) {
 			h.Runs[1].TXID = 1<<64 - 2
 		},
+		"no closed run, the floor before the end": func(h *Head) { h.Runs, h.Floor = h.Runs[2:], 8 },
+		"a hole between fences and data":          func(h *Head) { h.Runs[1].FHi = 5 },
+		"data back past the fences": func(h *Head) {
+			h.Runs[1].Hi, h.Runs[1].Post = 5, st(5)
+			h.End = Point{Seq: 5, TXID: 4, State: st(5)}
+		},
+		"an empty run at TXID 0": func(h *Head) {
+			h.Floor, h.Runs = 9, []Run{{Epoch: 4, FLo: 10, FHi: 9, Lo: 10, Hi: 9, TXID: 0, Pre: st(8), Post: st(8)}}
+			h.End.TXID = 1<<64 - 1
+		},
+		"the last TXID wraps": func(h *Head) {
+			h.Runs = []Run{{Epoch: 1, FLo: 1, FHi: 0, Lo: 1, Hi: 4, TXID: 1<<64 - 2, Pre: st(1), Post: st(5)}, h.Runs[2]}
+			h.End = Point{Seq: 4, TXID: 1, State: st(5)}
+		},
+		"an empty run changes the state": func(h *Head) {
+			h.Runs[2] = Run{Epoch: 4, FLo: 10, FHi: 10, Lo: 11, Hi: 10, TXID: 9, Pre: st(8), Post: st(9)}
+			h.End.Seq, h.End.State = 10, st(9)
+		},
+		"an epoch again":           func(h *Head) { h.Runs[1].Epoch = 1 },
+		"the end in another state": func(h *Head) { h.End.State = st(9) },
 	}
 	for name, change := range bad {
 		h := v2()
