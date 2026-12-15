@@ -4,6 +4,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 
 ## Unreleased
 
+- **A second full copy or move aside no longer hides the first from `OnEvent`.** While `OnEvent` had not returned, a newer event of a kind took the place of the one that waited, so the commits a first full copy named as lost, or the folder of a first move aside, were never told. Every `EventRestored`, `EventFullCopy`, `EventNewReplica` and `EventMovedAside` now waits.
 - **A new replica, as at a new path, no longer deletes the files staged before it.** Writes staged and never uploaded to the old replica were deleted as `Start` made the new one. They now go into `app.db-replica/aside/`, told by `EventMovedAside`.
 - **`RemoveLocal` no longer deletes a staged file it cannot vouch for.** It read only the header of each staged file, and deleted a damaged one, or one of another replica such as a copy from another machine, with the database. It now reads each staged file whole and moves everything aside when one is damaged or of another replica, and fails, touching nothing, when one cannot be opened.
 - **`RemoveLocal` no longer deletes files of `app.db-replica` that the driver does not write.** It deleted the whole folder, `aside/` and files you put there too. It now deletes only the files the driver writes and moves the rest into `app.db.removed-<time>`, which `MovedTo` names.

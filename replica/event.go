@@ -16,8 +16,10 @@ import (
 // in the background, as they happen. f is called in a goroutine of its own
 // for each database, one event at a time and in the order they came, with
 // no lock of the replica held: it may call Sync and Status. While f does
-// not return, at most one event of each kind waits for it, the latest: f
-// should return soon. db.Close gives f the events that wait, and returns
+// not return, at most one event of each kind waits for it, the latest, but
+// for EventRestored, EventFullCopy, EventNewReplica and EventMovedAside,
+// which each tell what happened once: every one of those waits. f should
+// return soon. db.Close gives f the events that wait, and returns
 // once f did: f must not call db.Close. Without OnEvent, nothing is
 // reported: Status says the same at any time. Nothing is ever printed.
 //
@@ -122,7 +124,8 @@ func (p Phase) String() string {
 // work that met an event never waits for it, one at a time and in the
 // order they came. While f does not return, at most one event of each kind
 // waits: a newer one of the kind takes the place of the one that waits, at
-// the end of the list.
+// the end of the list. An event that tells what was lost, restored or
+// moved (kept) never takes the place of another.
 type notifier struct {
 	f     func(Event)
 	path  string
@@ -160,13 +163,26 @@ func (n *notifier) add(e Event) {
 		n.mu.Unlock()
 		return
 	}
-	n.list = slices.DeleteFunc(n.list, func(w Event) bool { return w.Kind == e.Kind })
+	if !kept(e.Kind) {
+		n.list = slices.DeleteFunc(n.list, func(w Event) bool { return w.Kind == e.Kind })
+	}
 	n.list = append(n.list, e)
 	n.mu.Unlock()
 	select {
 	case n.wake <- struct{}{}:
 	default:
 	}
+}
+
+// kept says each event of kind k is told, none taking the place of another:
+// it tells what happened once, a loss, a restore, a new replica or files
+// moved aside (design 6.7).
+func kept(k EventKind) bool {
+	switch k {
+	case EventRestored, EventFullCopy, EventNewReplica, EventMovedAside:
+		return true
+	}
+	return false
 }
 
 // run gives the events to f until end, and those that wait then.
