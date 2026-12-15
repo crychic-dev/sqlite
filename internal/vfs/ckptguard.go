@@ -107,12 +107,11 @@ var CheckpointGuard func(name string) (done func(), ok bool)
 // the checkpoint lock, runs onWriteLock once it took the write lock, and
 // onRestart before it asks to start the WAL over. SQLite that asks for the
 // write lock the File reserved for it gets it at once (ReserveWriteLock).
-// The function of SetShmLockHook runs before each lock.
+// A build with the tag sqlite_testhooks runs the function of
+// SetShmLockHook before each lock.
 func (f *File) ShmLock(offset, n, flags int) int {
-	if flags&ShmLock != 0 {
-		if p := shmLockHook.Load(); p != nil {
-			(*p)(offset, n, flags)
-		}
+	if shmHooks && flags&ShmLock != 0 {
+		runShmLockHook(offset, n, flags)
 	}
 	if offset == walReadLock0+1 && n == walReaders-1 && flags == ShmLock|ShmExclusive && f.onRestart != nil {
 		if err := f.restarting(); err != nil {

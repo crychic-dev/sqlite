@@ -102,19 +102,3 @@ func watchIO(path string, op Op, start time.Time) {
 		p.ended(path, op, start, time.Since(start))
 	}
 }
-
-// shmLockHook is what SetShmLockHook set, nil when nothing is.
-var shmLockHook atomic.Pointer[func(offset, n, flags int)]
-
-// SetShmLockHook has f run before every lock of the wal-index a File asks
-// for, shared or exclusive, with the arguments of ShmLock: not before an
-// unlock. It is for tests that make a process as slow as a busy machine
-// between the two reads of the header of the index that start a read of
-// the WAL. nil turns it off.
-func SetShmLockHook(f func(offset, n, flags int)) {
-	if f == nil {
-		shmLockHook.Store(nil)
-		return
-	}
-	shmLockHook.Store(&f)
-}

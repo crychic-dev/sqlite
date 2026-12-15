@@ -42,14 +42,11 @@ import (
 // stalls of the process and the pauses of the collector. The line
 // peerRecordEnd sends what is left, and the helper sends no more.
 //
-// With peerShmDelayEnv set to a duration, the helper sleeps that long before
-// each shared lock of a read slot of the wal-index, as a busy machine may
-// hold a process between the two reads of the header of the index that start
-// a read of the WAL.
+// The helper runs peerHooks first, when it is set: a build with the tag
+// sqlite_testhooks sets the hooks of the VFS there (hooks_test.go).
 const (
 	peerEnv         = "SQLITE_TEST_PEER_DB"
 	peerRecordEnv   = "SQLITE_TEST_PEER_RECORD"
-	peerShmDelayEnv = "SQLITE_TEST_PEER_SHM_DELAY"
 	peerDone        = "--done--"
 	peerCheckpoints = "--checkpoints--"
 	peerRecordEnd   = "--record-end--"
@@ -60,14 +57,13 @@ const PeerEnv = peerEnv
 
 var PeerHelper = peerHelper
 
+// peerHooks is run by the helper first, nil for nothing.
+var peerHooks func()
+
 func peerHelper(dsn string) int {
 	ctx := context.Background()
-	if d, err := time.ParseDuration(os.Getenv(peerShmDelayEnv)); err == nil {
-		vfs.SetShmLockHook(func(offset, n, flags int) {
-			if offset >= 3 && flags == vfs.ShmLock|vfs.ShmShared {
-				time.Sleep(d)
-			}
-		})
+	if peerHooks != nil {
+		peerHooks()
 	}
 	var rec *peerRecord
 	if os.Getenv(peerRecordEnv) != "" {

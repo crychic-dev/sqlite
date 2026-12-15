@@ -23,6 +23,9 @@ check: vendor-check
 	# unless told. 20 minutes, as in CI.
 	FUZZDATA=$(FUZZDATA) SLT=$(SLT) go test -count=1 -timeout 20m ./...
 	SQLITE_TEST_TRACKSQL=1 go test -count=1 -timeout 20m .
+	# The tests that need the hooks of the tag sqlite_testhooks, which
+	# other builds leave out, named TestHook (docs/testing.md).
+	go test -tags sqlite_testhooks -count=1 -run '^TestHook' . ./internal/vfs ./internal/csqlite
 	# Under -race the root package runs alone, then the others: in one go
 	# test with replica, the two shared the cores and the disk of a GCP
 	# machine and went past the 20 minutes.
