@@ -25,6 +25,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,9 @@ type Modes struct {
 	IgnoreIfNoneMatch bool
 	// IgnoreMultipartIfNoneMatch does so for multipart uploads only.
 	IgnoreMultipartIfNoneMatch bool
+	// IgnoreBodyHash takes the bytes of a PUT or a part whatever SHA-256
+	// the request is signed with (P3 broken).
+	IgnoreBodyHash bool
 	// RatePerKey answers 429 to a write of a key written less than this
 	// before (R2 takes one write of a key a second).
 	RatePerKey time.Duration
@@ -98,6 +102,10 @@ type Fault struct {
 	Code   string // of Fail
 	// Delay waits before the request reaches the store.
 	Delay time.Duration
+	// Before runs as the request is sent: after the client hashed the body
+	// of a PUT or a part, and before it reads it again to send it. A test
+	// changes a local file there.
+	Before func()
 }
 
 // Version is one write a key took.
@@ -127,6 +135,7 @@ type Store struct {
 	now       func() time.Time
 	n         int
 	held      []*Held
+	partSize  int64 // 0 for the client's (s3.PartSize)
 }
 
 // New is an empty store.
@@ -146,6 +155,14 @@ func (s *Store) SetFault(f func(Request) Fault) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fault = f
+}
+
+// SetPartSize sets the size of the parts of a PUT in parts, as a test sets
+// the client's, 0 for the client's own.
+func (s *Store) SetPartSize(n int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.partSize = n
 }
 
 // SetNow sets the clock of the times of the objects and of RatePerKey.
@@ -221,11 +238,13 @@ func noAnswer(op, key string) error {
 	return fmt.Errorf("s3mem: %s %s: %w", op, key, s3.ErrNoAnswer)
 }
 
-func etagOf(b []byte, multipart bool) string {
+// etagOf is the ETag of b, of a multipart upload of parts parts when
+// multipart.
+func etagOf(b []byte, multipart bool, parts int) string {
 	sum := md5.Sum(b)
 	e := hex.EncodeToString(sum[:])
 	if multipart {
-		e += "-1"
+		e += "-" + strconv.Itoa(parts)
 	}
 	return `"` + e + `"`
 }
@@ -241,6 +260,9 @@ func (s *Store) enter(ctx context.Context, r Request) (Fault, error) {
 		f = s.fault(r.copy())
 	}
 	s.mu.Unlock()
+	if f.Before != nil {
+		f.Before()
+	}
 	if f.Delay > 0 {
 		t := time.NewTimer(f.Delay)
 		select {
@@ -262,11 +284,16 @@ func (s *Store) enter(ctx context.Context, r Request) (Fault, error) {
 	return f, nil
 }
 
-// PutObject writes the object, with the conditions of opt.
+// PutObject writes the object, with the conditions of opt, reading body
+// as the client does: once to hash it (a Summed body gives its own sums),
+// and again to send it, so that a test can change it between the two
+// (Fault.Before). An object larger than a part, or with opt.Multipart,
+// goes in parts, each a request UploadPart, and lands with a request PUT
+// (Multipart set) that is the completion. With opt.SHA256 the bytes read
+// to hash are checked against it before that last request.
 func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
-	b := make([]byte, size)
-	if _, err := body.ReadAt(b, 0); err != nil && !(err == io.EOF && size == 0) {
-		return "", err
+	if size < 0 {
+		return "", fmt.Errorf("s3mem: PUT %s: a size of %d", key, size)
 	}
 	if opt.IfMatch != nil && opt.IfNoneMatch {
 		return "", fmt.Errorf("s3mem: PUT %s: both If-Match and If-None-Match", key)
@@ -274,7 +301,124 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	if opt.IfMatch != nil && *opt.IfMatch == "" {
 		return "", fmt.Errorf("s3mem: PUT %s: If-Match with no ETag", key)
 	}
-	r := Request{Op: "PUT", Key: key, Body: b, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Multipart: opt.Multipart}
+	s.mu.Lock()
+	part := s.partSize
+	s.mu.Unlock()
+	if part == 0 {
+		part = s3.PartSize(size)
+	}
+	if size > part || opt.Multipart && size > 0 {
+		opt.Multipart = true
+		return s.putParts(ctx, key, body, size, part, opt)
+	}
+	hashed, err := read(body, 0, size)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(hashed)
+	if opt.SHA256 != nil && sum != *opt.SHA256 {
+		return "", fmt.Errorf("s3mem: PUT %s: %w", key, s3.ErrBodyChanged)
+	}
+	if sb, ok := body.(s3.Summed); ok && opt.SHA256 == nil {
+		if given, ok := sb.SHA256(0, size); ok {
+			sum = given
+		}
+	}
+	return s.send(ctx, key, hashed, sum, func() ([]byte, error) { return read(body, 0, size) }, opt)
+}
+
+// PutBytes writes b in one PUT, signed with opt.SHA256 as the client's
+// does: b is not hashed again.
+func (s *Store) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	s.mu.Lock()
+	part := s.partSize
+	s.mu.Unlock()
+	if part == 0 {
+		part = s3.PartSize(0)
+	}
+	switch {
+	case opt.SHA256 == nil:
+		return "", fmt.Errorf("s3mem: PUT %s: PutBytes with no SHA-256", key)
+	case opt.Multipart || int64(len(b)) > part:
+		return "", fmt.Errorf("s3mem: PUT %s: PutBytes of %d bytes in parts", key, len(b))
+	case opt.IfMatch != nil && opt.IfNoneMatch:
+		return "", fmt.Errorf("s3mem: PUT %s: both If-Match and If-None-Match", key)
+	case opt.IfMatch != nil && *opt.IfMatch == "":
+		return "", fmt.Errorf("s3mem: PUT %s: If-Match with no ETag", key)
+	}
+	b = slices.Clone(b)
+	return s.send(ctx, key, b, *opt.SHA256, func() ([]byte, error) { return b, nil }, opt)
+}
+
+// send sends one PUT of key: hashed is what the client hashed, sum the
+// SHA-256 it signs with, and sent reads the bytes it sends, as the request
+// goes.
+func (s *Store) send(ctx context.Context, key string, hashed []byte, sum [sha256.Size]byte, sent func() ([]byte, error), opt s3.PutOptions) (string, error) {
+	r := Request{Op: "PUT", Key: key, Body: hashed, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch}
+	f, err := s.enter(ctx, r)
+	if err != nil {
+		return "", err
+	}
+	b, err := sent()
+	if err != nil {
+		return "", err
+	}
+	meta := maps.Clone(opt.Metadata)
+	var etag string
+	put := func() error {
+		if err := s.signed("PUT", key, b, sum); err != nil {
+			return err
+		}
+		var err error
+		etag, err = s.put(key, b, 1, meta, opt)
+		return err
+	}
+	return etag, s.land(key, r, f, put)
+}
+
+// putParts sends the object in parts of part bytes, as the client does.
+func (s *Store) putParts(ctx context.Context, key string, body io.ReaderAt, size, part int64, opt s3.PutOptions) (string, error) {
+	sb, summed := body.(s3.Summed)
+	whole := sha256.New()
+	var b []byte
+	n := 0
+	for off := int64(0); off < size; off += part {
+		size := min(part, size-off)
+		hashed, err := read(body, off, size)
+		if err != nil {
+			return "", err
+		}
+		whole.Write(hashed)
+		sum := sha256.Sum256(hashed)
+		if summed && opt.SHA256 == nil {
+			if given, ok := sb.SHA256(off, size); ok {
+				sum = given
+			}
+		}
+		f, err := s.enter(ctx, Request{Op: "UploadPart", Key: key, Body: hashed})
+		if err == nil && f.Action != Pass {
+			err = noAnswer("UploadPart", key)
+		}
+		if err != nil {
+			return "", err
+		}
+		sent, err := read(body, off, size)
+		if err != nil {
+			return "", err
+		}
+		s.mu.Lock()
+		err = s.signed("UploadPart", key, sent, sum)
+		s.mu.Unlock()
+		if err != nil {
+			return "", err
+		}
+		b = append(b, sent...)
+		n++
+	}
+	if opt.SHA256 != nil && [sha256.Size]byte(whole.Sum(nil)) != *opt.SHA256 {
+		return "", fmt.Errorf("s3mem: CompleteMultipartUpload %s: %w", key, s3.ErrBodyChanged)
+	}
+	r := Request{Op: "PUT", Key: key, Body: b, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Multipart: true}
 	f, err := s.enter(ctx, r)
 	if err != nil {
 		return "", err
@@ -282,56 +426,51 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	meta := maps.Clone(opt.Metadata)
 	var etag string
 	put := func() error {
-		if err := signed(key, body, b, opt); err != nil {
-			return err
-		}
 		var err error
-		etag, err = s.put(key, b, meta, opt)
+		etag, err = s.put(key, b, n, meta, opt)
 		return err
 	}
+	return etag, s.land(key, r, f, put)
+}
+
+// land applies put as the fault f of the request r says: now, late, or
+// with its answer lost.
+func (s *Store) land(key string, r Request, f Fault, put func() error) error {
 	switch f.Action {
 	case Late:
 		s.mu.Lock()
 		s.held = append(s.held, &Held{s: s, req: r.copy(), land: put})
 		s.mu.Unlock()
-		return "", noAnswer("PUT", key)
+		return noAnswer("PUT", key)
 	case Lose:
 		s.mu.Lock()
 		put()
 		s.mu.Unlock()
-		return "", noAnswer("PUT", key)
+		return noAnswer("PUT", key)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := put(); err != nil {
-		return "", err
-	}
-	return etag, nil
+	return put()
 }
 
-// signed refuses the bytes b of a PUT of key when body gave the client the
-// SHA-256 it signed the request with (s3.Summed) and b does not have it, as
-// S3 does (XAmzContentSHA256Mismatch): of the whole object in one PUT, of
-// each part in parts.
-func signed(key string, body io.ReaderAt, b []byte, opt s3.PutOptions) error {
-	sb, ok := body.(s3.Summed)
-	if !ok {
-		return nil
-	}
-	size := int64(len(b))
-	part := size
-	if opt.Multipart {
-		part = s3.PartSize(size)
-	}
-	for off := int64(0); off < size || off == 0; off += part {
-		n := min(part, size-off)
-		want, ok := sb.SHA256(off, n)
-		if ok && sha256.Sum256(b[off:off+n]) != want {
-			return errorOf("PUT", key, http.StatusBadRequest, "XAmzContentSHA256Mismatch")
+// read reads n bytes of r from off.
+func read(r io.ReaderAt, off, n int64) ([]byte, error) {
+	b := make([]byte, n)
+	if k, err := r.ReadAt(b, off); int64(k) < n || err != nil && !(err == io.EOF && int64(k) == n) {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
 		}
-		if n == 0 {
-			break
-		}
+		return nil, err
+	}
+	return b, nil
+}
+
+// signed refuses the bytes b of a request op of key signed with sum when
+// they are not of it, as S3 does (XAmzContentSHA256Mismatch), unless the
+// store does not check (IgnoreBodyHash). Under s.mu.
+func (s *Store) signed(op, key string, b []byte, sum [sha256.Size]byte) error {
+	if !s.modes.IgnoreBodyHash && sha256.Sum256(b) != sum {
+		return errorOf(op, key, http.StatusBadRequest, "XAmzContentSHA256Mismatch")
 	}
 	return nil
 }
@@ -345,7 +484,7 @@ func ifMatch(opt s3.PutOptions) string {
 }
 
 // put applies a PUT under s.mu.
-func (s *Store) put(key string, b []byte, meta map[string]string, opt s3.PutOptions) (string, error) {
+func (s *Store) put(key string, b []byte, parts int, meta map[string]string, opt s3.PutOptions) (string, error) {
 	now := s.now()
 	m := s.modes
 	if m.RatePerKey > 0 {
@@ -365,7 +504,7 @@ func (s *Store) put(key string, b []byte, meta map[string]string, opt s3.PutOpti
 	case opt.IfMatch != nil && exists && old.etag != *opt.IfMatch && !m.IgnoreIfMatch:
 		return "", errorOf("PUT", key, http.StatusPreconditionFailed, "PreconditionFailed")
 	}
-	etag := etagOf(b, opt.Multipart)
+	etag := etagOf(b, opt.Multipart, parts)
 	s.objects[key] = &object{body: b, etag: etag, meta: meta, modified: now}
 	s.versions[key] = append(s.versions[key], Version{Body: b, ETag: etag, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Time: now})
 	s.lastWrite[key] = now

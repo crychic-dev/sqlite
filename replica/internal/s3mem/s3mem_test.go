@@ -7,7 +7,11 @@ package s3mem
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -239,5 +243,115 @@ func TestConditionalGet(t *testing.T) {
 	}
 	if len(seen) != 2 || seen[0].ETag != e2 || seen[1].ETag != "" {
 		t.Errorf("seen %+v", seen)
+	}
+}
+
+// file is a local file of the test, whose bytes a fault changes between
+// two reads of the client.
+func file(t *testing.T, b string) *os.File {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	if _, err := f.WriteString(b); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// The store checks the SHA-256 each request is signed with against the
+// bytes sent, unless IgnoreBodyHash: bytes that changed between the
+// client's hash and its send are refused, as are bytes PutBytes gives
+// with a SHA-256 that is not theirs. A store that does not check takes
+// them. Before runs between the hash and the send.
+func TestBodyHash(t *testing.T) {
+	ctx := context.Background()
+	for _, ignore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignore=%v", ignore), func(t *testing.T) {
+			s := New()
+			s.SetModes(Modes{IgnoreBodyHash: ignore})
+			b := []byte("0123456789")
+			sum := sha256.Sum256(b)
+			wrong := sha256.Sum256([]byte("other"))
+			if _, err := s.PutBytes(ctx, "right", b, s3.PutOptions{SHA256: &sum}); err != nil {
+				t.Fatal(err)
+			}
+			_, err := s.PutBytes(ctx, "wrong", b, s3.PutOptions{SHA256: &wrong})
+			landed(t, s, "PutBytes of a wrong SHA-256", "wrong", err, ignore, "0123456789")
+			if _, err := s.PutBytes(ctx, "none", b, s3.PutOptions{}); err == nil || status(err) != 0 {
+				t.Errorf("PutBytes with no SHA-256: %v, want it refused before the store", err)
+			}
+
+			// One PUT of a local file changed after the client hashed it.
+			f := file(t, "0123456789")
+			s.SetFault(func(r Request) Fault {
+				if r.Op == "PUT" && r.Key == "changed" {
+					return Fault{Before: func() { f.WriteAt([]byte("x"), 0) }}
+				}
+				return Fault{}
+			})
+			_, err = s.PutObject(ctx, "changed", f, 10, s3.PutOptions{})
+			landed(t, s, "a file changed after its hash", "changed", err, ignore, "x123456789")
+
+			// In parts: one changed between its hash and its send.
+			s.SetPartSize(4)
+			f = file(t, "0123456789")
+			var seen []string
+			s.SetFault(func(r Request) Fault {
+				seen = append(seen, fmt.Sprintf("%s %s %s", r.Op, r.Key, r.Body))
+				if r.Op == "UploadPart" && string(r.Body) == "4567" {
+					return Fault{Before: func() { f.WriteAt([]byte("x"), 5) }}
+				}
+				return Fault{}
+			})
+			_, err = s.PutObject(ctx, "parts", f, 10, s3.PutOptions{Multipart: true})
+			landed(t, s, "a part changed after its hash", "parts", err, ignore, "01234x6789")
+			want := []string{"UploadPart parts 0123", "UploadPart parts 4567"}
+			if ignore {
+				want = append(want, "UploadPart parts 89", "PUT parts 01234x6789")
+			}
+			if fmt.Sprint(seen) != fmt.Sprint(want) {
+				t.Errorf("requests %q, want %q", seen, want)
+			}
+
+			// In parts, the SHA-256 of the whole given: a part changed before
+			// its hash is caught before the completion, on any store.
+			f = file(t, "0123456789")
+			whole := sha256.Sum256([]byte("0123456789"))
+			seen = nil
+			s.SetFault(func(r Request) Fault {
+				seen = append(seen, fmt.Sprintf("%s %s %s", r.Op, r.Key, r.Body))
+				if r.Op == "UploadPart" && string(r.Body) == "0123" {
+					return Fault{Before: func() { f.WriteAt([]byte("x"), 9) }}
+				}
+				return Fault{}
+			})
+			_, err = s.PutObject(ctx, "whole", f, 10, s3.PutOptions{Multipart: true, SHA256: &whole})
+			if !errors.Is(err, s3.ErrBodyChanged) {
+				t.Errorf("parts not of the SHA-256 of the whole: %v, want ErrBodyChanged", err)
+			}
+			if _, _, ok := s.Object("whole"); ok {
+				t.Error("parts not of the SHA-256 of the whole: landed")
+			}
+			if want := []string{"UploadPart whole 0123", "UploadPart whole 4567", "UploadPart whole 8x"}; fmt.Sprint(seen) != fmt.Sprint(want) {
+				t.Errorf("requests %q, want %q", seen, want)
+			}
+		})
+	}
+}
+
+// landed checks what a PUT of bytes the store should refuse did: refused
+// with a 400, nothing at key, or, on a store that does not check, the
+// bytes sent at key.
+func landed(t *testing.T, s *Store, what, key string, err error, ignore bool, sent string) {
+	t.Helper()
+	b, _, ok := s.Object(key)
+	switch {
+	case ignore && (err != nil || string(b) != sent):
+		t.Errorf("%s, a store that does not check: %q there, %v", what, b, err)
+	case !ignore && (status(err) != 400 || ok):
+		t.Errorf("%s: %v, %q there, want a 400 and nothing", what, err, b)
 	}
 }
