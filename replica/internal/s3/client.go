@@ -21,6 +21,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -453,6 +454,18 @@ func sumOf(r io.ReaderAt, off, size int64) (string, error) {
 func hashOf(r io.ReaderAt, off, size int64) (string, error) {
 	h := sha256.New()
 	if n, err := io.Copy(h, io.NewSectionReader(r, off, size)); err != nil {
+		return "", err
+	} else if n != size {
+		return "", io.ErrUnexpectedEOF
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// hashInto is the hex SHA-256 of size bytes of r from off, which it also
+// writes to whole.
+func hashInto(whole hash.Hash, r io.ReaderAt, off, size int64) (string, error) {
+	h := sha256.New()
+	if n, err := io.Copy(io.MultiWriter(h, whole), io.NewSectionReader(r, off, size)); err != nil {
 		return "", err
 	} else if n != size {
 		return "", io.ErrUnexpectedEOF

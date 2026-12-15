@@ -13,6 +13,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"iter"
 	"net/http"
@@ -45,7 +46,20 @@ type PutOptions struct {
 	// Metadata is stored with the object as x-amz-meta-<name>. Names are
 	// lower case letters, digits and '-', values printable ASCII.
 	Metadata map[string]string
+	// SHA256, when not nil, is the SHA-256 of the whole object, as the
+	// caller computed it of the bytes it checked. PutObject hashes the
+	// bytes it reads, never with the sums of a Summed body, and fails with
+	// ErrBodyChanged before the request that makes the object when they are
+	// not of it: one PUT is not sent, and a multipart upload is aborted
+	// before its completion. The store refuses a part whose bytes changed
+	// between their hash and their send (they are read twice).
+	SHA256 *[sha256.Size]byte
 }
+
+// ErrBodyChanged: the bytes read of a body are not those of the SHA-256
+// the caller gave (PutOptions.SHA256). They changed since the caller
+// checked them. Nothing was made at the key.
+var ErrBodyChanged = errors.New("s3: the body is not the bytes of its SHA-256")
 
 func (o PutOptions) header() (http.Header, error) {
 	h := http.Header{}
@@ -97,9 +111,17 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, si
 		return "", fmt.Errorf("s3: PUT %s: If-Match with a multipart upload", key)
 	}
 	if multipart {
-		return c.putParts(ctx, key, body, size, opt.IfNoneMatch, opt.Once, h)
+		return c.putParts(ctx, key, body, size, opt, h)
 	}
-	hash, err := sumOf(body, 0, size)
+	var hash string
+	if opt.SHA256 != nil {
+		hash, err = hashOf(body, 0, size)
+		if err == nil && hash != hex.EncodeToString(opt.SHA256[:]) {
+			return "", fmt.Errorf("s3: PUT %s: %w: read %s, not %x", key, ErrBodyChanged, hash, opt.SHA256[:])
+		}
+	} else {
+		hash, err = sumOf(body, 0, size)
+	}
 	if err != nil {
 		return "", fmt.Errorf("s3: PUT %s: reading the body: %w", key, err)
 	}
@@ -119,7 +141,8 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, si
 }
 
 // putParts writes the object in parts: at most 10000, of partSize or more.
-func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, ifNoneMatch, once bool, h http.Header) (etag string, err error) {
+func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions, h http.Header) (etag string, err error) {
+	once := opt.Once
 	partSize := max(c.partSize, (size+9999)/10000)
 	resp, err := c.do(ctx, request{op: "CreateMultipartUpload", method: http.MethodPost, key: key, query: query("uploads", ""), header: h, once: once})
 	if err != nil {
@@ -153,15 +176,24 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		ETag       string
 	}
 	var parts []part
+	var whole hash.Hash // of the parts as read, with opt.SHA256
+	if opt.SHA256 != nil {
+		whole = sha256.New()
+	}
 	for off := int64(0); off < size; off += partSize {
 		n := min(partSize, size-off)
 		num := len(parts) + 1
-		hash, err := sumOf(body, off, n)
+		var partHash string
+		if whole != nil {
+			partHash, err = hashInto(whole, body, off, n)
+		} else {
+			partHash, err = sumOf(body, off, n)
+		}
 		if err != nil {
 			return "", fmt.Errorf("s3: UploadPart %s: reading the body: %w", key, err)
 		}
 		resp, err := c.do(ctx, request{op: "UploadPart", method: http.MethodPut, key: key,
-			query: query("partNumber", strconv.Itoa(num), "uploadId", id), body: body, off: off, size: n, hash: hash, once: once})
+			query: query("partNumber", strconv.Itoa(num), "uploadId", id), body: body, off: off, size: n, hash: partHash, once: once})
 		if err != nil {
 			return "", err
 		}
@@ -172,6 +204,11 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		}
 		parts = append(parts, part{num, partETag})
 	}
+	if whole != nil {
+		if got := whole.Sum(nil); !bytes.Equal(got, opt.SHA256[:]) {
+			return "", fmt.Errorf("s3: CompleteMultipartUpload %s: %w: read %x, not %x", key, ErrBodyChanged, got, opt.SHA256[:])
+		}
+	}
 
 	doc, err := xml.Marshal(struct {
 		XMLName xml.Name `xml:"CompleteMultipartUpload"`
@@ -181,7 +218,7 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		return "", err
 	}
 	ch := http.Header{}
-	if ifNoneMatch {
+	if opt.IfNoneMatch {
 		ch.Set("If-None-Match", "*")
 	}
 	sum := sha256.Sum256(doc)

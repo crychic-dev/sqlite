@@ -8,6 +8,7 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -474,5 +475,25 @@ func TestGetIfNoneMatch(t *testing.T) {
 	}
 	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, prefix+"none", e1, 100); !errors.Is(err, ErrNotFound) {
 		t.Errorf("a key with no object: %v, want ErrNotFound", err)
+	}
+}
+
+// A multipart upload whose bytes are not of the SHA-256 of the whole is
+// aborted, and leaves no object.
+func TestPutBodyHash(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	big := randomBytes(6 << 20)
+	whole := sha256.Sum256(big)
+	whole[0] ^= 1
+	c.partSize = 5 << 20
+	if err := c.Put(ctx, prefix+"parts", bytes.NewReader(big), int64(len(big)), PutOptions{SHA256: &whole}); !errors.Is(err, ErrBodyChanged) {
+		t.Fatalf("parts of another SHA-256: %v, want ErrBodyChanged", err)
+	}
+	if _, err := get(t, c, prefix+"parts", 0, -1); !errors.Is(err, ErrNotFound) {
+		t.Errorf("after parts of another SHA-256: %v, want ErrNotFound", err)
+	}
+	if n := uploads(t, c, prefix+"parts"); n != 0 {
+		t.Errorf("%d uploads left", n)
 	}
 }

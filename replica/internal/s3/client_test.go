@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -882,5 +883,124 @@ func TestGetObjectIfNoneMatch(t *testing.T) {
 	n := sent.Load()
 	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, "k", "", 10); err == nil || sent.Load() != n {
 		t.Errorf("an empty ETag: %v, %d requests sent", err, sent.Load()-n)
+	}
+}
+
+// recorder is a fake store that answers every request of a PUT or a
+// multipart upload, and writes down each one: its step, and for a body
+// the SHA-256 it was signed with and the bytes it carried.
+type recorder struct {
+	mu    sync.Mutex
+	steps []string
+	fail  map[string]int // a status to answer to a step
+}
+
+func (rc *recorder) client(t *testing.T) *Client {
+	return fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := r.URL.Query()
+		var step string
+		switch {
+		case q.Has("uploads"):
+			step = "create"
+		case q.Has("partNumber"):
+			step = fmt.Sprintf("part %s %s %s", q.Get("partNumber"), r.Header.Get("X-Amz-Content-Sha256"), body)
+		case r.Method == http.MethodPost:
+			step = "complete"
+		case r.Method == http.MethodDelete:
+			step = "abort"
+		default:
+			step = fmt.Sprintf("put %s %s", r.Header.Get("X-Amz-Content-Sha256"), body)
+		}
+		rc.mu.Lock()
+		rc.steps = append(rc.steps, step)
+		status := rc.fail[strings.Fields(step)[0]]
+		rc.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		switch strings.Fields(step)[0] {
+		case "create":
+			io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>`)
+		case "complete":
+			io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"e"</ETag></CompleteMultipartUploadResult>`)
+		case "abort":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.Header().Set("ETag", `"e"`)
+		}
+	})
+}
+
+func (rc *recorder) take() []string {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	s := rc.steps
+	rc.steps = nil
+	return s
+}
+
+func hexSum(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// With the SHA-256 of the whole object given, a multipart upload hashes
+// each part from the bytes it reads, never from a Summed body, adds them
+// to the SHA-256 of the whole, and aborts before the completion when it
+// is not the one given. One PUT is not sent when the bytes it read are
+// not of it.
+func TestPutChecksWhole(t *testing.T) {
+	rc := &recorder{}
+	c := rc.client(t)
+	c.partSize = 4
+	ctx := context.Background()
+	data := []byte("0123456789")
+	right := sha256.Sum256(data)
+	wrong := right
+	wrong[0] ^= 1
+	parts := []string{
+		"part 1 " + hexSum(data[0:4]) + " 0123",
+		"part 2 " + hexSum(data[4:8]) + " 4567",
+		"part 3 " + hexSum(data[8:]) + " 89",
+	}
+	// A Summed body whose sums are wrong: not used.
+	body := &summed{data: data, sums: map[[2]int64][32]byte{{0, 4}: wrong, {4, 4}: wrong, {8, 2}: wrong}}
+	if _, err := c.PutObject(ctx, "k", body, 10, PutOptions{SHA256: &right}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rc.take(), append(append([]string{"create"}, parts...), "complete"); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	_, err := c.PutObject(ctx, "k", bytes.NewReader(data), 10, PutOptions{SHA256: &wrong})
+	if !errors.Is(err, ErrBodyChanged) {
+		t.Errorf("a wrong SHA-256 of the whole: %v, want ErrBodyChanged", err)
+	}
+	if got, want := rc.take(), append(append([]string{"create"}, parts...), "abort"); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	// Bytes that changed after the caller hashed them.
+	_, err = c.PutObject(ctx, "k", bytes.NewReader([]byte("0123456788")), 10, PutOptions{SHA256: &right})
+	if !errors.Is(err, ErrBodyChanged) {
+		t.Errorf("changed bytes: %v, want ErrBodyChanged", err)
+	}
+	if got := rc.take(); len(got) == 0 || got[len(got)-1] != "abort" || slices.Contains(got, "complete") {
+		t.Errorf("sent %q", got)
+	}
+	// One PUT.
+	c.partSize = 64 << 20
+	if _, err := c.PutObject(ctx, "k", bytes.NewReader(data), 10, PutOptions{SHA256: &right}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rc.take(), []string{"put " + hexSum(data) + " 0123456789"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	_, err = c.PutObject(ctx, "k", &summed{data: data, sums: map[[2]int64][32]byte{{0, 10}: wrong}}, 10, PutOptions{SHA256: &wrong})
+	if !errors.Is(err, ErrBodyChanged) {
+		t.Errorf("one PUT of a wrong SHA-256: %v, want ErrBodyChanged", err)
+	}
+	if got := rc.take(); len(got) > 0 {
+		t.Errorf("sent %q", got)
 	}
 }
