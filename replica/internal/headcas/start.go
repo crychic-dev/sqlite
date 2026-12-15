@@ -571,10 +571,14 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 // state file records it as the base at once.
 func (s *starter) created(etag string) (*Started, []byte, string, error) {
 	c := s.c
+	// The replica and its URL go into the state file with the base, in
+	// the one write confirm makes: a power loss after it leaves a state
+	// file whose base is of this URL, which the next start takes the head
+	// as its own by.
+	h := c.pending[0].meta.Head
+	c.st.URL, c.st.Replica, c.st.Creating = c.cfg.URL, h.Replica, nil
 	c.confirm(0, etag)
 	s.out.Confirmed = true
-	h := c.base.Head
-	c.st.URL, c.st.Replica, c.st.Creating = c.cfg.URL, h.Replica, nil
 	c.st.Epoch, c.st.End = 1, h.End.TXID
 	c.st.Base, c.st.Attempts = &Base{Version: 1, SHA256: sha256.Sum256(c.baseRaw), Owned: true}, nil
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {

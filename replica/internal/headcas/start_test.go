@@ -11,6 +11,7 @@ import (
 	"errors"
 	"iter"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -855,4 +856,45 @@ func TestStartResendsSameBytes(t *testing.T) {
 		t.Fatalf("%d sends, epoch %d, %d versions", len(sends), e.head().Epoch, len(e.store.Versions(testPath+"/head")))
 	}
 	e.check()
+}
+
+// A power loss at any point of the start that makes a new replica leaves
+// a state file the next start of the disk takes the head as its own with:
+// each version of the state file the first start saved, put back as the
+// state file after it, is a restart, never ErrOtherWriter.
+func TestStartAfterEachCreateState(t *testing.T) {
+	for i := 0; ; i++ {
+		e := newEnv(t)
+		var states [][]byte
+		SetTrace(func(c FileChange) {
+			if c.Kind == FileWritten && filepath.Base(filepath.Dir(c.Path)) == "a" {
+				states = append(states, c.Data)
+			}
+		})
+		e.mustStart("a", local(1), Options{})
+		SetTrace(nil)
+		if i >= len(states) {
+			if i == 0 {
+				t.Fatal("no state file saved")
+			}
+			return
+		}
+		h := e.head()
+		if err := os.WriteFile(e.stateFile("a"), states[i], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, _, err := LoadState(e.stateFile("a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Base == nil {
+			// Saved before the head was written: the start sends the
+			// write that makes it again, or makes another replica.
+			continue
+		}
+		if _, err := e.start("a", local(1), Options{}); err != nil {
+			t.Fatalf("restart after state %d of %d of the start that made replica %v (%+v): %v", i+1, len(states), h.Replica, st, err)
+		}
+		e.check()
+	}
 }

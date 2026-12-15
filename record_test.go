@@ -54,9 +54,9 @@ func recordBusy(t *testing.T, db *sql.DB, n int, rec *record) *busyRecord {
 		b.conns = append(b.conns, w)
 		sc.Raw(func(dc any) error {
 			c := dc.(*conn)
-			c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+			c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, reserve func() bool) (bool, bool) {
 				start := time.Now()
-				again, polled := c.busyWait(sleep, late, interrupted)
+				again, polled := c.busyWait(sleep, late, interrupted, reserve)
 				w.note(rec, start, time.Now(), polled)
 				return again, polled
 			}, c.noteLock)

@@ -195,7 +195,7 @@ func TestHookReadStartInExclusiveModeHoldsNoReserve(t *testing.T) {
 	// As a waits for b's read, b writes.
 	waits := 0
 	var bWrite error
-	a.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+	a.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, _ func() bool) (bool, bool) {
 		waits++
 		if waits == 1 {
 			done := make(chan error)

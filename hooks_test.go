@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,14 +28,32 @@ import (
 // a read of the WAL.
 const peerShmDelayEnv = "SQLITE_TEST_PEER_SHM_DELAY"
 
+// With peerFirstReadDelayEnv set to a duration, a recorded helper sleeps
+// that long before its first read of the WAL after it takes a read slot of
+// the wal-index: the read of page 1 that each try to start a transaction
+// makes once its read of the WAL started, as on macOS that read waits while
+// another process writes its commit to the WAL.
+const peerFirstReadDelayEnv = "SQLITE_TEST_PEER_FIRST_READ_DELAY"
+
 func init() {
 	peerHooks = func() {
-		if d, err := time.ParseDuration(os.Getenv(peerShmDelayEnv)); err == nil {
+		slot, _ := time.ParseDuration(os.Getenv(peerShmDelayEnv))
+		first, _ := time.ParseDuration(os.Getenv(peerFirstReadDelayEnv))
+		var read atomic.Bool // a read slot was taken, and the WAL not read since
+		if slot > 0 || first > 0 {
 			vfs.SetShmLockHook(func(offset, n, flags int) {
 				if offset >= 3 && flags == vfs.ShmLock|vfs.ShmShared {
-					time.Sleep(d)
+					time.Sleep(slot)
+					read.Store(true)
 				}
 			})
+		}
+		if first > 0 {
+			peerBeforeIO = func(path string, op vfs.Op) {
+				if op == vfs.OpRead && strings.HasSuffix(path, "-wal") && read.CompareAndSwap(true, false) {
+					time.Sleep(first)
+				}
+			}
 		}
 	}
 }
@@ -55,10 +75,33 @@ func init() {
 // M4. Now a writer that SQLite sends to sleep there tries for the write lock
 // of the WAL each millisecond, as it does for the lock of a write, and the
 // read starts once it has it.
-//
-// A write past its bound fails the test with what happened while it ran in
-// both processes (record, startPeerRecorded).
 func TestHookOtherProcessSlowToStartARead(t *testing.T) {
+	shortWritesOfSlowPeer(t, peerShmDelayEnv+"=1ms")
+}
+
+// A short transaction of another process gets the write lock within a short
+// wait while this process writes with no pause, also when the other process
+// is slow to read the WAL. On macOS a read of a file waits while another
+// process writes it: under load this process took 5 to 6 ms to write each
+// commit to the WAL, and each try of the other process read page 1 from the
+// WAL while it did, so its read ended as that commit did. Its read had
+// begun before the commit, so as the write lock came free it held an old
+// snapshot and got SQLITE_BUSY_SNAPSHOT, slept 1 ms in the busy handler,
+// and found the next commit of this process under way. A write of 2000
+// rows of TestOtherProcessMigratesInSteps waited 517 ms so, on an Apple M4
+// with every package of the module tested at once. Here the other process
+// sleeps 5 ms before the read of the WAL that follows each read slot it
+// takes.
+func TestHookOtherProcessSlowToReadTheWAL(t *testing.T) {
+	shortWritesOfSlowPeer(t, peerFirstReadDelayEnv+"=5ms")
+}
+
+// shortWritesOfSlowPeer has a process started with env, slowed by it, write
+// 30 short transactions while this process writes with no pause, and fails
+// t when one of them waits longer than the commits and checkpoints of both
+// processes explain. A write past its bound fails the test with what
+// happened while it ran in both processes (record, startPeerRecorded).
+func shortWritesOfSlowPeer(t *testing.T, env string) {
 	path := mPath(t)
 	db, err := Open("file:" + path + "?" + normalSync)
 	if err != nil {
@@ -68,7 +111,7 @@ func TestHookOtherProcessSlowToStartARead(t *testing.T) {
 	mExec(t, db, `CREATE TABLE s(x INTEGER)`)
 	mExec(t, db, `CREATE TABLE c(x INTEGER)`)
 	rec := &record{}
-	p := startPeerRecorded(t, path, "file:"+path+"?"+normalSync, rec, peerShmDelayEnv+"=1ms")
+	p := startPeerRecorded(t, path, "file:"+path+"?"+normalSync, rec, env)
 	p.want(`SELECT count(*) FROM c`, "0")
 	p.want(peerCheckpoints, "0|0")
 	here := watchCheckpoints(fileReport(t, path).Path)
