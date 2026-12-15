@@ -409,12 +409,16 @@ func (e *CloseError) Error() string {
 func (e *CloseError) Unwrap() error { return e.Err }
 
 // point is p as a Point of this package.
-func point(p history.Point) Point {
+func point(p history.Point) Point { return pointAt(p.TXID, p.Time) }
+
+// pointAt is the Point of txid, whose last commit was at ms, in
+// milliseconds since the epoch (0 for not known).
+func pointAt(txid uint64, ms int64) Point {
 	var t time.Time
-	if p.Time != 0 {
-		t = time.UnixMilli(p.Time)
+	if ms != 0 {
+		t = time.UnixMilli(ms)
 	}
-	return Point{TXID: p.TXID, Time: t}
+	return Point{TXID: txid, Time: t}
 }
 
 // publicErr is err, an error of the head (package headcas), as the error

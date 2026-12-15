@@ -483,6 +483,7 @@ func (b *Builder) DropL0(epoch, lo uint64) error {
 	if h.Runs[i].Empty() && epoch != b.epoch {
 		h.Runs = slices.Delete(h.Runs, i, i+1)
 	}
+	h.SetFloor()
 	return b.publish(next, false, nil)
 }
 
@@ -540,6 +541,7 @@ func (b *Builder) Retain(s uint64) error {
 		runs = append(runs, r)
 	}
 	h.Runs = runs
+	h.SetFloor()
 	return b.publish(next, true, nil)
 }
 

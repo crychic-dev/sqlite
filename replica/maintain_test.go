@@ -104,7 +104,7 @@ func named(t *testing.T, cfg config, m history.Meta) map[string]bool {
 		out[l.Key(f.Key())] = true
 	}
 	for _, r := range m.Head.Runs {
-		for x := r.Lo; x <= r.Hi; x++ {
+		for x := r.First(); x <= r.Last(); x++ {
 			out[l.L0(r.Epoch, x)] = true
 		}
 	}
@@ -127,8 +127,8 @@ func endSpanOnly(t *testing.T, m history.Meta) {
 		if r.Empty() {
 			continue
 		}
-		if r.Lo != from || r.Hi != end {
-			t.Fatalf("the run %d to %d, want %d to %d (runs %v)", r.Lo, r.Hi, from, end, m.Head.Runs)
+		if r.First() != from || r.Last() != end {
+			t.Fatalf("the run %d to %d, want %d to %d (runs %v)", r.First(), r.Last(), from, end, m.Head.Runs)
 		}
 	}
 }
@@ -141,7 +141,7 @@ func levels(m history.Meta) map[int]int {
 	}
 	for _, r := range m.Head.Runs {
 		if !r.Empty() {
-			out[0] += int(r.Hi - r.Lo + 1)
+			out[0] += int(r.Last() - r.First() + 1)
 		}
 	}
 	return out
@@ -263,7 +263,7 @@ func TestMaintain(t *testing.T) {
 	if lv[1] < 30 || lv[2] < 1 || lv[0] > 100 {
 		t.Fatalf("files by level %v", lv)
 	}
-	if v.Head.Runs[len(v.Head.Runs)-1].Lo < 50 {
+	if v.Head.Runs[len(v.Head.Runs)-1].First() < 50 {
 		t.Fatalf("the level 0 files of the first minutes are still named: %v", v.Head.Runs)
 	}
 	m.checkDeletes()
@@ -752,7 +752,7 @@ func TestLatePassKeepsWayIntoRun(t *testing.T) {
 	m.commit(1, time.Minute)
 	v := meta(t, m.cfg)
 	run := v.Head.Runs[len(v.Head.Runs)-1]
-	if lv := levels(v); lv[history.L1] != 2 || run.Lo != run.Hi {
+	if lv := levels(v); lv[history.L1] != 2 || run.First() != run.Last() {
 		t.Fatalf("files by level %v, runs %v", lv, v.Head.Runs)
 	}
 	to(61 * time.Minute)

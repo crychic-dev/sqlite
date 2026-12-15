@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -42,9 +43,9 @@ func example() Meta {
 	}}
 	h := Head{
 		Format: Format, Replica: testReplica, Version: 5, Epoch: 1, Writer: testWriter,
-		Runs:     []Run{{Epoch: 1, Lo: 2, Hi: 200, Pre: st(1), Post: st(200)}},
+		Runs:     []Run{txRun(1, 2, 200, st(1), st(200))},
 		Marks:    []Mark{{TXID: 1, State: st(1), Snapshot: true}},
-		End:      Point{TXID: 200, State: st(200), Time: 200_000},
+		End:      Point{Seq: 200 - 1, TXID: 200, State: st(200), Time: 200_000},
 		Manifest: &ManifestRef{Epoch: 1, N: 3, SHA256: Digest{9}},
 		Prev:     Digest{8},
 	}
@@ -69,11 +70,11 @@ func TestHeadRoundTrip(t *testing.T) {
 		t.Fatalf("encodes again as\n%s\nnot\n%s (%v)", b2, b, err)
 	}
 	// The byte form is fixed: field order, no space.
-	want := `{"format":1,"replica":"0123456789abcdeffedcba9876543210","version":5,"epoch":1,` +
+	want := `{"format":2,"replica":"0123456789abcdeffedcba9876543210","version":5,"epoch":1,` +
 		`"writer":{"lineage":"01000000000000000000000000000000","process":"02000000000000000000000000000000","attempt":"03000000000000000000000000000000","host":"db-1","pid":42,"started":1700000000000},` +
-		`"runs":[{"epoch":1,"lo":2,"hi":200,"pre":{"sum":"00000000000000070000000000000001","pages":2,"page_size":4096},"post":{"sum":"000000000000000700000000000000c8","pages":1,"page_size":4096}}],` +
+		`"runs":[{"epoch":1,"flo":1,"fhi":0,"lo":1,"hi":199,"txid":2,"pre":{"sum":"00000000000000070000000000000001","pages":2,"page_size":4096},"post":{"sum":"000000000000000700000000000000c8","pages":1,"page_size":4096}}],` +
 		`"marks":[{"txid":1,"state":{"sum":"00000000000000070000000000000001","pages":2,"page_size":4096},"kinds":{"snapshot":true}}],` +
-		`"end":{"txid":200,"state":{"sum":"000000000000000700000000000000c8","pages":1,"page_size":4096},"time":200000},` +
+		`"end":{"seq":199,"txid":200,"state":{"sum":"000000000000000700000000000000c8","pages":1,"page_size":4096},"time":200000},` +
 		`"manifest":{"epoch":1,"n":3,"sha256":"0900000000000000000000000000000000000000000000000000000000000000"},` +
 		`"prev":"0800000000000000000000000000000000000000000000000000000000000000"`
 	if !strings.HasPrefix(string(b), want+`,"sum":"`) {
@@ -170,16 +171,16 @@ func TestDecodeHeadRefuses(t *testing.T) {
 		"bad sum":         replace(`"version":5`, `"version":6`),
 		"trailing":        append(bytes.Clone(good), '\n'),
 		"space":           resum(replace(`"version":5`, `"version": 5`)),
-		"field order":     resum(replace(`{"format":1,"replica":"0123456789abcdeffedcba9876543210"`, `{"replica":"0123456789abcdeffedcba9876543210","format":1`)),
+		"field order":     resum(replace(`{"format":2,"replica":"0123456789abcdeffedcba9876543210"`, `{"replica":"0123456789abcdeffedcba9876543210","format":2`)),
 		"unknown field":   resum(replace(`"version":5`, `"version":5,"x":1`)),
 		"duplicate field": resum(replace(`"version":5`, `"version":4,"version":5`)),
 		"field case":      resum(replace(`"version":5`, `"Version":5`)),
 		"upper hex":       resum(replace(`"replica":"0123456789abcdef`, `"replica":"0123456789ABCDEF`)),
 		"escaped":         resum(replace(`"host":"db-1"`, `"host":"db`+"\\"+`u002d1"`)),
-		"format 2":        resum(replace(`{"format":1`, `{"format":2`)),
+		"format 1":        resum(replace(`{"format":2`, `{"format":1`)),
 		"null runs":       resum(replace(`"runs":[`, `"runs":null,"x":[`)),
 		"no sum":          good[:bytes.LastIndex(good, []byte(`,"sum"`))],
-		"invalid":         resum(replace(`"end":{"txid":200`, `"end":{"txid":199`)),
+		"invalid":         resum(replace(`"end":{"seq":199,"txid":200`, `"end":{"seq":199,"txid":199`)),
 	}
 	for name, b := range cases {
 		if _, err := DecodeHead(b); !errors.Is(err, ErrCorrupt) {
@@ -209,7 +210,7 @@ func TestManifestRoundTrip(t *testing.T) {
 	if got.Files[0].Level != Snapshot || got.Files[1].Level != L1 || got.Files[1] != m.Files[0] {
 		t.Fatalf("got %+v", got)
 	}
-	want := `{"format":1,"replica":"0123456789abcdeffedcba9876543210","files":[` +
+	want := `{"format":2,"replica":"0123456789abcdeffedcba9876543210","files":[` +
 		`{"epoch":1,"level":9,"min":1,"max":1,"n":0,"full":true,"pre":{"sum":"00000000000000000000000000000000","pages":0,"page_size":4096},"post":{"sum":"00000000000000070000000000000001","pages":2,"page_size":4096},"time":1000,"made":1500,"size":100,"sha256":"0001000000000000000000000000000000000000000000000000000000000000"},`
 	if !strings.HasPrefix(string(b), want) {
 		t.Fatalf("got\n%s\nwant it to start\n%s", b, want)
@@ -219,7 +220,7 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 	empty := Manifest{Format: Format, Replica: testReplica}
 	b, sum, err = EncodeManifest(empty)
-	if err != nil || string(b) != `{"format":1,"replica":"0123456789abcdeffedcba9876543210","files":[]}` {
+	if err != nil || string(b) != `{"format":2,"replica":"0123456789abcdeffedcba9876543210","files":[]}` {
 		t.Fatalf("empty: %s %v", b, err)
 	}
 	if _, err := DecodeManifest(b, sum); err != nil {
@@ -244,15 +245,15 @@ func TestDecodeManifestRefuses(t *testing.T) {
 		"trailing":    append(bytes.Clone(good), ' '),
 		"unknown":     replace(`"files":[`, `"x":0,"files":[`),
 		"level 3":     replace(`"level":1,`, `"level":3,`),
-		"null files":  []byte(`{"format":1,"replica":"0123456789abcdeffedcba9876543210","files":null}`),
+		"null files":  []byte(`{"format":2,"replica":"0123456789abcdeffedcba9876543210","files":null}`),
 		"zero size":   replace(`"size":100,"sha256":"0278`, `"size":0,"sha256":"0278`),
 		"min over":    replace(`"min":2,"max":120`, `"min":121,"max":120`),
 		"bad replica": replace(`"replica":"0123456789abcdeffedcba9876543210"`, `"replica":"0000000000000000000000000000000x"`),
 	}
 	// The files out of order.
 	l1 := string(good[bytes.Index(good, []byte(snapshot))+len(snapshot)+1 : len(good)-2])
-	cases["order"] = []byte(`{"format":1,"replica":"0123456789abcdeffedcba9876543210","files":[` + l1 + "," + snapshot + `]}`)
-	cases["duplicate"] = []byte(`{"format":1,"replica":"0123456789abcdeffedcba9876543210","files":[` + snapshot + "," + snapshot + "," + l1 + `]}`)
+	cases["order"] = []byte(`{"format":2,"replica":"0123456789abcdeffedcba9876543210","files":[` + l1 + "," + snapshot + `]}`)
+	cases["duplicate"] = []byte(`{"format":2,"replica":"0123456789abcdeffedcba9876543210","files":[` + snapshot + "," + snapshot + "," + l1 + `]}`)
 	for name, b := range cases {
 		if _, err := DecodeManifest(b, Digest(sha256.Sum256(b))); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("%s: %v, want ErrCorrupt", name, err)
@@ -308,10 +309,12 @@ func TestAddMark(t *testing.T) {
 	}
 }
 
-// seal sets the SHA-256 the head gives its manifest to that of the
-// manifest, so that a test can change the files and stay valid. A manifest
-// that does not encode keeps the SHA-256 it had.
+// seal sets the floor where the runs begin, and the SHA-256 the head gives
+// its manifest to that of the manifest, so that a test can change the runs
+// and the files and stay valid. A manifest that does not encode keeps the
+// SHA-256 it had.
 func seal(m *Meta) {
+	m.Head.SetFloor()
 	if m.Head.Manifest == nil {
 		return
 	}
@@ -331,32 +334,34 @@ func sealed(m Meta) Meta {
 // left out of the bytes when 0, and the bytes are still the one form of
 // the head.
 func TestHeadFloorAndSeq(t *testing.T) {
-	h := example().Head
-	h.End.Seq, h.Floor = 7, 3
+	h := v2()
+	h.Floor = 2
+	h.Runs[0] = h.Runs[0].From(4, st(3))
 	b, err := EncodeHead(h)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(b, []byte(`"floor":3,"end":{"seq":7,"txid":200,`)) {
+	if !bytes.Contains(b, []byte(`"floor":2,"end":{"seq":9,"txid":8,`)) {
 		t.Fatalf("floor and seq: %s", b)
 	}
 	got, err := DecodeHead(b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Floor != 3 || got.End != h.End {
+	if got.Floor != 2 || got.End != h.End {
 		t.Fatalf("got floor %d, end %+v", got.Floor, got.End)
 	}
-	h.Floor = 7
-	if _, err := EncodeHead(h); err != nil {
-		t.Fatalf("floor at the end: %v", err)
-	}
-	h.Floor = 8
+	h.Floor = 10
 	if _, err := EncodeHead(h); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("floor 8 past the end at 7: %v", err)
+		t.Fatalf("floor 10 past the end at 9: %v", err)
 	}
 
-	zero, err := EncodeHead(example().Head)
+	// The first version: the end at the snapshot of TXID 1, before the
+	// first log object, and the floor 0.
+	first := example().Head
+	first.Runs = []Run{NewRun(1, Point{TXID: 1, State: st(1)})}
+	first.End = Point{TXID: 1, State: st(1), Time: 1000}
+	zero, err := EncodeHead(first)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,4 +377,93 @@ func TestHeadFloorAndSeq(t *testing.T) {
 			t.Errorf("%s: %v, want ErrCorrupt", b, err)
 		}
 	}
+}
+
+// v2 is a head of format 2 on its own: epoch 1 from sequence number 1 with
+// no fence (TXIDs 2 to 5), epoch 3 after two fences at 5 and 6 (TXIDs 6 to
+// 8 at 7 to 9), and the open run of epoch 4 that head one adds.
+func v2() Head {
+	return Head{
+		Format: Format, Replica: testReplica, Version: 7, Epoch: 4, Writer: testWriter,
+		Runs: []Run{
+			{Epoch: 1, FLo: 1, FHi: 0, Lo: 1, Hi: 4, TXID: 2, Pre: st(1), Post: st(5)},
+			{Epoch: 3, FLo: 5, FHi: 6, Lo: 7, Hi: 9, TXID: 6, Pre: st(5), Post: st(8)},
+			{Epoch: 4},
+		},
+		Marks:    []Mark{{TXID: 1, State: st(1), Snapshot: true}},
+		End:      Point{Seq: 9, TXID: 8, State: st(8), Time: 8_000},
+		Manifest: &ManifestRef{Epoch: 1, N: 3, SHA256: Digest{9}},
+		Prev:     Digest{8},
+	}
+}
+
+// TestHeadV2RoundTrip: the runs of format 2 hold sequence numbers: the
+// fences flo to fhi, the data lo to hi, and txid, the TXID at lo. The open
+// run is all 0.
+func TestHeadV2RoundTrip(t *testing.T) {
+	h := v2()
+	b, err := EncodeHead(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := `{"sum":"00000000000000000000000000000000","pages":0,"page_size":0}`
+	for _, want := range []string{
+		`{"format":2,"replica":"` + rid + `","version":7,"epoch":4,`,
+		`"runs":[{"epoch":1,"flo":1,"fhi":0,"lo":1,"hi":4,"txid":2,"pre":{"sum":"00000000000000070000000000000001","pages":2,"page_size":4096},`,
+		`{"epoch":3,"flo":5,"fhi":6,"lo":7,"hi":9,"txid":6,`,
+		`{"epoch":4,"flo":0,"fhi":0,"lo":0,"hi":0,"txid":0,"pre":` + zero + `,"post":` + zero + `}],`,
+		`"end":{"seq":9,"txid":8,`,
+	} {
+		if !bytes.Contains(b, []byte(want)) {
+			t.Fatalf("no %s in\n%s", want, b)
+		}
+	}
+	got, err := DecodeHead(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Runs, h.Runs) || got.End != h.End || got.Floor != h.Floor {
+		t.Fatalf("got runs %+v, end %+v", got.Runs, got.End)
+	}
+	// A head of format 1 is not one of this format.
+	if _, err := DecodeHead(resum(bytes.Replace(b, []byte(`"format":2`), []byte(`"format":1`), 1))); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("format 1: %v", err)
+	}
+
+	// What the TXIDs of a run are.
+	r := h.Runs[1]
+	if r.First() != 6 || r.Last() != 8 || !r.Has(6) || !r.Has(8) || r.Has(5) || r.Has(9) || r.Empty() || r.Open() {
+		t.Fatalf("run %+v: first %d, last %d", r, r.First(), r.Last())
+	}
+	if o := h.Runs[2]; !o.Open() || !o.Empty() || o.Has(0) {
+		t.Fatalf("open run %+v", o)
+	}
+	// A new epoch after the end opens an empty run at the next sequence
+	// number and TXID, which grows by Append.
+	n := NewRun(5, h.End)
+	if n != (Run{Epoch: 5, FLo: 10, FHi: 9, Lo: 10, Hi: 9, TXID: 9, Pre: st(8), Post: st(8)}) || !n.Empty() || n.First() != 9 || n.Last() != 8 {
+		t.Fatalf("NewRun %+v", n)
+	}
+	h.Epoch, h.Runs = 5, append(h.Runs[:2:2], n)
+	h.Append(st(9), 9_000)
+	if r := h.Runs[2]; r.Hi != 10 || r.Last() != 9 || r.Post != st(9) || h.End != (Point{Seq: 10, TXID: 9, State: st(9), Time: 9_000}) {
+		t.Fatalf("after Append: run %+v, end %+v", r, h.End)
+	}
+	if err := h.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// From moves the start of a run to a TXID, and the fences before it go.
+	f := h.Runs[1].From(7, st(6))
+	if f != (Run{Epoch: 3, FLo: 8, FHi: 7, Lo: 8, Hi: 9, TXID: 7, Pre: st(6), Post: st(8)}) {
+		t.Fatalf("From %+v", f)
+	}
+	if same := h.Runs[1].From(6, st(5)); same != h.Runs[1] {
+		t.Fatalf("From the same TXID %+v", same)
+	}
+}
+
+// txRun is the run of epoch from TXID lo to hi as today's protocol writes
+// it: no fence, the sequence number of a TXID one less.
+func txRun(epoch, lo, hi uint64, pre, post lsr.State) Run {
+	return Run{Epoch: epoch, FLo: lo - 1, FHi: lo - 2, Lo: lo - 1, Hi: hi - 1, TXID: lo, Pre: pre, Post: post}
 }

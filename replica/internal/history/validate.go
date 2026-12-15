@@ -91,37 +91,67 @@ func (h Head) validDelta() error {
 	return nil
 }
 
+// validRuns: the closed runs cover the sequence numbers after the floor up
+// to the end, one after the other, each its fences then its data objects,
+// and their TXIDs go on from one to the next up to the end. The open run
+// can only be the last, of the epoch of the head.
 func (h Head) validRuns() error {
 	if len(h.Runs) == 0 {
 		return invalid("no run")
 	}
-	for i, r := range h.Runs {
+	closed := h.Runs
+	if last := h.Runs[len(h.Runs)-1]; last.Open() {
+		if last != (Run{Epoch: last.Epoch}) {
+			return invalid("open run of epoch %d with numbers or states %+v", last.Epoch, last)
+		}
+		if last.Epoch != h.Epoch {
+			return invalid("open run of epoch %d in a head of epoch %d", last.Epoch, h.Epoch)
+		}
+		closed = h.Runs[:len(h.Runs)-1]
+	}
+	if len(closed) == 0 {
+		if h.Floor != h.End.Seq {
+			return invalid("no closed run, the floor at %d and the end at %d", h.Floor, h.End.Seq)
+		}
+		return nil
+	}
+	seq := h.Floor // the sequence number before the next run
+	for i, r := range closed {
 		switch {
 		case r.Epoch < 1:
 			return invalid("run of epoch 0")
-		case r.First() < 1 || r.First()-1 > r.Last(): // not r.Last()+1, which wraps at the largest TXID
-			return invalid("run %d to %d", r.First(), r.Last())
+		case r.Open():
+			return invalid("open run of epoch %d before the last", r.Epoch)
+		case r.FLo != seq+1:
+			return invalid("run of epoch %d from sequence number %d after %d", r.Epoch, r.FLo, seq)
+		case r.FHi+1 < r.FLo || r.Lo != r.FHi+1:
+			return invalid("run of epoch %d with fences %d to %d and data from %d", r.Epoch, r.FLo, r.FHi, r.Lo)
+		case r.Lo-1 > r.Hi: // not r.Hi+1, which wraps at the largest sequence number
+			return invalid("run of epoch %d with data %d to %d", r.Epoch, r.Lo, r.Hi)
+		case r.TXID < 1 || r.Hi-r.Lo >= -r.TXID && r.Hi >= r.Lo: // the last TXID wraps
+			return invalid("run of epoch %d from TXID %d over %d data objects", r.Epoch, r.TXID, r.Hi-r.Lo+1)
 		case !validState(r.Pre) || !validState(r.Post):
 			return invalid("run of epoch %d in states %v and %v", r.Epoch, r.Pre, r.Post)
 		case r.Empty() && r.Pre != r.Post:
 			return invalid("empty run of epoch %d from %v to %v", r.Epoch, r.Pre, r.Post)
-		}
-		if i > 0 {
-			p := h.Runs[i-1]
-			if r.Epoch <= p.Epoch || r.First() <= p.Last() {
-				return invalid("run of epoch %d from %d after run of epoch %d to %d", r.Epoch, r.First(), p.Epoch, p.Last())
-			}
-		}
-		if i < len(h.Runs)-1 && r.Empty() {
+		case i < len(closed)-1 && r.Empty():
 			return invalid("empty run of past epoch %d", r.Epoch)
 		}
+		if i > 0 {
+			p := closed[i-1]
+			if r.Epoch <= p.Epoch || r.First() != p.Last()+1 {
+				return invalid("run of epoch %d from TXID %d after run of epoch %d to %d", r.Epoch, r.First(), p.Epoch, p.Last())
+			}
+		}
+		seq = r.Hi
 	}
-	last := h.Runs[len(h.Runs)-1]
+	last := closed[len(closed)-1]
 	switch {
-	case last.Epoch != h.Epoch:
+	case len(closed) == len(h.Runs) && last.Epoch != h.Epoch:
 		return invalid("last run of epoch %d in a head of epoch %d", last.Epoch, h.Epoch)
-	case last.Last() != h.End.TXID || last.Post != h.End.State:
-		return invalid("run of the epoch ends at %d in %v, the head at %d in %v", last.Last(), last.Post, h.End.TXID, h.End.State)
+	case last.Hi != h.End.Seq || last.Last() != h.End.TXID || last.Post != h.End.State:
+		return invalid("the runs end at sequence number %d, TXID %d in %v, the head at %d, %d in %v",
+			last.Hi, last.Last(), last.Post, h.End.Seq, h.End.TXID, h.End.State)
 	}
 	return nil
 }
@@ -306,6 +336,9 @@ func (m Meta) known() (map[uint64]lsr.State, error) {
 	}
 	add(h.End.TXID, h.End.State, "the end")
 	for _, r := range h.Runs {
+		if r.Open() {
+			continue
+		}
 		add(r.First()-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
 		add(r.Last(), r.Post, "the post of the run of epoch %d", r.Epoch)
 	}

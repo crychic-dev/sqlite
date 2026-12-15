@@ -70,7 +70,7 @@ func testVerify(t *testing.T, list bool) {
 		v, err := Verify(ctx, e.cfg)
 		must(t, err)
 		// The snapshot, the L1 and the level 0 files 6 to 8.
-		if v.Point != e.b.Meta().Head.End || v.Read != 5 || v.Checked != 4 || v.Skipped != 0 {
+		if !v.Point.At(e.b.Meta().Head.End) || v.Read != 5 || v.Checked != 4 || v.Skipped != 0 {
 			t.Errorf("verified %+v", v)
 		}
 		// A HEAD for each file the restore did not read, or one LIST.

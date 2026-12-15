@@ -461,7 +461,7 @@ func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target,
 			}
 		}
 	}
-	point := history.Point{TXID: p.Target, State: a.state, Time: a.last.Time}
+	point := Point{TXID: p.Target, State: a.state, Time: a.last.Time}
 	if a.last.MaxTXID != p.Target {
 		return nil, fmt.Errorf("restore: the plan ends at TXID %d, not %d", a.last.MaxTXID, p.Target)
 	}

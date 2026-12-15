@@ -17,7 +17,7 @@ import (
 // Verified is what Verify checked.
 type Verified struct {
 	// Point is the latest state, which restored.
-	Point history.Point
+	Point Point
 	// Read is the objects the restore read, Checked those it did not that
 	// Verify found in the store, Skipped those gone that the head no
 	// longer names.

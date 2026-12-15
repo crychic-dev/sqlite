@@ -14,20 +14,26 @@ import (
 // FuzzDecodeHead feeds DecodeHead any bytes: it never panics, and a head it
 // takes is valid and encodes again into the same bytes.
 func FuzzDecodeHead(f *testing.F) {
-	seq := example()
-	seq.Head.End.Seq, seq.Head.Floor = 7, 3
 	delta := example()
 	delta.Head.Recent = []File{file(1, L2, 2, 160, 5), file(1, L1, 121, 160, 4)}
 	delta.Head.Gone = []Key{delta.Manifest.Files[1].Key()}
-	for _, m := range []Meta{example(), epochs(), seq, delta} {
-		b, err := EncodeHead(m.Head)
+	// Format 2 with fences, the open run, a floor past data, and the end at
+	// a fence.
+	floor := v2()
+	floor.Floor = 2
+	floor.Runs[0] = floor.Runs[0].From(4, st(3))
+	fence := v2()
+	fence.Runs[2] = Run{Epoch: 4, FLo: 10, FHi: 10, Lo: 11, Hi: 10, TXID: 9, Pre: st(8), Post: st(8)}
+	fence.End.Seq = 10
+	for _, h := range []Head{example().Head, epochs().Head, delta.Head, v2(), floor, fence} {
+		b, err := EncodeHead(h)
 		if err != nil {
 			f.Fatal(err)
 		}
 		f.Add(b)
 	}
 	f.Add([]byte(`{}`))
-	f.Add([]byte(`{"format":1}`))
+	f.Add([]byte(`{"format":2}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		check := func(b []byte) {
 			h, err := DecodeHead(b)
@@ -58,7 +64,7 @@ func FuzzDecodeManifest(f *testing.F) {
 		}
 		f.Add(b)
 	}
-	f.Add([]byte(`{"format":1,"replica":"0123456789abcdeffedcba9876543210","files":[]}`))
+	f.Add([]byte(`{"format":2,"replica":"0123456789abcdeffedcba9876543210","files":[]}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		m, err := DecodeManifest(b, sha256.Sum256(b))
 		if err != nil {

@@ -54,7 +54,7 @@ func TestLatest(t *testing.T) {
 	e.commits(g, 10)
 	must(t, e.b.Merge(history.L1, 2, 6))
 	res := e.restore(Latest(), 10)
-	if res.Point != e.b.Meta().Head.End {
+	if !res.Point.At(e.b.Meta().Head.End) {
 		t.Errorf("point %+v, the end is %+v", res.Point, e.b.Meta().Head.End)
 	}
 	// The merged file, not the level 0 files it holds.

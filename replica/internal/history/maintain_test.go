@@ -81,7 +81,7 @@ func TestMerges(t *testing.T) {
 	// A TXID after the files merged that no run holds is a bug of the
 	// version.
 	m = example()
-	m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 150, st(149)
+	m.Head.Runs[0] = m.Head.Runs[0].From(150, st(149))
 	if _, err := m.Merges(L1, nil); err == nil {
 		t.Error("merges from 121 with the run from 150")
 	}
@@ -113,7 +113,7 @@ func TestTrim(t *testing.T) {
 		}, nil},
 		// The L1 to 120 was made long ago: its level 0 files go.
 		{"level 0", example, func(m *Meta) {
-			m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 121, st(120)
+			m.Head.Runs[0] = m.Head.Runs[0].From(121, st(120))
 		}},
 		// An L1 that holds the whole run up to the end: the level 0 file
 		// of the end stays named, so the run does not go past the L1.
@@ -122,7 +122,7 @@ func TestTrim(t *testing.T) {
 			addFiles(&m, file(1, L1, 121, 200, 4))
 			return m
 		}, func(m *Meta) {
-			m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 121, st(120)
+			m.Head.Runs[0] = m.Head.Runs[0].From(121, st(120))
 		}},
 		// The L1 files under an L2 go together once the youngest is a day
 		// old.
@@ -136,7 +136,7 @@ func TestTrim(t *testing.T) {
 		{"retention", wideMeta, func(m *Meta) {
 			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Max < 180 || f.Max == 180 && f.Level != Snapshot })
 			m.Head.Marks = slices.DeleteFunc(m.Head.Marks, func(k Mark) bool { return k.TXID < 180 })
-			m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 181, st(180)
+			m.Head.Runs[0] = m.Head.Runs[0].From(181, st(180))
 		}},
 		{"retention young", func() Meta {
 			m := wideMeta()
@@ -151,7 +151,7 @@ func TestTrim(t *testing.T) {
 			// 1 goes, with the runs, files and marks before 100.
 			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Max < 100 || f.Max == 100 && f.Level != Snapshot })
 			m.Head.Marks = slices.DeleteFunc(m.Head.Marks, func(k Mark) bool { return k.TXID < 100 })
-			m.Head.Runs = []Run{{Epoch: 3, Lo: 101, Hi: 140, Pre: st(100), Post: st(140)}}
+			m.Head.Runs = []Run{txRun(3, 101, 140, st(100), st(140))}
 		}},
 	}
 	for _, c := range cases {
@@ -212,7 +212,7 @@ func TestTrimAt(t *testing.T) {
 	// Nothing to take: no time.
 	m = example()
 	m.Manifest.Files = m.Manifest.Files[:1]
-	m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 2, st(1)
+	m.Head.Runs[0] = m.Head.Runs[0].From(2, st(1))
 	seal(&m)
 	if at, ok := m.TrimAt(r); ok {
 		t.Fatalf("nothing to take, at %v", at)
@@ -248,9 +248,9 @@ func newSim(t testing.TB, seed uint64) *sim {
 		Time: now.UnixMilli(), Made: now.UnixMilli(), Size: 1, SHA256: Digest{1}}
 	m := Meta{
 		Head: Head{Format: Format, Replica: testReplica, Version: 1, Epoch: 1, Writer: testWriter,
-			Runs:  []Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s0, Post: s0}},
+			Runs:  []Run{txRun(1, 2, 1, s0, s0)},
 			Marks: []Mark{{TXID: 1, State: s0, Snapshot: true}},
-			End:   Point{TXID: 1, State: s0, Time: now.UnixMilli()}, Manifest: &ManifestRef{Epoch: 1, N: 2}},
+			End:   Point{Seq: 1 - 1, TXID: 1, State: s0, Time: now.UnixMilli()}, Manifest: &ManifestRef{Epoch: 1, N: 2}},
 		Manifest: Manifest{Format: Format, Replica: testReplica, Files: []File{snap}},
 	}
 	seal(&m)
@@ -336,9 +336,7 @@ func (s *sim) commit(k int, full bool) {
 		f := l0(t, isFull)
 		f.Header.Time = s.times[t]
 		app = append(app, f)
-		h.End = Point{TXID: t, State: st(t), Time: s.times[t]}
-		r := &h.Runs[len(h.Runs)-1]
-		r.Hi, r.Post = t, st(t)
+		h.Append(st(t), s.times[t])
 	}
 	s.write(next, app)
 	for _, a := range app {
@@ -407,7 +405,7 @@ func (s *sim) restart() {
 	h := &next.Head
 	h.Epoch++
 	h.Runs = slices.DeleteFunc(h.Runs, Run.Empty)
-	h.Runs = append(h.Runs, Run{Epoch: h.Epoch, Lo: h.End.TXID + 1, Hi: h.End.TXID, Pre: h.End.State, Post: h.End.State})
+	h.Runs = append(h.Runs, NewRun(h.Epoch, h.End))
 	marks, err := AddMark(h.Marks, Mark{TXID: h.End.TXID, State: h.End.State, Start: Span{From: h.Epoch - 1, To: h.Epoch}})
 	if err != nil {
 		s.t.Fatal(err)
@@ -511,7 +509,7 @@ func TestTrimLateKeepsWayIntoRun(t *testing.T) {
 	s.commit(1, false) // 5, the end: its level 0 file stays named
 	s.now = s.now.Add(31 * time.Minute)
 	s.trim()
-	if lo := s.m.Head.Runs[0].Lo; lo != 5 {
+	if lo := s.m.Head.Runs[0].First(); lo != 5 {
 		t.Fatalf("the run starts at %d, want 5", lo)
 	}
 	s.commit(3, false) // 6 to 8
@@ -522,8 +520,8 @@ func TestTrimLateKeepsWayIntoRun(t *testing.T) {
 	s.now = s.now.Add(25 * time.Hour)
 	s.trim()
 	s.check()
-	if r := s.m.Head.Runs[0]; r.Lo != 9 {
-		t.Fatalf("the run starts at %d after the trim, want 9", r.Lo)
+	if r := s.m.Head.Runs[0]; r.First() != 9 {
+		t.Fatalf("the run starts at %d after the trim, want 9", r.First())
 	}
 	s.trim()
 	s.check()
@@ -550,7 +548,7 @@ func TestTrimIdleKeepsWayToEnd(t *testing.T) {
 		s.trim()
 		s.check()
 	}
-	if lo := s.m.Head.Runs[0].Lo; lo != 5 {
+	if lo := s.m.Head.Runs[0].First(); lo != 5 {
 		t.Fatalf("the run starts at %d, want 5: %v", lo, keysOf(s.m))
 	}
 	if _, err := s.m.Plan(7); err != nil {

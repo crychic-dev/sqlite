@@ -75,7 +75,7 @@ func TestFencedPreviousAttemptStillPending(t *testing.T) {
 	}
 	base := headcas.Base{Version: h.Version, SHA256: sha256.Sum256(raw)}
 	h.Version, h.Epoch, h.Prev = h.Version+1, h.Epoch+1, base.SHA256
-	h.Runs = append(h.Runs, history.Run{Epoch: h.Epoch, Lo: h.End.TXID + 1, Hi: h.End.TXID, Pre: h.End.State, Post: h.End.State})
+	h.Runs = append(h.Runs, history.NewRun(h.Epoch, h.End))
 	attempt, err := history.EncodeHead(h)
 	if err != nil {
 		t.Fatal(err)

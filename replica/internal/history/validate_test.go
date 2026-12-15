@@ -46,9 +46,9 @@ func epochs() Meta {
 	h := Head{
 		Format: Format, Replica: testReplica, Version: 9, Epoch: 3, Writer: testWriter,
 		Runs: []Run{
-			{Epoch: 1, Lo: 2, Hi: 50, Pre: st(1), Post: st(50)},
-			{Epoch: 2, Lo: 51, Hi: 90, Pre: st(50), Post: st(90)},
-			{Epoch: 3, Lo: 91, Hi: 140, Pre: st(90), Post: st(140)},
+			txRun(1, 2, 50, st(1), st(50)),
+			txRun(2, 51, 90, st(50), st(90)),
+			txRun(3, 91, 140, st(90), st(140)),
 		},
 		Marks: []Mark{
 			{TXID: 1, State: st(1), Snapshot: true},
@@ -57,7 +57,7 @@ func epochs() Meta {
 			{TXID: 90, State: st(90), Start: Span{From: 2, To: 3}},
 			{TXID: 100, State: st(100), Snapshot: true},
 		},
-		End:      Point{TXID: 140, State: st(140), Time: 140_000},
+		End:      Point{Seq: 140 - 1, TXID: 140, State: st(140), Time: 140_000},
 		Manifest: &ManifestRef{Epoch: 3, N: 6, SHA256: Digest{6}},
 		Prev:     Digest{1},
 	}
@@ -74,7 +74,8 @@ func TestValidateGood(t *testing.T) {
 	}
 	// An empty run of the epoch, as an epoch begins.
 	m := epochs()
-	m.Head.Runs[2] = Run{Epoch: 3, Lo: 141, Hi: 140, Pre: st(140), Post: st(140)}
+	m.Head.Epoch = 4
+	m.Head.Runs = append(m.Head.Runs, txRun(4, 141, 140, st(140), st(140)))
 	if err := m.Validate(); err != nil {
 		t.Errorf("empty run: %v", err)
 	}
@@ -85,7 +86,7 @@ func TestValidateRefuses(t *testing.T) {
 		name   string
 		change func(m *Meta)
 	}{
-		{"format", func(m *Meta) { m.Head.Format = 2 }},
+		{"format", func(m *Meta) { m.Head.Format = 1 }},
 		{"zero replica", func(m *Meta) { m.Head.Replica = ID{}; m.Manifest.Replica = ID{} }},
 		{"version 0", func(m *Meta) { m.Head.Version = 0 }},
 		{"epoch 0", func(m *Meta) { m.Head.Epoch = 0 }},
@@ -102,15 +103,15 @@ func TestValidateRefuses(t *testing.T) {
 		{"run of epoch 0", func(m *Meta) { m.Head.Runs[0].Epoch = 0 }},
 		{"no run", func(m *Meta) { m.Head.Runs = nil }},
 		{"runs out of order", func(m *Meta) { m.Head.Runs[0], m.Head.Runs[1] = m.Head.Runs[1], m.Head.Runs[0] }},
-		{"runs overlap", func(m *Meta) { m.Head.Runs[1].Lo = 50; m.Head.Runs[1].Pre = st(49) }},
+		{"runs overlap", func(m *Meta) { m.Head.Runs[1] = m.Head.Runs[1].From(50, st(49)) }},
 		{"run lo 0", func(m *Meta) { m.Head.Runs[0].Lo = 0 }},
 		{"run lo past hi", func(m *Meta) { m.Head.Runs[0].Lo = 52 }},
-		{"past run empty", func(m *Meta) { m.Head.Runs[0].Lo = 51; m.Head.Runs[0].Pre = st(50) }},
+		{"past run empty", func(m *Meta) { m.Head.Runs[0] = m.Head.Runs[0].From(51, st(50)) }},
 		{"run of a later epoch", func(m *Meta) { m.Head.Runs[2].Epoch = 4 }},
 		{"no run of the epoch", func(m *Meta) { m.Head.Runs[2].Epoch = 2; m.Head.Runs[1].Epoch = 1; m.Head.Runs[0].Epoch = 0 }},
-		{"run of the epoch stops before the end", func(m *Meta) { m.Head.Runs[2].Hi = 139; m.Head.Runs[2].Post = st(139) }},
+		{"run of the epoch stops before the end", func(m *Meta) { m.Head.Runs[2] = m.Head.Runs[2].To(139, st(139)) }},
 		{"run of the epoch ends in another state", func(m *Meta) { m.Head.Runs[2].Post = st(7) }},
-		{"empty run changes the state", func(m *Meta) { m.Head.Runs[2] = Run{Epoch: 3, Lo: 141, Hi: 140, Pre: st(139), Post: st(140)} }},
+		{"empty run changes the state", func(m *Meta) { m.Head.Runs[2] = txRun(3, 141, 140, st(139), st(140)) }},
 		{"marks out of order", func(m *Meta) { m.Head.Marks[0], m.Head.Marks[1] = m.Head.Marks[1], m.Head.Marks[0] }},
 		{"marks twice", func(m *Meta) { m.Head.Marks[2] = m.Head.Marks[1] }},
 		{"mark 0", func(m *Meta) { m.Head.Marks = append([]Mark{{TXID: 0, State: st(0), Full: true}}, m.Head.Marks...) }},
@@ -123,7 +124,7 @@ func TestValidateRefuses(t *testing.T) {
 		{"manifest of epoch 0", func(m *Meta) { m.Head.Manifest.Epoch = 0 }},
 		{"manifest of a later epoch", func(m *Meta) { m.Head.Manifest.Epoch = 4 }},
 		{"manifest of another replica", func(m *Meta) { m.Manifest.Replica = ID{5} }},
-		{"manifest of another format", func(m *Meta) { m.Manifest.Format = 2 }},
+		{"manifest of another format", func(m *Meta) { m.Manifest.Format = 1 }},
 		{"files and no manifest", func(m *Meta) { m.Head.Manifest = nil }},
 		{"level 3", func(m *Meta) { m.Manifest.Files[2].Level = 3 }},
 		{"level 0", func(m *Meta) { m.Manifest.Files[2].Level = 0 }},
@@ -175,8 +176,8 @@ func TestValidateRefuses(t *testing.T) {
 func TestValidateLargestTXID(t *testing.T) {
 	m := example()
 	const top = ^uint64(0)
-	m.Head.Runs[0].Hi, m.Head.Runs[0].Post = top, st(top)
-	m.Head.End = Point{TXID: top, State: st(top), Time: 1}
+	m.Head.Runs[0] = m.Head.Runs[0].To(top, st(top))
+	m.Head.End = Point{Seq: top - 1, TXID: top, State: st(top), Time: 1}
 	if err := m.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -228,5 +229,81 @@ func TestValidateManifestDigestKept(t *testing.T) {
 	m.Head.Replica = m.Manifest.Replica
 	if err := m.Validate(); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("another replica under the SHA-256 of the manifest: %v", err)
+	}
+}
+
+// TestValidateRunsSeq: the runs cover the sequence numbers after the floor
+// up to the end with no gap and no overlap, and the TXIDs go on from one
+// run to the next. Fences come before the data of a run, and the open run
+// is the last.
+func TestValidateRunsSeq(t *testing.T) {
+	good := map[string]func(*Head){
+		"as it is": func(h *Head) {},
+		"closed": func(h *Head) {
+			h.Runs, h.Epoch = h.Runs[:2], 3
+		},
+		"the end at a fence": func(h *Head) {
+			h.Runs[2] = Run{Epoch: 4, FLo: 10, FHi: 10, Lo: 11, Hi: 10, TXID: 9, Pre: st(8), Post: st(8)}
+			h.End.Seq = 10
+		},
+		"the floor past the first fences": func(h *Head) {
+			h.Floor = 5
+			h.Runs = h.Runs[1:]
+			h.Runs[0].FLo = 6
+		},
+		"the floor past the fences": func(h *Head) {
+			h.Floor = 6
+			h.Runs = h.Runs[1:]
+			h.Runs[0].FLo, h.Runs[0].FHi = 7, 6
+		},
+		"the floor past data": func(h *Head) {
+			h.Floor = 2
+			h.Runs[0] = h.Runs[0].From(4, st(3))
+		},
+		"floor at the end": func(h *Head) {
+			h.Floor, h.Runs, h.Epoch = 9, []Run{{Epoch: 3, FLo: 10, FHi: 9, Lo: 10, Hi: 9, TXID: 9, Pre: st(8), Post: st(8)}}, 3
+		},
+	}
+	for name, change := range good {
+		h := v2()
+		change(&h)
+		if err := h.Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	bad := map[string]func(*Head){
+		"no flo":                     func(h *Head) { h.Runs[1].FLo = 0 },
+		"fences after the data":      func(h *Head) { h.Runs[1].Lo = 6 },
+		"data after a hole":          func(h *Head) { h.Runs[1].Lo, h.Runs[1].Hi, h.End.Seq = 8, 10, 10 },
+		"fences backwards":           func(h *Head) { h.Runs[1].FHi = 3 },
+		"lo past hi":                 func(h *Head) { h.Runs[1].Lo = 11 },
+		"gap of sequence numbers":    func(h *Head) { h.Runs[0].Hi, h.Runs[0].Post = 3, st(4) },
+		"overlap":                    func(h *Head) { h.Runs[1].FLo = 4 },
+		"gap of TXIDs":               func(h *Head) { h.Runs[1].TXID, h.End.TXID = 7, 9 },
+		"the floor before the runs":  func(h *Head) { h.Runs[0].FLo = 2 },
+		"the floor in the runs":      func(h *Head) { h.Floor = 1 },
+		"the end before the last":    func(h *Head) { h.End.Seq = 8 },
+		"the end after the last":     func(h *Head) { h.End.Seq = 10 },
+		"the end at another TXID":    func(h *Head) { h.End.TXID, h.End.State = 9, st(9) },
+		"open run not last":          func(h *Head) { h.Runs[1], h.Runs[2] = h.Runs[2], h.Runs[1] },
+		"two open runs":              func(h *Head) { h.Runs = append(h.Runs, Run{Epoch: 5}); h.Epoch = 5 },
+		"open run with a TXID":       func(h *Head) { h.Runs[2].TXID = 9 },
+		"open run with a state":      func(h *Head) { h.Runs[2].Pre = st(8) },
+		"open run with fences":       func(h *Head) { h.Runs[2].FHi = 3 },
+		"open run of an older epoch": func(h *Head) { h.Epoch = 5 },
+		"empty closed run not last": func(h *Head) {
+			h.Runs = []Run{{Epoch: 1, FLo: 1, FHi: 0, Lo: 1, Hi: 0, TXID: 2, Pre: st(1), Post: st(1)}, h.Runs[1], h.Runs[2]}
+			h.Runs[1].FLo, h.Runs[1].FHi, h.Runs[1].Lo, h.Runs[1].TXID, h.Runs[1].Pre = 1, 2, 3, 2, st(1)
+		},
+		"TXIDs past the largest": func(h *Head) {
+			h.Runs[1].TXID = 1<<64 - 2
+		},
+	}
+	for name, change := range bad {
+		h := v2()
+		change(&h)
+		if err := h.Validate(); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v, want ErrInvalid", name, err)
+		}
 	}
 }

@@ -18,7 +18,7 @@ import (
 )
 
 // Format is the format of the head and of the manifest.
-const Format = 1
+const Format = 2
 
 var (
 	// ErrCorrupt is the error of a head or a manifest that does not decode:
@@ -75,53 +75,86 @@ type Writer struct {
 	Started int64 // when the process started, Unix milliseconds
 }
 
-// Run is the level 0 files of an epoch the head names: one for each TXID
-// from Lo to Hi. Pre is the state at Lo-1, Post the state at Hi. A run with
-// Lo = Hi+1 is empty, and only the run of the epoch of the head can be.
+// Run is the log objects of an epoch the head names, by sequence number:
+// the fences FLo to FHi, of epochs that grow, the last of them of Epoch,
+// then the data objects Lo = FHi+1 to Hi, one for each TXID from TXID on
+// (the TXID at sequence number x is TXID+x-Lo). Pre is the state at
+// TXID-1, which the fences follow, Post the state of the last TXID. A run
+// with Lo = Hi+1 holds no data object (it is empty), with FLo = Lo no
+// fence: a new replica's epoch 1 has none, and the floor passes them.
+//
+// The open run, all of whose numbers are 0, is the last run of the
+// version a start writes first (head one), which the second (head two)
+// closes.
 type Run struct {
-	Epoch, Lo, Hi uint64
-	Pre, Post     lsr.State
+	Epoch    uint64
+	FLo, FHi uint64
+	Lo, Hi   uint64
+	TXID     uint64
+	Pre      lsr.State
+	Post     lsr.State
 }
 
-// Empty says the run names no file.
-func (r Run) Empty() bool { return r.Lo > r.Hi }
+// Open says r is the open run.
+func (r Run) Open() bool { return r.FLo == 0 }
 
-// First is the TXID of the first file of the run: the one after its Pre.
-func (r Run) First() uint64 { return r.Lo }
+// Empty says the run names no data object.
+func (r Run) Empty() bool { return r.Open() || r.Lo > r.Hi }
 
-// Last is the TXID of the last file of the run, the one of its Post:
-// First-1 in an empty run.
-func (r Run) Last() uint64 { return r.Hi }
+// First is the TXID of the first data object of the run: the one after its
+// Pre.
+func (r Run) First() uint64 { return r.TXID }
 
-// Has says the run names the level 0 file of txid.
-func (r Run) Has(txid uint64) bool { return r.First() <= txid && txid <= r.Last() }
+// Last is the TXID of the last data object of the run, the one of its
+// Post: First-1 in an empty run.
+func (r Run) Last() uint64 { return r.TXID + r.Hi - r.Lo }
 
-// NewRun is the empty run of epoch after end, as an epoch begins, and the
-// run of the first version (epoch 1 after the snapshot of TXID 1).
+// Has says the run names the data object of txid.
+func (r Run) Has(txid uint64) bool { return !r.Open() && r.First() <= txid && txid <= r.Last() }
+
+// NewRun is the empty run of epoch after end, with no fence, as an epoch
+// begins today, and the run of the first version (epoch 1 after the
+// snapshot of TXID 1, from sequence number 1).
 func NewRun(epoch uint64, end Point) Run {
-	return Run{Epoch: epoch, Lo: end.TXID + 1, Hi: end.TXID, Pre: end.State, Post: end.State}
+	s := end.Seq + 1
+	return Run{Epoch: epoch, FLo: s, FHi: s - 1, Lo: s, Hi: s - 1, TXID: end.TXID + 1, Pre: end.State, Post: end.State}
 }
 
 // To is r ending at txid, in state post.
 func (r Run) To(txid uint64, post lsr.State) Run {
-	r.Hi, r.Post = txid, post
+	r.Hi, r.Post = r.Lo+txid-r.TXID, post
 	return r
 }
 
-// From is r starting at txid, after the state pre: the files before it
-// are no longer named.
+// From is r starting at txid, after the state pre: the data objects before
+// it are no longer named, nor the fences, which come before them. From the
+// TXID it starts at, r stays as it is.
 func (r Run) From(txid uint64, pre lsr.State) Run {
-	r.Lo, r.Pre = txid, pre
+	if txid != r.TXID {
+		r.Lo += txid - r.TXID
+		r.FLo, r.FHi, r.TXID = r.Lo, r.Lo-1, txid
+	}
+	r.Pre = pre
 	return r
 }
 
-// Append moves the end of h on by one TXID, a level 0 file of the run of
+// Append moves the end of h on by one TXID, a data object of the run of
 // its epoch, the last, to the state post, whose last commit was at time.
 func (h *Head) Append(post lsr.State, time int64) {
 	i := len(h.Runs) - 1
 	t := h.End.TXID + 1
 	h.Runs[i] = h.Runs[i].To(t, post)
-	h.End = Point{TXID: t, State: post, Time: time}
+	h.End = Point{Seq: h.Runs[i].Hi, TXID: t, State: post, Time: time}
+}
+
+// SetFloor puts the floor of h where its runs begin: the runs cover the
+// sequence numbers after the floor up to the end. With no run but the open
+// one, the floor is at the end.
+func (h *Head) SetFloor() {
+	h.Floor = h.End.Seq
+	if len(h.Runs) > 0 && !h.Runs[0].Open() {
+		h.Floor = h.Runs[0].FLo - 1
+	}
 }
 
 // Span is the epochs From to To-1 that ended at the TXID of a start mark,
@@ -212,8 +245,11 @@ type jsonWriter struct {
 
 type jsonRun struct {
 	Epoch uint64    `json:"epoch"`
+	FLo   uint64    `json:"flo"`
+	FHi   uint64    `json:"fhi"`
 	Lo    uint64    `json:"lo"`
 	Hi    uint64    `json:"hi"`
+	TXID  uint64    `json:"txid"`
 	Pre   jsonState `json:"pre"`
 	Post  jsonState `json:"post"`
 }
@@ -277,7 +313,8 @@ func (h Head) toJSON() jsonHead {
 		End:    jsonPoint{Seq: h.End.Seq, TXID: h.End.TXID, State: toJSONState(h.End.State), Time: h.End.Time},
 	}
 	for _, r := range h.Runs {
-		j.Runs = append(j.Runs, jsonRun{Epoch: r.Epoch, Lo: r.Lo, Hi: r.Hi, Pre: toJSONState(r.Pre), Post: toJSONState(r.Post)})
+		j.Runs = append(j.Runs, jsonRun{Epoch: r.Epoch, FLo: r.FLo, FHi: r.FHi, Lo: r.Lo, Hi: r.Hi, TXID: r.TXID,
+			Pre: toJSONState(r.Pre), Post: toJSONState(r.Post)})
 	}
 	for _, m := range h.Marks {
 		k := jsonKinds{Snapshot: m.Snapshot, Full: m.Full}
@@ -311,7 +348,8 @@ func (j jsonHead) head() Head {
 		End:    Point{Seq: j.End.Seq, TXID: j.End.TXID, State: j.End.State.state(), Time: j.End.Time},
 	}
 	for _, r := range j.Runs {
-		h.Runs = append(h.Runs, Run{Epoch: r.Epoch, Lo: r.Lo, Hi: r.Hi, Pre: r.Pre.state(), Post: r.Post.state()})
+		h.Runs = append(h.Runs, Run{Epoch: r.Epoch, FLo: r.FLo, FHi: r.FHi, Lo: r.Lo, Hi: r.Hi, TXID: r.TXID,
+			Pre: r.Pre.state(), Post: r.Post.state()})
 	}
 	for _, m := range j.Marks {
 		k := Mark{TXID: m.TXID, State: m.State.state(), Snapshot: m.Kinds.Snapshot, Full: m.Kinds.Full}

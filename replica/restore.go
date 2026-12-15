@@ -165,7 +165,7 @@ func RestoreFile(ctx context.Context, name string, store Store, opts ...RestoreO
 	if err := nothingAt(name+"-wal", name+"-journal"); err != nil {
 		return Point{}, unplace(name, res.Name, err)
 	}
-	return point(res.Point), nil
+	return pointAt(res.Point.TXID, res.Point.Time), nil
 }
 
 // Verify restores the latest state of the replica into a temporary file,
@@ -199,7 +199,7 @@ func Verify(ctx context.Context, store Store, opts ...RestoreOption) (Point, err
 	if err != nil {
 		return Point{}, restoreErr(err)
 	}
-	return point(v.Point), nil
+	return pointAt(v.Point.TXID, v.Point.Time), nil
 }
 
 // restoreTarget checks that nothing of a database is at name: the file,

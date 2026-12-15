@@ -231,6 +231,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 		runs = append(runs, x)
 	}
 	h.Runs = runs
+	h.SetFloor()
 	changed := !slices.Equal(m.Head.Runs, h.Runs) || !slices.Equal(m.Head.Marks, h.Marks) || !slices.Equal(m.Manifest.Files, n.Manifest.Files)
 	if !changed {
 		return m, false

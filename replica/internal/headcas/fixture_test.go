@@ -124,7 +124,7 @@ func (e *env) create(ctx context.Context, l history.Layout) (history.Meta, error
 	}
 	return history.Meta{
 		Head: history.Head{
-			Runs:     []history.Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: st(1), Post: st(1)}},
+			Runs:     []history.Run{history.NewRun(1, history.Point{TXID: 1, State: st(1)})},
 			Marks:    []history.Mark{{TXID: 1, State: st(1), Snapshot: true}},
 			End:      history.Point{TXID: 1, State: st(1), Time: 1000},
 			Manifest: &history.ManifestRef{Epoch: 1, N: 1, SHA256: sum},
@@ -202,9 +202,9 @@ func clone(m history.Meta) history.Meta {
 func appended(c *Committer, end uint64) Change {
 	m := clone(c.Base())
 	from := m.Head.End.TXID
-	m.Head.End = history.Point{TXID: end, State: st(end), Time: int64(end) * 1000}
 	r := &m.Head.Runs[len(m.Head.Runs)-1]
-	r.Hi, r.Post = end, st(end)
+	*r = r.To(end, st(end))
+	m.Head.End = history.Point{Seq: r.Hi, TXID: end, State: st(end), Time: int64(end) * 1000}
 	return Change{Next: m, Appended: l0s(m.Head.Replica, from, end), Confirmed: stConfirmed(end), Intent: end}
 }
 

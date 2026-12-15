@@ -47,9 +47,7 @@ func (s *sim) appendSeconds(k int) {
 		f := l0(t, false)
 		f.Header.Time = s.times[t]
 		app = append(app, f)
-		h.End = Point{TXID: t, State: st(t), Time: s.times[t]}
-		r := &h.Runs[len(h.Runs)-1]
-		r.Hi, r.Post = t, st(t)
+		h.Append(st(t), s.times[t])
 	}
 	s.write(next, app)
 	for _, a := range app {
@@ -67,9 +65,7 @@ func BenchmarkCheckNext(b *testing.B) {
 	t := h.End.TXID + 1
 	f := l0(t, false)
 	f.Header.Time = s.now.Add(time.Second).UnixMilli()
-	h.End = Point{TXID: t, State: st(t), Time: f.Header.Time}
-	r := &h.Runs[len(h.Runs)-1]
-	r.Hi, r.Post = t, st(t)
+	h.Append(st(t), f.Header.Time)
 	d, err := HeadDigest(prev.Head)
 	if err != nil {
 		b.Fatal(err)

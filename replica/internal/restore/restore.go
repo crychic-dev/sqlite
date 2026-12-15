@@ -34,6 +34,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -117,6 +118,21 @@ var (
 	ErrMissing = errors.New("restore: an object the head names is not in the store")
 )
 
+// Point is a state the restore reached: its TXID, the state, and the time
+// of the last file applied. It has no sequence number: a restore reaches
+// TXIDs before the floor of the head too, through merged files, and those
+// have none in the head.
+type Point struct {
+	TXID  uint64
+	State lsr.State
+	Time  int64
+}
+
+// At says p is the point a of the history.
+func (p Point) At(a history.Point) bool {
+	return p.TXID == a.TXID && p.State == a.State && p.Time == a.Time
+}
+
 // Result is a restored database: a file beside Config.Beside, synced and
 // closed, that the caller links or renames into place, or removes.
 type Result struct {
@@ -124,7 +140,7 @@ type Result struct {
 	Name string
 	// Point is the TXID it is the state of, the state, and the time of
 	// the last file applied.
-	Point history.Point
+	Point Point
 	// Meta is the version of the head it was restored from.
 	Meta history.Meta
 	// read is the keys of the data files the restore read.
