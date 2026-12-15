@@ -700,6 +700,17 @@ func TestDamagedSyncDirFails(t *testing.T) {
 	if last := files[len(files)-1]; last.TXID() != at.TXID+1 || !last.Header.Full {
 		t.Fatalf("the last staged file is %s", last.Name)
 	}
+	// The name of the copy is not synced: Durable does not reach it, nor
+	// stays at the files moved aside, until the folder is synced.
+	if d := c.Durable(); d > at.TXID {
+		t.Fatalf("Durable %d with the name of TXID %d not synced", d, at.TXID+1)
+	}
+	c.mu.Lock()
+	err = c.syncNames()
+	c.mu.Unlock()
+	if err != nil || c.Durable() != at.TXID+1 {
+		t.Fatalf("Durable %d after the folder synced (%v), want %d", c.Durable(), err, at.TXID+1)
+	}
 	run(t, db, "INSERT INTO t VALUES (randomblob(100))")
 	step(t, c)
 	sameAs(t, c, name)

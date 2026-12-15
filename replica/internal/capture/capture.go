@@ -2579,6 +2579,12 @@ func (c *Capturer) fullCopyAfter(from Point, why error, clear func() error, took
 	c.addPending(hdr.MaxTXID, s.Size, true, hdr.Time)
 	if err == nil {
 		defer c.setDurable(hdr.MaxTXID)
+	} else if d := c.Durable(); d > from.TXID {
+		// The copy has its name, which the failed sync of the folder did
+		// not make durable, and the names after from it took the place of
+		// are gone: Durable covers only the names before it, until the
+		// next sync of the folder (syncNames).
+		c.setDurable(from.TXID)
 	}
 	c.txid, c.state, c.sums = hdr.MaxTXID, s.Post, sums
 	c.time = hdr.Time
