@@ -474,8 +474,8 @@ func removedKeys(prev, next history.Meta) []history.Key {
 	}
 	for _, r := range prev.Head.Runs {
 		n, ok := runs[r.Epoch]
-		for t := r.Lo; t <= r.Hi; t++ {
-			if !ok || t < n.Lo || t > n.Hi {
+		for t := r.First(); t <= r.Last(); t++ {
+			if !ok || !n.Has(t) {
 				out = append(out, history.Key{Kind: history.KeyL0, Epoch: r.Epoch, Min: t, Max: t})
 			}
 		}

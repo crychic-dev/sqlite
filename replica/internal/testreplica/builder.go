@@ -163,7 +163,7 @@ func (b *Builder) Object(key string) []byte { return b.objects[key] }
 // false when it names none.
 func (b *Builder) L0Key(t uint64) (string, bool) {
 	for _, r := range b.meta.Head.Runs {
-		if r.Lo <= t && t <= r.Hi {
+		if r.Has(t) {
 			return b.layout.L0(r.Epoch, t), true
 		}
 	}
@@ -182,7 +182,7 @@ func (b *Builder) Named() []string {
 		out = append(out, b.layout.Key(f.Key()))
 	}
 	for _, r := range m.Head.Runs {
-		for t := r.Lo; t <= r.Hi && t >= r.Lo; t++ {
+		for t := r.First(); t <= r.Last() && t >= r.First(); t++ {
 			out = append(out, b.layout.L0(r.Epoch, t))
 		}
 	}
@@ -534,7 +534,7 @@ func (b *Builder) Retain(s uint64) error {
 	h.Marks = slices.DeleteFunc(h.Marks, func(m history.Mark) bool { return m.TXID < s })
 	var runs []history.Run
 	for _, r := range h.Runs {
-		if r.Lo <= s {
+		if r.First() <= s {
 			r.Lo, r.Pre = s+1, b.dbs[s].State()
 		}
 		if r.Empty() && r.Epoch != b.epoch {

@@ -173,7 +173,7 @@ func named(cfg Config, m history.Meta) map[string]*history.File {
 		out[l.Key(f.Key())] = f
 	}
 	for _, r := range m.Head.Runs {
-		for t := r.Lo; t <= r.Hi && t >= r.Lo; t++ {
+		for t := r.First(); t <= r.Last() && t >= r.First(); t++ {
 			out[l.L0(r.Epoch, t)] = nil
 		}
 	}

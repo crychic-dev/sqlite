@@ -86,6 +86,16 @@ type Run struct {
 // Empty says the run names no file.
 func (r Run) Empty() bool { return r.Lo > r.Hi }
 
+// First is the TXID of the first file of the run: the one after its Pre.
+func (r Run) First() uint64 { return r.Lo }
+
+// Last is the TXID of the last file of the run, the one of its Post:
+// First-1 in an empty run.
+func (r Run) Last() uint64 { return r.Hi }
+
+// Has says the run names the level 0 file of txid.
+func (r Run) Has(txid uint64) bool { return r.First() <= txid && txid <= r.Last() }
+
 // Span is the epochs From to To-1 that ended at the TXID of a start mark,
 // To being the epoch that began after it. The zero Span is no start.
 type Span struct{ From, To uint64 }

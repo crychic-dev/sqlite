@@ -63,7 +63,7 @@ func (m Meta) Merges(level int, cuts []uint64) ([]Merge, error) {
 	var out []Merge
 	if level == L1 {
 		for t := start; t < cut; {
-			i := slices.IndexFunc(h.Runs, func(r Run) bool { return r.Lo <= t+1 && t+1 <= r.Hi })
+			i := slices.IndexFunc(h.Runs, func(r Run) bool { return r.First() <= t+1 && t+1 <= r.Last() })
 			if i < 0 {
 				return nil, fmt.Errorf("%w: TXID %d, after the files merged, is in no run", ErrInvalid, t+1)
 			}
@@ -72,7 +72,7 @@ func (m Meta) Merges(level int, cuts []uint64) ([]Merge, error) {
 			if !ok {
 				return nil, fmt.Errorf("%w: the merged files end at TXID %d, of no known state", ErrInvalid, t)
 			}
-			end := min(r.Hi, cut)
+			end := min(r.Last(), cut)
 			for _, k := range h.Marks {
 				if t < k.TXID && k.TXID < end {
 					end = k.TXID
@@ -174,10 +174,10 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 		h.Marks = slices.DeleteFunc(h.Marks, func(x Mark) bool { return x.TXID < keep.Max })
 		var runs []Run
 		for _, x := range h.Runs {
-			if x.Epoch != h.Epoch && x.Hi <= keep.Max {
+			if x.Epoch != h.Epoch && x.Last() <= keep.Max {
 				continue
 			}
-			if x.Lo <= keep.Max {
+			if x.First() <= keep.Max {
 				x.Lo, x.Pre = keep.Max+1, keep.Post
 			}
 			runs = append(runs, x)
@@ -214,15 +214,15 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	}
 	var runs []Run
 	for _, x := range h.Runs {
-		lo := x.Lo
-		for lo <= x.Hi {
+		lo := x.First()
+		for lo <= x.Last() {
 			f, ok := holds[lo]
-			if !ok || f.Max > x.Hi {
+			if !ok || f.Max > x.Last() {
 				break
 			}
 			lo = f.Max + 1
 		}
-		if lo > x.Lo {
+		if lo > x.First() {
 			x.Lo, x.Pre = lo, known[lo-1]
 		}
 		if x.Empty() && x.Epoch != h.Epoch {
@@ -255,13 +255,13 @@ func (m Meta) holdsWayIn(g File, runs []Run) bool {
 	if runInside(g, runs) {
 		return true
 	}
-	return !m.keepsEnd(g.Max) && slices.ContainsFunc(runs, func(x Run) bool { return !x.Empty() && x.Lo == g.Min })
+	return !m.keepsEnd(g.Max) && slices.ContainsFunc(runs, func(x Run) bool { return !x.Empty() && x.First() == g.Min })
 }
 
 // runInside says a run starts inside the L2 g, after its first TXID: the
 // TXID before the run is the end of an L1 file g holds.
 func runInside(g File, runs []Run) bool {
-	return slices.ContainsFunc(runs, func(x Run) bool { return g.Min < x.Lo && x.Lo <= g.Max })
+	return slices.ContainsFunc(runs, func(x Run) bool { return g.Min < x.First() && x.First() <= g.Max })
 }
 
 // TrimAt is when Trim takes something from m next, with no new file: a
@@ -300,7 +300,7 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 	}
 	for _, x := range m.Head.Runs {
 		for _, f := range m.Manifest.Files {
-			if f.Level != Snapshot && !x.Empty() && f.Min == x.Lo && f.Max <= x.Hi && m.keepsEnd(f.Max) {
+			if f.Level != Snapshot && !x.Empty() && f.Min == x.First() && f.Max <= x.Last() && m.keepsEnd(f.Max) {
 				soon(f.Made + r.L0Keep.Milliseconds())
 			}
 		}

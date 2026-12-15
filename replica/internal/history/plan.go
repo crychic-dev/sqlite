@@ -187,12 +187,12 @@ func (p *planner) run(i int) (Run, int, bool) {
 		return Run{}, 0, false
 	}
 	// The first run that ends after c.
-	k := sort.Search(len(p.runs), func(k int) bool { return p.runs[k].Hi > c })
-	if k == len(p.runs) || p.runs[k].Lo-1 > c {
+	k := sort.Search(len(p.runs), func(k int) bool { return p.runs[k].Last() > c })
+	if k == len(p.runs) || p.runs[k].First()-1 > c {
 		return Run{}, 0, false
 	}
 	r := p.runs[k]
-	last := sort.Search(len(p.nodes), func(j int) bool { return p.nodes[j] > min(r.Hi, p.target) }) - 1
+	last := sort.Search(len(p.nodes), func(j int) bool { return p.nodes[j] > min(r.Last(), p.target) }) - 1
 	return r, last, true
 }
 
@@ -353,7 +353,7 @@ func (p *planner) reach() ([]bool, uint64) {
 			}
 		}
 		if r, _, ok := p.run(i); ok {
-			until = max(until, min(r.Hi, p.target))
+			until = max(until, min(r.Last(), p.target))
 			best = max(best, until)
 		}
 	}
@@ -413,7 +413,7 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 	var parts []part
 	var n uint64
 	for _, r := range h.Runs {
-		from, to := max(r.Lo, lo+1), min(r.Hi, hi-1)
+		from, to := max(r.First(), lo+1), min(r.Last(), hi-1)
 		if from <= to {
 			parts = append(parts, part{r.Epoch, from, to})
 			n += to - from + 1

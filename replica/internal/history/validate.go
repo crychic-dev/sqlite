@@ -99,8 +99,8 @@ func (h Head) validRuns() error {
 		switch {
 		case r.Epoch < 1:
 			return invalid("run of epoch 0")
-		case r.Lo < 1 || r.Lo-1 > r.Hi: // not r.Hi+1, which wraps at the largest TXID
-			return invalid("run %d to %d", r.Lo, r.Hi)
+		case r.First() < 1 || r.First()-1 > r.Last(): // not r.Last()+1, which wraps at the largest TXID
+			return invalid("run %d to %d", r.First(), r.Last())
 		case !validState(r.Pre) || !validState(r.Post):
 			return invalid("run of epoch %d in states %v and %v", r.Epoch, r.Pre, r.Post)
 		case r.Empty() && r.Pre != r.Post:
@@ -108,8 +108,8 @@ func (h Head) validRuns() error {
 		}
 		if i > 0 {
 			p := h.Runs[i-1]
-			if r.Epoch <= p.Epoch || r.Lo <= p.Hi {
-				return invalid("run of epoch %d from %d after run of epoch %d to %d", r.Epoch, r.Lo, p.Epoch, p.Hi)
+			if r.Epoch <= p.Epoch || r.First() <= p.Last() {
+				return invalid("run of epoch %d from %d after run of epoch %d to %d", r.Epoch, r.First(), p.Epoch, p.Last())
 			}
 		}
 		if i < len(h.Runs)-1 && r.Empty() {
@@ -120,8 +120,8 @@ func (h Head) validRuns() error {
 	switch {
 	case last.Epoch != h.Epoch:
 		return invalid("last run of epoch %d in a head of epoch %d", last.Epoch, h.Epoch)
-	case last.Hi != h.End.TXID || last.Post != h.End.State:
-		return invalid("run of the epoch ends at %d in %v, the head at %d in %v", last.Hi, last.Post, h.End.TXID, h.End.State)
+	case last.Last() != h.End.TXID || last.Post != h.End.State:
+		return invalid("run of the epoch ends at %d in %v, the head at %d in %v", last.Last(), last.Post, h.End.TXID, h.End.State)
 	}
 	return nil
 }
@@ -306,8 +306,8 @@ func (m Meta) known() (map[uint64]lsr.State, error) {
 	}
 	add(h.End.TXID, h.End.State, "the end")
 	for _, r := range h.Runs {
-		add(r.Lo-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
-		add(r.Hi, r.Post, "the post of the run of epoch %d", r.Epoch)
+		add(r.First()-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
+		add(r.Last(), r.Post, "the post of the run of epoch %d", r.Epoch)
 	}
 	for _, x := range h.Marks {
 		add(x.TXID, x.State, "a mark")

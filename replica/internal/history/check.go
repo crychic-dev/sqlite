@@ -315,24 +315,24 @@ func (p *pair) checkRuns() error {
 			return fmt.Errorf("%w: a run of epoch %d appears in epoch %d", ErrAppend, r.Epoch, b.Epoch)
 		}
 		delete(before, r.Epoch)
-		if r.Epoch != b.Epoch && (r.Hi != old.Hi || r.Post != old.Post) {
-			return fmt.Errorf("%w: the run of past epoch %d goes to %d, before to %d", ErrAppend, r.Epoch, r.Hi, old.Hi)
+		if r.Epoch != b.Epoch && (r.Last() != old.Last() || r.Post != old.Post) {
+			return fmt.Errorf("%w: the run of past epoch %d goes to %d, before to %d", ErrAppend, r.Epoch, r.Last(), old.Last())
 		}
-		if r.Hi < old.Hi {
-			return fmt.Errorf("%w: the run of epoch %d goes back to %d from %d", ErrAppend, r.Epoch, r.Hi, old.Hi)
+		if r.Last() < old.Last() {
+			return fmt.Errorf("%w: the run of epoch %d goes back to %d from %d", ErrAppend, r.Epoch, r.Last(), old.Last())
 		}
 		switch {
-		case r.Lo < old.Lo:
-			return fmt.Errorf("%w: the run of epoch %d from %d, before from %d", ErrRunPushed, r.Epoch, r.Lo, old.Lo)
-		case r.Lo > old.Lo && !p.strong[r.Lo-1]:
-			return fmt.Errorf("%w: the run of epoch %d pushed to %d, and no mark or merged file ends at %d", ErrRunPushed, r.Epoch, r.Lo, r.Lo-1)
-		case r.Lo > old.Lo && p.state(r.Lo-1) != r.Pre:
-			return fmt.Errorf("%w: the run of epoch %d from %d with pre %v, the state there is %v", ErrRunPushed, r.Epoch, r.Lo, r.Pre, p.state(r.Lo-1))
+		case r.First() < old.First():
+			return fmt.Errorf("%w: the run of epoch %d from %d, before from %d", ErrRunPushed, r.Epoch, r.First(), old.First())
+		case r.First() > old.First() && !p.strong[r.First()-1]:
+			return fmt.Errorf("%w: the run of epoch %d pushed to %d, and no mark or merged file ends at %d", ErrRunPushed, r.Epoch, r.First(), r.First()-1)
+		case r.First() > old.First() && p.state(r.First()-1) != r.Pre:
+			return fmt.Errorf("%w: the run of epoch %d from %d with pre %v, the state there is %v", ErrRunPushed, r.Epoch, r.First(), r.Pre, p.state(r.First()-1))
 		}
 	}
 	for _, r := range before {
-		if !p.strong[r.Hi] && r.Hi > p.oldest {
-			return fmt.Errorf("%w: the run of epoch %d to %d, which no mark or merged file ends at, after the oldest snapshot at %d", ErrRunRemoved, r.Epoch, r.Hi, p.oldest)
+		if !p.strong[r.Last()] && r.Last() > p.oldest {
+			return fmt.Errorf("%w: the run of epoch %d to %d, which no mark or merged file ends at, after the oldest snapshot at %d", ErrRunRemoved, r.Epoch, r.Last(), p.oldest)
 		}
 	}
 	return nil
@@ -567,9 +567,9 @@ func (p *pair) checkRemovedL0() error {
 		}
 	}
 	for _, r := range p.prev.Head.Runs {
-		lo, hi := r.Lo, r.Hi
+		lo, hi := r.First(), r.Last()
 		if n, ok := after[r.Epoch]; ok {
-			hi = min(hi, n.Lo-1)
+			hi = min(hi, n.First()-1)
 		}
 		lo = max(lo, p.oldest+1)
 		if t, ok := firstUnheld(lo, hi, holds); ok {
@@ -695,13 +695,13 @@ func (m Meta) checkStranded(plan func() *planner) error {
 		}
 	}
 	for _, r := range m.Head.Runs {
-		if r.Empty() || r.Hi <= oldest {
+		if r.Empty() || r.Last() <= oldest {
 			continue
 		}
 		// The first level 0 file after the oldest snapshot is reached from
 		// a node of the run before it.
-		first := max(r.Lo, oldest+1)
-		if !in(r.Lo-1, first-1) {
+		first := max(r.First(), oldest+1)
+		if !in(r.First()-1, first-1) {
 			return fmt.Errorf("%w: the level 0 file of TXID %d of epoch %d, which no restore reaches", ErrStranded, first, r.Epoch)
 		}
 	}

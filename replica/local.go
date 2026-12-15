@@ -266,7 +266,7 @@ func namedSumOf(ctx context.Context, client storeAPI, path string, m history.Met
 		return history.Digest{}, false, nil
 	}
 	for _, run := range m.Head.Runs {
-		if run.Lo > txid || txid > run.Hi {
+		if !run.Has(txid) {
 			continue
 		}
 		layout := history.Layout{Path: path, Replica: m.Head.Replica}

@@ -250,7 +250,7 @@ func stillNamed(cfg Config, m, now history.Meta, used []read) (string, bool) {
 			continue
 		}
 		if !same || !slices.ContainsFunc(now.Head.Runs, func(run history.Run) bool {
-			return run.Epoch == r.epoch && run.Lo <= r.txid && r.txid <= run.Hi
+			return run.Epoch == r.epoch && run.Has(r.txid)
 		}) {
 			return l.L0(r.epoch, r.txid), false
 		}

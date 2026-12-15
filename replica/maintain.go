@@ -813,7 +813,7 @@ func namedKeys(l history.Layout, m history.Meta) map[string]bool {
 		out[l.Key(f.Key())] = true
 	}
 	for _, run := range m.Head.Runs {
-		for t := run.Lo; t <= run.Hi; t++ {
+		for t := run.First(); t <= run.Last(); t++ {
 			out[l.L0(run.Epoch, t)] = true
 		}
 	}
