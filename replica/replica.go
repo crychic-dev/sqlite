@@ -1212,6 +1212,15 @@ func (r *replicator) sync(ctx context.Context, since uint64) error {
 		err = r.c.Sync(ctx)
 	}
 	if err != nil {
+		// A failed sync of the WAL fails the steps after it until every
+		// connection let the WAL go: a cut those steps checked that took
+		// commits is what the Sync says, with the error of its step.
+		if since != noCutCheck {
+			var cut *capture.CutError
+			if errors.As(r.c.CutSince(since), &cut) {
+				return errors.Join(r.publicCut(cut), err)
+			}
+		}
 		return err
 	}
 	if err := r.uploadTo(ctx, r.c.Durable()); err != nil {

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -168,8 +169,22 @@ func rows(t *testing.T, name string) int {
 }
 
 // A failed sync of the WAL, after a Sync began, cuts commits made before
-// it: the Sync does not return nil, it says the cut (design I5).
+// it: the Sync does not return nil, it says the cut (design I5). The sync
+// that fails is the one of a checkpoint after a commit of a writer of the
+// driver, or the one of a step of the capturer, whose checkpoint the
+// commit leaves to it while a step is under way, or always for a commit
+// of a connection outside the driver.
 func TestSyncAcrossCut(t *testing.T) {
+	for _, outsider := range []bool{false, true} {
+		name := "commit"
+		if outsider {
+			name = "step"
+		}
+		t.Run(name, func(t *testing.T) { syncAcrossCut(t, outsider) })
+	}
+}
+
+func syncAcrossCut(t *testing.T, outsider bool) {
 	cfg := testConfig(t)
 	cfg.DSN = "_pragma=synchronous(NORMAL)"
 	cfg.manual = true
@@ -201,8 +216,30 @@ func TestSyncAcrossCut(t *testing.T) {
 	hook.Store(new(func() {
 		hook.Store(nil)
 		failed := failWALSync(t, name+"-wal")
-		if _, err := r.db.Exec("INSERT INTO t VALUES (randomblob(40000))"); err != nil {
+		const big = "INSERT INTO t VALUES (randomblob(40000))"
+		if outsider {
+			raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			for _, q := range []string{"PRAGMA synchronous=NORMAL", big} {
+				if err := raw.Exec(q); err != nil {
+					t.Errorf("%s: %v", q, err)
+				}
+			}
+		} else if _, err := r.db.Exec(big); err != nil {
 			t.Errorf("the commit whose checkpoint failed: %v", err)
+		}
+		// A commit of the driver checkpoints as it gives the write lock
+		// back, unless a step of the capturer is under way then: the
+		// checkpoint is the next step's (committed). A commit outside the
+		// driver leaves it to the next step always. That step runs here,
+		// with the fault still set.
+		if !failed.Load() {
+			if err := r.c.Sync(context.Background()); err != nil {
+				t.Logf("the step whose checkpoint failed: %v", err)
+			}
 		}
 		if !failed.Load() {
 			t.Error("no sync of the WAL failed")
