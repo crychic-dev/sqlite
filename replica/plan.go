@@ -140,13 +140,9 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 			m, err := l.MoveAside(r.verdict.aside)
 			if len(m.Files) > 0 {
 				r.asideAtStart = m.Dir
-				gone := func(name string) bool {
-					return slices.ContainsFunc(m.Files, func(a capture.Aside) bool { return a.Name == name })
-				}
-				l.Entries = slices.DeleteFunc(slices.Clone(l.Entries), func(e capture.Entry) bool { return gone(e.Name) })
-				l.Staged = slices.DeleteFunc(slices.Clone(l.Staged), func(f capture.StagedFile) bool { return gone(f.Name) })
+				l = withoutMoved(l, m)
 				hold()
-				r.verdict.aside = slices.DeleteFunc(r.verdict.aside, func(a capture.Aside) bool { return gone(a.Name) })
+				r.verdict.aside = slices.DeleteFunc(r.verdict.aside, func(a capture.Aside) bool { return movedOut(m, a.Name) })
 			}
 			return err
 		},
@@ -319,4 +315,19 @@ func dropLeftovers(name string) error {
 		}
 	}
 	return nil
+}
+
+// movedOut says the file of the staging folder of base name name is among
+// the files m moved aside.
+func movedOut(m capture.Moved, name string) bool {
+	return slices.ContainsFunc(m.Files, func(a capture.Aside) bool { return a.Name == name })
+}
+
+// withoutMoved is l without the files m moved aside.
+func withoutMoved(l capture.Local, m capture.Moved) capture.Local {
+	l.Entries = slices.DeleteFunc(slices.Clone(l.Entries), func(e capture.Entry) bool { return movedOut(m, e.Name) })
+	// A staged file is named by its path, an entry and a file moved by base
+	// name.
+	l.Staged = slices.DeleteFunc(slices.Clone(l.Staged), func(f capture.StagedFile) bool { return movedOut(m, filepath.Base(f.Name)) })
+	return l
 }
