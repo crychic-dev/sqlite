@@ -43,18 +43,17 @@ func (m Meta) HeadTwo(objs []Appended) (Meta, error) {
 	if n == 0 || !h.Runs[n-1].Open() {
 		return Meta{}, fmt.Errorf("%w: a head two over a head with no open run", ErrAppend)
 	}
+	if n < 2 {
+		return Meta{}, fmt.Errorf("%w: a head two with no run before its own", ErrAppend)
+	}
 	h.Runs = slices.Clone(h.Runs[:n-1])
+	from := h.Runs[n-2].Epoch
 	h, err := take(h, objs)
 	if err != nil {
 		return Meta{}, err
 	}
-	var from uint64
 	if i := slices.IndexFunc(h.Marks, func(k Mark) bool { return k.TXID == h.End.TXID && k.Start != (Span{}) }); i >= 0 {
 		from = h.Marks[i].Start.To
-	} else if len(h.Runs) >= 2 {
-		from = h.Runs[len(h.Runs)-2].Epoch
-	} else {
-		return Meta{}, fmt.Errorf("%w: a head two with no run before its own", ErrAppend)
 	}
 	if h.Marks, err = AddMark(h.Marks, Mark{TXID: h.End.TXID, State: h.End.State, Start: Span{From: from, To: h.Epoch}}); err != nil {
 		return Meta{}, err

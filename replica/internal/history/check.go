@@ -775,7 +775,8 @@ func (m Meta) checkStranded(plan func() *planner) error {
 // comes before (take): its run closes on its fence, folded with runs of
 // fences alone before it. It adds or extends a start mark at the TXID its
 // fence follows: From is the To of a start mark already there, or else the
-// epoch of the run before its own. Nothing else changes: the floor, the
+// epoch of the last run of prev but its open one, before the objects (a
+// fence may join that run when it has no data). Nothing else changes: the floor, the
 // manifest, the marks but those of the objects.
 func checkHeadTwo(prev, next Head, objs []Appended, files func() bool) error {
 	e := next.Epoch
@@ -793,17 +794,17 @@ func checkHeadTwo(prev, next Head, objs []Appended, files func() bool) error {
 	}
 	x := prev
 	x.Runs = x.Runs[:len(x.Runs)-1]
+	if len(x.Runs) == 0 {
+		return bad("has no run before its own")
+	}
+	last := x.Runs[len(x.Runs)-1].Epoch
 	x, err := take(x, objs)
 	if err != nil {
 		return err
 	}
-	from := uint64(0)
+	from := last
 	if i := slices.IndexFunc(x.Marks, func(k Mark) bool { return k.TXID == x.End.TXID && k.Start != (Span{}) }); i >= 0 {
 		from = x.Marks[i].Start.To
-	} else if len(x.Runs) >= 2 {
-		from = x.Runs[len(x.Runs)-2].Epoch
-	} else {
-		return bad("has no run before its own")
 	}
 	marks, err := AddMark(x.Marks, Mark{TXID: x.End.TXID, State: x.End.State, Start: Span{From: from, To: e}})
 	if err != nil {

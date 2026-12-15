@@ -325,7 +325,9 @@ func TestCheckNextFoldEmptyRuns(t *testing.T) {
 		m = next
 	}
 	objs := []Appended{fence(6, 200)}
-	two := headTwo(t, m, objs, 1)
+	// The start mark is from the last run closed before the head two: the
+	// run of the fences of the starts that stopped, of epoch 5.
+	two := headTwo(t, m, objs, 5)
 	if err := checkTake(t, m, two, objs); err != nil {
 		t.Fatal(err)
 	}
