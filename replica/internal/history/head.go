@@ -43,7 +43,11 @@ type Head struct {
 	Writer  Writer
 	Runs    []Run  // in order of epoch and of TXID, the last is of Epoch
 	Marks   []Mark // in order of TXID, one at most at a TXID
-	End     Point  // where the committed history ends
+	// Floor is a sequence number of the log: a log key at or before it
+	// may be deleted, or made again by a late write, and nobody reads it.
+	// It only grows, and is at most End.Seq.
+	Floor uint64
+	End   Point // where the committed history ends
 	// Manifest names the manifest. Every valid version has one, since it
 	// names a snapshot and only a manifest names snapshots.
 	Manifest *ManifestRef
@@ -94,8 +98,11 @@ type Mark struct {
 }
 
 // Point is a TXID, its state and the wall time of its last commit (Unix
-// milliseconds).
+// milliseconds). Seq is the sequence number of the log object it is at,
+// 0 before the first: at a fence, TXID and State are those the fence
+// follows.
 type Point struct {
+	Seq   uint64
 	TXID  uint64
 	State lsr.State
 	Time  int64
@@ -185,6 +192,7 @@ type jsonMark struct {
 }
 
 type jsonPoint struct {
+	Seq   uint64    `json:"seq,omitempty"`
 	TXID  uint64    `json:"txid"`
 	State jsonState `json:"state"`
 	Time  int64     `json:"time"`
@@ -204,6 +212,7 @@ type jsonHead struct {
 	Writer   jsonWriter `json:"writer"`
 	Runs     []jsonRun  `json:"runs"`
 	Marks    []jsonMark `json:"marks"`
+	Floor    uint64     `json:"floor,omitempty"`
 	End      jsonPoint  `json:"end"`
 	Manifest *jsonRef   `json:"manifest,omitempty"`
 	Prev     *Digest    `json:"prev,omitempty"`
@@ -218,7 +227,8 @@ func (h Head) toJSON() jsonHead {
 		Writer: jsonWriter{Lineage: w.Lineage, Process: w.Process, Attempt: w.Attempt, Host: w.Host, PID: w.PID, Started: w.Started},
 		Runs:   make([]jsonRun, 0, len(h.Runs)),
 		Marks:  make([]jsonMark, 0, len(h.Marks)),
-		End:    jsonPoint{TXID: h.End.TXID, State: toJSONState(h.End.State), Time: h.End.Time},
+		Floor:  h.Floor,
+		End:    jsonPoint{Seq: h.End.Seq, TXID: h.End.TXID, State: toJSONState(h.End.State), Time: h.End.Time},
 	}
 	for _, r := range h.Runs {
 		j.Runs = append(j.Runs, jsonRun{Epoch: r.Epoch, Lo: r.Lo, Hi: r.Hi, Pre: toJSONState(r.Pre), Post: toJSONState(r.Post)})
@@ -245,7 +255,8 @@ func (j jsonHead) head() Head {
 	h := Head{
 		Format: j.Format, Replica: j.Replica, Version: j.Version, Epoch: j.Epoch,
 		Writer: Writer{Lineage: w.Lineage, Process: w.Process, Attempt: w.Attempt, Host: w.Host, PID: w.PID, Started: w.Started},
-		End:    Point{TXID: j.End.TXID, State: j.End.State.state(), Time: j.End.Time},
+		Floor:  j.Floor,
+		End:    Point{Seq: j.End.Seq, TXID: j.End.TXID, State: j.End.State.state(), Time: j.End.Time},
 	}
 	for _, r := range j.Runs {
 		h.Runs = append(h.Runs, Run{Epoch: r.Epoch, Lo: r.Lo, Hi: r.Hi, Pre: r.Pre.state(), Post: r.Post.state()})

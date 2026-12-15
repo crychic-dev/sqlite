@@ -325,3 +325,51 @@ func sealed(m Meta) Meta {
 	seal(&m)
 	return m
 }
+
+// TestHeadFloorAndSeq: the end says the sequence number of the log object
+// it is at, and the floor is a sequence number at or before it. Both are
+// left out of the bytes when 0, and the bytes are still the one form of
+// the head.
+func TestHeadFloorAndSeq(t *testing.T) {
+	h := example().Head
+	h.End.Seq, h.Floor = 7, 3
+	b, err := EncodeHead(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`"floor":3,"end":{"seq":7,"txid":200,`)) {
+		t.Fatalf("floor and seq: %s", b)
+	}
+	got, err := DecodeHead(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Floor != 3 || got.End != h.End {
+		t.Fatalf("got floor %d, end %+v", got.Floor, got.End)
+	}
+	h.Floor = 7
+	if _, err := EncodeHead(h); err != nil {
+		t.Fatalf("floor at the end: %v", err)
+	}
+	h.Floor = 8
+	if _, err := EncodeHead(h); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("floor 8 past the end at 7: %v", err)
+	}
+
+	zero, err := EncodeHead(example().Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(zero, []byte(`"floor"`)) || bytes.Contains(zero, []byte(`"seq"`)) {
+		t.Fatalf("0 is left out: %s", zero)
+	}
+	// 0 written out is not the byte form.
+	for _, b := range [][]byte{
+		bytes.Replace(zero, []byte(`"end":{`), []byte(`"floor":0,"end":{`), 1),
+		bytes.Replace(zero, []byte(`"end":{`), []byte(`"end":{"seq":0,`), 1),
+	} {
+		if _, err := DecodeHead(resum(b)); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: %v, want ErrCorrupt", b, err)
+		}
+	}
+}

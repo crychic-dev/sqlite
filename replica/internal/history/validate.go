@@ -44,6 +44,8 @@ func (h Head) Validate() error {
 		return invalid("end at TXID 0")
 	case !validState(h.End.State):
 		return invalid("end in state %v", h.End.State)
+	case h.Floor > h.End.Seq:
+		return invalid("floor at sequence number %d past the end at %d", h.Floor, h.End.Seq)
 	}
 	if err := h.validRuns(); err != nil {
 		return err

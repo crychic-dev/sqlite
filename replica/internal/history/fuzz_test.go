@@ -14,7 +14,9 @@ import (
 // FuzzDecodeHead feeds DecodeHead any bytes: it never panics, and a head it
 // takes is valid and encodes again into the same bytes.
 func FuzzDecodeHead(f *testing.F) {
-	for _, m := range []Meta{example(), epochs()} {
+	seq := example()
+	seq.Head.End.Seq, seq.Head.Floor = 7, 3
+	for _, m := range []Meta{example(), epochs(), seq} {
 		b, err := EncodeHead(m.Head)
 		if err != nil {
 			f.Fatal(err)
