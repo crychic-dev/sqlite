@@ -457,12 +457,11 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
-// The mark that the next stage is a full copy holds for the database file
-// it was written beside, not for another put in its place: with the mark
-// and the staged files kept, a database moved over the name follows the
-// replica as a full copy after its end, and nothing staged from the old
-// file is uploaded.
-func TestStartReplacedFileFullMark(t *testing.T) {
+// Staging stopped at the limit with the staged files kept, and a database
+// moved over the name while the program was stopped: it follows the replica
+// as a full copy after its end, and nothing staged from the old file is
+// uploaded.
+func TestStartReplacedFileStagingStopped(t *testing.T) {
 	cfg, cnt, r, name := stopStaging(t, testConfig(t))
 	if cfg.mem != nil {
 		cnt.fail.Store(1)
@@ -471,9 +470,6 @@ func TestStartReplacedFileFullMark(t *testing.T) {
 	}
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
-	}
-	if _, err := os.Stat(filepath.Join(name+"-replica", "full")); err != nil {
-		t.Fatalf("the mark of a full copy: %v", err)
 	}
 	before := head(t, cfg)
 

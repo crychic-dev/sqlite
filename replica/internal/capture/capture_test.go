@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -401,7 +402,9 @@ func crashImage(t *testing.T, name string) string {
 	copy := filepath.Join(t.TempDir(), "crashed.db")
 	for _, suffix := range []string{"", "-wal"} {
 		b, err := os.ReadFile(name + suffix)
-		if err != nil {
+		if suffix != "" && errors.Is(err, os.ErrNotExist) {
+			continue // the last connection checkpointed it and deleted it
+		} else if err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(copy+suffix, b, 0o644); err != nil {
@@ -425,15 +428,6 @@ func crashImage(t *testing.T, name string) string {
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	// A crash leaves the database file the file it was: the mark of a full
-	// copy, written for it, holds for the image.
-	if m, ok, err := readFullMark(copy); err != nil {
-		t.Fatal(err)
-	} else if ok {
-		if err := writeFullMark(copy, errors.New(m.why), m.at); err != nil {
-			t.Fatal(err)
-		}
 	}
 	return copy
 }
@@ -1529,6 +1523,48 @@ func TestStagingLimitAtCommitSyncDir(t *testing.T) {
 	}
 }
 
+// A commit that finds staging past the limit adds no sync to the commit:
+// the full copy that follows is kept in memory, never marked on disk with a
+// write and two syncs (item 48). The only folder a commit syncs is the
+// staging folder, for the names of the files staged before.
+func TestStagingLimitAddsNoSyncOnCommit(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.CheckpointFrames = 1
+	opt.Limit = 1
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.Done(c.Durable()); err != nil {
+		t.Fatal(err)
+	}
+	// Staged, not uploaded: past the limit.
+	run(t, db, "INSERT INTO t VALUES (1)")
+	var mu sync.Mutex
+	var synced []string
+	SetTrace(func(e Change) {
+		if e.Kind == ChangeDirSync && strings.Contains(string(debug.Stack()), ").committed(") {
+			mu.Lock()
+			synced = append(synced, e.Path)
+			mu.Unlock()
+		}
+	})
+	t.Cleanup(func() { SetTrace(nil) })
+	// The commit that finds staging past the limit, and one after.
+	run(t, db, "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)")
+	SetTrace(nil)
+	if err := c.Stopped(); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("staging past the limit: %v, want ErrStagingFull", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, dir := range synced {
+		if dir != c.Dir() {
+			t.Errorf("a commit past the limit synced %s", dir)
+		}
+	}
+}
+
 // The errors of the writes, kept for the next step, are reported by Close
 // when no step comes, with no lock held: OnError may call the capturer.
 func TestCloseReportsLater(t *testing.T) {
@@ -2175,10 +2211,10 @@ func TestCloseLeavesCommitInWAL(t *testing.T) {
 }
 
 // Staging stopped at the limit, a checkpoint drops frames the staged files
-// never held. The mark of the full copy is on disk before it does: a start
-// after the process ended finds the WAL lost (Local.Lost), and goes on from
-// the staged files with a full copy, not from a database they do not reach.
-func TestStagingStoppedMarksLost(t *testing.T) {
+// never held. A start after the process ended finds that the database does
+// not go on from the last staged file, and stages a full copy after it, not
+// the WAL from a database the staged files do not reach.
+func TestStagingStoppedFullCopyAfterRestart(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	opt := testOptions(t)
 	opt.Limit = 1
@@ -2213,23 +2249,23 @@ func TestStagingStoppedMarksLost(t *testing.T) {
 	opt = testOptions(t)
 	opt.Start = func(l Local) (Plan, error) {
 		seen = l
-		return Plan{How: GoOn, From: l.Staged[len(l.Staged)-1].Name}, nil
+		return standalone(l)
 	}
 	c = open(t, name, opt)
-	if !seen.Lost {
-		t.Fatalf("Start saw the WAL not lost: %+v", seen)
+	if seen.GoesOn {
+		t.Fatalf("Start took the database for one that goes on from the staged files: %+v", seen)
 	}
 	if c.FullCopies() != 1 {
 		t.Fatalf("%d full copies, want 1", c.FullCopies())
 	}
 }
 
-// Close that gives up on a write transaction writes the mark of the full
-// copy first: what that transaction commits after replication ended can
-// reach the database file unstaged, as the last connection checkpoints as
-// it closes, and a start after finds the WAL lost (Local.Lost) and makes a
-// full copy.
-func TestCloseBusyMarksLost(t *testing.T) {
+// Close that gives up on a write transaction leaves the WAL as it is: what
+// that transaction commits after replication ended can reach the database
+// file unstaged, as the last connection checkpoints as it closes, and a
+// start after finds that the database does not go on from the staged
+// files, and makes a full copy.
+func TestCloseBusyFullCopyAfterRestart(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
 	db := openApp(t, name)
@@ -2253,9 +2289,20 @@ func TestCloseBusyMarksLost(t *testing.T) {
 	}
 	db.Close()
 	// This process wrote after replication ended: only another starts it
-	// again, and finds the mark.
-	if _, ok, err := readFullMark(name); !ok || err != nil {
-		t.Fatalf("no mark of the full copy: %v", err)
+	// again, here on a copy of its disk.
+	copy := crashImage(t, name)
+	var seen Local
+	opt := testOptions(t)
+	opt.Start = func(l Local) (Plan, error) {
+		seen = l
+		return standalone(l)
+	}
+	c = open(t, copy, opt)
+	if seen.GoesOn {
+		t.Fatalf("Start took the database for one that goes on from the staged files: %+v", seen)
+	}
+	if c.FullCopies() != 1 {
+		t.Fatalf("%d full copies, want 1", c.FullCopies())
 	}
 }
 
@@ -2321,14 +2368,13 @@ func TestTimesNeverGoBack(t *testing.T) {
 	}
 }
 
-// The mark of a full copy counts only while the WAL still holds what was
-// staged from it. Here staging stopped at the limit and wrote the mark,
-// then the WAL lost the frames staged (a cut after a failed sync, or a
-// power loss) and the process crashed, and another program wrote to the
-// database before the next start: SQLite went on in the same generation of
-// the WAL over the frames lost, so the WAL reaches as far as staging did,
-// with other frames. The next start must not take the mark (Local.Lost).
-func TestFullMarkWALRewritten(t *testing.T) {
+// Staging stopped at the limit, then the WAL lost the frames staged (a cut
+// after a failed sync, or a power loss) and the process crashed, and
+// another program wrote to the database before the next start: SQLite went
+// on in the same generation of the WAL over the frames lost, so the WAL
+// reaches as far as staging did, with other frames. The next start does
+// not take the database for one that goes on from the staged files.
+func TestStagingStoppedWALRewritten(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	opt := testOptions(t)
 	c := open(t, name, opt)
@@ -2348,9 +2394,6 @@ func TestFullMarkWALRewritten(t *testing.T) {
 	c.mu.Unlock()
 	if err := c.Sync(context.Background()); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("staging past the limit: %v", err)
-	}
-	if _, ok, err := readFullMark(name); !ok || err != nil {
-		t.Fatalf("no mark of a full copy: %v", err)
 	}
 	staged, err := stagedFiles(c.Dir())
 	if err != nil {
@@ -2398,8 +2441,8 @@ func TestFullMarkWALRewritten(t *testing.T) {
 	if _, err := Open(context.Background(), copy, opt); !errors.Is(err, stop) {
 		t.Fatalf("Open: %v", err)
 	}
-	if got.Lost || got.GoesOn {
-		t.Fatalf("the start takes the database for one that goes on from the staged files: lost %v, goes on %v", got.Lost, got.GoesOn)
+	if got.GoesOn {
+		t.Fatal("the start takes the database for one that goes on from the staged files")
 	}
 }
 

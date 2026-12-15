@@ -326,7 +326,7 @@ func beginRead(conn *csqlite.Conn) error {
 // snapshots and merges. aside/ is not among them: it holds files the
 // replica may not hold.
 var (
-	driverFiles   = []string{"head.json", "head.json.tmp", "state", "state.tmp", "lock", "start", "ready", "fill", "fill.tmp", "full", "full.new"}
+	driverFiles   = []string{"head.json", "head.json.tmp", "state", "state.tmp", "lock", "start", "ready", "fill", "fill.tmp"}
 	driverFolders = []string{"snapshot", "merge", "merged"}
 )
 
