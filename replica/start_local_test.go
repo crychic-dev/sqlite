@@ -918,3 +918,32 @@ func TestStartKeptFilesHeads(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A damaged staged file of the replica before does not stop a start that
+// makes a new replica: it goes aside with the other files of that replica
+// before anything counts the staging (design 5.9).
+func TestNewReplicaDamagedOldStaged(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bad := stagedName(name, end+1)
+	if err := os.WriteFile(bad, []byte("not a staged file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = newReplica(t, name, moved(t, cfg, "new"))
+	if got := asideFiles(t, name); !slices.Contains(got, filepath.Base(bad)) {
+		t.Fatalf("aside %v, want %s", got, filepath.Base(bad))
+	}
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

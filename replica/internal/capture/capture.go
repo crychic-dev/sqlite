@@ -1082,25 +1082,30 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	for _, name := range p.Unproven {
 		c.unproven[filepath.Join(c.dir, name)] = true
 	}
+	if p.How == FromSnapshot {
+		// The files of the replica before go aside, and the first file of
+		// the new one takes its place, before the staging is counted:
+		// only files of the new replica count.
+		if c.txid != 1 {
+			return errors.New("capture: no snapshot staged to go on from")
+		}
+		if err := c.finishCreate(); err != nil {
+			return err
+		}
+	} else if err := dropNew(c.path); err != nil {
+		// A new replica whose head another machine made first: its first
+		// file is of a replica no head names.
+		return err
+	}
 	// Before anything is staged, for the limit.
 	if err := c.countPending(p.Uploaded); err != nil {
 		return err
 	}
 	c.replica = p.Replica
 	c.since = p.Since
-	if p.How != FromSnapshot {
-		// A new replica whose head another machine made first: its first
-		// file is of a replica no head names.
-		if err := dropNew(c.path); err != nil {
-			return err
-		}
-	}
 	switch p.How {
 	case FromSnapshot:
-		if c.txid != 1 {
-			return errors.New("capture: no snapshot staged to go on from")
-		}
-		return c.finishCreate()
+		return nil
 	case GoOn:
 		return c.goOnFrom(p)
 	case Full:
