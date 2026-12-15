@@ -79,8 +79,10 @@ type ForkPoint struct {
 	// same epoch). TXID is the end of the last version of the head it
 	// wrote: the replica holds it, and may hold some writes after.
 	LowerBound bool
-	// BeforeOldest says the fork is before the oldest snapshot the
-	// replica keeps, at Oldest. TXID is 0.
+	// BeforeOldest says TXID, a lower bound, is before the oldest
+	// snapshot the replica keeps, at Oldest: the fork may be before that
+	// snapshot or after it, which cannot be told. TXID no longer restores:
+	// Oldest does.
 	BeforeOldest bool
 	Oldest       uint64
 }
@@ -92,7 +94,7 @@ func (f ForkPoint) String() string {
 	var at string
 	switch {
 	case f.BeforeOldest:
-		at = fmt.Sprintf("a TXID before the oldest snapshot of the replica, at TXID %d", f.Oldest)
+		at = fmt.Sprintf("TXID %d or later, before the oldest snapshot of the replica, at TXID %d, or after it: which cannot be told", f.TXID, f.Oldest)
 	case f.LowerBound:
 		at = fmt.Sprintf("TXID %d or later", f.TXID)
 	default:

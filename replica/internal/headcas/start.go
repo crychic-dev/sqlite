@@ -610,7 +610,10 @@ func (c *Committer) otherWriter(h history.Head) error {
 	e := &OtherWriterError{Token: TakeOverToken(h), Replica: h.Replica, Version: h.Version,
 		Host: h.Writer.Host, PID: h.Writer.PID, End: h.End}
 	if st := c.st; st.Replica == h.Replica && st.Epoch > 0 {
-		f := st.Fork(h)
+		f, err := st.Fork(h)
+		if err != nil {
+			return errors.Join(e, err)
+		}
 		e.Fork = &f
 	}
 	return e

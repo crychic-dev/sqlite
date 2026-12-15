@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -456,16 +457,43 @@ func TestFork(t *testing.T) {
 		{4, 25, sent(4, 28, st(28)), Fork{TXID: 25, LowerBound: true}},
 		{4, 25, sent(4, 30, elsewhere(30)), Fork{TXID: 25, LowerBound: true}},
 		{4, 25, sent(3, 30, st(30)), Fork{TXID: 25, LowerBound: true}},
-		{2, 8, nil, Fork{BeforeOldest: true, Oldest: 10}},
+		{2, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
 		// No mark yet: a twin of the same epoch.
 		{5, 33, nil, Fork{TXID: 33, LowerBound: true}},
 		{5, 33, sent(5, 35, st(35)), Fork{TXID: 33, LowerBound: true}},
-		{5, 8, nil, Fork{BeforeOldest: true, Oldest: 10}},
+		{5, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
 		// The mark gone with retention.
-		{1, 8, nil, Fork{BeforeOldest: true, Oldest: 10}},
+		{1, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
 	} {
-		if got := ForkOf(h, tc.epoch, tc.end, tc.sent); got != tc.want {
-			t.Errorf("epoch %d end %d sent %v: %+v, want %+v", tc.epoch, tc.end, tc.sent, got, tc.want)
+		if got, err := ForkOf(h, tc.epoch, tc.end, tc.sent); err != nil || got != tc.want {
+			t.Errorf("epoch %d end %d sent %v: %+v %v, want %+v", tc.epoch, tc.end, tc.sent, got, err, tc.want)
+		}
+	}
+}
+
+// The end a writer confirmed is only a lower bound of its fork when no mark
+// at or before it says where it stopped. When that end is before the oldest
+// snapshot, the fork may be before the snapshot or after it: the fork says
+// it cannot tell, with the lower bound and the snapshot, and never that it
+// is before the snapshot (table four, row 4).
+func TestForkLowerBoundBeforeOldestUnknown(t *testing.T) {
+	h := history.Head{Epoch: 5, Marks: []history.Mark{
+		{TXID: 10, Snapshot: true},
+		{TXID: 20, State: st(20), Start: history.Span{From: 2, To: 4}},
+		{TXID: 30, State: st(30), Start: history.Span{From: 4, To: 5}},
+	}}
+	want := Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}
+	for _, epoch := range []uint64{
+		2, // its mark is at 20, after 8: a twin may have written up to it
+		5, // no mark yet: a twin of the same epoch writes it now
+		1, // the mark gone with retention
+	} {
+		got, err := ForkOf(h, epoch, 8, nil)
+		if err != nil || got != want {
+			t.Errorf("epoch %d, end 8: %+v %v, want %+v", epoch, got, err, want)
+		}
+		if s := got.String(); !strings.Contains(s, "TXID 8 or later") || !strings.Contains(s, "cannot be told") {
+			t.Errorf("epoch %d: %q says no lower bound, or that the fork is before the snapshot", epoch, s)
 		}
 	}
 }

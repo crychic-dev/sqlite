@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 51a3d4809c1f
+translatedFrom: c4c59ea56f4a
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -268,7 +268,7 @@ p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 
 别的机器接手了副本时，这台机器在它下一次写头对象时得知：复制以 `replica.ErrTakenOver` 停下，`OnEvent` 收到 `EventTakenOver`，从此这个进程里对这个库的每次写都报 `replica.ErrStopped`，`Sync` 也是。读照常。`*replica.TakenOverError` 写明现在是哪台机器在写副本，以及分叉点：副本里有这台机器到那个 TXID 为止的状态，它之后写的只在它自己的盘上。`Status` 也给出分叉点（`Fork`）。
 
-分叉点可能只是一个下界（`ForkPoint.LowerBound`），比如带内存克隆出来、用同一个代号写的机器：副本里可能有它之后的一些写。分叉点比副本留着的最老的快照还早时（`ForkPoint.BeforeOldest`），错误里给出那份快照。
+分叉点可能只是一个下界（`ForkPoint.LowerBound`），比如带内存克隆出来、用同一个代号写的机器：副本里可能有它之后的一些写。这样的下界比副本留着的最老的快照还早时（`ForkPoint.BeforeOldest`），分叉点可能在那份快照之前，也可能在它之后，分不出来：错误里两个都给。
 
 分叉点说的是副本的历史在哪里和这台机器分开，不说它的库现在在哪。`synchronous=NORMAL` 下断电、WAL 同步失败、或者换上了另一个库之后，库可能在分叉点之前，这时它和副本比出来的差异里会有反向的改动。每个分叉点的文字里都写了这一句。
 
@@ -297,7 +297,7 @@ p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 4. `sqldiff base.db app.db.removed-…/app.db` 列出那台机器在分叉点之后改了什么。
 5. 一条一条对着 `latest.db` 看。已经在里面的不写（可能是克隆替它传上去的，或者程序已经重试过），新写者之后又改过的那一行由人决定。剩下的，通过现在在跑的程序当作新的写写回去。
 
-错误说分叉点早于最老的快照时，用那份快照的 TXID 当 `base.db`。这时第 4 步列出的还混着新写者在分叉点之后的改动，方向是反的（新写者把余额从 100 改成 200，差异里会出现改回 100）。不能照着差异原样写回：只写回能从别处（程序的日志、时间列）确认是这台机器做的改动。
+分叉点比最老的快照还早时（`ForkPoint.BeforeOldest`），它已经恢复不出来：用那份快照的 TXID（`ForkPoint.Oldest`）当 `base.db`。这时第 4 步列出的还混着新写者在分叉点之后的改动，方向是反的（新写者把余额从 100 改成 200，差异里会出现改回 100）。不能照着差异原样写回：只写回能从别处（程序的日志、时间列）确认是这台机器做的改动。
 
 ### 从备份重来
 

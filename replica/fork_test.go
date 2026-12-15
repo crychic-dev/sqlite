@@ -145,8 +145,8 @@ func TestRemoveLocalForkRestores(t *testing.T) {
 		b.commit(105+i, 20*time.Minute)
 	}
 	f := forkOf(t, cfg, older, last)
-	if !f.BeforeOldest || f.Oldest <= fork || !strings.Contains(f.String(), fmt.Sprintf("before the oldest snapshot of the replica, at TXID %d", f.Oldest)) {
-		t.Fatalf("RemoveLocal after retention: fork point %v, want before the oldest snapshot", f)
+	if !f.BeforeOldest || !f.LowerBound || f.TXID != fork || f.Oldest <= fork || !strings.Contains(f.String(), fmt.Sprintf("TXID %d or later, before the oldest snapshot of the replica, at TXID %d, or after it: which cannot be told", fork, f.Oldest)) {
+		t.Fatalf("RemoveLocal after retention: fork point %v, want TXID %d or later, with the oldest snapshot after it", f, fork)
 	}
 	if _, err := restoreOut(ctx, filepath.Join(t.TempDir(), "x.db"), cfg, restoreAt{TXID: fork}); !errors.Is(err, history.ErrBeforeSnapshot) {
 		t.Fatalf("the restore of TXID %d after retention: %v", fork, err)

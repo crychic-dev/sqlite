@@ -268,7 +268,7 @@ If the old program still runs when the new one takes over, the old one stops wri
 
 When another machine took the replica over, this one learns it at its next write of the head: replication stops with `replica.ErrTakenOver`, `OnEvent` gets `EventTakenOver`, and from then on each write to the database in this process fails with `replica.ErrStopped`, also `Sync`. Reads go on. The `*replica.TakenOverError` says which machine writes the replica now, and the fork point: the replica holds this machine's states up to that TXID, and what it wrote after is only on its disk. `Status` gives the fork point too (`Fork`).
 
-A fork point can be a lower bound (`ForkPoint.LowerBound`), for a clone of a machine with its memory, which wrote under the same epoch: the replica may hold some writes after it. When the fork is older than the oldest snapshot the replica keeps (`ForkPoint.BeforeOldest`), the error names that snapshot instead.
+A fork point can be a lower bound (`ForkPoint.LowerBound`), for a clone of a machine with its memory, which wrote under the same epoch: the replica may hold some writes after it. When such a lower bound is older than the oldest snapshot the replica keeps (`ForkPoint.BeforeOldest`), the fork may be before that snapshot or after it, which cannot be told: the error names both.
 
 A fork point says where the history of the replica leaves this machine, not where its database is now. The database can be before it, after a power loss under `synchronous=NORMAL`, a failed sync of the WAL, or another database put in its place, and a diff of it against the replica then holds changes backward. Each fork point says so in its text.
 
@@ -297,7 +297,7 @@ To find what a machine that was taken over wrote after the fork, and write it ba
 4. `sqldiff base.db app.db.removed-…/app.db` lists what that machine changed after the fork.
 5. Check each change against `latest.db`. Leave out what is there already (a clone may have uploaded it, or the program retried it), and let a person decide on rows the new writer changed since. Write the rest back through the program that runs now, as new writes.
 
-When the error says the fork is before the oldest snapshot, use that snapshot's TXID for `base.db`. Step 4 then also lists the changes the new writer made after the fork, backward (a balance it set from 100 to 200 shows as set back to 100). Do not write the list back as it is: write back only what you can tell this machine did from elsewhere, such as the program's logs or a time column.
+When the fork point is older than the oldest snapshot (`ForkPoint.BeforeOldest`), it no longer restores: use that snapshot's TXID (`ForkPoint.Oldest`) for `base.db`. Step 4 then also lists the changes the new writer made after the fork, backward (a balance it set from 100 to 200 shows as set back to 100). Do not write the list back as it is: write back only what you can tell this machine did from elsewhere, such as the program's logs or a time column.
 
 ### Starting over from the replica
 

@@ -124,7 +124,10 @@ func CheckLocal(ctx context.Context, cfg Config, local Local) (*Removal, error) 
 	}
 	r.Remove = verdict == history.RemovalDelete
 	if st := local.State; !r.Remove && st != nil && st.Replica == h.Replica && st.Epoch > 0 {
-		f := st.Fork(h)
+		f, err := st.Fork(h)
+		if err != nil {
+			return nil, err
+		}
 		r.Fork = &f
 	}
 	return r, nil

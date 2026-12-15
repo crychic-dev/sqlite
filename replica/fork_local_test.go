@@ -20,7 +20,7 @@ const localCaveat = "the database of this machine may be before it"
 // Each fork point says that the local database may be before it, and that
 // a diff against the replica may hold changes backward.
 func TestForkReportCarriesLocalCaveat(t *testing.T) {
-	for _, f := range []ForkPoint{{TXID: 7}, {TXID: 7, LowerBound: true}, {BeforeOldest: true, Oldest: 3}} {
+	for _, f := range []ForkPoint{{TXID: 7}, {TXID: 7, LowerBound: true}, {TXID: 2, LowerBound: true, BeforeOldest: true, Oldest: 3}} {
 		s := f.String()
 		if !strings.Contains(s, localCaveat) || !strings.Contains(s, "backward") {
 			t.Errorf("%#v: %q, with no word of the local database", f, s)
