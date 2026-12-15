@@ -202,11 +202,15 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 // with the database db holds locked, and with the staged files, each read
 // whole (design 6.3, the RemoveLocal table): the Removal says why the
 // files stay, nil when they go. It fails, touching nothing, when the
-// staging folder cannot be read. It never writes to the store.
+// staging folder or new/ cannot be read. It never writes to the store.
 func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Conn, o restoreOptions) (rm Removal, judged []string, err error) {
 	entries, err := capture.StagedEntries(name)
 	if err != nil {
 		return Removal{}, nil, fmt.Errorf("replica: reading the staging folder of %s: %w", name, err)
+	}
+	made, err := newFiles(name)
+	if err != nil {
+		return Removal{}, nil, fmt.Errorf("replica: reading the folder of the first file of a new replica of %s: %w", name, err)
 	}
 	if db == nil {
 		return Removal{Why: fmt.Errorf("replica: %s has staged files and no database", name)}, nil, nil
@@ -216,7 +220,7 @@ func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Con
 		return Removal{Why: err}, nil, nil
 	}
 	named := storeNamedSum(client, path)
-	local := restore.Local{DB: db, Named: func(ctx context.Context, m history.Meta, txids []uint64) ([]restore.Named, error) {
+	local := restore.Local{DB: db, New: made, Named: func(ctx context.Context, m history.Meta, txids []uint64) ([]restore.Named, error) {
 		return namedSums(ctx, m, named, txids)
 	}}
 	for _, e := range entries {
@@ -253,6 +257,8 @@ func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Con
 		rm.Why = fmt.Errorf("replica: this machine staged TXIDs %d to %d, which the replica does not hold", c.Unsent.From, c.Unsent.To)
 	case len(c.Foreign) > 0:
 		rm.Why = fmt.Errorf("replica: the staging folder holds files of another replica: %s", strings.Join(c.Foreign, ", "))
+	case len(c.New) > 0:
+		rm.Why = fmt.Errorf("replica: a start of a new replica left its first file, which no head may name: %s", strings.Join(c.New, ", "))
 	case len(c.Unproven) > 0:
 		rm.Why = fmt.Errorf("replica: staged files are not shown to be what the replica holds: %s", strings.Join(c.Unproven, ", "))
 	default:
@@ -376,19 +382,21 @@ func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock, ju
 		unlocked = true
 	}
 	top := name + "-replica"
-	stage := capture.StageDir(name)
+	stage, made := capture.StageDir(name), capture.NewDir(name)
 	var files []string
 	for _, f := range judged {
 		files = append(files, filepath.Join(stage, f))
 	}
-	if list, err := os.ReadDir(stage); err == nil {
-		for _, e := range list {
-			if strings.HasSuffix(e.Name(), ".tmp") && e.Type().IsRegular() {
-				files = append(files, filepath.Join(stage, e.Name()))
+	for _, d := range []string{stage, made} {
+		if list, err := os.ReadDir(d); err == nil {
+			for _, e := range list {
+				if strings.HasSuffix(e.Name(), ".tmp") && e.Type().IsRegular() {
+					files = append(files, filepath.Join(d, e.Name()))
+				}
 			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false, err
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return false, err
 	}
 	for _, f := range driverFiles {
 		files = append(files, filepath.Join(top, f))
@@ -403,7 +411,7 @@ func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock, ju
 			return false, err
 		}
 	}
-	for _, d := range []string{stage, top} {
+	for _, d := range []string{stage, made, top} {
 		if err := removeEmpty(d); err != nil {
 			return false, err
 		}
@@ -429,6 +437,24 @@ func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock, ju
 }
 
 // removeEmpty removes the folder dir when it is there and holds nothing.
+// newFiles are the files in new/ of the database name (capture.NewDir)
+// but the temporary files of a write that did not finish, by name.
+func newFiles(name string) ([]string, error) {
+	list, err := os.ReadDir(capture.NewDir(name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range list {
+		if !(strings.HasSuffix(e.Name(), ".tmp") && e.Type().IsRegular()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
 func removeEmpty(dir string) error {
 	list, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {

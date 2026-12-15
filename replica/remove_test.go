@@ -866,3 +866,69 @@ func TestRemoveLocalKeepsOtherBranchStaged(t *testing.T) {
 		t.Fatalf("the staged file of another branch: %v", err)
 	}
 }
+
+// The file of a new replica a start left in new/ before its head was
+// written is judged with the staging (design 6.3, the RemoveLocal table):
+// a complete one moves the database and its replica folder aside whole,
+// one that cannot be listed fails RemoveLocal, touching nothing, and the
+// temporary file of a write that did not finish goes with the database.
+func TestRemoveLocalJudgesNew(t *testing.T) {
+	t.Run("complete", func(t *testing.T) {
+		cfg := testConfig(t)
+		name, staged := removable(t, cfg)
+		dir := capture.NewDir(name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		reencode(t, staged, filepath.Join(dir, capture.FileName(1, 1)), func(h *lsr.Header) { h.Replica = [16]byte{9} })
+		rm, err := RemoveLocal(context.Background(), name, cfg.store())
+		if err != nil || rm.MovedTo == "" || rm.Why == nil {
+			t.Fatalf("RemoveLocal: %+v %v, want the files moved aside", rm, err)
+		}
+		for _, f := range []string{filepath.Base(name), filepath.Join(filepath.Base(name)+"-replica", "new", capture.FileName(1, 1))} {
+			if _, err := os.Stat(filepath.Join(rm.MovedTo, f)); err != nil {
+				t.Errorf("moved aside: %v", err)
+			}
+		}
+	})
+	t.Run("temporary", func(t *testing.T) {
+		cfg := testConfig(t)
+		name, _ := removable(t, cfg)
+		dir := capture.NewDir(name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, capture.FileName(1, 1)+".tmp"), []byte("half"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rm, err := RemoveLocal(context.Background(), name, cfg.store())
+		if err != nil || rm.MovedTo != "" || rm.Why != nil {
+			t.Fatalf("RemoveLocal: %+v %v, want the database removed", rm, err)
+		}
+		if _, err := os.Lstat(name + "-replica"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the replica folder: %v", err)
+		}
+	})
+	t.Run("not listed", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("takes the read permission of a folder away")
+		}
+		cfg := testConfig(t)
+		name, _ := removable(t, cfg)
+		dir := capture.NewDir(name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(dir, 0o755)
+		rm, err := RemoveLocal(context.Background(), name, cfg.store())
+		if err == nil || rm.MovedTo != "" {
+			t.Fatalf("RemoveLocal: %+v %v, want an error", rm, err)
+		}
+		if _, err := os.Lstat(name); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

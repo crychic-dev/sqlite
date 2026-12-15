@@ -31,6 +31,9 @@ type Local struct {
 	PageSize uint32
 	// Staged is the files of the staging folder, each read whole.
 	Staged []Staged
+	// New is the files a start of a new replica left in new/ before its
+	// head was written, but temporary ones, by name.
+	New []string
 	// State is the state file of the staging folder, nil when there is
 	// none.
 	State *headcas.State
@@ -77,6 +80,8 @@ type Removal struct {
 	// to be the replica's, with why, when the database is its latest
 	// state.
 	Foreign, Unreadable, Unproven []string
+	// New is Local.New: files of a new replica no head may name.
+	New []string
 	// End is the end of the head read.
 	End history.Point
 	// Fork, when the database does not go and this disk wrote the
@@ -102,7 +107,7 @@ func CheckLocal(ctx context.Context, cfg Config, local Local) (*Removal, error) 
 		return nil, err
 	}
 	h := m.Head
-	r := &Removal{End: h.End, RestoreErr: err}
+	r := &Removal{End: h.End, RestoreErr: err, New: local.New}
 	if err == nil {
 		defer res.Remove()
 		same, err := samePages(local, res.Name, h.End.State)
@@ -155,10 +160,10 @@ func CheckLocal(ctx context.Context, cfg Config, local Local) (*Removal, error) 
 		}
 	}
 	verdict, derr := history.Decide(history.RemoveIn{
-		Listed:  true,
+		Listed:  true, // the caller fails, touching nothing, when it cannot list stage/ or new/
 		History: err == nil,
 		Equal:   r.Same,
-		Clean:   r.Unsent.To == 0 && len(r.Foreign) == 0 && len(r.Unreadable) == 0 && len(r.Unproven) == 0,
+		Clean:   r.Unsent.To == 0 && len(r.Foreign) == 0 && len(r.Unreadable) == 0 && len(r.Unproven) == 0 && len(r.New) == 0,
 	})
 	if derr != nil {
 		return nil, derr
