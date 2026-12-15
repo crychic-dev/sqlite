@@ -199,6 +199,10 @@ func host_busy(sp, ms, count uintptr) (ret uintptr) {
 		return 0
 	}
 	st := v.(*stack)
+	// SQLite waits for a lock after the read it started with a write lock
+	// a sleep reserved, and has not taken that lock: the connection holds
+	// none while it waits on another, which could be waiting for it.
+	st.dropReserved()
 	start := time.Now()
 	n := int(i32(count))
 	if n <= 0 {
@@ -425,10 +429,16 @@ const sqliteCantOpen = 14
 
 // stepped ends the step of a statement that writes the main database: its
 // sleeps reserve no more, and a lock one of them reserved that SQLite did
-// not take goes now, when the statement failed before it wrote. A lock
-// SQLite took is its own, and stays. It runs no C.
+// not take goes now, when the statement failed before it wrote. It runs no
+// C.
 func (st *stack) stepped() {
 	st.writesMain = false
+	st.dropReserved()
+}
+
+// dropReserved lets go of the write lock a sleep reserved, when SQLite did
+// not take it. A lock SQLite took is its own, and stays.
+func (st *stack) dropReserved() {
 	if f := st.reserved; f != nil {
 		st.reserved = nil
 		f.DropReservedWriteLock()
