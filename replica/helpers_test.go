@@ -734,6 +734,13 @@ func (s *countedStore) AbortMultipartUpload(ctx context.Context, key, uploadID s
 	return s.storeAPI.AbortMultipartUpload(ctx, key, uploadID)
 }
 
+func (s *countedStore) GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error) {
+	if err, _ := s.fault(ctx, "GET", key); err != nil {
+		return s3.Range{}, err
+	}
+	return s.storeAPI.GetRange(ctx, key, off, n)
+}
+
 // l0Key is the key of the level 0 file of txid in the replica of cfg.
 func l0Key(t *testing.T, cfg config, txid uint64) string {
 	t.Helper()

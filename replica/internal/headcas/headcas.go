@@ -60,6 +60,7 @@ type Store interface {
 	UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error)
 	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error)
 	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
+	GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error)
 }
 
 // Config is what a writer of the head is.
@@ -188,6 +189,10 @@ var (
 	// ErrSlowDown: the probe got 429 at a step four times in a row. The
 	// store limits the rate, which passes: start again later.
 	ErrSlowDown = errors.New("headcas: the store is limiting the rate of requests")
+	// ErrBroken: the tail of the head does not follow it, and the head
+	// read again is the same: the replica is broken. Nothing was written
+	// to the bucket.
+	ErrBroken = errors.New("headcas: the replica is broken: its log does not follow its head")
 	// ErrNotConfirmed: the write is not confirmed. It did not land, or
 	// the head could not be read to tell. Write again, over the same base:
 	// a write that landed after all is then confirmed by its bytes.

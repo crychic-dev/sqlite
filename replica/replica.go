@@ -115,6 +115,7 @@ type storeAPI interface {
 	UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error)
 	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error)
 	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
+	GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error)
 }
 
 // An Option changes how Start replicates.

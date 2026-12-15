@@ -1084,3 +1084,10 @@ func (a *modelAPI) AbortMultipartUpload(ctx context.Context, key, uploadID strin
 	}
 	return a.mem.AbortMultipartUpload(ctx, key, uploadID)
 }
+
+func (a *modelAPI) GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error) {
+	if a.isDead() {
+		return s3.Range{}, noAnswer("GET", key)
+	}
+	return a.mem.GetRange(ctx, key, off, n)
+}

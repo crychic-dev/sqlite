@@ -487,6 +487,7 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if err != nil {
 		return nil, fmt.Errorf("headcas: the head: %w", err)
 	}
+	l := history.Layout{Path: c.cfg.Path, Replica: h.Replica}
 	sum := history.Digest(sha256.Sum256(raw))
 	// The base and the writes recorded are of the URL of the state file.
 	here := c.attemptsURL() == c.cfg.URL
@@ -521,6 +522,12 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if c.dropNeverLands(h) {
 		_ = SaveState(c.cfg.StateFile, c.st)
 	}
+	// S3: the tail of the head, read once what the head says of this disk
+	// is known (Outcome): a failure here says it too. Nothing in the tail
+	// is taken in yet.
+	if _, err := s.readTail(ctx, l, h, raw); err != nil {
+		return nil, err
+	}
 	// Table two: a head this disk wrote goes on (with a head written in
 	// every round, the tail after it is empty), another only with a token
 	// or AlwaysTakeOver on an empty database.
@@ -540,7 +547,6 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	} else if may != history.GoOnRestart && !tookOver {
 		return nil, fmt.Errorf("headcas: table two says %v to a head that is there", may)
 	}
-	l := history.Layout{Path: c.cfg.Path, Replica: h.Replica}
 	m, err := c.readManifest(ctx, l, h)
 	if err != nil {
 		return nil, fmt.Errorf("headcas: the manifest of the head: %w", err)

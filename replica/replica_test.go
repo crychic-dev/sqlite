@@ -8,7 +8,9 @@ package replica
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +29,7 @@ import (
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
+	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
 func TestReplicate(t *testing.T) {
@@ -124,6 +127,37 @@ func TestResume(t *testing.T) {
 	}
 	if _, txid := restoreTo(t, cfg, restoreAt{TXID: end}); txid != end {
 		t.Fatalf("restored TXID %d, want %d", txid, end)
+	}
+}
+
+// A log that does not follow the head stops Start: the replica is broken,
+// and Start writes nothing.
+func TestStartBrokenLog(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := head(t, cfg)
+	l := history.Layout{Path: path, Replica: h.Replica}
+	b := []byte("not a log object")
+	sum := sha256.Sum256(b)
+	opt := s3.PutOptions{Metadata: map[string]string{metaSHA256: hex.EncodeToString(sum[:])}}
+	if _, err := c.PutObject(context.Background(), l.Log(h.End.Seq+1), bytes.NewReader(b), int64(len(b)), opt); err != nil {
+		t.Fatal(err)
+	}
+	before := keys(t, cfg)
+	_, err = New(context.Background(), name, cfg)
+	if err == nil || !strings.Contains(err.Error(), "broken") || !strings.Contains(err.Error(), cfg.URL) {
+		t.Fatalf("Start: %v", err)
+	}
+	if after := keys(t, cfg); !slices.Equal(after, before) {
+		t.Fatalf("Start wrote: %v, then %v", before, after)
 	}
 }
 
