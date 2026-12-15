@@ -18,12 +18,14 @@ import (
 // (Trim, TrimAt). Each gives what the checks of CheckNext pass, so that a
 // version the writer builds with them is written.
 
-// Merge is a file maintenance makes: of level 1 from the level 0 files of
-// the run of epoch Epoch, TXIDs Min to Max, or of level 2 from the L1
-// files Files, which follow one another from Min to Max.
+// Merge is a file maintenance makes: of level 1 from the data objects of
+// the run of epoch Epoch, TXIDs Min to Max at the sequence numbers Lo to
+// Hi, or of level 2 from the L1 files Files, which follow one another from
+// Min to Max.
 type Merge struct {
 	Level    int
 	Min, Max uint64
+	Lo, Hi   uint64    // for level 1
 	Pre      lsr.State // the state at Min-1
 	Epoch    uint64    // of the run, for level 1
 	Files    []File    // for level 2
@@ -32,10 +34,10 @@ type Merge struct {
 // Merges are the merges into level (L1 or L2) that m has files for. They
 // begin after the last file of the level and the oldest snapshot, and
 // after the last L2 too for level 1, and go to the end. Each stops at a
-// mark, at the end of a run, and at the first of cuts, the TXIDs of the
-// snapshots being made, which have no mark yet: none goes past it, since
-// the state there is not one m says, so a merge after it waits for the
-// snapshot to be named. A merge of level 2 holds the L1 files that follow
+// mark, at the end of a run (where the fences of the next one are), and at
+// the first of cuts, the TXIDs of the snapshots being made, which have no
+// mark yet: none goes past it, since the state there is not one m says, so
+// a merge after it waits for the snapshot to be named. A merge of level 2 holds the L1 files that follow
 // one another from where it begins, up to a gap.
 //
 // Each begins at a TXID whose state m says, and ends at a mark, at the end
@@ -79,7 +81,7 @@ func (m Meta) Merges(level int, cuts []uint64) ([]Merge, error) {
 					break
 				}
 			}
-			out = append(out, Merge{Level: L1, Min: t + 1, Max: end, Pre: pre, Epoch: r.Epoch})
+			out = append(out, Merge{Level: L1, Min: t + 1, Max: end, Lo: r.Lo + t + 1 - r.TXID, Hi: r.Lo + end - r.TXID, Pre: pre, Epoch: r.Epoch})
 			t = end
 		}
 		return out, nil

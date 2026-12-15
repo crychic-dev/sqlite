@@ -425,3 +425,24 @@ func TestCheckNextFloor(t *testing.T) {
 		t.Errorf("back over the fence: %v", err)
 	}
 }
+
+// TestMergesCutAtFence: an L1 merge takes the data objects of one run, by
+// sequence number, and so stops where a fence begins the next run.
+func TestMergesCutAtFence(t *testing.T) {
+	m := fenced(t)
+	m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Level == L1 && f.Max == 200 })
+	m = sealed(m)
+	got, err := m.Merges(L1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Merge{
+		{Level: L1, Min: 121, Max: 200, Lo: 120, Hi: 199, Pre: st(120), Epoch: 1},
+		{Level: L1, Min: 201, Max: 205, Lo: 201, Hi: 205, Pre: st(200), Epoch: 2},
+	}
+	if !slices.EqualFunc(got, want, func(a, b Merge) bool {
+		return a.Level == b.Level && a.Min == b.Min && a.Max == b.Max && a.Lo == b.Lo && a.Hi == b.Hi && a.Pre == b.Pre && a.Epoch == b.Epoch
+	}) {
+		t.Errorf("merges %+v, want %+v", got, want)
+	}
+}
