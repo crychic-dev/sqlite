@@ -416,6 +416,13 @@ type Capturer struct {
 	cutCheck bool
 	cuts     []vfs.WALCut
 	cutLost  *CutError
+	// checkedSeq is the Seq of the last cut checked, and lossSeq of the
+	// last one that took commits, staged or not, with lossReport the
+	// commits the cuts took up to it (CutSince).
+	// cutTook says the cut checkCut checked last took commits.
+	checkedSeq, lossSeq uint64
+	lossReport          *CutError
+	cutTook             bool
 	// numbering is the times Damaged gave the TXIDs after a damaged file
 	// out again (CutError.Generation).
 	numbering int
@@ -1406,13 +1413,43 @@ var errWALWaits = errors.New("capture: a failed sync stopped the WAL, which does
 func (c *Capturer) checkCuts() error {
 	c.cuts = append(c.cuts, vfs.TakeWALCuts(c.path)...)
 	for len(c.cuts) > 0 {
-		if err := c.checkCut(c.cuts[0]); err != nil {
+		cut := c.cuts[0]
+		if err := c.checkCut(cut); err != nil {
 			return err
+		}
+		c.checkedSeq = cut.Seq
+		if c.cutTook {
+			r := *c.cutLost
+			c.lossSeq, c.lossReport = cut.Seq, &r
 		}
 		c.cuts = c.cuts[1:]
 	}
 	return nil
 }
+
+// CutSeq is the number of the last cut of a WAL the process made
+// (vfs.WALCutSeq): a Sync notes it as it begins, for CutSince.
+func CutSeq() uint64 { return vfs.WALCutSeq() }
+
+// CutSince says whether a failed sync cut commits from the WAL after the
+// cut numbered seq (CutSeq): the commits the cuts took, a *CutError, when
+// one checked did. A cut made since that no step checked yet may have:
+// an error says so.
+func (c *Capturer) CutSince(seq uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lossSeq > seq {
+		r := *c.lossReport
+		return &r
+	}
+	if last := vfs.WALCutSeqOf(c.path); last > seq && last > c.checkedSeq {
+		return errCutUnchecked
+	}
+	return nil
+}
+
+// errCutUnchecked is the error of CutSince for a cut no step checked yet.
+var errCutUnchecked = errors.New("capture: a failed sync of the WAL cut it, which may have taken commits, and is not checked yet")
 
 // checkCut notes the commits cut took (cutLost), from what the cut says
 // and what was staged. Staged ones: of the generation staged, fewer frames
@@ -1462,6 +1499,7 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 			unstaged = LossMaybe
 		}
 	}
+	c.cutTook = staged != LossNone || unstaged != LossNone
 	if unstaged != LossNone {
 		c.cutLost = c.cutLost.merge(&CutError{Unstaged: unstaged, Replica: c.replica, Generation: c.numbering})
 	}

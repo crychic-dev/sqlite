@@ -173,6 +173,8 @@ p, err := replica.Sync(ctx, db)
 
 A `Point` has a `TXID` and a `Time`. A TXID numbers replica files: each copy into staging gets one TXID and holds every commit since the previous copy. Restore points fall at file boundaries, not individual commits. `replica.AtTXID(p.TXID)` restores the exact state of a `Point` for 30 minutes at least. After that the replica keeps only the end of each minute, and later of each hour, and `AtTXID` of a state in between fails, naming the nearest one before it that restores ([what the store holds](#what-the-store-holds)). Every later state holds the commits of the `Sync` all the same.
 
+With `synchronous=NORMAL`, a failed sync of the WAL can cut commits from the database. When that happens while a `Sync` runs and the cut took commits, the `Sync` fails with a `*replica.CutError` that names them: the latest state of the replica no longer holds them, only their TXIDs do. Commits a cut took before the call are told by `EventFullCopy` and `Status`, and do not fail it.
+
 A `Sync` that fails says only that the commits are not known to be in the replica. When the store took the head and its answer was lost, and the replicator could not read the head after, they are there all the same: look with `replica.RestoreFile` before you write them again by hand.
 
 ## Health

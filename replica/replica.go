@@ -50,6 +50,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -132,6 +133,7 @@ type options struct {
 	maintHook        func(*history.Meta) // set by tests: changes each version the work on the replica changed, before its checks
 	passHook         func()              // set by tests: runs as each pass of the work on the replica begins
 	boundHook        func()              // set by tests: runs once Start found the file of db, before db.Close is told to end what Start begins
+	syncHook         func()              // set by tests: runs as a Sync begins, once it noted the cuts of the WAL before it
 }
 
 // SyncInterval is the most time between a commit and its copy into the
@@ -894,23 +896,30 @@ func find(ctx context.Context, db *sql.DB) (*node, error) {
 // state without them. Use it before answering a request whose write must
 // not be lost with the machine.
 //
+// With synchronous=NORMAL, a failed sync of the WAL while Sync runs that
+// cut commits from the database fails it with a *CutError: the latest
+// state of the replica no longer holds them. Commits a cut took before
+// the call are told by EventFullCopy and Status.Err.
+//
 // Sync runs in the process that replicates the database. In a process that
 // follows another of the machine, it fails at once with ErrNotReplicator.
 // Once replication stopped, it fails with ErrStopped.
 func Sync(ctx context.Context, db *sql.DB) (p Point, err error) {
+	since := capture.CutSeq()
 	n, err := find(ctx, db)
 	if err != nil {
 		return Point{}, err
 	}
-	return n.sync(ctx)
+	return n.sync(ctx, since)
 }
 
-func (n *node) sync(ctx context.Context) (Point, error) {
+// sync is Sync for n, which began after the cut numbered since.
+func (n *node) sync(ctx context.Context, since uint64) (Point, error) {
 	r := n.holder()
 	if r == nil {
 		return Point{}, fmt.Errorf("%w: %s", ErrNotReplicator, n.name)
 	}
-	if err := r.Sync(ctx); err != nil {
+	if err := r.syncSince(ctx, since); err != nil {
 		return Point{}, err
 	}
 	return r.Status().Latest, nil
@@ -1078,8 +1087,7 @@ func (r *replicator) succeeded() bool {
 // until the next upload.
 func (r *replicator) fullCopy(p Point, why error, cut *capture.CutError) {
 	if cut != nil {
-		c := &CutError{Path: r.name, URL: r.store.URL, Staged: lossOf(cut.Staged), From: localPoint(cut.From), To: localPoint(cut.To), Unstaged: lossOf(cut.Unstaged),
-			Replica: history.ID(cut.Replica).String(), Generation: cut.Generation}
+		c := r.publicCut(cut)
 		if why == nil {
 			why = c
 		} else {
@@ -1094,6 +1102,13 @@ func (r *replicator) fullCopy(p Point, why error, cut *capture.CutError) {
 		}
 	})
 	r.emit(Event{Kind: EventFullCopy, Point: p, Err: why})
+}
+
+// publicCut is cut, the commits a cut of the WAL took, as this package
+// says it.
+func (r *replicator) publicCut(cut *capture.CutError) *CutError {
+	return &CutError{Path: r.name, URL: r.store.URL, Staged: lossOf(cut.Staged), From: localPoint(cut.From), To: localPoint(cut.To), Unstaged: lossOf(cut.Unstaged),
+		Replica: history.ID(cut.Replica).String(), Generation: cut.Generation}
 }
 
 // movedAside tells of files of the staging folder moved aside.
@@ -1153,14 +1168,29 @@ func (r *replicator) Status() State {
 // the head confirmed. When staging stopped at StagingLimit, it uploads what
 // is staged first, so that staging goes on. Close ends it.
 func (r *replicator) Sync(ctx context.Context) error {
+	return r.syncSince(ctx, capture.CutSeq())
+}
+
+// syncSince is Sync, which began after the cut numbered since: a cut
+// after it that took commits fails it (design I5).
+func (r *replicator) syncSince(ctx context.Context, since uint64) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(r.stop, cancel)()
-	return fromCapture(r.sync(ctx))
+	if r.opt.syncHook != nil {
+		r.opt.syncHook()
+	}
+	return fromCapture(r.sync(ctx, since))
 }
 
-// sync is Sync, also once Close started.
-func (r *replicator) sync(ctx context.Context) error {
+// noCutCheck is the since of a sync that no cut fails: that of db.Close,
+// whose commits a cut took are told by EventFullCopy.
+const noCutCheck = math.MaxUint64
+
+// sync is Sync, also once Close started. A cut of the WAL after the cut
+// numbered since that took commits fails it: those commits were made
+// before it returned, and the database no longer holds them.
+func (r *replicator) sync(ctx context.Context, since uint64) error {
 	if st := r.stopped.Load(); st != nil {
 		return st
 	}
@@ -1174,7 +1204,17 @@ func (r *replicator) sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return r.uploadTo(ctx, r.c.Durable())
+	if err := r.uploadTo(ctx, r.c.Durable()); err != nil {
+		return err
+	}
+	if since == noCutCheck {
+		return nil
+	}
+	err = r.c.CutSince(since)
+	if cut := (*capture.CutError)(nil); errors.As(err, &cut) {
+		return r.publicCut(cut)
+	}
+	return err
 }
 
 // close is what db.Close runs: it ends the Syncs under way, stages what is
@@ -1201,7 +1241,7 @@ func (r *replicator) closeNow() error {
 	// staged is uploaded, and the capturer stages nothing as it closes
 	// then. The errors that matter come again below: the one of the
 	// capturer, when staging is still stopped, and the one of the upload.
-	r.sync(ctx)
+	r.sync(ctx, noCutCheck)
 	err := fromCapture(r.c.CloseBy(ctx))
 	if r.opt.closeHook != nil {
 		r.opt.closeHook()

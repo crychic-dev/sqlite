@@ -165,3 +165,72 @@ func rows(t *testing.T, name string) int {
 	}
 	return n
 }
+
+// A failed sync of the WAL, after a Sync began, cuts commits made before
+// it: the Sync does not return nil, it says the cut (design I5).
+func TestSyncAcrossCut(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DSN = "_pragma=synchronous(NORMAL)"
+	cfg.manual = true
+	cfg.SyncInterval = 10 * time.Millisecond
+	cfg.checkpointFrames = 8
+	var hook atomic.Pointer[func()]
+	cfg.Options = append(cfg.Options, func(o *options) {
+		o.syncHook = func() {
+			if f := hook.Load(); f != nil {
+				(*f)()
+			}
+		}
+	})
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(dir, "x.db")
+	outside(t, name, "CREATE TABLE t(x)")
+	r, err := startReplica(context.Background(), name, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	// Committed before the Sync, in the WAL, not synced.
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	hook.Store(new(func() {
+		hook.Store(nil)
+		failed := failWALSync(t, name+"-wal")
+		if _, err := r.db.Exec("INSERT INTO t VALUES (randomblob(40000))"); err != nil {
+			t.Errorf("the commit whose checkpoint failed: %v", err)
+		}
+		if !failed.Load() {
+			t.Error("no sync of the WAL failed")
+		}
+		vfs.SetFault(nil)
+	}))
+	var cut *CutError
+	if err := r.Sync(context.Background()); !errors.As(err, &cut) || cut.Staged == NotLost && cut.Unstaged == NotLost {
+		t.Fatalf("Sync across the cut of commits made before it: %v, want a *CutError", err)
+	}
+}
+
+// A Sync after a cut was told (EventFullCopy, Status.Err) returns nil: the
+// commits the cut took were gone before it began, and the full copy holds
+// every commit the database still has.
+func TestSyncAfterCut(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DSN = "_pragma=synchronous(NORMAL)"
+	r, name, _, err, got := walCutRun(t, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.wait(t, EventFullCopy)
+	var cut *CutError
+	if s := r.Status(); !errors.As(s.Err, &cut) {
+		t.Fatalf("Status.Err after the cut: %v, want a *CutError", s.Err)
+	}
+	if err := r.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync after the cut was told: %v", err)
+	}
+	sameAs(t, cfg, name)
+}

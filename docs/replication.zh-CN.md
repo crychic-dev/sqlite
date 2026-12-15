@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: c3007b9fed42
+translatedFrom: 51a3d4809c1f
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -172,6 +172,8 @@ p, err := replica.Sync(ctx, db)
 ```
 
 `Point` 有 `TXID` 和 `Time`。TXID 给副本里的文件编号：每复制进暂存目录一次就占一个 TXID，装着上一次复制之后的全部提交。恢复点落在文件边界上，不是逐次提交。`replica.AtTXID(p.TXID)` 至少在 30 分钟内能精确恢复一个 `Point` 的状态。过了这段时间，副本只留每分钟的末尾，再往后只留每小时的末尾，对落在中间的状态调用 `AtTXID` 会报错，错误里给出它之前最近的、能恢复的那个（见[存储里有什么](#存储里有什么)）。之后的每个状态照样都含有这次 `Sync` 等过的提交。
+
+`synchronous=NORMAL` 下，WAL 同步失败可能把提交从库里截掉。截短发生在 `Sync` 运行期间、又截掉了提交时，这次 `Sync` 失败，返回的 `*replica.CutError` 写明是哪些：副本的最新状态里不再有它们，只能按 TXID 找回。调用之前就被截掉的提交由 `EventFullCopy` 和 `Status` 报，不让它失败。
 
 `Sync` 失败只说明这些提交不确定在副本里。存储收下了头对象但回应丢了，复制器之后又读不到头对象时，它们其实已经在了：自己动手重写之前，先用 `replica.RestoreFile` 看一眼。
 
