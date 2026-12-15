@@ -216,7 +216,13 @@ type OtherWriterError struct {
 	Version uint64
 	Host    string
 	PID     int64
-	End     history.Point
+	// End is where the data of the replica ends: the last data object of
+	// the tail of the head, or else the end of the head.
+	End history.Point
+	// Unheld, when not 0, is the TXID of a data object after the end of a
+	// head this disk wrote whose bytes are on no file of this disk (table
+	// two, row 7, on this disk's head).
+	Unheld uint64
 	// Fork is where this disk's history leaves the replica, when this
 	// disk wrote the replica before. Nil otherwise.
 	Fork *Fork
@@ -225,6 +231,9 @@ type OtherWriterError struct {
 func (e *OtherWriterError) Error() string {
 	s := fmt.Sprintf("%v: version %d of replica %v, written by %s pid %d, ends at TXID %d; to take it over, start with the token %s",
 		ErrOtherWriter, e.Version, e.Replica, e.Host, e.PID, e.End.TXID, e.Token)
+	if e.Unheld != 0 {
+		s += fmt.Sprintf("; this machine wrote the head, but the write of TXID %d after it is on no file of its disk: another machine started from an image of this disk put it, or a takeover took in the last writes of the writer before, or the staging folder here was lost or damaged", e.Unheld)
+	}
 	if e.Fork != nil {
 		s += "; this machine wrote it until " + e.Fork.String()
 	}

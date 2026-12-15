@@ -75,8 +75,20 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	if err := dropLeftovers(r.name); err != nil {
 		return capture.Plan{}, err
 	}
+	// The bytes this disk holds, for E (design 2): of each file of the
+	// staging folder that checks, staged or kept.
+	held := map[history.Digest][16]byte{}
+	for _, e := range l.Entries {
+		if e.Err == nil {
+			held[history.Digest(e.SHA256)] = e.File.Header.Replica
+		}
+	}
 	local := headcas.Local{
 		Empty: l.Empty,
+		Held: func(replica history.ID, sum history.Digest) bool {
+			r, ok := held[sum]
+			return ok && r == [16]byte(replica)
+		},
 		Decide: func(ctx context.Context, m history.Meta, takeOver bool) (headcas.Mode, error) {
 			// Today an empty database is filled from any replica this disk
 			// may write: the option of the design is not there yet.

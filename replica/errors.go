@@ -129,11 +129,17 @@ type OtherWriterError struct {
 	// Fork, when this machine wrote the replica before, is where its
 	// history leaves it. Nil otherwise.
 	Fork *ForkPoint
+	// unheld, when not 0, is the TXID of a write after the end of a head
+	// this machine wrote whose bytes are on no file of its disk.
+	unheld uint64
 }
 
 func (e *OtherWriterError) Error() string {
 	s := fmt.Sprintf("%v: %s is written by %s pid %d, and ends at TXID %d (version %d of the head of replica %s). Stop that machine first if it runs; to take the replica over from it, start %s with replica.TakeOver(%q)",
 		ErrOtherWriter, e.URL, e.Host, e.PID, e.End.TXID, e.Version, e.Replica, e.Path, e.Token)
+	if e.unheld != 0 {
+		s += fmt.Sprintf(". This machine wrote the head, but the write of TXID %d after it is on no file of its disk: another machine started from an image of this disk put it, or a takeover took in the last writes of the machine before, or the staging folder here was lost or damaged", e.unheld)
+	}
 	if e.Fork != nil {
 		s += fmt.Sprintf(". This machine wrote the replica until %v", *e.Fork)
 	}
@@ -434,7 +440,7 @@ func publicErr(err error, path, url string) error {
 		return nil
 	case errors.As(err, &ow):
 		e := &OtherWriterError{Path: path, URL: url, Token: ow.Token, Replica: ow.Replica.String(), Version: ow.Version,
-			Host: ow.Host, PID: ow.PID, End: point(ow.End)}
+			Host: ow.Host, PID: ow.PID, End: point(ow.End), unheld: ow.Unheld}
 		if ow.Fork != nil {
 			f := forkPoint(*ow.Fork)
 			e.Fork = &f

@@ -142,7 +142,7 @@ func TestStartReadsTail(t *testing.T) {
 			e.putLog(seq, dataFile(t, id, txid, st(txid-1), st(txid), int64(txid)*1000))
 		}
 		gets := logGets(e)
-		if _, err := e.start("a", local(1), Options{}); err != nil {
+		if _, err := e.start("a", holdingAll(local(1)), Options{}); err != nil {
 			t.Fatalf("%d objects: %v", n, err)
 		}
 		want := (n/tailBatch + 1) * tailBatch
@@ -271,7 +271,7 @@ func TestStartTailLargeObject(t *testing.T) {
 		e.putLog(1, big)
 		if !changed {
 			gets := logGets(e)
-			if _, err := e.start("a", local(2), Options{}); err != nil {
+			if _, err := e.start("a", holdingAll(local(2)), Options{}); err != nil {
 				t.Fatal(err)
 			}
 			if got := gets(l.Log(1)); got != 2 {

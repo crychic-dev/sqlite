@@ -28,60 +28,63 @@ const metaEpoch = "epoch"
 // (a late PUT of the writer before, or the fence of an older start that
 // stopped) is adopted once the head is still the head one, and T moves to
 // it: the fence goes at the key after. It gives what the head two takes
-// in: the objects adopted, then the fence.
+// in: the objects adopted, then the fence, and the objects adopted as the
+// tail gives them.
 //
 // The fence does not keep the writer before from counting an object: the
 // head one did, as its check of the head after each object fails. The
 // fence only says where this epoch begins in the log.
-func (s *starter) fence(ctx context.Context) ([]history.Appended, error) {
+func (s *starter) fence(ctx context.Context) ([]history.Appended, []history.TailObject, error) {
 	c := s.c
 	h := c.base.Head
 	end := h.End
 	var objs []history.Appended
+	var adopted []history.TailObject
 	for seq := end.Seq + 1; ; seq++ {
 		if len(objs) >= tailBudget {
-			return nil, fmt.Errorf("%w: %d objects in the way of the fence after the head one", ErrBroken, len(objs))
+			return nil, nil, fmt.Errorf("%w: %d objects in the way of the fence after the head one", ErrBroken, len(objs))
 		}
 		f := lsr.Fence{Replica: h.Replica, Epoch: c.epoch, TXID: end.TXID, State: end.State,
 			Lineage: c.st.Lineage, Process: c.cfg.Process, Nonce: newID()}
 		b, err := lsr.EncodeFence(f)
 		if err != nil {
-			return nil, fmt.Errorf("%w: the fence: %w", ErrCheck, err)
+			return nil, nil, fmt.Errorf("%w: the fence: %w", ErrCheck, err)
 		}
 		o, stood, err := s.putFence(ctx, seq, b)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if stood {
-			return append(objs, history.Appended{Fence: &history.Fence{Replica: h.Replica, Epoch: c.epoch, TXID: end.TXID, State: end.State}}), nil
+			return append(objs, history.Appended{Fence: &history.Fence{Replica: h.Replica, Epoch: c.epoch, TXID: end.TXID, State: end.State}}), adopted, nil
 		}
 		if o.Fence != nil && o.Fence.Epoch >= c.epoch {
 			// Another start of this epoch or a later one.
 			raw, _, err := c.getHead(ctx, c.layout.Head())
 			if err != nil {
-				return nil, fmt.Errorf("%w: a fence of epoch %d at sequence number %d, and reading the head: %w", ErrTakenOver, o.Fence.Epoch, seq, err)
+				return nil, nil, fmt.Errorf("%w: a fence of epoch %d at sequence number %d, and reading the head: %w", ErrTakenOver, o.Fence.Epoch, seq, err)
 			}
-			return nil, c.stop(c.takenOver(raw))
+			return nil, nil, c.stop(c.takenOver(raw))
 		}
 		at := history.Head{Replica: h.Replica, Epoch: c.epoch, End: end}
 		t, terr := at.CheckTail([]history.LogObject{o, {Seq: seq + 1, Missing: true}}, 2)
 		if terr != nil && !errors.Is(terr, history.ErrTail) {
-			return nil, terr
+			return nil, nil, terr
 		}
 		// What the object in the way says is proved by a read of the head
 		// after it (I15): still the head one.
 		raw, _, err := c.getHead(ctx, c.layout.Head())
 		switch {
 		case errors.Is(err, s3.ErrNotFound):
-			return nil, c.stop(ErrHeadMissing)
+			return nil, nil, c.stop(ErrHeadMissing)
 		case err != nil:
-			return nil, fmt.Errorf("headcas: reading the head after an object in the way of the fence: %w", err)
+			return nil, nil, fmt.Errorf("headcas: reading the head after an object in the way of the fence: %w", err)
 		case !bytes.Equal(raw, c.baseRaw):
-			return nil, c.stop(c.takenOver(raw))
+			return nil, nil, c.stop(c.takenOver(raw))
 		case terr != nil:
-			return nil, fmt.Errorf("%w: the object in the way of the fence: %w", ErrBroken, terr)
+			return nil, nil, fmt.Errorf("%w: the object in the way of the fence: %w", ErrBroken, terr)
 		}
 		objs = append(objs, t.Appended(at)...)
+		adopted = append(adopted, t.Objects...)
 		end = t.End
 	}
 }

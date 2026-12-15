@@ -120,17 +120,18 @@ func inWayAll(e *env, objs map[uint64][]byte, also func()) {
 	})
 }
 
-// A late PUT of the writer before lands where the fence goes: the start
-// reads the head, finds its head one, adopts the object and puts its
+// A late PUT of the process before on this disk lands where the fence goes:
+// the start reads the head, finds its head one, adopts the object and puts its
 // fence at the key after. The database is decided again over the end
 // that moved.
 func TestStartAdoptsLatePut(t *testing.T) {
 	e := newEnv(t)
 	e.mustStart("a", local(1), Options{})
 	id := e.head().Replica
-	inWay(e, 1, dataFile(t, id, 2, st(1), st(2), 2000), nil)
+	late := dataFile(t, id, 2, st(1), st(2), 2000)
+	inWay(e, 1, late, nil)
 	calls := 0
-	s, err := e.start("a", counted(local(2), &calls), Options{})
+	s, err := e.start("a", counted(holding(local(2), late), &calls), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,12 +316,10 @@ func TestStartRecheckOnceAfterAdopting(t *testing.T) {
 	e := newEnv(t)
 	e.mustStart("a", local(1), Options{})
 	id := e.head().Replica
-	inWayAll(e, map[uint64][]byte{
-		1: dataFile(t, id, 2, st(1), st(2), 2000),
-		2: dataFile(t, id, 3, st(2), st(3), 3000),
-	}, nil)
+	two, three := dataFile(t, id, 2, st(1), st(2), 2000), dataFile(t, id, 3, st(2), st(3), 3000)
+	inWayAll(e, map[uint64][]byte{1: two, 2: three}, nil)
 	calls := 0
-	if _, err := e.start("a", counted(local(3), &calls), Options{}); err != nil {
+	if _, err := e.start("a", counted(holding(local(3), two, three), &calls), Options{}); err != nil {
 		t.Fatal(err)
 	}
 	if h := e.head(); h.End.TXID != 3 || h.End.Seq != 3 || calls != 2 {

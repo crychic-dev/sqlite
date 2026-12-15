@@ -77,6 +77,22 @@ type Local struct {
 	// Start, such as an empty database of another page size than the
 	// replica, which a fill cannot change.
 	Decide func(ctx context.Context, m history.Meta, takeOver bool) (Mode, error)
+	// Held says a file of this disk of the replica, read whole and checked,
+	// a staged file or a kept one, has the bytes of SHA-256 sum. Nil holds
+	// none.
+	Held func(replica history.ID, sum history.Digest) bool
+}
+
+// holds is E over the objects of a tail (design 2): every data object
+// among them is the bytes of a file l holds. When one is not, it gives
+// its TXID.
+func (l Local) holds(replica history.ID, objs []history.TailObject) (bool, uint64) {
+	for _, o := range objs {
+		if !o.Fence && (l.Held == nil || !l.Held(replica, o.SHA256)) {
+			return false, o.TXID
+		}
+	}
+	return true, 0
 }
 
 // Mode is what Start found to do after the head.
@@ -532,22 +548,24 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if err != nil {
 		return nil, err
 	}
-	// Table two: a head this disk wrote goes on (with a head written in
-	// every round, the tail after it is empty), another only with a token
-	// or AlwaysTakeOver on an empty database.
-	seen := history.HeadOther
-	if restart {
-		seen = history.HeadOwn
+	// Table two: a head this disk wrote goes on when the tail after it is
+	// on this disk (E), another only with a token or AlwaysTakeOver on an
+	// empty database.
+	seen := history.HeadOwn
+	if !restart {
+		seen = history.HeadOther
 	}
-	may, err := history.Decide(history.Eligible{Head: seen, Tail: true,
+	held, unheld := s.local.holds(h.Replica, tail.Objects)
+	eligible := history.Eligible{Head: seen, Tail: held,
 		RestoreIfEmpty: s.opt.AlwaysTakeOver && s.local.Empty,
-		TakeOver:       s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h)})
+		TakeOver:       s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h)}
+	may, err := history.Decide(eligible)
 	if err != nil {
 		return nil, err
 	}
 	tookOver := may == history.GoOnTakeOver
 	if may == history.StopOther {
-		return nil, c.otherWriter(h)
+		return nil, c.notHere(h, tail.Data, restart, unheld)
 	} else if may != history.GoOnRestart && !tookOver {
 		return nil, fmt.Errorf("headcas: table two says %v to a head that is there", may)
 	}
@@ -629,7 +647,7 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	s.out.Confirmed = true
 
 	// S7: the fence, after what is in its way.
-	objs, err = s.fence(ctx)
+	objs, adopted, err := s.fence(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -638,8 +656,24 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		return nil, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
 	if two.Head.End.TXID != one.Head.End.TXID {
-		// Data was adopted: the database is decided again over the end
-		// that moved, once, now that the fence stands.
+		// Data was adopted: once the fence stands, table two is read
+		// again with E over the adopted data too (H, RIE and TO as at
+		// S4), and the database is decided again over the end that
+		// moved. Data this disk does not hold stops the start before its
+		// head two, unless it may take the replica over: then it does,
+		// from here.
+		if ok, txid := s.local.holds(h.Replica, adopted); !ok && eligible.Tail {
+			eligible.Tail, unheld = false, txid
+		}
+		if may, err = history.Decide(eligible); err != nil {
+			return nil, err
+		}
+		switch may {
+		case history.StopOther:
+			return nil, c.notHere(c.base.Head, two.Head.End, true, unheld)
+		case history.GoOnTakeOver:
+			tookOver = true
+		}
 		if mode, err = s.local.Decide(ctx, two, tookOver); err != nil {
 			return nil, err
 		}
@@ -694,3 +728,18 @@ func (c *Committer) otherWriter(h history.Head) error {
 }
 
 func nothingConfirmed(uint64) (lsr.State, bool) { return lsr.State{}, false }
+
+// notHere is ErrOtherWriter of table two, row 7, over the head h whose
+// data ends at d: of the head, or, on a head this disk wrote (own), of
+// data after it whose bytes are on no file of this disk, TXID unheld.
+func (c *Committer) notHere(h history.Head, d history.Point, own bool, unheld uint64) error {
+	err := c.otherWriter(h)
+	var e *OtherWriterError
+	if errors.As(err, &e) {
+		e.End = d
+		if own {
+			e.Unheld = unheld
+		}
+	}
+	return err
+}
