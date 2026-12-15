@@ -310,6 +310,11 @@ type CutError struct {
 	Staged   Loss
 	From, To Point
 	Unstaged Loss
+	// Replica is the replica the TXIDs are of, and Generation the
+	// numbering: the times Damaged gave the TXIDs after a damaged file out
+	// again before the cut (Capturer.numbering).
+	Replica    [16]byte
+	Generation int
 }
 
 // A Loss says whether a cut of the WAL took commits.
@@ -406,9 +411,14 @@ type Capturer struct {
 	// or marked (checkCuts). cuts are those taken and not checked yet.
 	// cutLost, when not nil, is the commits the cuts took, staged or not:
 	// the next full copy names them.
+	// A report of cuts is of one numbering: Damaged tells the one it holds
+	// with its full copy, before the TXIDs are given out again.
 	cutCheck bool
 	cuts     []vfs.WALCut
 	cutLost  *CutError
+	// numbering is the times Damaged gave the TXIDs after a damaged file
+	// out again (CutError.Generation).
+	numbering int
 	// ends is where each TXID staged from the WAL generation endsGen
 	// ends in it, in order, so that a cut tells which commits it took. A
 	// generation holds at most a few thousand commits unless a read keeps
@@ -1422,6 +1432,9 @@ func (c *Capturer) checkCuts() error {
 // to the WAL as it is: a start after a crash stages the full copy, as this
 // process would have.
 func (c *Capturer) checkCut(cut vfs.WALCut) error {
+	if l := c.cutLost; l != nil && (l.Generation != c.numbering || l.Replica != c.replica) {
+		return fmt.Errorf("capture: a report of cuts of numbering %d is held at numbering %d: Damaged tells it first", l.Generation, c.numbering)
+	}
 	var staged, unstaged Loss
 	var end uint32 // the last frame staged of the generation cut
 	switch {
@@ -1450,7 +1463,7 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 		}
 	}
 	if unstaged != LossNone {
-		c.cutLost = c.cutLost.merge(&CutError{Unstaged: unstaged})
+		c.cutLost = c.cutLost.merge(&CutError{Unstaged: unstaged, Replica: c.replica, Generation: c.numbering})
 	}
 	if staged == LossNone {
 		return nil
@@ -1476,7 +1489,8 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 	if c.endsGen != c.gen || i == len(c.ends) {
 		return fmt.Errorf("capture: no staged TXID ends past frame %d of the WAL, where a cut left it, and frame %d was staged", named, c.pos)
 	}
-	c.cutLost = c.cutLost.merge(&CutError{Staged: staged, From: Point{TXID: c.ends[i].txid, Time: c.ends[i].time}, To: Point{TXID: c.txid, Time: c.time}})
+	c.cutLost = c.cutLost.merge(&CutError{Staged: staged, From: Point{TXID: c.ends[i].txid, Time: c.ends[i].time}, To: Point{TXID: c.txid, Time: c.time},
+		Replica: c.replica, Generation: c.numbering})
 	c.ends = c.ends[:i]
 	c.pos, c.cksum = kept, cksum
 	if !c.fullMarked {
@@ -3098,7 +3112,20 @@ func (c *Capturer) damaged(at Point, why error) error {
 		}
 		return err
 	}
-	err := c.fullCopyAfter(at, fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why), clear, func() {
+	why = fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why)
+	// Staged commits after at that a cut took are only in the files that go
+	// aside, never uploaded: told here, with the numbering they are of, as
+	// the TXIDs after at are given out again. Those up to at stay in the
+	// report of the cut, which the replica holds.
+	if cut := c.cutLost; cut != nil && cut.Staged != LossNone && cut.To.TXID > at.TXID {
+		verb := "cut"
+		if cut.Staged == LossMaybe {
+			verb = "may have cut"
+		}
+		why = fmt.Errorf("%w, and a failed sync of the WAL %s the commits of TXID %d to %d (numbering %d), which the database lost and only the staged files moved aside hold",
+			why, verb, max(cut.From.TXID, at.TXID+1), cut.To.TXID, cut.Generation)
+	}
+	err := c.fullCopyAfter(at, why, clear, func() {
 		c.sizeMu.Lock()
 		keep := 0
 		for keep < len(c.pending) && c.pending[keep].txid <= at.TXID {
@@ -3118,17 +3145,20 @@ func (c *Capturer) damaged(at Point, why error) error {
 		for n := len(c.ends); n > 0 && c.ends[n-1].txid > at.TXID; n-- {
 			c.ends = c.ends[:n-1]
 		}
+		// The staged commits a cut took after at are in why. The rest of
+		// the report stays, of the numbering before, and is told with the
+		// copy.
 		switch cut := c.cutLost; {
 		case cut == nil || cut.Staged == LossNone:
 		case cut.From.TXID > at.TXID:
-			// Commits not staged that a cut took stay told.
 			c.cutLost = nil
 			if cut.Unstaged != LossNone {
-				c.cutLost = &CutError{Unstaged: cut.Unstaged}
+				c.cutLost = &CutError{Unstaged: cut.Unstaged, Replica: cut.Replica, Generation: cut.Generation}
 			}
 		case cut.To.TXID > at.TXID:
 			cut.To = Point{TXID: at.TXID, Time: at.Time}
 		}
+		c.numbering++
 	})
 	return errors.Join(err, syncErr)
 }

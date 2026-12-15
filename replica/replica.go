@@ -1047,7 +1047,8 @@ func (r *replicator) succeeded() bool {
 // until the next upload.
 func (r *replicator) fullCopy(p Point, why error, cut *capture.CutError) {
 	if cut != nil {
-		c := &CutError{Path: r.name, URL: r.store.URL, Staged: lossOf(cut.Staged), From: localPoint(cut.From), To: localPoint(cut.To), Unstaged: lossOf(cut.Unstaged)}
+		c := &CutError{Path: r.name, URL: r.store.URL, Staged: lossOf(cut.Staged), From: localPoint(cut.From), To: localPoint(cut.To), Unstaged: lossOf(cut.Unstaged),
+			Replica: history.ID(cut.Replica).String(), Generation: cut.Generation}
 		if why == nil {
 			why = c
 		} else {

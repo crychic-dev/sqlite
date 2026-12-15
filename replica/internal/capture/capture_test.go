@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
@@ -2458,4 +2459,85 @@ func names(l Local) []string {
 		n = append(n, e.Name)
 	}
 	return n
+}
+
+// damagedWithCut stages files after a point at, notes a cut of staged
+// commits that took some after at, and calls Damaged at at: it gives the
+// full copy Damaged told, and the cut noted.
+func damagedWithCut(t *testing.T) (*Capturer, *FullCopyError, CutError) {
+	t.Helper()
+	name := filepath.Join(t.TempDir(), "x.db")
+	var mu sync.Mutex
+	var told []error
+	opt := testOptions(t)
+	opt.OnError = func(err error) {
+		mu.Lock()
+		told = append(told, err)
+		mu.Unlock()
+	}
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	for range 3 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	files, err := c.StagedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, last := files[len(files)-3], files[len(files)-1]
+	at := Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}
+	cut := CutError{Staged: LossCut, From: Point{TXID: at.TXID}, To: Point{TXID: last.TXID()}, Replica: c.replica}
+	held := cut
+	c.mu.Lock()
+	c.cutLost = &held
+	c.mu.Unlock()
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); err != nil {
+		t.Fatalf("Damaged: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, e := range told {
+		var full *FullCopyError
+		if errors.As(e, &full) {
+			return c, full, cut
+		}
+	}
+	t.Fatalf("no full copy told: %v", told)
+	return nil, nil, cut
+}
+
+// A cut of staged commits across the damaged file is told with the full
+// copy of Damaged, not dropped: the part up to the file before it in the
+// report of the cut, which the replica holds, and the part after it, which
+// only the files moved aside hold, in why (design 6.7, item 17).
+func TestDamagedKeepsCutReport(t *testing.T) {
+	_, full, cut := damagedWithCut(t)
+	at := cut.From.TXID // the cut starts at the last file before the damaged one
+	if full.Cut == nil || full.Cut.Staged != LossCut || full.Cut.From.TXID != at || full.Cut.To.TXID != at {
+		t.Fatalf("the full copy of Damaged: %v, cut %+v, want the cut of TXID %d", full, full.Cut, at)
+	}
+	if want := fmt.Sprintf("TXID %d to %d (numbering 0)", at+1, cut.To.TXID); !strings.Contains(full.Why.Error(), want) {
+		t.Fatalf("why: %v, want it to name %s", full.Why, want)
+	}
+}
+
+// Damaged gives the TXIDs after the damaged file out again: a report of a
+// cut says the numbering it is of, the one before for a cut told with
+// Damaged, the next for one after (design 6.7, item 10).
+func TestDamagedReportsGeneration(t *testing.T) {
+	c, full, _ := damagedWithCut(t)
+	if full.Cut == nil || full.Cut.Generation != 0 {
+		t.Fatalf("the cut told with Damaged: %+v", full.Cut)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkCut(vfs.WALCut{}); err != nil {
+		t.Fatal(err)
+	}
+	if c.cutLost == nil || c.cutLost.Generation != 1 || c.cutLost.Replica != c.replica {
+		t.Fatalf("a cut after Damaged: %+v, want generation 1 of replica %x", c.cutLost, c.replica)
+	}
 }

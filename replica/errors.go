@@ -221,6 +221,15 @@ type CutError struct {
 	Staged    Loss
 	From, To  Point
 	Unstaged  Loss
+	// Replica is the ID of the replica the TXIDs are of, as in
+	// EventNewReplica.
+	Replica string
+	// Generation is the numbering the TXIDs are of: 0 at first, and one
+	// more each time a staged file was found damaged before its upload,
+	// whose TXID and those after it were then given out again to the
+	// states staged since (EventFullCopy says each time). A TXID of
+	// another generation names another state.
+	Generation int
 }
 
 // A Loss says whether a cut of the WAL took commits (CutError).
@@ -234,13 +243,17 @@ const (
 
 func (e *CutError) Error() string {
 	var took []string
+	numbering := ""
+	if e.Generation > 0 {
+		numbering = fmt.Sprintf(" of numbering %d", e.Generation)
+	}
 	switch e.Staged {
 	case Lost:
-		took = append(took, fmt.Sprintf("cut the commits of TXID %d (%s) to %d (%s), which the database lost: %s holds them, restorable by TXID",
-			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL))
+		took = append(took, fmt.Sprintf("cut the commits of TXID %d (%s) to %d (%s)%s, which the database lost: %s holds them, restorable by TXID",
+			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), numbering, e.URL))
 	case MaybeLost:
-		took = append(took, fmt.Sprintf("may have cut the commits of TXID %d (%s) to %d (%s): %s holds them, restorable by TXID",
-			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL))
+		took = append(took, fmt.Sprintf("may have cut the commits of TXID %d (%s) to %d (%s)%s: %s holds them, restorable by TXID",
+			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), numbering, e.URL))
 	}
 	switch e.Unstaged {
 	case Lost:
