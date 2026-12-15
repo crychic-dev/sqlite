@@ -162,3 +162,47 @@ func (h Head) CheckTail(objects []LogObject, budget int) (Tail, error) {
 	}
 	return Tail{}, &TailError{Seq: h.End.Seq + uint64(budget), Why: fmt.Sprintf("no 404 in %d keys after %d", budget, h.End.Seq)}
 }
+
+// WithTail is the metadata a reader has of m and its tail t, which
+// CheckTail gave for m.Head (design 5.11 step 3): the tail taken in as the
+// last runs (take), so that the end is the end of the tail, and a full
+// mark at the TXID before each full data object of it, which no head has
+// written yet. An open run stays last when the tail has no fence of its
+// epoch. Plans, the full marks of a restore and the checks of a reader
+// all use it. It is not a version: it is never written.
+func (m Meta) WithTail(t Tail) (Meta, error) {
+	h := m.Head
+	var open *Run
+	if last := h.Runs[len(h.Runs)-1]; last.Open() {
+		open = &last
+		h.Runs = h.Runs[:len(h.Runs)-1]
+	}
+	objs := make([]Appended, 0, len(t.Objects))
+	cur := h.End
+	for _, o := range t.Objects {
+		if o.Fence {
+			objs = append(objs, Appended{Fence: &Fence{Replica: h.Replica, Epoch: o.Epoch, TXID: o.TXID, State: o.Post}})
+			continue
+		}
+		d := lsr.Header{Full: o.Full, Replica: h.Replica, MinTXID: o.TXID, MaxTXID: o.TXID, Pre: cur.State,
+			Pages: o.Post.Pages, PageSize: o.Post.PageSize, Time: o.Time}
+		objs = append(objs, Appended{Header: d, Post: o.Post})
+		cur = Point{TXID: o.TXID, State: o.Post, Time: o.Time}
+	}
+	h, err := take(h, objs)
+	if err != nil {
+		return Meta{}, fmt.Errorf("%w: the tail: %w", ErrInvalid, err)
+	}
+	if h.End != t.End {
+		return Meta{}, fmt.Errorf("%w: the tail ends at %+v, its objects at %+v", ErrInvalid, t.End, h.End)
+	}
+	if open != nil && h.Runs[len(h.Runs)-1].Epoch != open.Epoch {
+		h.Runs = append(h.Runs, *open)
+	}
+	v := m
+	v.Head = h
+	if err := v.Validate(); err != nil {
+		return Meta{}, fmt.Errorf("the metadata with the tail: %w", err)
+	}
+	return v, nil
+}

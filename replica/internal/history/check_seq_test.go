@@ -539,3 +539,111 @@ func TestPlanSeqToTXID(t *testing.T) {
 		t.Errorf("last step %+v", s)
 	}
 }
+
+// tailOf is the tail of objs after the end of h, as CheckTail gives it.
+func tailOf(t *testing.T, h Head, objs []Appended) Tail {
+	t.Helper()
+	tail := Tail{End: h.End, Data: h.End}
+	for i, o := range objs {
+		seq := h.End.Seq + 1 + uint64(i)
+		if o.Fence != nil {
+			tail.Objects = append(tail.Objects, TailObject{Seq: seq, Fence: true, Epoch: o.Fence.Epoch, TXID: tail.End.TXID, Post: tail.End.State, Time: tail.End.Time, SHA256: Digest{byte(seq)}})
+			tail.End.Seq = seq
+			continue
+		}
+		d := o.Header
+		tail.Objects = append(tail.Objects, TailObject{Seq: seq, TXID: d.MinTXID, Post: o.Post, Time: d.Time, Full: d.Full, SHA256: Digest{byte(seq)}})
+		tail.End = Point{Seq: seq, TXID: d.MinTXID, State: o.Post, Time: d.Time}
+		tail.Data = tail.End
+	}
+	tail.Missing = tail.End.Seq + 1
+	return tail
+}
+
+// TestPlanWithTail: the reader's metadata takes the tail in as the last
+// runs, and plans to any TXID of it.
+func TestPlanWithTail(t *testing.T) {
+	type run0 struct{ epoch, from, to, lo, hi uint64 }
+	steps := func(p Plan) []run0 {
+		var out []run0
+		for _, s := range p.Steps {
+			if s.Kind == StepL0 {
+				out = append(out, run0{s.Epoch, s.From, s.To, s.Lo, s.Hi})
+			}
+		}
+		return out
+	}
+	for name, c := range map[string]struct {
+		m      func() Meta
+		objs   []Appended
+		target uint64
+		want   []run0
+	}{
+		"data of the writer": {m: example, objs: []Appended{l0(201, false), l0(202, false), l0(203, false)},
+			target: 203, want: []run0{{1, 121, 203, 120, 202}}},
+		"the fence of a start after its head one": {m: func() Meta { return opened(t) },
+			objs: []Appended{fence(2, 200)}, target: 200, want: []run0{{1, 121, 200, 120, 199}}},
+		"late data, a fence": {m: func() Meta { return opened(t) },
+			objs: []Appended{l0(201, false), fence(2, 201)}, target: 201, want: []run0{{1, 121, 201, 120, 200}}},
+		"a start that stopped before its fence": {m: func() Meta { return opened(t) },
+			objs: []Appended{l0(201, false)}, target: 201, want: []run0{{1, 121, 201, 120, 200}}},
+		"no tail": {m: example, target: 200, want: []run0{{1, 121, 200, 120, 199}}},
+	} {
+		m := sealed(c.m())
+		v, err := m.WithTail(tailOf(t, m.Head, c.objs))
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if err := v.Validate(); err != nil {
+			t.Errorf("%s: the view: %v", name, err)
+		}
+		p, err := v.Plan(c.target)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if got := steps(p); !slices.Equal(got, c.want) {
+			t.Errorf("%s: steps %+v, want %+v", name, got, c.want)
+		}
+		if v.Head.End.TXID != c.target {
+			t.Errorf("%s: the view ends at %+v", name, v.Head.End)
+		}
+	}
+	// The head itself does not reach the tail.
+	m := sealed(example())
+	if _, err := m.Plan(201); !errors.Is(err, ErrPastEnd) {
+		t.Errorf("the head plans into its tail: %v", err)
+	}
+	// A tail that does not follow the head.
+	bad := tailOf(t, m.Head, []Appended{l0(201, false)})
+	bad.Objects[0].TXID = 202
+	if _, err := m.WithTail(bad); err == nil {
+		t.Errorf("a tail that does not follow: no error")
+	}
+}
+
+// TestPlanTailFullMark: a full data object of the tail has a full mark at
+// the TXID before it in the reader's metadata only.
+func TestPlanTailFullMark(t *testing.T) {
+	m := sealed(example())
+	v, err := m.WithTail(tailOf(t, m.Head, []Appended{l0(201, true), l0(202, false), l0(203, true)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var full []uint64
+	for _, k := range v.Head.Marks {
+		if k.Full {
+			full = append(full, k.TXID)
+		}
+	}
+	if !slices.Equal(full, []uint64{200, 202}) {
+		t.Errorf("full marks at %v", full)
+	}
+	if slices.ContainsFunc(m.Head.Marks, func(k Mark) bool { return k.Full }) {
+		t.Errorf("the head got a full mark: %+v", m.Head.Marks)
+	}
+	if _, err := v.Plan(203); err != nil {
+		t.Error(err)
+	}
+}
