@@ -294,11 +294,16 @@ func TestStartTailLargeObject(t *testing.T) {
 	}
 }
 
-// A read of the tail that fails after the head read is this disk's own:
-// the outcome says so, as for any failure after that read (table five).
+// A read of the tail that fails after the head read is this disk's own
+// head one: the outcome says so, as for any failure after that read
+// (table five, row 1).
 func TestStartTailReadFailsOwnHead(t *testing.T) {
 	e := newEnv(t)
 	e.mustStart("a", local(1), Options{})
+	failFence(e)
+	if _, err := e.start("a", local(1), Options{}); err == nil {
+		t.Fatal("Start with its fence refused: no error")
+	}
 	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
 		if r.Op == "GET" && strings.Contains(r.Key, "/log/") {
 			return s3mem.Fault{Action: s3mem.Fail, Status: 503, Code: "SlowDown"}

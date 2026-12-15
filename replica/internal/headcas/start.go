@@ -48,8 +48,8 @@ type Outcome struct {
 	// confirmed nor settled as one that never lands.
 	Sent bool
 	// OpenOwn says the head this start read is the base the state file
-	// records: a write of this disk that landed, such as the new epoch of
-	// a start before that failed after it.
+	// records, with its last run open: the head one of a start of this
+	// disk before that failed after it.
 	OpenOwn bool
 }
 
@@ -556,9 +556,10 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if landed {
 		s.out.Confirmed = true
 	}
-	// The head is the base this disk confirmed: whatever this start does
-	// next, the writer before it is fenced (table five, row 1b).
-	if atBase {
+	// The head is the head one of a start of this disk before: whatever
+	// this start does next, the writer before it is fenced (table five,
+	// row 1). A closed head of this disk fenced no one this start knows of.
+	if atBase && h.Runs[len(h.Runs)-1].Open() {
 		s.out.OpenOwn = true
 	}
 	// The writes the head proves can never land are settled (design 6.6,

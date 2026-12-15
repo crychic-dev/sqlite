@@ -1,0 +1,163 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package headcas
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
+)
+
+// failing is a local database whose decision fails: a start over it stops
+// at S4, before it writes.
+func failing(err error) Local {
+	return Local{Decide: func(context.Context, history.Meta, bool) (Mode, error) { return 0, err }}
+}
+
+// A start that wrote its head one and failed: the next start reads that
+// head, its own with its last run open, and fails before it writes. The
+// disk wrote the head (table five, row 1).
+func TestStartFencedAfterOwnHead1(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	failFence(e)
+	var out Outcome
+	if _, err := e.start("a", local(1), Options{Outcome: &out}); err == nil {
+		t.Fatal("Start with its fence refused: no error")
+	}
+	if f := e.fenced("a", out); f != history.FencedWrote {
+		t.Fatalf("Fenced after the head one %v, want written", f)
+	}
+	e.store.SetFault(nil)
+	if h := e.head(); !h.Runs[len(h.Runs)-1].Open() {
+		t.Fatalf("runs %+v, want the head one", h.Runs)
+	}
+	failed := errors.New("the local database")
+	out = Outcome{}
+	if _, err := e.start("a", failing(failed), Options{Outcome: &out}); !errors.Is(err, failed) {
+		t.Fatalf("Start again: %v", err)
+	}
+	if f := e.fenced("a", out); f != history.FencedWrote {
+		t.Fatalf("Fenced over its head one %v, want written", f)
+	}
+}
+
+// A restart over its own head whose last run is closed, that fails before
+// it writes, changed nothing: the writer of that head is this disk, and
+// it is not fenced by this start (table five, row 2).
+func TestStartFencedOwnClosedHeadNotWritten(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	if h := e.head(); h.Runs[len(h.Runs)-1].Open() {
+		t.Fatalf("runs %+v, want a closed head", h.Runs)
+	}
+	failed := errors.New("the local database")
+	var out Outcome
+	if _, err := e.start("a", failing(failed), Options{Outcome: &out}); !errors.Is(err, failed) {
+		t.Fatalf("Start again: %v", err)
+	}
+	if f := e.fenced("a", out); f != history.FencedNot {
+		t.Fatalf("Fenced %v, want not written", f)
+	}
+}
+
+// A write of the head this disk sent to another URL, whose outcome it does
+// not know, may still land there: a start here that is refused says the
+// disk may have written (table five, row 3).
+func TestStartFencedOtherURL(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	st := State{Lineage: newID(), URL: "s3://another/bucket", Replica: newID(),
+		Base: &Base{Version: 4, Owned: true}, Attempts: [][]byte{[]byte("a write of the head")}}
+	if err := SaveState(e.stateFile("b"), st); err != nil {
+		t.Fatal(err)
+	}
+	var out Outcome
+	if _, err := e.start("b", local(1), Options{Outcome: &out}); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start b: %v, want ErrOtherWriter", err)
+	}
+	if f := e.fenced("b", out); f != history.FencedMaybe {
+		t.Fatalf("Fenced %v, want maybe written", f)
+	}
+}
+
+// The same for a write that makes the head of a replica at another URL.
+func TestStartFencedCreateOtherURL(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	st := State{Lineage: newID(), Creating: &Creating{URL: "s3://another/bucket", Replica: newID()},
+		Attempts: [][]byte{[]byte("a write that makes the head")}}
+	if err := SaveState(e.stateFile("b"), st); err != nil {
+		t.Fatal(err)
+	}
+	var out Outcome
+	if _, err := e.start("b", local(1), Options{Outcome: &out}); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start b: %v, want ErrOtherWriter", err)
+	}
+	if f := e.fenced("b", out); f != history.FencedMaybe {
+		t.Fatalf("Fenced %v, want maybe written", f)
+	}
+}
+
+// A takeover that recorded the head of the writer before as its base, and
+// its head one, and died before it sent it: the base is not this disk's,
+// and the next start with no token is refused. The head one recorded may
+// have been sent: the disk may have written (table five, row 3).
+func TestStartRecordedBaseNotOwn(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	token := e.token("b", local(1))
+	cfg := e.config("b")
+	killed := errors.New("killed before the send")
+	cfg.beforeSend = func([]byte) error { return killed }
+	if _, err := e.startWith(cfg, local(1), Options{TakeOver: token}); !errors.Is(err, killed) {
+		t.Fatalf("Start b: %v", err)
+	}
+	st, _, err := LoadState(e.stateFile("b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Base == nil || st.Base.Owned || len(st.Attempts) != 1 {
+		t.Fatalf("state file: base %+v, %d attempts", st.Base, len(st.Attempts))
+	}
+	var out Outcome
+	if _, err := e.start("b", local(1), Options{Outcome: &out}); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start b again: %v, want ErrOtherWriter", err)
+	}
+	if f := e.fenced("b", out); f != history.FencedMaybe {
+		t.Fatalf("Fenced %v, want maybe written", f)
+	}
+}
+
+// A write that makes the head, recorded and not known to be sent, counts
+// as sent: a start that fails before it is known says the disk may have
+// written, and so does the next that fails before it sends it again.
+func TestStartRecordedCreateCountsAsSent(t *testing.T) {
+	e := newEnv(t)
+	cfg := e.config("a")
+	killed := errors.New("killed before the send")
+	cfg.beforeSend = func([]byte) error { return killed }
+	var out Outcome
+	if _, err := e.startWith(cfg, local(1), Options{Outcome: &out}); !errors.Is(err, killed) {
+		t.Fatalf("Start a: %v", err)
+	}
+	if f := e.fenced("a", out); f != history.FencedMaybe {
+		t.Fatalf("Fenced %v, want maybe written", f)
+	}
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		return s3mem.Fault{Action: s3mem.Fail, Status: 403, Code: "AccessDenied"}
+	})
+	out = Outcome{}
+	if _, err := e.start("a", local(1), Options{Outcome: &out}); err == nil {
+		t.Fatal("Start a with the store refusing: no error")
+	}
+	if f := e.fenced("a", out); f != history.FencedMaybe {
+		t.Fatalf("Fenced again %v, want maybe written", f)
+	}
+}
