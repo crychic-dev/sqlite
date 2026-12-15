@@ -43,7 +43,10 @@ type Moved struct {
 // folder above them before a file moves, and once the files moved, the new
 // folder, the replica folder and from are synced. A file whose name is
 // taken in the new folder is a bug: nothing is written over. Moving no file
-// makes no folder.
+// makes no folder. Only a move with no error is durable, the one Options.OnMoved
+// is told. When every file moved and only the sync of from failed, the
+// error is a *fromSyncError: the files are durable aside, and may still
+// be in from after a crash too.
 func moveAside(path, from, why string, files []Aside, now time.Time) (Moved, error) {
 	if len(files) == 0 {
 		return Moved{}, nil
@@ -84,10 +87,29 @@ func moveAside(path, from, why string, files []Aside, now time.Time) (Moved, err
 		tell(ChangeRename, src, dst)
 		m.Files = append(m.Files, f)
 	}
-	for _, d := range []string{dir, top, from} {
-		if serr := syncDir(d); err == nil {
-			err = serr
+	if err != nil {
+		return m, fmt.Errorf("capture: moving staged files into %s: %w", dir, err)
+	}
+	for _, d := range []string{dir, top} {
+		if err := syncDir(d); err != nil {
+			return m, fmt.Errorf("capture: moving staged files into %s: %w", dir, err)
 		}
 	}
-	return m, err
+	if err := syncDir(from); err != nil {
+		return m, &fromSyncError{dir: dir, err: err}
+	}
+	return m, nil
 }
+
+// fromSyncError is the error of moveAside when the files moved and are
+// durable in the folder aside, and the sync of the folder they left failed.
+type fromSyncError struct {
+	dir string
+	err error
+}
+
+func (e *fromSyncError) Error() string {
+	return fmt.Sprintf("capture: staged files moved into %s, and syncing the folder they left: %v", e.dir, e.err)
+}
+
+func (e *fromSyncError) Unwrap() error { return e.err }

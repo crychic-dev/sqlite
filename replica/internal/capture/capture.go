@@ -750,11 +750,11 @@ func (c *Capturer) finishCreate() error {
 		}
 	}
 	m, err := moveAside(c.path, c.dir, "new", aside, c.opt.Now())
-	if len(m.Files) > 0 && c.opt.OnMoved != nil {
-		c.opt.OnMoved(m)
-	}
 	if err != nil {
 		return err
+	}
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
 	}
 	if err := syncDir(c.dir); err != nil {
 		return err
@@ -1149,11 +1149,11 @@ func (c *Capturer) settle(p Plan) error {
 		}
 	}
 	m, err := moveAside(c.path, c.dir, "start", p.Aside, c.opt.Now())
-	if len(m.Files) > 0 && c.opt.OnMoved != nil {
-		c.opt.OnMoved(m)
-	}
 	if err != nil {
 		return err
+	}
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
 	}
 	for _, name := range p.Drop {
 		if err := remove(filepath.Join(c.dir, name)); err != nil {
@@ -3063,9 +3063,10 @@ func (c *Capturer) damaged(at Point, why error) error {
 	// from the files staged after it as before, the WAL position and the
 	// hash of each page theirs: a copy that fails changes nothing, and the
 	// next upload finds the damaged file again.
-	// The files after at go aside. When the last sync of the move fails,
-	// every file moved all the same: the copy takes its name, and the
-	// error is returned after.
+	// The files after at go aside. When only the sync of the staging folder
+	// fails after the folder aside synced, every file is durable aside: the
+	// copy takes its name, and the error is returned after. Any other
+	// failure of the move places no copy.
 	var syncErr error
 	clear := func() error {
 		files, err := entries(c.dir)
@@ -3094,11 +3095,14 @@ func (c *Capturer) damaged(at Point, why error) error {
 			aside = append(aside, Aside{Name: e.Name, Why: why})
 		}
 		m, err := moveAside(c.path, c.dir, "damaged", aside, c.opt.Now())
-		if len(m.Files) > 0 && c.opt.OnMoved != nil {
-			c.opt.OnMoved(m)
-		}
-		if err != nil && len(m.Files) == len(aside) {
+		var fse *fromSyncError
+		if errors.As(err, &fse) {
+			// Durable aside: the copy may take the name of the damaged
+			// file. The move is not told, since a crash may leave the
+			// files in the staging folder too.
 			syncErr, err = err, nil
+		} else if err == nil && len(m.Files) > 0 && c.opt.OnMoved != nil {
+			c.opt.OnMoved(m)
 		}
 		return err
 	}

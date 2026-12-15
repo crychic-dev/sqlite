@@ -716,6 +716,53 @@ func TestDamagedSyncDirFails(t *testing.T) {
 	sameAs(t, c, name)
 }
 
+// A move aside whose folder aside did not sync is not durable: Damaged
+// puts no copy in the place of the damaged file, OnMoved is not told, and
+// the error says so (design 6.7). The next start decides on what it finds.
+func TestDamagedAsideSyncFails(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	var moved []Moved
+	opt.OnMoved = func(m Moved) { moved = append(moved, m) }
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	for range 2 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	files, err := c.StagedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := files[len(files)-3]
+	at := Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}
+	before := c.TXID()
+	fail := errors.New("no sync")
+	asideDir := AsideDir(c.path)
+	syncDir = func(dir string) error {
+		if filepath.Dir(dir) == asideDir {
+			return fail
+		}
+		return syncDirFS(dir)
+	}
+	t.Cleanup(func() { syncDir = syncDirFS })
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); !errors.Is(err, fail) {
+		t.Fatalf("Damaged: %v", err)
+	}
+	syncDir = syncDirFS
+	if c.TXID() != before {
+		t.Fatalf("TXID %d after a move aside that did not sync, want %d", c.TXID(), before)
+	}
+	if _, err := os.Stat(filepath.Join(c.Dir(), FileName(at.TXID+1, at.TXID+1))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a file at TXID %d: %v", at.TXID+1, err)
+	}
+	if len(moved) != 0 {
+		t.Fatalf("OnMoved told %+v", moved)
+	}
+}
+
 // A checkpoint that finds the WAL lost stages a full copy, and the next
 // one checkpoints. The connection that writes and checkpoints behind the
 // capturer's back is not the driver's, so nothing guards it but the read
