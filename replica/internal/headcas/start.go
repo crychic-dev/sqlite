@@ -271,7 +271,9 @@ func (s *starter) run(ctx context.Context) (*Started, error) {
 // meanwhile, or the head this disk recorded and sent again, for step 4.
 func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag string, err error) {
 	c, st := s.c, s.c.st
-	// A replica this disk began to make here: its objects are not counted.
+	// A replica this disk began to make here. Its objects are sorted as any
+	// other: what it puts before its head keeps rows 1 and 2 open, more
+	// says its head landed and the replica went on (row 3a).
 	cr := st.Creating
 	if cr != nil && cr.URL != c.cfg.URL {
 		// A write that makes a head at another URL is left as it is: the
@@ -306,9 +308,6 @@ func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag s
 			continue
 		}
 		id, _, _ := strings.Cut(rest, "/")
-		if cr != nil && id == cr.Replica.String() {
-			continue
-		}
 		if !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}

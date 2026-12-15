@@ -172,3 +172,30 @@ func TestStartNoHeadBranches(t *testing.T) {
 		}
 	})
 }
+
+// The write that makes the head of a replica this disk recorded landed
+// late, unseen here, another machine took the replica over and wrote it
+// on, and the head went missing. The objects of that replica are more
+// than a new replica puts before its head: the head is gone, and the
+// write recorded is never sent again over it (row 3a).
+func TestStartNoHeadOwnCreateWentOn(t *testing.T) {
+	e := newEnv(t)
+	crashBeforeCreate(t, e)
+	st, _, err := LoadState(e.stateFile("a"))
+	if err != nil || st.Creating == nil || len(st.Attempts) != 1 {
+		t.Fatalf("state file: %+v %v", st, err)
+	}
+	e.put(testPath+"/head", st.Attempts[0]) // the write lands late
+	b := e.mustStart("b", local(1), Options{TakeOver: e.token("b", local(1))})
+	e.put(b.Layout().L0(b.Epoch(), 2), []byte("the level 0 file of TXID 2"))
+	e.mustWrite(b, 2)
+	if err := e.store.Delete(context.Background(), testPath+"/head"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.start("a", local(1), Options{}); !errors.Is(err, ErrHeadMissing) {
+		t.Fatalf("Start a: %v, want ErrHeadMissing", err)
+	}
+	if _, _, ok := e.store.Object(testPath + "/head"); ok {
+		t.Fatal("a wrote a head over the replica b wrote on")
+	}
+}
