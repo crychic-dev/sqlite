@@ -237,6 +237,10 @@ func pinOf(h history.Head) *pin {
 	return &pin{replica: h.Replica, epoch: h.Epoch, version: h.Version, open: h.Runs[len(h.Runs)-1].Open()}
 }
 
+// headGap is the least time between the head one and the head two of a
+// start, as between two writes of one key by the probe.
+const headGap = probeGap
+
 // takeOverRetries is how many times a takeover starts over, at most, when
 // the writer before moved its head on as it wrote its head one.
 const takeOverRetries = 3
@@ -814,7 +818,14 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		}
 	}
 
-	// S9: the head two.
+	// S9: the head two, a second after the head one at least: a store may
+	// take one write of a key a second (R2), and refuse a head two sent
+	// sooner with 429, which costs a request and the same wait.
+	if d := c.lastSent.Add(headGap).Sub(c.cfg.Now()); d > 0 {
+		if err := c.cfg.Sleep(ctx, d); err != nil {
+			return nil, err
+		}
+	}
 	if a, err = c.build(Change{Next: two, Appended: objs, Confirmed: nothingConfirmed}); err != nil {
 		return nil, err
 	}
