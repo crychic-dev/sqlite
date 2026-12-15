@@ -355,3 +355,83 @@ func landed(t *testing.T, s *Store, what, key string, err error, ignore bool, se
 		t.Errorf("%s: %v, %q there, want a 400 and nothing", what, err, b)
 	}
 }
+
+// The steps of a multipart upload, each a request a fault sees: parts are
+// checked against the SHA-256 they are signed with (unless
+// IgnoreBodyHash), the completion makes the object of the parts it names,
+// with If-None-Match, and ends the upload, as an abort does.
+func TestMultipartSteps(t *testing.T) {
+	ctx := context.Background()
+	s := New()
+	var ops []string
+	s.SetFault(func(r Request) Fault {
+		ops = append(ops, r.Op)
+		return Fault{}
+	})
+	part := []byte("0123")
+	wrong := sha256.Sum256([]byte("other"))
+	id, err := s.CreateMultipartUpload(ctx, "k", s3.PutOptions{Metadata: map[string]string{"sha256": "ab"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UploadPart(ctx, "k", id, 1, part, wrong); status(err) != 400 {
+		t.Errorf("a part of a wrong SHA-256: %v, want 400", err)
+	}
+	e1, err := s.UploadPart(ctx, "k", id, 1, part, sha256.Sum256(part))
+	if err != nil || e1 == "" {
+		t.Fatalf("UploadPart: %q, %v", e1, err)
+	}
+	if _, err := s.CompleteMultipartUpload(ctx, "k", id, []s3.Part{{PartNumber: 1, ETag: `"x"`}}, true); status(err) != 400 {
+		t.Errorf("a completion naming a part not sent: %v, want 400", err)
+	}
+	etag, err := s.CompleteMultipartUpload(ctx, "k", id, []s3.Part{{PartNumber: 1, ETag: e1}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, got, ok := s.Object("k"); !ok || string(b) != "0123" || got != etag || !strings.HasSuffix(etag, `-1"`) {
+		t.Errorf("the object: %q %s, ETag answered %s", b, got, etag)
+	}
+	if info, err := s.Head(ctx, "k"); err != nil || info.Metadata["sha256"] != "ab" {
+		t.Errorf("Head: %+v %v", info, err)
+	}
+	if _, err := s.CompleteMultipartUpload(ctx, "k", id, []s3.Part{{PartNumber: 1, ETag: e1}}, false); status(err) != 404 {
+		t.Errorf("a completion of an upload completed: %v, want 404", err)
+	}
+	if _, err := s.UploadPart(ctx, "k", id, 2, part, sha256.Sum256(part)); status(err) != 404 {
+		t.Errorf("a part of an upload completed: %v, want 404", err)
+	}
+
+	// If-None-Match on a key that has an object.
+	id, _ = s.CreateMultipartUpload(ctx, "k", s3.PutOptions{})
+	e1, _ = s.UploadPart(ctx, "k", id, 1, part, sha256.Sum256(part))
+	if _, err := s.CompleteMultipartUpload(ctx, "k", id, []s3.Part{{PartNumber: 1, ETag: e1}}, true); status(err) != 412 {
+		t.Errorf("If-None-Match on an object: %v, want 412", err)
+	}
+	if err := s.AbortMultipartUpload(ctx, "k", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UploadPart(ctx, "k", id, 1, part, sha256.Sum256(part)); status(err) != 404 {
+		t.Errorf("a part of an upload aborted: %v, want 404", err)
+	}
+
+	// A store that does not check takes the part, and makes the object of
+	// the bytes sent.
+	s.SetModes(Modes{IgnoreBodyHash: true})
+	id, _ = s.CreateMultipartUpload(ctx, "k2", s3.PutOptions{})
+	e1, err = s.UploadPart(ctx, "k2", id, 1, part, wrong)
+	if err != nil {
+		t.Fatalf("a part of a wrong SHA-256 on a store that does not check: %v", err)
+	}
+	if _, err := s.CompleteMultipartUpload(ctx, "k2", id, []s3.Part{{PartNumber: 1, ETag: e1}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, _, _ := s.Object("k2"); string(b) != "0123" {
+		t.Errorf("the object %q", b)
+	}
+	want := "CreateMultipartUpload UploadPart UploadPart CompleteMultipartUpload CompleteMultipartUpload HEAD CompleteMultipartUpload UploadPart" +
+		" CreateMultipartUpload UploadPart CompleteMultipartUpload AbortMultipartUpload UploadPart" +
+		" CreateMultipartUpload UploadPart CompleteMultipartUpload"
+	if got := strings.Join(ops, " "); got != want {
+		t.Errorf("requests\n%s\nwant\n%s", got, want)
+	}
+}

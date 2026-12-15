@@ -136,6 +136,10 @@ type Store struct {
 	n         int
 	held      []*Held
 	partSize  int64 // 0 for the client's (s3.PartSize)
+	// uploads are the multipart uploads begun by CreateMultipartUpload and
+	// not ended, by ID.
+	uploads    map[string]*upload
+	nextUpload int
 }
 
 // New is an empty store.
