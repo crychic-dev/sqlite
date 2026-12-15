@@ -63,6 +63,20 @@ func walCutRun(t *testing.T, cfg config) (r *testReplica, name string, first uin
 	first = head(t, cfg).End.TXID
 	failed := failWALSync(t, name+"-wal")
 	_, err = r.db.Exec("INSERT INTO t VALUES (randomblob(40000))")
+	// With synchronous=NORMAL the commit checkpoints as it gives the write
+	// lock back, unless a step of the capturer is under way then: the
+	// checkpoint is the next step's (committed). That step runs here, with
+	// the fault still set. The connection of the commit then waits in the
+	// pool with the WAL open, where after a failed checkpoint of its own it
+	// would have been dropped as it came back: the WAL opens again only
+	// once it goes, as at the next statement of the program.
+	if !failed.Load() {
+		if err := r.c.Sync(context.Background()); err != nil {
+			t.Logf("the step whose checkpoint failed: %v", err)
+		}
+		r.db.SetMaxIdleConns(0)
+		r.db.SetMaxIdleConns(2)
+	}
 	if !failed.Load() {
 		t.Fatal("no sync of the WAL failed")
 	}

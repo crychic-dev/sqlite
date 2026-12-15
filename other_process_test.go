@@ -508,6 +508,86 @@ func TestBusyTimeoutWithShortPolls(t *testing.T) {
 	}
 }
 
+// A writer kept out by another process looks again each millisecond also
+// where it cannot reserve WAL_WRITE_LOCK (busyWait): in a rollback journal,
+// which has no wal-index, and with a database attached. The other process
+// holds its write lock for 400 ms. With a reserve that could never take the
+// lock, a wait tried for it all through SQLite's sleep, up to 100 ms, and
+// the write ended about 30 ms after the lock came free, in 13 waits.
+func TestOtherProcessPollsWithNoReserve(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		attach     bool
+	}{
+		{"rollback journal", "delete", false},
+		{"attached", "wal", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := mPath(t)
+			db := mOpen(t, "file:"+path+"?_pragma=journal_mode("+tc.mode+")")
+			mExec(t, db, `CREATE TABLE s(x INTEGER)`)
+			ctx := context.Background()
+			w, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			if tc.attach {
+				other := filepath.Join(filepath.Dir(path), "other.db")
+				if _, err := w.ExecContext(ctx, `ATTACH '`+other+`' AS o`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := w.ExecContext(ctx, `PRAGMA o.journal_mode=WAL`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var waits []time.Duration // written by the goroutine of the write only
+			w.Raw(func(dc any) error {
+				c := dc.(*conn)
+				c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, reserve func() bool) (bool, bool) {
+					start := time.Now()
+					again, polled := c.busyWait(sleep, late, interrupted, reserve)
+					if polled {
+						waits = append(waits, time.Since(start))
+					}
+					return again, polled
+				}, c.noteLock)
+				return nil
+			})
+			p := startPeer(t, "driver", path)
+			p.want(`BEGIN IMMEDIATE`, "")
+			wrote := make(chan time.Time, 1)
+			failed := make(chan error, 1)
+			go func() {
+				if _, err := w.ExecContext(ctx, `INSERT INTO s VALUES (1)`); err != nil {
+					failed <- err
+					return
+				}
+				wrote <- time.Now()
+			}()
+			time.Sleep(400 * time.Millisecond)
+			p.want(`COMMIT`, "")
+			free := time.Now()
+			var at time.Time
+			select {
+			case at = <-wrote:
+			case err := <-failed:
+				t.Fatal(err)
+			}
+			longest := time.Duration(0)
+			for _, d := range waits {
+				longest = max(longest, d)
+			}
+			t.Logf("%d waits, the longest %v, and the write ended %v after the other process let go", len(waits), longest, at.Sub(free))
+			// A timer of 1 ms on a busy machine can take tens of ms: a
+			// wait of SQLite's sleep takes 100 ms from the tenth on.
+			if len(waits) < 10 || longest >= 50*time.Millisecond {
+				t.Errorf("the writer waited %d times, the longest %v: want each wait about %v", len(waits), longest, pollOther)
+			}
+		})
+	}
+}
+
 // The connection that runs a batch of the queue holds the write lock of its
 // process as a writer does, and looks again each millisecond while another
 // process holds SQLite's (leading). Here the batch comes after a write that
@@ -526,9 +606,9 @@ func TestBatchPollsOtherProcess(t *testing.T) {
 	var batchPolls atomic.Int64
 	w.Raw(func(dc any) error {
 		c := dc.(*conn)
-		c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+		c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, reserve func() bool) (bool, bool) {
 			writing := c.writing
-			again, polled := c.busyWait(sleep, late, interrupted)
+			again, polled := c.busyWait(sleep, late, interrupted, reserve)
 			if polled && !writing {
 				batchPolls.Add(1)
 			}

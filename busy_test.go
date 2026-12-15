@@ -22,7 +22,7 @@ func busyCall(c *conn, interrupted chan struct{}) chan bool {
 func busyCallLate(c *conn, late bool, interrupted chan struct{}) chan bool {
 	out := make(chan bool, 1)
 	go func() {
-		again, _ := c.busyWait(time.Hour, late, interrupted)
+		again, _ := c.busyWait(time.Hour, late, interrupted, nil)
 		out <- again
 	}()
 	return out
@@ -173,13 +173,67 @@ func TestBusyWaitOtherProcess(t *testing.T) {
 		{wl: &writeLock{held: true}, leading: true},
 	} {
 		start := time.Now()
-		again, polled := c.busyWait(time.Hour, false, nil)
+		again, polled := c.busyWait(time.Hour, false, nil, nil)
 		if !again || !polled {
 			t.Fatalf("again %v, polled %v, want both", again, polled)
 		}
 		if d := time.Since(start); d < pollOther || d > 5*time.Second {
 			t.Fatalf("writing %v, leading %v: the wait took %v, want %v", c.writing, c.leading, d, pollOther)
 		}
+	}
+}
+
+// Kept out by another process in the step of a statement that writes main,
+// a connection tries for WAL_WRITE_LOCK at once and then each pollOther,
+// for as long as SQLite's handler would sleep, and returns once it has it:
+// SQLite tries again at once. A context that is done ends the wait. One
+// that waits for a writer of its own process never tries.
+func TestBusyWaitReserves(t *testing.T) {
+	tries, after := 0, 0
+	try := func() bool { tries++; return tries > after }
+	c := &conn{wl: &writeLock{held: true}, writing: true}
+	start := time.Now()
+	if again, polled := c.busyWait(time.Hour, false, nil, try); !again || !polled || tries != 1 {
+		t.Fatalf("again %v, polled %v, %d tries, want true, true, 1", again, polled, tries)
+	}
+	if d := time.Since(start); d >= pollOther {
+		t.Errorf("the wait that reserved at once took %v, want under %v", d, pollOther)
+	}
+	tries, after = 0, 3
+	if again, polled := c.busyWait(time.Hour, false, nil, try); !again || !polled || tries != 4 {
+		t.Fatalf("again %v, polled %v, %d tries, want true, true, 4", again, polled, tries)
+	}
+	tries, after = 0, 1<<30
+	start = time.Now()
+	if again, polled := c.busyWait(10*time.Millisecond, false, nil, try); !again || !polled || tries < 2 {
+		t.Fatalf("again %v, polled %v, %d tries, want true, true, 2 or more", again, polled, tries)
+	}
+	if d := time.Since(start); d < 10*time.Millisecond {
+		t.Errorf("the wait that never reserved took %v, want 10ms", d)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.waitCtx = ctx
+	if again, _ := c.busyWait(time.Hour, false, nil, try); again {
+		t.Error("a done context did not end the wait")
+	}
+	// A writer that commits in a rollback journal and waits for a reader
+	// of its own process is woken as the reader lets go, and does not try.
+	// With no reader of the process left it is another process that keeps
+	// it out, and it tries.
+	l := &writeLock{held: true, freed: make(chan struct{}, 1)}
+	writer, reader := &conn{wl: l, writing: true}, &conn{wl: l}
+	writer.noteLock(1, 1)
+	reader.noteLock(1, 0)
+	tries, after = 0, 0
+	writer.busyWait(time.Millisecond, false, nil, try)
+	if tries != 0 {
+		t.Error("a writer that waited for a reader of its process tried for the lock")
+	}
+	reader.noteLock(-1, 0)
+	writer.busyWait(time.Millisecond, false, nil, try)
+	if tries != 1 {
+		t.Errorf("a writer kept out by another process tried %d times, want 1", tries)
 	}
 }
 
@@ -221,7 +275,7 @@ func TestBusyWaitEnds(t *testing.T) {
 
 			// The time SQLite's handler would sleep.
 			start := time.Now()
-			if again, polled := c.busyWait(20*time.Millisecond, false, nil); !again || polled {
+			if again, polled := c.busyWait(20*time.Millisecond, false, nil, nil); !again || polled {
 				t.Fatalf("again %v, polled %v, want again only", again, polled)
 			}
 			if d := time.Since(start); d < 20*time.Millisecond || d > 5*time.Second {
@@ -235,7 +289,7 @@ func TestBusyWaitEnds(t *testing.T) {
 func TestBusyWaitWithoutFile(t *testing.T) {
 	c := &conn{}
 	start := time.Now()
-	if again, polled := c.busyWait(5*time.Millisecond, false, nil); !again || polled {
+	if again, polled := c.busyWait(5*time.Millisecond, false, nil, nil); !again || polled {
 		t.Fatalf("again %v, polled %v, want again only", again, polled)
 	}
 	if d := time.Since(start); d < 5*time.Millisecond {
