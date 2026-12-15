@@ -676,3 +676,42 @@ func TestPlanTimeInTail(t *testing.T) {
 		}
 	}
 }
+
+// TestPlanLogFirst: the objects a plan reads are the data objects of the
+// log first, by sequence number, then the files of its steps in order.
+func TestPlanLogFirst(t *testing.T) {
+	m := fenced(t)
+	m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Level == L1 && f.Max == 200 })
+	m = sealed(m)
+	p, err := m.Plan(203)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := p.Fetches()
+	var seqs []uint64
+	var files []Key
+	for i, f := range got {
+		if f.Log {
+			if len(files) > 0 {
+				t.Fatalf("a data object after a file, at %d: %+v", i, f)
+			}
+			if want, ok := m.Head.TXIDAt(f.Seq); !ok || want != f.TXID {
+				t.Errorf("sequence number %d with TXID %d, the head says %d", f.Seq, f.TXID, want)
+			}
+			seqs = append(seqs, f.Seq)
+			continue
+		}
+		files = append(files, f.File.Key())
+	}
+	var want []uint64
+	for s := uint64(120); s <= 199; s++ {
+		want = append(want, s)
+	}
+	want = append(want, 201, 202, 203)
+	if !slices.Equal(seqs, want) {
+		t.Errorf("sequence numbers %v, want %v", seqs, want)
+	}
+	if len(files) != 2 || files[0].Level != Snapshot || files[1].Level != L1 {
+		t.Errorf("files %v", files)
+	}
+}

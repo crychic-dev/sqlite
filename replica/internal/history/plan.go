@@ -89,6 +89,33 @@ type Plan struct {
 	Steps  []Step
 }
 
+// Fetch is an object a restore reads: a data object of the log, at Seq,
+// of the run of Epoch, holding TXID, or a file of the manifest.
+type Fetch struct {
+	Log              bool
+	Seq, Epoch, TXID uint64
+	File             File
+}
+
+// Fetches are the objects p reads: the data objects of the log first, by
+// sequence number, then the files of its steps in their order. The log
+// goes first (design 5.11 step 5): the floor can take its keys away, and
+// one read of the head after them all proves that none was taken away
+// and made again before it was read.
+func (p Plan) Fetches() []Fetch {
+	var logs, files []Fetch
+	for _, s := range p.Steps {
+		if s.Kind == StepFile {
+			files = append(files, Fetch{File: s.File})
+			continue
+		}
+		for t := s.From; t <= s.To; t++ {
+			logs = append(logs, Fetch{Log: true, Seq: s.Lo + t - s.From, Epoch: s.Epoch, TXID: t})
+		}
+	}
+	return append(logs, files...)
+}
+
 // planner finds a plan from what a version names, and nothing else.
 //
 // The TXIDs a plan may stop at are the nodes: those of known state and the
