@@ -8,6 +8,7 @@ package headcas
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -210,4 +211,32 @@ func TestFencedTakeoverOverwrittenBaseNotWritten(t *testing.T) {
 func (e *env) isTakeover(b []byte) bool {
 	h, err := history.DecodeHead(b)
 	return err == nil && h.Writer.Host == "b"
+}
+
+// A start whose write of the new epoch landed and that died before any
+// other write, once with its answer, once without: the next start marks
+// where it began over that epoch, and the marks stay valid (item 18).
+func TestStartMarkAfterCrashBetweenWrites(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	e.mustStart("a", local(1), Options{})
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
+	cfg, ctx := e.giveUp(e.config("a"))
+	if _, err := Start(ctx, cfg, local(1), Options{}, e.create); err == nil {
+		t.Fatal("Start with its write held: no error")
+	}
+	e.store.SetFault(nil)
+	if err := e.store.Held()[0].Release(); err != nil {
+		t.Fatal(err)
+	}
+	e.mustStart("a", local(1), Options{})
+	h := e.head()
+	if h.Epoch != 4 {
+		t.Fatalf("epoch %d, want 4", h.Epoch)
+	}
+	// One mark at TXID 1 spans the epochs that began there.
+	if !slices.ContainsFunc(h.Marks, func(m history.Mark) bool { return m.TXID == 1 && m.Start == history.Span{From: 1, To: 4} }) {
+		t.Errorf("no start mark of epochs 1 to 4 at TXID 1: %+v", h.Marks)
+	}
+	e.check()
 }
