@@ -161,11 +161,17 @@ func (r *peerRecord) watch(sc *sql.Conn) {
 		}, c.noteLock)
 		c.c.SetSleep(func(d time.Duration, reserve func() bool) {
 			start, took := time.Now(), false
-			c.sleepRead(d, func() bool {
-				ok := reserve()
-				took = took || ok
-				return ok
-			})
+			// A step that does not write main gets a nil reserve, and
+			// sleepRead must see that nil, not a wrapper around it.
+			watched := reserve
+			if reserve != nil {
+				watched = func() bool {
+					ok := reserve()
+					took = took || ok
+					return ok
+				}
+			}
+			c.sleepRead(d, watched)
 			r.sleeps.note(&r.Record, start, time.Now(), took)
 		})
 		return nil
