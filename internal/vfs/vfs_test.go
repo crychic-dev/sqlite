@@ -884,3 +884,81 @@ func watchClose(t *testing.T) {
 		t.Fatalf("watched %v, want %v", got, want)
 	}
 }
+
+// A File that reserved WAL_WRITE_LOCK holds it against every other File, of
+// the process or not, until SQLite takes it as its own or the File lets it
+// go. SQLite then asks for it and gets it at once, and lets it go as any
+// lock it took.
+func TestReserveWriteLock(t *testing.T) {
+	a, b, _ := twoFiles(t)
+	shmMapT(t, a, 0, true)
+	shmMapT(t, b, 0, true)
+	t.Cleanup(func() { a.ShmUnmap(false); b.ShmUnmap(false) })
+
+	if !a.ReserveWriteLock() {
+		t.Fatal("a: ReserveWriteLock = false, want true")
+	}
+	if a.ReserveWriteLock() {
+		t.Error("a: ReserveWriteLock with the lock reserved = true, want false")
+	}
+	lockT(t, "b WRITE", b.ShmLock(0, 1, ShmLock|ShmExclusive), Busy)
+	if b.ReserveWriteLock() {
+		t.Error("b: ReserveWriteLock while a holds it = true, want false")
+	}
+	// SQLite takes it, and later lets it go.
+	lockT(t, "a WRITE", a.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	a.DropReservedWriteLock() // SQLite holds it now: nothing to let go
+	lockT(t, "b WRITE while SQLite holds it in a", b.ShmLock(0, 1, ShmLock|ShmExclusive), Busy)
+	lockT(t, "a WRITE unlock", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+	lockT(t, "b WRITE", b.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE unlock", b.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+
+	// One SQLite never takes goes as the File lets it go.
+	if !a.ReserveWriteLock() {
+		t.Fatal("a: ReserveWriteLock again = false, want true")
+	}
+	a.DropReservedWriteLock()
+	lockT(t, "b WRITE after the drop", b.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE unlock", b.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+
+	// SQLite holding it already: there is nothing to reserve.
+	lockT(t, "a WRITE", a.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	if a.ReserveWriteLock() {
+		t.Error("a: ReserveWriteLock while SQLite holds the lock = true, want false")
+	}
+	lockT(t, "a WRITE unlock", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+
+	// The detach from the wal-index lets go of a reservation, and a File
+	// that maps the index again has none.
+	if !a.ReserveWriteLock() {
+		t.Fatal("a: ReserveWriteLock before the detach = false, want true")
+	}
+	a.ShmUnmap(false)
+	lockT(t, "b WRITE after a detached", b.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE unlock", b.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+	shmMapT(t, a, 0, true)
+	lockT(t, "a WRITE after it mapped again", a.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE while a holds it", b.ShmLock(0, 1, ShmLock|ShmExclusive), Busy)
+	lockT(t, "a WRITE unlock", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+}
+
+// A File that reserved WAL_WRITE_LOCK lets go of it as SQLite asks for the
+// EXCLUSIVE lock of the database: in WAL mode SQLite does as it closes, or
+// with locking_mode=EXCLUSIVE, and then writes without WAL_WRITE_LOCK. The
+// lock goes before the try, which may fail against a reader.
+func TestReserveGoesBeforeExclusive(t *testing.T) {
+	a, b, _ := twoFiles(t)
+	shmMapT(t, a, 0, true)
+	shmMapT(t, b, 0, true)
+	t.Cleanup(func() { a.ShmUnmap(false); b.ShmUnmap(false) })
+	lockT(t, "a SHARED", a.Lock(LockShared), OK)
+	lockT(t, "b SHARED", b.Lock(LockShared), OK)
+	if !a.ReserveWriteLock() {
+		t.Fatal("a: ReserveWriteLock = false, want true")
+	}
+	lockT(t, "a EXCLUSIVE while b reads", a.Lock(LockExclusive), Busy)
+	lockT(t, "b WRITE as a waits for b", b.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE unlock", b.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+	lockT(t, "a unlock", a.Unlock(LockNone), OK)
+	lockT(t, "b unlock", b.Unlock(LockNone), OK)
+}

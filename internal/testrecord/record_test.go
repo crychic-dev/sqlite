@@ -148,3 +148,29 @@ func TestSendReceive(t *testing.T) {
 		t.Errorf("During gives\n%s\nwant\n%s", s, want)
 	}
 }
+
+// SendAs puts what it is given before what each event says, the events of
+// IO and the pauses of the collector too, and Receive keeps it.
+func TestSendAs(t *testing.T) {
+	var a, b Record
+	start := time.Now()
+	a.Add(start, start.Add(20*time.Millisecond), "the heartbeat stalled")
+	ended, _ := a.IOWatch("/d")
+	ended("/d/a.db", vfs.OpSync, start.Add(10*time.Millisecond), 50*time.Millisecond)
+	var out bytes.Buffer
+	a.SendAs(&out, "the other process: ")()
+	for _, l := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if !b.Receive(l) {
+			t.Fatalf("Receive refused %q", l)
+		}
+		if !strings.Contains(l, " the other process: ") {
+			t.Errorf("SendAs wrote %q, without what it was given", l)
+		}
+	}
+	if got, want := b.IODuring(start, start.Add(time.Second)), 50*time.Millisecond; got != want {
+		t.Errorf("IODuring %v, want %v", got, want)
+	}
+	if got := b.During(start, start.Add(time.Second)); !strings.Contains(got, "(20.0ms): the other process: the heartbeat stalled") || !strings.Contains(got, "(50.0ms): the other process: sync of a.db") {
+		t.Errorf("During gives\n%s", got)
+	}
+}

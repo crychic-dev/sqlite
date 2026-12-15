@@ -217,6 +217,9 @@ type shm struct {
 	node   *shmNode
 	shared uint16 // slots locked shared
 	excl   uint16 // slots locked exclusive
+	// reserved says the File holds WAL_WRITE_LOCK, and SQLite does not
+	// know it yet (ReserveWriteLock).
+	reserved bool
 }
 
 // ShmMap returns the address of region n of the wal-index, each region size

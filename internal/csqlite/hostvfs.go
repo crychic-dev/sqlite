@@ -105,9 +105,60 @@ func host_randomness(sp, out, n uintptr) {
 	rand.Read(bytesAt(out, i32(n)))
 }
 
+// host_sleep is the xSleep of the VFS. SQLite calls it only as it tries
+// again to start a read of the WAL (walTryBeginRead): the busy handler is
+// the host's (host_busy), and the driver calls no sqlite3_sleep. The
+// connection sleeps as it set (Conn.SetSleep), or as asked.
 func host_sleep(sp, us uintptr) {
 	defer failQuiet(sp)
-	time.Sleep(time.Duration(i32(us)) * time.Microsecond)
+	d := time.Duration(i32(us)) * time.Microsecond
+	if v, ok := stacks.Load(stackBase(sp)); ok {
+		if st := v.(*stack); st.sleep != nil {
+			var reserve func() bool
+			if st.writesMain {
+				reserve = st.reserveWrite
+			}
+			st.sleep(d, reserve)
+			return
+		}
+	}
+	time.Sleep(d)
+}
+
+// SleepFunc sleeps for d, as SQLite asks between two tries to start a read
+// of the WAL, and may end the sleep early once reserve, called as often as
+// it likes, took WAL_WRITE_LOCK of the database for the connection
+// (vfs.File.ReserveWriteLock): the next try then starts the read. reserve is
+// nil when the read is not known to be one SQLite writes after: in the step
+// of a statement that writes the main database, or of BEGIN IMMEDIATE or
+// EXCLUSIVE, it is (Stmt.Step). Otherwise SQLite would not take the lock,
+// and it would keep the other writers out with nothing written. A lock
+// reserved goes, when SQLite did not take it, as the step returns. It runs
+// on the goroutine that called SQLite, inside the call.
+type SleepFunc func(d time.Duration, reserve func() bool)
+
+// reserveWrite reserves WAL_WRITE_LOCK of the database of the connection,
+// and reports whether it did. SQLite does not say which database it tries
+// to read: with another one attached, it may be that one, whose wal-index
+// another process is still setting up, and the reserve of main would keep
+// the writers of main out for a read of another file. So a connection with
+// a database attached reserves nothing, as one whose database has no
+// wal-index yet (vfs.File.ReserveWriteLock).
+func (st *stack) reserveWrite() bool {
+	var f *vfs.File
+	for _, h := range st.open {
+		if g := files.get(h); g.IsDatabase() {
+			if f != nil {
+				return false
+			}
+			f = g
+		}
+	}
+	if f == nil || !f.ReserveWriteLock() {
+		return false
+	}
+	st.reserved = f
+	return true
 }
 
 // busyDelays are the times SQLite's own busy handler sleeps, in
@@ -148,6 +199,10 @@ func host_busy(sp, ms, count uintptr) (ret uintptr) {
 		return 0
 	}
 	st := v.(*stack)
+	// SQLite waits for a lock after the read it started with a write lock
+	// a sleep reserved, and has not taken that lock: the connection holds
+	// none while it waits on another, which could be waiting for it.
+	st.dropReserved()
 	start := time.Now()
 	n := int(i32(count))
 	if n <= 0 {
@@ -371,3 +426,21 @@ func host_shm_unmap(sp, f, del uintptr) (ret uintptr) {
 }
 
 const sqliteCantOpen = 14
+
+// stepped ends the step of a statement that writes the main database: its
+// sleeps reserve no more, and a lock one of them reserved that SQLite did
+// not take goes now, when the statement failed before it wrote. It runs no
+// C.
+func (st *stack) stepped() {
+	st.writesMain = false
+	st.dropReserved()
+}
+
+// dropReserved lets go of the write lock a sleep reserved, when SQLite did
+// not take it. A lock SQLite took is its own, and stays.
+func (st *stack) dropReserved() {
+	if f := st.reserved; f != nil {
+		st.reserved = nil
+		f.DropReservedWriteLock()
+	}
+}

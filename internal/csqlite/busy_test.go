@@ -8,6 +8,7 @@
 package csqlite
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -58,5 +59,131 @@ func TestBusyWaitsCountTheSleeps(t *testing.T) {
 	t.Logf("gave up after %v and %d calls", took, calls)
 	if calls != 9 {
 		t.Errorf("gave up at call %d, after %v, want 9 as SQLite", calls, took)
+	}
+}
+
+// A sleep SQLite asks between tries to start a read of the WAL goes to the
+// sleep of the connection, which can reserve WAL_WRITE_LOCK of its database
+// there in the step of a statement that writes main (writesMain, as
+// Stmt.Step sets it), and only there. While it holds it no other connection
+// writes, and SQLite takes it as its own as the connection writes. One
+// SQLite does not take goes as the step returns (stepped).
+func TestSleepReservesTheWriteLock(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "r.db")
+	a, b := open(t, name), open(t, name)
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, `CREATE TABLE t(x)`} {
+		if err := a.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Exec(`SELECT * FROM t`); err != nil { // b maps the index
+		t.Fatal(err)
+	}
+	var asked time.Duration
+	reserved, could := false, false
+	a.SetSleep(func(d time.Duration, reserve func() bool) {
+		asked, could = d, reserve != nil
+		reserved = could && reserve()
+	})
+	host_sleep(a.sp, 39)
+	if asked != 39*time.Microsecond || could {
+		t.Fatalf("outside a write of main the sleep got %v and could reserve %v, want 39us and false", asked, could)
+	}
+	a.st.writesMain = true
+	host_sleep(a.sp, 39)
+	if asked != 39*time.Microsecond || !reserved {
+		t.Fatalf("the sleep of the connection got %v and reserved %v, want 39us and true", asked, reserved)
+	}
+	if err := b.Exec(`INSERT INTO t VALUES (1)`); err == nil || err.(*Error).Code() != 5 {
+		t.Fatalf("b wrote while a held the write lock: %v", err)
+	}
+	// a writes: SQLite takes the lock a reserved, and lets it go as it
+	// commits.
+	if err := a.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatal(err)
+	}
+	a.st.stepped() // SQLite took it: nothing to let go
+	if err := b.Exec(`INSERT INTO t VALUES (2)`); err != nil {
+		t.Fatalf("b after a committed: %v", err)
+	}
+	// A reservation SQLite does not take stays until the step ends.
+	a.st.writesMain = true
+	host_sleep(a.sp, 39)
+	if !reserved {
+		t.Fatal("the second sleep did not reserve")
+	}
+	if err := a.Exec(`SELECT * FROM t`); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Exec(`INSERT INTO t VALUES (3)`); err == nil {
+		t.Fatal("b wrote while a held the write lock it reserved")
+	}
+	a.st.stepped()
+	if err := b.Exec(`INSERT INTO t VALUES (3)`); err != nil {
+		t.Fatalf("b after the step ended: %v", err)
+	}
+	// With no sleep set, SQLite sleeps as asked and nothing is reserved.
+	a.SetSleep(nil)
+	a.st.writesMain = true
+	host_sleep(a.sp, 39)
+	a.st.stepped()
+	if err := b.Exec(`INSERT INTO t VALUES (4)`); err != nil {
+		t.Fatalf("b with no sleep set on a: %v", err)
+	}
+}
+
+// With a database attached, the sleep reserves nothing: SQLite may be trying
+// to start a read of the attached one, whose wal-index another process is
+// still setting up, and the lock of main would then keep the other writers
+// of main out for a read of another file.
+func TestSleepWithAnAttachedDatabaseReservesNothing(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "r.db")
+	a, b := open(t, name), open(t, name)
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, `CREATE TABLE t(x)`, `SELECT * FROM t`} {
+		if err := a.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.Exec(`ATTACH '` + filepath.Join(dir, "other.db") + `' AS other`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Exec(`CREATE TABLE other.u(x)`); err != nil {
+		t.Fatal(err)
+	}
+	reserved := false
+	a.SetSleep(func(d time.Duration, reserve func() bool) { reserved = reserve() })
+	a.st.writesMain = true
+	host_sleep(a.sp, 39)
+	a.st.stepped()
+	if reserved {
+		t.Fatal("the sleep reserved the write lock of main with a database attached")
+	}
+	if err := b.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatalf("b: %v", err)
+	}
+}
+
+// beginsWrite finds BEGIN IMMEDIATE and EXCLUSIVE in any case, with white
+// space and comments around the keywords, and nothing else.
+func TestBeginsWrite(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"BEGIN IMMEDIATE":                          true,
+		"begin exclusive transaction":              true,
+		" -- a\n\t/* b */Begin/**/Immediate;":      true,
+		"BEGIN EXCLUSIVE; SELECT 1":                true,
+		"BEGIN":                                    false,
+		"BEGIN DEFERRED":                           false,
+		"BEGIN TRANSACTION immediate":              false,
+		"BEGINIMMEDIATE":                           false,
+		"BEGIN IMMEDIATELY":                        false,
+		"SELECT 'BEGIN IMMEDIATE'":                 false,
+		"/* BEGIN IMMEDIATE":                       false,
+		"INSERT INTO t VALUES ('BEGIN EXCLUSIVE')": false,
+		"": false,
+	} {
+		if got := beginsWrite(sql); got != want {
+			t.Errorf("beginsWrite(%q) = %v, want %v", sql, got, want)
+		}
 	}
 }

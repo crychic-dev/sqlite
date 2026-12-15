@@ -397,13 +397,18 @@ const sendPrefix = "testrecord "
 // once more, and returns once Send writes no more. Each line is one Write,
 // so that the lines other goroutines write to the same os.File do not
 // break it. A run (AddRun) goes as it was when written.
-func (r *Record) Send(w io.Writer) (stop func()) {
+func (r *Record) Send(w io.Writer) (stop func()) { return r.SendAs(w, "") }
+
+// SendAs is Send with as before what each event says, such as "the other
+// process: ", for a test that keeps the events of two processes in one
+// record.
+func (r *Record) SendAs(w io.Writer, as string) (stop func()) {
 	sent, since := 0, time.Now()
 	send := func() {
 		now := time.Now()
 		var lines []string
 		line := func(e event) {
-			lines = append(lines, fmt.Sprintf("%s%d %d %d %d %s\n", sendPrefix, e.from.UnixNano(), e.to.UnixNano(), b2i(e.io), b2i(e.under), strings.ReplaceAll(e.what, "\n", " ")))
+			lines = append(lines, fmt.Sprintf("%s%d %d %d %d %s\n", sendPrefix, e.from.UnixNano(), e.to.UnixNano(), b2i(e.io), b2i(e.under), strings.ReplaceAll(as+e.what, "\n", " ")))
 		}
 		var s debug.GCStats
 		debug.ReadGCStats(&s)

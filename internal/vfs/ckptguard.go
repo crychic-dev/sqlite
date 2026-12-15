@@ -105,8 +105,14 @@ var CheckpointGuard func(name string) (done func(), ok bool)
 // ShmLock locks or unlocks n slots of the wal-index from offset, as the
 // xShmLock of os_unix and os_win (shmLock), asks CheckpointGuard first for
 // the checkpoint lock, runs onWriteLock once it took the write lock, and
-// onRestart before it asks to start the WAL over.
+// onRestart before it asks to start the WAL over. SQLite that asks for the
+// write lock the File reserved for it gets it at once (ReserveWriteLock).
+// A build with the tag sqlite_testhooks runs the function of
+// SetShmLockHook before each lock.
 func (f *File) ShmLock(offset, n, flags int) int {
+	if shmHooks && flags&ShmLock != 0 {
+		runShmLockHook(offset, n, flags)
+	}
 	if offset == walReadLock0+1 && n == walReaders-1 && flags == ShmLock|ShmExclusive && f.onRestart != nil {
 		if err := f.restarting(); err != nil {
 			return IOErrShmLock
@@ -116,6 +122,13 @@ func (f *File) ShmLock(offset, n, flags int) int {
 		return f.shmLock(offset, n, flags)
 	}
 	if offset == walWriteLock {
+		if f.shm.reserved && flags&ShmExclusive != 0 {
+			f.shm.reserved = false
+			if flags&ShmLock != 0 {
+				// SQLite takes the lock the File reserved for it.
+				return OK
+			}
+		}
 		rc := f.shmLock(offset, n, flags)
 		if rc == OK && flags == ShmLock|ShmExclusive && f.onWriteLock != nil {
 			if err := f.writeLocked(); err != nil {
@@ -146,6 +159,48 @@ func (f *File) ShmLock(offset, n, flags int) int {
 	}
 	f.ckptDone = done
 	return rc
+}
+
+// ReserveWriteLock takes WAL_WRITE_LOCK of the wal-index for the File before
+// SQLite asks for it, and reports whether it did. SQLite starts a read of
+// the WAL by reading the header of the index, taking a read slot, and
+// reading the header again: when another process committed in between, it
+// tries again, and after a few tries it sleeps longer each time, up to a
+// third of a second. Beside a process that commits more often than a try
+// takes, it can lose every try. While the File holds the lock no process
+// commits, and the next try starts the read. When SQLite asks for the lock
+// next, it gets it with no wait, and from then on holds it as any lock it
+// took. The File refuses when it holds the lock already, reserved or taken
+// by SQLite, or has no wal-index. It lets go of a lock SQLite did not take
+// with DropReservedWriteLock, or as it detaches from the index. SQLite
+// built with SQLITE_ENABLE_SETLK_TIMEOUT takes the lock before the read in
+// the same way, blocking for it, when a writer begins with no transaction
+// open. Only the goroutine that runs the C of the File's connection may
+// call it.
+func (f *File) ReserveWriteLock() bool {
+	s := f.shm
+	if s == nil || s.reserved || s.excl&(1<<walWriteLock) != 0 {
+		return false
+	}
+	if f.ShmLock(walWriteLock, 1, ShmLock|ShmExclusive) != OK {
+		return false
+	}
+	s.reserved = true
+	return true
+}
+
+// IsDatabase says whether the File is a database: the main one of a
+// connection or one it attached, and not a journal, a WAL or a temporary
+// file.
+func (f *File) IsDatabase() bool { return !f.noLock }
+
+// DropReservedWriteLock lets go of the lock ReserveWriteLock took, when
+// SQLite did not take it. Only the goroutine that runs the C of the File's
+// connection may call it.
+func (f *File) DropReservedWriteLock() {
+	if s := f.shm; s != nil && s.reserved {
+		f.ShmLock(walWriteLock, 1, ShmUnlock|ShmExclusive)
+	}
 }
 
 // ckptLetGo runs what CheckpointGuard gave for the checkpoint lock the
@@ -212,7 +267,17 @@ func (f *File) Refused() error {
 
 // lockGuarded raises the lock to level, asking ExclusiveGuard first for
 // EXCLUSIVE in WAL mode.
+//
+// SQLite asks for EXCLUSIVE in WAL mode as it closes the database, or before
+// the first write with locking_mode=EXCLUSIVE set once the WAL was open: it
+// then writes the WAL without WAL_WRITE_LOCK. So a write lock the File
+// reserved for it (ReserveWriteLock) goes first. Held while the EXCLUSIVE
+// lock waits for the read of another connection, it would keep the writes
+// of that connection out, each waiting on the other until a busy timeout.
 func (f *File) lockGuarded(level int) int {
+	if level == LockExclusive && f.shm != nil && f.shm.reserved {
+		f.DropReservedWriteLock()
+	}
 	if level != LockExclusive || f.lock >= level || f.noLock || f.shm == nil || ExclusiveGuard == nil {
 		return f.lockTo(level)
 	}

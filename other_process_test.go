@@ -212,7 +212,9 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 // connections of this one in the busy handler and what kept them out, the
 // checkpoints of this process, the reads, writes and syncs of the files
 // over 5ms, the pauses of the collector, and the times the goroutines of
-// this process did not run, with whether the system ran it then.
+// this process did not run, with whether the system ran it then. The other
+// process sends the same of itself (startPeerRecorded), with the sleeps
+// SQLite asked of it between tries to start a read of the WAL.
 func TestOtherProcessMigratesInSteps(t *testing.T) {
 	path := mPath(t)
 	db, err := Open("file:" + path + "?" + normalSync)
@@ -227,13 +229,13 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	}
 	timeout := time.Duration(busyMS) * time.Millisecond
 	mExec(t, db, `CREATE TABLE c(x INTEGER)`)
-	p := startPeerDSN(t, "driver", path, "file:"+path+"?"+normalSync)
+	rec := &record{}
+	p := startPeerRecorded(t, path, "file:"+path+"?"+normalSync, rec)
 	p.want(`SELECT count(*) FROM c`, "0")
 	p.want(peerCheckpoints, "0|0")
 	here := watchCheckpoints(fileReport(t, path).Path)
 	defer here.stop()
 	disk := watchDisk(t, filepath.Dir(path))
-	rec := &record{}
 	rec.Beat(t)
 	rec.IO(t, filepath.Dir(path))
 	here.recordTo(rec)
@@ -274,6 +276,7 @@ func TestOtherProcessMigratesInSteps(t *testing.T) {
 	if _, err := fmt.Sscanf(p.do(peerCheckpoints), "%d|%d", &theirs.n, &theirs.longest); err != nil {
 		t.Fatalf("the checkpoints of the other process: %v", err)
 	}
+	p.endRecord()
 	ours := here.now()
 	stall := disk.stop()
 	// A writer of this process waits for the one that holds the write
