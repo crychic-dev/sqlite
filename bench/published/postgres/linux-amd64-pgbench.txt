@@ -1,0 +1,39 @@
+ 22:46:08 up 11 days,  1:04,  4 users,  load average: 3.13, 5.62, 5.58
+== pgbench -S -M prepared -c 1
+latency average = 0.036 ms
+tps = 27584.854142 (without initial connection time)
+== pgbench -S -M prepared -c 8
+latency average = 0.065 ms
+tps = 123493.837848 (without initial connection time)
+== pgbench -S -M prepared -c 64
+latency average = 0.712 ms
+tps = 89948.724409 (without initial connection time)
+ 22:46:38 up 11 days,  1:04,  4 users,  load average: 13.33, 7.58, 6.22
+
+EXPLAIN (ANALYZE, COSTS OFF) of the query of Aggregate, in its database on PostgreSQL:
+                                                QUERY PLAN                                                
+----------------------------------------------------------------------------------------------------------
+ Sort (actual time=3.984..3.994 rows=250.00 loops=1)
+   Sort Key: (sum(p.score)) DESC, u.id
+   Sort Method: quicksort  Memory: 40kB
+   Buffers: shared hit=3070
+   ->  HashAggregate (actual time=3.852..3.884 rows=250.00 loops=1)
+         Group Key: u.id
+         Batches: 1  Memory Usage: 80kB
+         Buffers: shared hit=3064
+         ->  Nested Loop (actual time=0.027..3.377 rows=2500.00 loops=1)
+               Buffers: shared hit=3064
+               ->  Seq Scan on users u (actual time=0.013..0.598 rows=250.00 loops=1)
+                     Filter: ((id % '40'::bigint) = 0)
+                     Rows Removed by Filter: 9750
+                     Buffers: shared hit=64
+               ->  Index Scan using posts_user on posts p (actual time=0.003..0.010 rows=10.00 loops=250)
+                     Index Cond: (user_id = u.id)
+                     Index Searches: 250
+                     Buffers: shared hit=3000
+ Planning:
+   Buffers: shared hit=175
+ Planning Time: 0.616 ms
+ Execution Time: 4.083 ms
+(22 rows)
+

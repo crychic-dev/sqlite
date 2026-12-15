@@ -31,6 +31,7 @@ It is for Go programs that keep their data in SQLite and want to stay pure Go: o
 | One writer at a time | 64 goroutines, `synchronous=FULL`: 54,149 writes/s, mattn 804 ([group commit](docs/group-commit.md)) |
 | Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and if a deploy deletes the wrong rows, a copy from just before it is one call away ([replication](docs/replication.md)) |
 | Background jobs need Redis or RabbitMQ | Every message on the disk before the call returns: 64 goroutines publish 31,785 a second, a RabbitMQ quorum queue 17,809, and take 15,458 against its 18,976 ([queue](docs/queue-compared.md)) |
+| PostgreSQL is faster | Reading one row by key: 3.8 µs, PostgreSQL through pgx 51 µs. Writes on the disk before the call returns are about even, 48,700 a second against 29,500 with 64 goroutines ([compared](docs/postgres.md)) |
 | cgo | No cgo, no C compiler, and reading one row by key takes 3.83 µs, mattn (cgo) 7.36 µs ([benchmarks](#benchmarks)) |
 
 Measured on linux/amd64, AMD EPYC 7B13, 4 cores. What is left is your app.
@@ -328,6 +329,7 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 | :-- | :-- |
 | [Running SQLite in production: what this driver promises](docs/principles.md) | You want to know what the driver promises, what it cannot, and what it will not trade for speed |
 | [Go SQLite driver benchmarks: mattn, modernc, ncruces](docs/benchmarks.md) | You want the full numbers, or to run them on your machine |
+| [SQLite vs PostgreSQL performance, measured from Go](docs/postgres.md) | You are choosing between SQLite and PostgreSQL for a Go program and want to know which is faster for your workload |
 | [Pure Go SQLite without cgo: how this driver is built](docs/architecture.md) | You want to know how C becomes Go assembly, or how group commit works |
 | [database is locked](docs/database-is-locked.md) | A write got `database is locked`, or you want to know how to write transactions so that none does |
 | [Migrations without locked errors](docs/migrations.md) | You are about to change the schema or backfill data of a database a server is using, and want to know what holds the write lock and for how long |

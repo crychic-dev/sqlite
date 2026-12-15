@@ -1,0 +1,491 @@
+ 22:09:07 up 11 days, 27 min,  4 users,  load average: 0.41, 0.24, 0.10
+round 1 of 8: sqlite-full,sqlite-normal,pg-sync,pg-async, load 0.41 0.24 0.10
+round 2 of 8: sqlite-normal,pg-sync,pg-async,sqlite-full, load 4.70 1.94 0.73
+round 3 of 8: pg-sync,pg-async,sqlite-full,sqlite-normal, load 7.17 3.73 1.48
+round 4 of 8: pg-async,sqlite-full,sqlite-normal,pg-sync, load 5.47 3.98 1.76
+round 5 of 8: sqlite-full,sqlite-normal,pg-sync,pg-async, load 2.85 3.49 1.77
+round 6 of 8: sqlite-normal,pg-sync,pg-async,sqlite-full, load 4.65 3.93 2.08
+round 7 of 8: pg-sync,pg-async,sqlite-full,sqlite-normal, load 6.29 5.02 2.65
+round 8 of 8: pg-async,sqlite-full,sqlite-normal,pg-sync, load 6.13 5.33 2.96
+ 22:20:25 up 11 days, 38 min,  4 users,  load average: 5.47, 5.46, 3.22
+=== RUN   TestSettings
+=== RUN   TestSettings/sqlite-full
+    settings_test.go:52: pool: at most 128 connections
+    settings_test.go:63: sqlite_version() = 3.54.1
+    settings_test.go:63: journal_mode = wal
+    settings_test.go:63: synchronous = 2
+    settings_test.go:63: cache_size = -2000
+    settings_test.go:63: busy_timeout = 5000
+    settings_test.go:63: foreign_keys = 0
+=== RUN   TestSettings/sqlite-normal
+    settings_test.go:52: pool: at most 128 connections
+    settings_test.go:63: sqlite_version() = 3.54.1
+    settings_test.go:63: journal_mode = wal
+    settings_test.go:63: synchronous = 1
+    settings_test.go:63: cache_size = -2000
+    settings_test.go:63: busy_timeout = 5000
+    settings_test.go:63: foreign_keys = 0
+=== RUN   TestSettings/pg-sync
+    settings_test.go:52: pool: at most 64 connections
+    settings_test.go:71: PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit
+    settings_test.go:85: DateStyle = ISO, MDY (configuration file)
+    settings_test.go:85: TimeZone = Etc/UTC (configuration file)
+    settings_test.go:85: autovacuum_worker_slots = 16 (configuration file)
+    settings_test.go:85: cluster_name = 18/main (configuration file)
+    settings_test.go:85: commit_delay = 0 (default)
+    settings_test.go:85: default_text_search_config = pg_catalog.english (configuration file)
+    settings_test.go:85: dynamic_shared_memory_type = posix (configuration file)
+    settings_test.go:85: effective_cache_size = 12GB (configuration file)
+    settings_test.go:85: external_pid_file = /var/run/postgresql/18-main.pid (configuration file)
+    settings_test.go:85: fsync = on (default)
+    settings_test.go:85: full_page_writes = on (default)
+    settings_test.go:85: huge_pages = try (default)
+    settings_test.go:85: io_method = worker (default)
+    settings_test.go:85: lc_messages = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_monetary = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_numeric = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_time = C.UTF-8 (configuration file)
+    settings_test.go:85: log_line_prefix = %m [%p] %q%u@%d  (configuration file)
+    settings_test.go:85: log_timezone = Etc/UTC (configuration file)
+    settings_test.go:85: max_connections = 100 (configuration file)
+    settings_test.go:85: max_wal_size = 1GB (configuration file)
+    settings_test.go:85: min_wal_size = 80MB (configuration file)
+    settings_test.go:85: port = 5432 (configuration file)
+    settings_test.go:85: shared_buffers = 4GB (configuration file)
+    settings_test.go:85: ssl = on (configuration file)
+    settings_test.go:85: ssl_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem (configuration file)
+    settings_test.go:85: ssl_key_file = /etc/ssl/private/ssl-cert-snakeoil.key (configuration file)
+    settings_test.go:85: synchronous_commit = on (client)
+    settings_test.go:85: unix_socket_directories = /var/run/postgresql (configuration file)
+    settings_test.go:85: wal_sync_method = fdatasync (default)
+=== RUN   TestSettings/pg-async
+    settings_test.go:52: pool: at most 64 connections
+    settings_test.go:71: PostgreSQL 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0, 64-bit
+    settings_test.go:85: DateStyle = ISO, MDY (configuration file)
+    settings_test.go:85: TimeZone = Etc/UTC (configuration file)
+    settings_test.go:85: autovacuum_worker_slots = 16 (configuration file)
+    settings_test.go:85: cluster_name = 18/main (configuration file)
+    settings_test.go:85: commit_delay = 0 (default)
+    settings_test.go:85: default_text_search_config = pg_catalog.english (configuration file)
+    settings_test.go:85: dynamic_shared_memory_type = posix (configuration file)
+    settings_test.go:85: effective_cache_size = 12GB (configuration file)
+    settings_test.go:85: external_pid_file = /var/run/postgresql/18-main.pid (configuration file)
+    settings_test.go:85: fsync = on (default)
+    settings_test.go:85: full_page_writes = on (default)
+    settings_test.go:85: huge_pages = try (default)
+    settings_test.go:85: io_method = worker (default)
+    settings_test.go:85: lc_messages = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_monetary = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_numeric = C.UTF-8 (configuration file)
+    settings_test.go:85: lc_time = C.UTF-8 (configuration file)
+    settings_test.go:85: log_line_prefix = %m [%p] %q%u@%d  (configuration file)
+    settings_test.go:85: log_timezone = Etc/UTC (configuration file)
+    settings_test.go:85: max_connections = 100 (configuration file)
+    settings_test.go:85: max_wal_size = 1GB (configuration file)
+    settings_test.go:85: min_wal_size = 80MB (configuration file)
+    settings_test.go:85: port = 5432 (configuration file)
+    settings_test.go:85: shared_buffers = 4GB (configuration file)
+    settings_test.go:85: ssl = on (configuration file)
+    settings_test.go:85: ssl_cert_file = /etc/ssl/certs/ssl-cert-snakeoil.pem (configuration file)
+    settings_test.go:85: ssl_key_file = /etc/ssl/private/ssl-cert-snakeoil.key (configuration file)
+    settings_test.go:85: synchronous_commit = off (client)
+    settings_test.go:85: unix_socket_directories = /var/run/postgresql (configuration file)
+    settings_test.go:85: wal_sync_method = fdatasync (default)
+--- PASS: TestSettings (0.04s)
+    --- PASS: TestSettings/sqlite-full (0.01s)
+    --- PASS: TestSettings/sqlite-normal (0.00s)
+    --- PASS: TestSettings/pg-sync (0.01s)
+    --- PASS: TestSettings/pg-async (0.01s)
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=sqlite-full-4         	  300613	      3876 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=sqlite-normal-4       	  292716	      3872 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=pg-sync-4             	   23043	     51678 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4            	   25684	     51628 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-full-4         	  515835	      2538 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-normal-4       	  522888	      2318 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4             	   80427	     14365 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4            	   81094	     13785 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-full-4        	  658222	      2841 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-normal-4      	  739585	      2092 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4            	   94924	     11902 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4           	   80257	     12976 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=sqlite-full-4                	     747	   1552358 ns/op	     205 B/op	       5 allocs/op
+BenchmarkInsert/g=1/db=sqlite-normal-4              	   51748	     36232 ns/op	     208 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                    	    2107	    558198 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                   	   23556	     51812 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=sqlite-full-4                	    3102	    380638 ns/op	     675 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=sqlite-normal-4              	  105763	     11887 ns/op	     685 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                    	    9229	    126238 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                   	   89694	     14911 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=sqlite-full-4               	   27667	     39563 ns/op	     731 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=sqlite-normal-4             	  404020	      3714 ns/op	     729 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                   	   32312	     32689 ns/op	     334 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4                  	   66007	     19096 ns/op	     330 B/op	       7 allocs/op
+BenchmarkScan/db=sqlite-full-4                      	      36	  32569111 ns/op	 6400398 B/op	  400008 allocs/op
+BenchmarkScan/db=sqlite-normal-4                    	      33	  32552170 ns/op	 6400400 B/op	  400008 allocs/op
+BenchmarkScan/db=pg-sync-4                          	      20	  54276054 ns/op	10398917 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                         	      20	  54629114 ns/op	10398909 B/op	  799765 allocs/op
+BenchmarkAggregate/db=sqlite-full-4                 	     416	   2869406 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=sqlite-normal-4               	     421	   2893406 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=pg-sync-4                     	     532	   2123363 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                    	     548	   2089266 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=sqlite-full-4               	     357	   2997363 ns/op	  119014 B/op	    4593 allocs/op
+BenchmarkReal/insert/db=sqlite-normal-4             	     813	   1700222 ns/op	  119289 B/op	    4628 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                   	      52	  22411619 ns/op	  177656 B/op	    4870 allocs/op
+BenchmarkReal/insert/db=pg-async-4                  	      60	  20881355 ns/op	  177866 B/op	    4898 allocs/op
+BenchmarkReal/query/db=sqlite-full-4                	    2616	    456707 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReal/query/db=sqlite-normal-4              	    2582	    453795 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReal/query/db=pg-sync-4                    	    1255	    900357 ns/op	  147928 B/op	    7931 allocs/op
+BenchmarkReal/query/db=pg-async-4                   	    1251	    892638 ns/op	  147926 B/op	    7930 allocs/op
+BenchmarkReadWrite/db=sqlite-full-4                 	  593340	      1985 ns/op	       502.6 writes/s	     552 B/op	      17 allocs/op
+BenchmarkReadWrite/db=sqlite-normal-4               	  500746	      2456 ns/op	     27823 writes/s	     565 B/op	      17 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                     	   82772	     13421 ns/op	      1620 writes/s	    1159 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                    	   85111	     15421 ns/op	      7350 writes/s	    1188 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=sqlite-normal-4         	  300908	      3893 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=pg-sync-4               	   25579	     50681 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4              	   23895	     50801 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=sqlite-full-4           	  297703	      3915 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-normal-4         	  582926	      2309 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4               	   87277	     14277 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4              	   78846	     13986 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-full-4           	  677230	      1790 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-normal-4        	  711856	      2091 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4              	   81760	     12714 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4             	   79034	     13074 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-full-4          	  465435	      2545 ns/op	     552 B/op	      16 allocs/op
+BenchmarkInsert/g=1/db=sqlite-normal-4                	   51945	     35699 ns/op	     212 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                      	    2106	    553643 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                     	   25239	     52323 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=sqlite-full-4                  	     788	   1457623 ns/op	     205 B/op	       5 allocs/op
+BenchmarkInsert/g=8/db=sqlite-normal-4                	   96236	     11720 ns/op	     685 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                      	    9277	    127011 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                     	   81577	     16409 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=sqlite-full-4                  	    2968	    384852 ns/op	     671 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=sqlite-normal-4               	  405838	      3862 ns/op	     730 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                     	   35019	     33566 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4                    	   60735	     19252 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=sqlite-full-4                 	   28317	     38953 ns/op	     730 B/op	      11 allocs/op
+BenchmarkScan/db=sqlite-normal-4                      	      32	  32323109 ns/op	 6400403 B/op	  400008 allocs/op
+BenchmarkScan/db=pg-sync-4                            	      21	  53825768 ns/op	10398919 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                           	      21	  53795761 ns/op	10398913 B/op	  799765 allocs/op
+BenchmarkScan/db=sqlite-full-4                        	      34	  32343870 ns/op	 6400401 B/op	  400008 allocs/op
+BenchmarkAggregate/db=sqlite-normal-4                 	     409	   2824278 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=pg-sync-4                       	     536	   2137038 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                      	     558	   2104629 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=sqlite-full-4                   	     414	   2844097 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkReal/insert/db=sqlite-normal-4               	     792	   1711459 ns/op	  119284 B/op	    4627 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                     	      58	  22071102 ns/op	  177828 B/op	    4892 allocs/op
+BenchmarkReal/insert/db=pg-async-4                    	      61	  18971391 ns/op	  177882 B/op	    4901 allocs/op
+BenchmarkReal/insert/db=sqlite-full-4                 	     379	   2939290 ns/op	  119041 B/op	    4596 allocs/op
+BenchmarkReal/query/db=sqlite-normal-4                	    2512	    458602 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReal/query/db=pg-sync-4                      	    1243	    883648 ns/op	  147923 B/op	    7930 allocs/op
+BenchmarkReal/query/db=pg-async-4                     	    1275	    903216 ns/op	  147942 B/op	    7932 allocs/op
+BenchmarkReal/query/db=sqlite-full-4                  	    2434	    457731 ns/op	  106617 B/op	    4411 allocs/op
+BenchmarkReadWrite/db=sqlite-normal-4                 	  391789	      2736 ns/op	     30221 writes/s	     568 B/op	      17 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                       	   77242	     14107 ns/op	      1534 writes/s	    1159 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                      	   81834	     15084 ns/op	      7381 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=sqlite-full-4                   	  753751	      1943 ns/op	       486.9 writes/s	     552 B/op	      17 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pg-sync-4         	   25630	     50572 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4        	   23514	     53112 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=sqlite-full-4     	  299883	      3877 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=sqlite-normal-4   	  298533	      3875 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4         	   83299	     13844 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4        	   84603	     13560 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-full-4     	  498381	      2090 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-normal-4   	  720940	      1840 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4        	   82964	     12890 ns/op	    1155 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4       	   95346	     13191 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-full-4    	  393597	      2983 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-normal-4  	  758289	      2279 ns/op	     552 B/op	      16 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                	    2145	    567254 ns/op	     396 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4               	   28084	     50220 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=sqlite-full-4            	     806	   1564486 ns/op	     205 B/op	       5 allocs/op
+BenchmarkInsert/g=1/db=sqlite-normal-4          	   51289	     43894 ns/op	     208 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                	    7918	    132035 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4               	   81776	     14459 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=sqlite-full-4            	    3138	    367133 ns/op	     670 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=sqlite-normal-4          	   93195	     11872 ns/op	     683 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4               	   36453	     32546 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4              	   62649	     18919 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=sqlite-full-4           	   31489	     34373 ns/op	     730 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=sqlite-normal-4         	  437133	      3792 ns/op	     729 B/op	      11 allocs/op
+BenchmarkScan/db=pg-sync-4                      	      21	  53122149 ns/op	10398911 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                     	      21	  52268860 ns/op	10398910 B/op	  799765 allocs/op
+BenchmarkScan/db=sqlite-full-4                  	      34	  32520350 ns/op	 6400404 B/op	  400008 allocs/op
+BenchmarkScan/db=sqlite-normal-4                	      36	  32312517 ns/op	 6400398 B/op	  400008 allocs/op
+BenchmarkAggregate/db=pg-sync-4                 	     564	   2137279 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                	     549	   2195357 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=sqlite-full-4             	     420	   2841074 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=sqlite-normal-4           	     421	   2848575 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkReal/insert/db=pg-sync-4               	      56	  23415497 ns/op	  177774 B/op	    4885 allocs/op
+BenchmarkReal/insert/db=pg-async-4              	      52	  20817002 ns/op	  177658 B/op	    4870 allocs/op
+BenchmarkReal/insert/db=sqlite-full-4           	     381	   2940336 ns/op	  119044 B/op	    4597 allocs/op
+BenchmarkReal/insert/db=sqlite-normal-4         	     806	   1711369 ns/op	  119288 B/op	    4627 allocs/op
+BenchmarkReal/query/db=pg-sync-4                	    1333	    876306 ns/op	  147918 B/op	    7929 allocs/op
+BenchmarkReal/query/db=pg-async-4               	    1290	    878160 ns/op	  147951 B/op	    7934 allocs/op
+BenchmarkReal/query/db=sqlite-full-4            	    2509	    458143 ns/op	  106617 B/op	    4411 allocs/op
+BenchmarkReal/query/db=sqlite-normal-4          	    2550	    454217 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                 	   89925	     14207 ns/op	      1696 writes/s	    1160 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                	   82706	     15548 ns/op	      7053 writes/s	    1187 B/op	      33 allocs/op
+BenchmarkReadWrite/db=sqlite-full-4             	  673069	      2065 ns/op	       536.8 writes/s	     552 B/op	      17 allocs/op
+BenchmarkReadWrite/db=sqlite-normal-4           	  398884	      2905 ns/op	     27821 writes/s	     568 B/op	      17 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pg-async-4         	   22861	     50178 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=sqlite-full-4      	  297943	      3863 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=sqlite-normal-4    	  295965	      3851 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=pg-sync-4          	   22566	     49142 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4         	   86125	     13184 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-full-4      	  759354	      1766 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-normal-4    	  720468	      1807 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4          	   79657	     13718 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4        	   83961	     12362 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-full-4     	  743979	      1817 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-normal-4   	  432735	      2628 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4         	   82935	     13039 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                	   24219	     50908 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=sqlite-full-4             	     847	   1448741 ns/op	     205 B/op	       5 allocs/op
+BenchmarkInsert/g=1/db=sqlite-normal-4           	   53052	     47188 ns/op	     208 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                 	    2253	    511919 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                	   76612	     16154 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=sqlite-full-4             	    3356	    349826 ns/op	     670 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=sqlite-normal-4           	  103371	     11937 ns/op	     682 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                 	    8246	    121609 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4               	   66559	     18696 ns/op	     330 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=sqlite-full-4            	   31081	     37135 ns/op	     730 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=sqlite-normal-4          	  369625	      3935 ns/op	     729 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                	   33494	     31799 ns/op	     333 B/op	       7 allocs/op
+BenchmarkScan/db=pg-async-4                      	      21	  52511809 ns/op	10398911 B/op	  799765 allocs/op
+BenchmarkScan/db=sqlite-full-4                   	      33	  32561597 ns/op	 6400399 B/op	  400008 allocs/op
+BenchmarkScan/db=sqlite-normal-4                 	      34	  32343918 ns/op	 6400402 B/op	  400008 allocs/op
+BenchmarkScan/db=pg-sync-4                       	      21	  52633036 ns/op	10398917 B/op	  799765 allocs/op
+BenchmarkAggregate/db=pg-async-4                 	     559	   2105312 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=sqlite-full-4              	     423	   2834898 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=sqlite-normal-4            	     418	   2844715 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=pg-sync-4                  	     566	   2094550 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=pg-async-4               	      55	  21863826 ns/op	  177755 B/op	    4882 allocs/op
+BenchmarkReal/insert/db=sqlite-full-4            	     387	   2950640 ns/op	  119052 B/op	    4598 allocs/op
+BenchmarkReal/insert/db=sqlite-normal-4          	     774	   1709832 ns/op	  119278 B/op	    4626 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                	      56	  22096922 ns/op	  177751 B/op	    4885 allocs/op
+BenchmarkReal/query/db=pg-async-4                	    1278	    881412 ns/op	  147942 B/op	    7933 allocs/op
+BenchmarkReal/query/db=sqlite-full-4             	    2620	    454789 ns/op	  106615 B/op	    4411 allocs/op
+BenchmarkReal/query/db=sqlite-normal-4           	    2476	    459059 ns/op	  106615 B/op	    4411 allocs/op
+BenchmarkReal/query/db=pg-sync-4                 	    1309	    892076 ns/op	  147920 B/op	    7929 allocs/op
+BenchmarkReadWrite/db=pg-async-4                 	   80575	     14039 ns/op	      7746 writes/s	    1187 B/op	      33 allocs/op
+BenchmarkReadWrite/db=sqlite-full-4              	  718732	      1837 ns/op	       483.1 writes/s	     552 B/op	      16 allocs/op
+BenchmarkReadWrite/db=sqlite-normal-4            	  401100	      3174 ns/op	     29293 writes/s	     570 B/op	      17 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                  	   88884	     13975 ns/op	      1489 writes/s	    1159 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=sqlite-full-4         	  297949	      3876 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=sqlite-normal-4       	  298692	      3894 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=pg-sync-4             	   22672	     48919 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4            	   25358	     50097 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-full-4         	  459201	      2195 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-normal-4       	  415868	      2617 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4             	   96438	     13065 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4            	   90664	     13373 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-full-4        	  701607	      2372 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-normal-4      	  604818	      2396 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4            	   95473	     11667 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4           	  103570	     12217 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=sqlite-full-4                	     843	   1406476 ns/op	     205 B/op	       5 allocs/op
+BenchmarkInsert/g=1/db=sqlite-normal-4              	   51580	     39319 ns/op	     208 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                    	    2312	    506545 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                   	   25311	     48488 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=sqlite-full-4                	    3235	    358316 ns/op	     670 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=sqlite-normal-4              	   95004	     12136 ns/op	     681 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                    	    8446	    120910 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                   	   89458	     15443 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=sqlite-full-4               	   32301	     32621 ns/op	     730 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=sqlite-normal-4             	  422287	      3832 ns/op	     729 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                   	   37003	     32172 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4                  	   57992	     19752 ns/op	     331 B/op	       7 allocs/op
+BenchmarkScan/db=sqlite-full-4                      	      36	  32619468 ns/op	 6400398 B/op	  400008 allocs/op
+BenchmarkScan/db=sqlite-normal-4                    	      34	  32521892 ns/op	 6400403 B/op	  400008 allocs/op
+BenchmarkScan/db=pg-sync-4                          	      20	  53341481 ns/op	10398918 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                         	      21	  53165709 ns/op	10398907 B/op	  799765 allocs/op
+BenchmarkAggregate/db=sqlite-full-4                 	     414	   2818881 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=sqlite-normal-4               	     421	   2877792 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=pg-sync-4                     	     561	   2124330 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                    	     554	   2129958 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=sqlite-full-4               	     375	   2937615 ns/op	  119037 B/op	    4596 allocs/op
+BenchmarkReal/insert/db=sqlite-normal-4             	     813	   1682677 ns/op	  119289 B/op	    4628 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                   	      50	  22253205 ns/op	  177577 B/op	    4861 allocs/op
+BenchmarkReal/insert/db=pg-async-4                  	      62	  20467667 ns/op	  177901 B/op	    4904 allocs/op
+BenchmarkReal/query/db=sqlite-full-4                	    2622	    452375 ns/op	  106615 B/op	    4411 allocs/op
+BenchmarkReal/query/db=sqlite-normal-4              	    2558	    456148 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReal/query/db=pg-sync-4                    	    1338	    872523 ns/op	  147921 B/op	    7929 allocs/op
+BenchmarkReal/query/db=pg-async-4                   	    1326	    872511 ns/op	  147915 B/op	    7929 allocs/op
+BenchmarkReadWrite/db=sqlite-full-4                 	  763953	      1721 ns/op	       508.9 writes/s	     552 B/op	      17 allocs/op
+BenchmarkReadWrite/db=sqlite-normal-4               	  420499	      2389 ns/op	     30288 writes/s	     566 B/op	      17 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                     	   83721	     15936 ns/op	      1560 writes/s	    1160 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                    	   78741	     15840 ns/op	      6979 writes/s	    1188 B/op	      33 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=sqlite-normal-4         	  287905	      3919 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=pg-sync-4               	   23829	     53408 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4              	   23202	     54421 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=sqlite-full-4           	  293216	      3903 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-normal-4         	  671036	      2139 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4               	   81982	     13065 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4              	   87007	     13775 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-full-4           	  677553	      2062 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-normal-4        	  459408	      2385 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4              	   95262	     12183 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4             	  100341	     13040 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-full-4          	  656388	      2156 ns/op	     552 B/op	      16 allocs/op
+BenchmarkInsert/g=1/db=sqlite-normal-4                	   51820	     40138 ns/op	     209 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                      	    2113	    550262 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                     	   23439	     50817 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=sqlite-full-4                  	     800	   1511282 ns/op	     205 B/op	       5 allocs/op
+BenchmarkInsert/g=8/db=sqlite-normal-4                	  103050	     12633 ns/op	     686 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                      	    9379	    127159 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                     	   84373	     15331 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=sqlite-full-4                  	    2923	    379886 ns/op	     675 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=sqlite-normal-4               	  322371	      3942 ns/op	     729 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                     	   34658	     35818 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4                    	   64047	     18624 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=sqlite-full-4                 	   29235	     37586 ns/op	     731 B/op	      11 allocs/op
+BenchmarkScan/db=sqlite-normal-4                      	      33	  32350425 ns/op	 6400399 B/op	  400008 allocs/op
+BenchmarkScan/db=pg-sync-4                            	      21	  53235930 ns/op	10398920 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                           	      21	  53150001 ns/op	10398908 B/op	  799765 allocs/op
+BenchmarkScan/db=sqlite-full-4                        	      34	  32038107 ns/op	 6400397 B/op	  400008 allocs/op
+BenchmarkAggregate/db=sqlite-normal-4                 	     412	   2843442 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=pg-sync-4                       	     549	   2158571 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                      	     572	   2096533 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=sqlite-full-4                   	     412	   2849118 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkReal/insert/db=sqlite-normal-4               	     778	   1716156 ns/op	  119281 B/op	    4626 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                     	      58	  21463710 ns/op	  177825 B/op	    4892 allocs/op
+BenchmarkReal/insert/db=pg-async-4                    	      64	  20933623 ns/op	  177942 B/op	    4910 allocs/op
+BenchmarkReal/insert/db=sqlite-full-4                 	     388	   2937447 ns/op	  119053 B/op	    4598 allocs/op
+BenchmarkReal/query/db=sqlite-normal-4                	    2626	    450275 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReal/query/db=pg-sync-4                      	    1314	    873926 ns/op	  147903 B/op	    7927 allocs/op
+BenchmarkReal/query/db=pg-async-4                     	    1321	    860057 ns/op	  147908 B/op	    7928 allocs/op
+BenchmarkReal/query/db=sqlite-full-4                  	    2377	    450400 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReadWrite/db=sqlite-normal-4                 	  447538	      2727 ns/op	     29988 writes/s	     568 B/op	      17 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                       	   82112	     14121 ns/op	      1640 writes/s	    1160 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                      	   76820	     15219 ns/op	      7395 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=sqlite-full-4                   	  497043	      2162 ns/op	       529.5 writes/s	     552 B/op	      17 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pg-sync-4         	   23697	     52950 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPoint/db=pg-async-4        	   22924	     49388 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=sqlite-full-4     	  296349	      3871 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=sqlite-normal-4   	  298495	      3862 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4         	   85982	     13304 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4        	   96549	     13604 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-full-4     	  566355	      1806 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-normal-4   	  802087	      2339 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4        	  100611	     12472 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4       	  100226	     12042 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-full-4    	  476188	      2583 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-normal-4  	  423564	      3071 ns/op	     552 B/op	      16 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                	    2199	    526718 ns/op	     404 B/op	       7 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4               	   27374	     50915 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=sqlite-full-4            	     835	   1504712 ns/op	     205 B/op	       5 allocs/op
+BenchmarkInsert/g=1/db=sqlite-normal-4          	   52856	     46485 ns/op	     208 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                	    9358	    124077 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4               	   81760	     15526 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=sqlite-full-4            	    3216	    368049 ns/op	     671 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=sqlite-normal-4          	  105571	     12007 ns/op	     680 B/op	      10 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4               	   36328	     33899 ns/op	     333 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4              	   62130	     18980 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=sqlite-full-4           	   31726	     33314 ns/op	     730 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=sqlite-normal-4         	  430814	      3623 ns/op	     729 B/op	      11 allocs/op
+BenchmarkScan/db=pg-sync-4                      	      20	  53208343 ns/op	10398915 B/op	  799765 allocs/op
+BenchmarkScan/db=pg-async-4                     	      21	  53641449 ns/op	10398907 B/op	  799765 allocs/op
+BenchmarkScan/db=sqlite-full-4                  	      33	  32592563 ns/op	 6400398 B/op	  400008 allocs/op
+BenchmarkScan/db=sqlite-normal-4                	      36	  32627018 ns/op	 6400400 B/op	  400008 allocs/op
+BenchmarkAggregate/db=pg-sync-4                 	     561	   2107348 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=pg-async-4                	     556	   2107733 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=sqlite-full-4             	     427	   2808347 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=sqlite-normal-4           	     428	   2878571 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkReal/insert/db=pg-sync-4               	      56	  22460654 ns/op	  177755 B/op	    4885 allocs/op
+BenchmarkReal/insert/db=pg-async-4              	      61	  21256099 ns/op	  177894 B/op	    4901 allocs/op
+BenchmarkReal/insert/db=sqlite-full-4           	     385	   2903360 ns/op	  119048 B/op	    4597 allocs/op
+BenchmarkReal/insert/db=sqlite-normal-4         	     807	   1675947 ns/op	  119290 B/op	    4628 allocs/op
+BenchmarkReal/query/db=pg-sync-4                	    1308	    867458 ns/op	  147924 B/op	    7930 allocs/op
+BenchmarkReal/query/db=pg-async-4               	    1330	    873172 ns/op	  147915 B/op	    7929 allocs/op
+BenchmarkReal/query/db=sqlite-full-4            	    2632	    453599 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReal/query/db=sqlite-normal-4          	    2558	    453393 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                 	   91880	     14469 ns/op	      1592 writes/s	    1160 B/op	      33 allocs/op
+BenchmarkReadWrite/db=pg-async-4                	   85951	     14948 ns/op	      7301 writes/s	    1187 B/op	      33 allocs/op
+BenchmarkReadWrite/db=sqlite-full-4             	  700094	      1855 ns/op	       525.1 writes/s	     552 B/op	      17 allocs/op
+BenchmarkReadWrite/db=sqlite-normal-4           	  527319	      2616 ns/op	     27630 writes/s	     566 B/op	      17 allocs/op
+PASS
+goos: linux
+goarch: amd64
+pkg: github.com/liustack/sqlite/bench/postgres
+cpu: AMD EPYC 7B13
+BenchmarkPoint/db=pg-async-4         	   23146	     51008 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPoint/db=sqlite-full-4      	  294562	      3885 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=sqlite-normal-4    	  299322	      3845 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPoint/db=pg-sync-4          	   22534	     52407 ns/op	    1151 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=pg-async-4         	   94262	     13742 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-full-4      	  657636	      2382 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=sqlite-normal-4    	  817773	      1671 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=8/db=pg-sync-4          	   81739	     13950 ns/op	    1152 B/op	      32 allocs/op
+BenchmarkPointParallel/g=64/db=pg-async-4        	   87198	     12615 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-full-4     	  444109	      2872 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=sqlite-normal-4   	  447566	      3027 ns/op	     552 B/op	      16 allocs/op
+BenchmarkPointParallel/g=64/db=pg-sync-4         	   95899	     12131 ns/op	    1154 B/op	      33 allocs/op
+BenchmarkInsert/g=1/db=pg-async-4                	   25144	     50762 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=sqlite-full-4             	     850	   1425112 ns/op	     205 B/op	       5 allocs/op
+BenchmarkInsert/g=1/db=sqlite-normal-4           	   52497	     39454 ns/op	     208 B/op	       6 allocs/op
+BenchmarkInsert/g=1/db=pg-sync-4                 	    2173	    530322 ns/op	     327 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=pg-async-4                	   85304	     14910 ns/op	     328 B/op	       6 allocs/op
+BenchmarkInsert/g=8/db=sqlite-full-4             	    3099	    360094 ns/op	     671 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=sqlite-normal-4           	  102166	     11965 ns/op	     686 B/op	      10 allocs/op
+BenchmarkInsert/g=8/db=pg-sync-4                 	    9524	    124839 ns/op	     330 B/op	       6 allocs/op
+BenchmarkInsert/g=64/db=pg-async-4               	   57702	     19771 ns/op	     331 B/op	       7 allocs/op
+BenchmarkInsert/g=64/db=sqlite-full-4            	   27510	     37844 ns/op	     731 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=sqlite-normal-4          	  375616	      3935 ns/op	     729 B/op	      11 allocs/op
+BenchmarkInsert/g=64/db=pg-sync-4                	   31423	     33827 ns/op	     334 B/op	       7 allocs/op
+BenchmarkScan/db=pg-async-4                      	      20	  53505813 ns/op	10398912 B/op	  799765 allocs/op
+BenchmarkScan/db=sqlite-full-4                   	      34	  32475718 ns/op	 6400399 B/op	  400008 allocs/op
+BenchmarkScan/db=sqlite-normal-4                 	      34	  33216988 ns/op	 6400401 B/op	  400008 allocs/op
+BenchmarkScan/db=pg-sync-4                       	      20	  54011794 ns/op	10398914 B/op	  799765 allocs/op
+BenchmarkAggregate/db=pg-async-4                 	     528	   2084154 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkAggregate/db=sqlite-full-4              	     421	   2818326 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=sqlite-normal-4            	     427	   2841786 ns/op	   16184 B/op	    1008 allocs/op
+BenchmarkAggregate/db=pg-sync-4                  	     543	   2130062 ns/op	   26760 B/op	    2016 allocs/op
+BenchmarkReal/insert/db=pg-async-4               	      60	  20736344 ns/op	  177871 B/op	    4898 allocs/op
+BenchmarkReal/insert/db=sqlite-full-4            	     384	   2936770 ns/op	  119048 B/op	    4597 allocs/op
+BenchmarkReal/insert/db=sqlite-normal-4          	     805	   1689290 ns/op	  119287 B/op	    4627 allocs/op
+BenchmarkReal/insert/db=pg-sync-4                	      55	  23483149 ns/op	  177735 B/op	    4881 allocs/op
+BenchmarkReal/query/db=pg-async-4                	    1270	    866425 ns/op	  147939 B/op	    7932 allocs/op
+BenchmarkReal/query/db=sqlite-full-4             	    2588	    459560 ns/op	  106616 B/op	    4411 allocs/op
+BenchmarkReal/query/db=sqlite-normal-4           	    2466	    456481 ns/op	  106615 B/op	    4411 allocs/op
+BenchmarkReal/query/db=pg-sync-4                 	    1294	    879234 ns/op	  147955 B/op	    7934 allocs/op
+BenchmarkReadWrite/db=pg-async-4                 	   79894	     15524 ns/op	      7133 writes/s	    1188 B/op	      33 allocs/op
+BenchmarkReadWrite/db=sqlite-full-4              	  709890	      2106 ns/op	       523.8 writes/s	     552 B/op	      17 allocs/op
+BenchmarkReadWrite/db=sqlite-normal-4            	  431264	      2543 ns/op	     29531 writes/s	     567 B/op	      17 allocs/op
+BenchmarkReadWrite/db=pg-sync-4                  	   78972	     14739 ns/op	      1612 writes/s	    1160 B/op	      33 allocs/op
+PASS
