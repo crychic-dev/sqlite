@@ -206,7 +206,34 @@ type starter struct {
 	// process or another, whose objects were counted by a capture that is
 	// gone.
 	made bool
+	// pin is the replica and the epoch of the first head this start read
+	// (S2), or of a write of this disk it took for its own since: a head
+	// read again past it is another writer's takeover, never gone past.
+	pin *pin
+	// takeOver is TO, of the token and the first head this start read:
+	// the person's leave holds for the tries after it.
+	takeOver *bool
+	// retries is how many times a takeover started over because the
+	// writer before moved its head on.
+	retries int
 }
+
+// pin is a head a start does not go past: its replica, epoch and version,
+// and whether its last run is open (a head one).
+type pin struct {
+	replica history.ID
+	epoch   uint64
+	version uint64
+	open    bool
+}
+
+func pinOf(h history.Head) *pin {
+	return &pin{replica: h.Replica, epoch: h.Epoch, version: h.Version, open: h.Runs[len(h.Runs)-1].Open()}
+}
+
+// takeOverRetries is how many times a takeover starts over, at most, when
+// the writer before moved its head on as it wrote its head one.
+const takeOverRetries = 3
 
 // errAgain: a write of the head of a process of this disk before landed.
 // The start reads the head again.
@@ -542,6 +569,17 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if c.dropNeverLands(h) {
 		_ = SaveState(c.cfg.StateFile, c.st)
 	}
+	// A head read again past the pin: another writer took over since, or
+	// goes on from its head one. This start does not go past it.
+	if p := s.pin; p == nil {
+		s.pin = pinOf(h)
+	} else if !restart && h.Replica == p.replica && (h.Epoch > p.epoch || p.open && h.Epoch == p.epoch && h.Version > p.version) {
+		return nil, c.otherWriter(h)
+	}
+	if s.takeOver == nil {
+		ok := s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h)
+		s.takeOver = &ok
+	}
 	// S3: the tail of the head, read once what the head says of this disk
 	// is known (Outcome): a failure here says it too.
 	tail, err := s.readTail(ctx, l, h, raw)
@@ -558,7 +596,7 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	held, unheld := s.local.holds(h.Replica, tail.Objects)
 	eligible := history.Eligible{Head: seen, Tail: held,
 		RestoreIfEmpty: s.opt.AlwaysTakeOver && s.local.Empty,
-		TakeOver:       s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h)}
+		TakeOver:       *s.takeOver}
 	may, err := history.Decide(eligible)
 	if err != nil {
 		return nil, err
@@ -630,12 +668,25 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	switch r.kind {
 	case previous:
 		// A write of a process before landed: the head is this disk's.
-		// Read it again and start over it.
+		// Read it again and start over it, pinned to it.
+		if oh, err := history.DecodeHead(r.head); err == nil {
+			s.pin = pinOf(oh)
+		}
 		return nil, errAgain
 	case other:
 		oh, err := history.DecodeHead(r.head)
 		if err != nil {
 			return nil, fmt.Errorf("headcas: the head: %w", err)
+		}
+		// A takeover over a closed head that finds the same writer moved
+		// it on, in the replica and epoch of the pin, starts over from
+		// S2, at most takeOverRetries times. A later epoch is another
+		// takeover, and a head one the head goes on from is one that
+		// goes on: never gone past.
+		if tookOver && s.retries < takeOverRetries && oh.Replica == s.pin.replica && oh.Epoch == s.pin.epoch &&
+			oh.Version > h.Version && !h.Runs[len(h.Runs)-1].Open() {
+			s.retries++
+			return nil, errAgain
 		}
 		return nil, c.otherWriter(oh)
 	case missing:
@@ -698,13 +749,17 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 }
 
 // sendAll sends the write a until what became of it is known: the same
-// bytes again while the head is the base (R5), Hmin or retryWait apart.
+// bytes again while the head is the base (R5), Hmin or retryWait apart,
+// each a send of its own, at most startTries times.
 func (s *starter) sendAll(ctx context.Context, a attempt) (result, error) {
 	c := s.c
-	for {
+	for try := 1; ; try++ {
 		r, err := c.send(ctx, a)
 		if err != nil || r.kind != notWritten && r.kind != unknown {
 			return r, err
+		}
+		if try == startTries {
+			return result{}, fmt.Errorf("headcas: the write of the head, sent %d times: %w", startTries, r.cause)
 		}
 		if err := c.cfg.Sleep(ctx, max(c.Hmin(), retryWait)); err != nil {
 			return result{}, fmt.Errorf("%w: %w", err, r.cause)

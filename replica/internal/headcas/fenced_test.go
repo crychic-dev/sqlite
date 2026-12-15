@@ -166,14 +166,16 @@ func TestFencedAfterEarlierTakeoverDropped(t *testing.T) {
 	}
 }
 
-// A takeover whose write is refused because the writer it takes over
-// wrote meanwhile (412) changed nothing: its error says so.
+// A takeover whose write is refused each time because the writer it takes
+// over wrote meanwhile (412), until it gives up, changed nothing: its
+// error says so.
 func TestFencedTakeoverRefusedNotWritten(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
 	token := e.token("b", local(1))
 	cfg := e.config("b")
-	cfg.beforeSend = once(func() error { _, err := e.write(a, 2); return err })
+	end := uint64(1)
+	cfg.beforeSend = func([]byte) error { end++; _, err := e.write(a, end); return err }
 	var out Outcome
 	if _, err := e.startWith(cfg, local(1), Options{TakeOver: token, Outcome: &out}); !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start b: %v, want ErrOtherWriter", err)
@@ -183,9 +185,9 @@ func TestFencedTakeoverRefusedNotWritten(t *testing.T) {
 	}
 }
 
-// A takeover whose write got no answer and did nothing, while the writer
-// it takes over wrote a version of the same epoch: the head read after it
-// proves it can never land (design 6.6, the fourth way).
+// A takeover whose writes got no answer and did nothing, while the writer
+// it takes over wrote a version of the same epoch before each: the head
+// read after each proves it can never land (design 6.6, the fourth way).
 func TestFencedTakeoverOverwrittenBaseNotWritten(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
@@ -197,7 +199,8 @@ func TestFencedTakeoverOverwrittenBaseNotWritten(t *testing.T) {
 		return s3mem.Fault{}
 	}))
 	cfg, ctx := e.giveUp(e.config("b"))
-	cfg.beforeSend = once(func() error { _, err := e.write(a, 2); return err })
+	end := uint64(1)
+	cfg.beforeSend = func([]byte) error { end++; _, err := e.write(a, end); return err }
 	var out Outcome
 	if _, err := Start(ctx, cfg, local(1), Options{TakeOver: token, Outcome: &out}, e.create); !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start b: %v, want ErrOtherWriter", err)

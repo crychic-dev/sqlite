@@ -1,0 +1,169 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package headcas
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
+)
+
+// headOnes counts the head ones the start of cfg sends, and runs before
+// each the function of its turn, from 1, when there is one.
+func headOnes(cfg *Config, before map[int]func()) *int {
+	n := new(int)
+	cfg.beforeSend = func(raw []byte) error {
+		if !isHeadOne(raw) {
+			return nil
+		}
+		*n++
+		if f := before[*n]; f != nil {
+			f()
+		}
+		return nil
+	}
+	return n
+}
+
+// fencedNow is table five for the start of the machine name that did out.
+func (e *env) fencedNow(name string, out *Outcome) history.Fenced {
+	e.t.Helper()
+	f, err := Fenced(e.stateFile(name), *out)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return f
+}
+
+// A takeover whose head one finds that the writer before wrote a version
+// of its epoch since the read starts over from the head (S2), with the
+// token of the first read, and takes over: the writer before only moved
+// on, no one else took over.
+func TestStartTakeoverRetriesWhenOwnerMoves(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 2)
+	token := TakeOverToken(e.head())
+	epoch := e.head().Epoch
+	cfg := e.config("b")
+	sent := headOnes(&cfg, map[int]func(){1: func() { e.mustWrite(a, 3) }})
+	s, err := e.startWith(cfg, local(3), Options{TakeOver: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := e.head(); !s.TookOver || *sent != 2 || h.Epoch != epoch+1 || h.End.TXID != 3 {
+		t.Fatalf("took over %v, %d head ones, epoch %d, end %+v", s.TookOver, *sent, h.Epoch, h.End)
+	}
+	if _, err := e.write(a, 4); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Write of a after the takeover: %v, want ErrTakenOver", err)
+	}
+	e.check()
+}
+
+// The writer before moves on before each head one: the takeover starts
+// over at most 3 times, then stops with ErrOtherWriter. Every send was
+// refused (412): it wrote nothing (table five).
+func TestStartUnfinishedFailsFenced(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 2)
+	token := TakeOverToken(e.head())
+	cfg := e.config("b")
+	end := uint64(2)
+	moves := map[int]func(){}
+	for i := 1; i <= 5; i++ {
+		moves[i] = func() { end++; e.mustWrite(a, end) }
+	}
+	sent := headOnes(&cfg, moves)
+	out := new(Outcome)
+	_, err := e.startWith(cfg, local(9), Options{TakeOver: token, Outcome: out})
+	if !errors.Is(err, ErrOtherWriter) || *sent != 4 {
+		t.Fatalf("Start: %v after %d head ones, want ErrOtherWriter after 4", err, *sent)
+	}
+	if f := e.fencedNow("b", out); f != history.FencedNot {
+		t.Fatalf("Fenced %v, want %v", f, history.FencedNot)
+	}
+	e.mustWrite(a, end+1)
+	e.check()
+}
+
+// Two takeovers at once: the one whose head one is refused finds the
+// other's epoch, and stops with no second try. Its send was refused: it
+// wrote nothing.
+func TestStartTwoTakeovers(t *testing.T) {
+	for _, other := range []string{"head one", "head two"} {
+		e := newEnv(t)
+		a := e.mustStart("a", local(1), Options{})
+		e.mustWrite(a, 2)
+		cfg := e.config("c")
+		sent := headOnes(&cfg, map[int]func(){1: func() {
+			b := e.config("b")
+			if other == "head one" {
+				headTwoFails(&b)
+			}
+			e.startWith(b, local(0), Options{AlwaysTakeOver: true})
+		}})
+		out := new(Outcome)
+		_, err := e.startWith(cfg, local(0), Options{AlwaysTakeOver: true, Outcome: out})
+		if !errors.Is(err, ErrOtherWriter) || *sent != 1 {
+			t.Fatalf("%s: Start of c: %v after %d head ones, want ErrOtherWriter after 1", other, err, *sent)
+		}
+		if f := e.fencedNow("c", out); f != history.FencedNot {
+			t.Fatalf("%s: Fenced %v, want %v", other, f, history.FencedNot)
+		}
+		e.check()
+	}
+}
+
+// A head one answered 409, the head still the one it went over: the store
+// refused it, and the same bytes go again, a send of their own, which
+// lands.
+func TestStart409(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	n := 0
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		if n++; n == 1 {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 409, Code: "ConditionalRequestConflict"}
+		}
+		return s3mem.Fault{}
+	}))
+	if _, err := e.start("a", local(1), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _ := LoadState(e.stateFile("a")); len(st.Attempts) != 0 || len(st.Others) != 0 {
+		t.Fatalf("attempts left: %d, others %d", len(st.Attempts), len(st.Others))
+	}
+	e.check()
+}
+
+// The store refuses every head one of a takeover with an answer that does
+// not settle it: the start sends it as often as any request of a start,
+// and fails, saying it may have written the head.
+func TestStartHeadOneStoreDownBounded(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	token := TakeOverToken(e.head())
+	puts := 0
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		if puts++; puts > 100 {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 403, Code: "AccessDenied"}
+		}
+		return s3mem.Fault{Action: s3mem.Fail, Status: 503, Code: "SlowDown"}
+	}))
+	out := new(Outcome)
+	if _, err := e.start("b", local(1), Options{TakeOver: token, Outcome: out}); err == nil {
+		t.Fatal("Start with the store down: no error")
+	}
+	if puts > startTries {
+		t.Fatalf("the head one sent %d times, want at most %d", puts, startTries)
+	}
+	if f := e.fencedNow("b", out); f != history.FencedMaybe {
+		t.Fatalf("Fenced %v, want %v", f, history.FencedMaybe)
+	}
+}

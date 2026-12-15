@@ -373,29 +373,6 @@ func TestStartCorruptHead(t *testing.T) {
 	}
 }
 
-// Another writer between the read of the head and the new epoch:
-// ErrOtherWriter.
-func TestStartRaceEpoch(t *testing.T) {
-	e := newEnv(t)
-	c := e.mustStart("a", local(1), Options{})
-	e.mustWrite(c, 2)
-	var ow *OtherWriterError
-	if _, err := e.start("b", local(2), Options{}); !errors.As(err, &ow) {
-		t.Fatal(err)
-	}
-	cfg := e.config("b")
-	cfg.beforeSend = once(func() error {
-		e.mustWrite(c, 3) // a writes on, between the read and the write of b
-		return nil
-	})
-	_, err := e.startWith(cfg, local(2), Options{TakeOver: ow.Token})
-	if !errors.As(err, &ow) || ow.End.TXID != 3 {
-		t.Fatalf("Start: %v", err)
-	}
-	e.mustWrite(c, 4)
-	e.check()
-}
-
 // The head deleted between the read and the new epoch: ErrHeadMissing.
 func TestStartHeadDeletedBeforeEpoch(t *testing.T) {
 	e := newEnv(t)
