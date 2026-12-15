@@ -10,6 +10,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
 // fence is the fence of epoch after TXID txid in the made up states of st.
@@ -713,5 +715,47 @@ func TestPlanLogFirst(t *testing.T) {
 	}
 	if len(files) != 2 || files[0].Level != Snapshot || files[1].Level != L1 {
 		t.Errorf("files %v", files)
+	}
+}
+
+// TestTake: each log object taken in follows the history, or take says
+// which does not.
+func TestTake(t *testing.T) {
+	h := sealed(example()).Head
+	good := []Appended{l0(201, false), fence(1, 201), l0(202, false)}
+	if _, err := take(h, good); err != nil {
+		t.Fatal(err)
+	}
+	other := l0(202, true)
+	other.Header.PageSize, other.Header.Pre = 512, lsr.Empty(512)
+	other.Post.PageSize = 512
+	if _, err := take(h, []Appended{l0(201, false), other}); err != nil {
+		t.Errorf("a full data object of another page size: %v", err)
+	}
+	for name, change := range map[string]func(o []Appended){
+		"a fence with a data header":  func(o []Appended) { o[1].Header = l0(202, false).Header },
+		"a fence of another replica":  func(o []Appended) { o[1].Fence.Replica = ID{9} },
+		"a fence of epoch 0":          func(o []Appended) { o[1].Fence.Epoch = 0 },
+		"a fence after another TXID":  func(o []Appended) { o[1].Fence.TXID = 200 },
+		"a fence in another state":    func(o []Appended) { o[1].Fence.State = st(7) },
+		"data of another replica":     func(o []Appended) { o[0].Header.Replica = ID{9} },
+		"full data of no valid state": func(o []Appended) { o[2].Header.Full = true; o[2].Post.PageSize = 0 },
+		"data from no valid state":    func(o []Appended) { o[0].Header.Pre.PageSize = 3 },
+		"data that changes the page size": func(o []Appended) {
+			o[2].Post.PageSize = 512
+		},
+	} {
+		objs := slices.Clone(good)
+		f := *good[1].Fence
+		objs[1].Fence = &f
+		change(objs)
+		if _, err := take(h, objs); !errors.Is(err, ErrAppend) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	open := h
+	open.Runs = append(slices.Clone(h.Runs), Run{Epoch: 2})
+	if _, err := take(open, good); !errors.Is(err, ErrAppend) {
+		t.Errorf("onto an open run: %v", err)
 	}
 }
