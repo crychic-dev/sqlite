@@ -476,8 +476,13 @@ func moveAside(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) erro
 		}
 	}()
 	// A RemoveLocal stopped between its note and the folder left no folder:
-	// a rename into it would fail as if the file were gone.
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// a rename into it would fail as if the file were gone. The folder is
+	// on disk before anything moves into it (design 6.7).
+	err := os.MkdirAll(dir, 0o755)
+	if err == nil {
+		err = capture.SyncDir(filepath.Dir(name))
+	}
+	if err != nil {
 		if db != nil {
 			db.Close()
 		}
@@ -518,6 +523,11 @@ func moveAside(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) erro
 	}
 	if db != nil {
 		db.Close()
+	}
+	// The names the files took in dir, then the names they left, are on
+	// disk before the note goes.
+	if err := capture.SyncDir(dir); err != nil {
+		return err
 	}
 	if err := capture.SyncDir(filepath.Dir(name)); err != nil {
 		return err

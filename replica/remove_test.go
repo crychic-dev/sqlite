@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/liustack/sqlite"
@@ -682,5 +683,70 @@ func TestRemoveLocalKeepsUnknownFiles(t *testing.T) {
 	})
 	if len(moved) != 1 {
 		t.Fatalf("moved aside: %v", moved)
+	}
+}
+
+// The folder RemoveLocal moves files into is on disk before the first file
+// goes into it, and the files moved in it are on disk before RemoveLocal
+// returns: a power loss never leaves a moved file under no name (design
+// 6.7, item 25). Also when a RemoveLocal stopped before it made the folder.
+func TestAsideDirectoryPowerLoss(t *testing.T) {
+	cfg := testConfig(t)
+	name, _ := removable(t, cfg)
+	// A write the replica does not hold: the files go aside.
+	outside(t, name, "INSERT INTO t VALUES (2)")
+	opened := sqliteName(t, name)
+	parent := filepath.Dir(opened)
+	var mu sync.Mutex
+	var ops []string
+	capture.SetTrace(func(c capture.Change) {
+		if c.Kind == capture.ChangeDirSync {
+			mu.Lock()
+			ops = append(ops, "sync "+c.Path)
+			mu.Unlock()
+		}
+	})
+	defer capture.SetTrace(nil)
+	stop := errors.New("stopped")
+	first := true
+	movingHook = func(f string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if first {
+			first = false
+			return stop
+		}
+		ops = append(ops, "move "+f)
+		return nil
+	}
+	defer func() { movingHook = nil }()
+	if _, err := RemoveLocal(context.Background(), name, cfg.store()); !errors.Is(err, stop) {
+		t.Fatalf("RemoveLocal stopped: %v", err)
+	}
+	// Stopped between its note and the folder: no folder.
+	dir, _, err := readIntent(opened)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	ops = nil
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo != dir {
+		t.Fatalf("RemoveLocal again: %+v %v", rm, err)
+	}
+	firstMove := slices.IndexFunc(ops, func(s string) bool { return strings.HasPrefix(s, "move ") })
+	lastMove := -1
+	for i, s := range ops {
+		if strings.HasPrefix(s, "move ") {
+			lastMove = i
+		}
+	}
+	if firstMove < 0 || !slices.Contains(ops[:firstMove], "sync "+parent) {
+		t.Errorf("no sync of %s before the first move: %v", parent, ops)
+	}
+	if after := ops[lastMove+1:]; !slices.Contains(after, "sync "+dir) || !slices.Contains(after, "sync "+parent) {
+		t.Errorf("after the last move, want syncs of %s and %s: %v", dir, parent, ops)
 	}
 }
