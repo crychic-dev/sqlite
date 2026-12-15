@@ -85,15 +85,24 @@ type ForkPoint struct {
 	Oldest       uint64
 }
 
+// String says the fork point, and that the database of the machine may
+// be before it: the fork point is where the history of the replica leaves
+// the machine, not where its database is now (design 6.5).
 func (f ForkPoint) String() string {
+	var at string
 	switch {
 	case f.BeforeOldest:
-		return fmt.Sprintf("a TXID before the oldest snapshot of the replica, at TXID %d", f.Oldest)
+		at = fmt.Sprintf("a TXID before the oldest snapshot of the replica, at TXID %d", f.Oldest)
 	case f.LowerBound:
-		return fmt.Sprintf("TXID %d or later", f.TXID)
+		at = fmt.Sprintf("TXID %d or later", f.TXID)
+	default:
+		at = fmt.Sprintf("TXID %d", f.TXID)
 	}
-	return fmt.Sprintf("TXID %d", f.TXID)
+	return at + " (" + forkCaveat + ")"
 }
+
+// forkCaveat is what each fork point says of the local database.
+const forkCaveat = "the database of this machine may be before it, after a power loss under synchronous=NORMAL, a failed sync or a database put in its place, and a diff of it against the replica may hold changes backward: do not write such a diff back as it is"
 
 func forkPoint(f headcas.Fork) ForkPoint {
 	return ForkPoint{TXID: f.TXID, LowerBound: f.LowerBound, BeforeOldest: f.BeforeOldest, Oldest: f.Oldest}
@@ -146,7 +155,7 @@ type TakenOverError struct {
 }
 
 func (e *TakenOverError) Error() string {
-	return fmt.Sprintf("%v: %s pid %d writes %s now; the replica holds the writes of %s up to %v, and the writes after are only on this machine",
+	return fmt.Sprintf("%v: %s pid %d writes %s now. The replica holds the writes of %s up to %v, and what this machine wrote after it is only on its disk",
 		ErrTakenOver, e.Host, e.PID, e.URL, e.Path, e.Fork)
 }
 

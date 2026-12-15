@@ -268,6 +268,8 @@ When another machine took the replica over, this one learns it at its next write
 
 A fork point can be a lower bound (`ForkPoint.LowerBound`), for a clone of a machine with its memory, which wrote under the same epoch: the replica may hold some writes after it. When the fork is older than the oldest snapshot the replica keeps (`ForkPoint.BeforeOldest`), the error names that snapshot instead.
 
+A fork point says where the history of the replica leaves this machine, not where its database is now. The database can be before it, after a power loss under `synchronous=NORMAL`, a failed sync of the WAL, or another database put in its place, and a diff of it against the replica then holds changes backward. Each fork point says so in its text.
+
 Only the process that uploads stops its writes. The other processes of the machine that follow it ([several processes](#several-processes-on-one-machine)) and other programs, such as the `sqlite3` shell or a cron job without `Start`, still write to the database, and what they write from then on is only on this disk too: stop them as well, and bring their writes back with the others.
 
 Stop the program there. Then either [bring its writes back](#bringing-writes-back), [start over from the replica](#starting-over-from-the-replica), or, to keep this machine's database and drop what the other machine wrote, stop the other machine and start this one again with `TakeOver` and, when it then gets `ErrDiverged`, `AcceptLocal`: what the other machine wrote is then not in the latest state, only in the history of the replica, by TXID.
