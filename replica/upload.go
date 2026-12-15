@@ -277,9 +277,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 			}
 			h.Marks = marks
 		}
-		run := &h.Runs[len(h.Runs)-1]
-		run.Hi, run.Post = t, up.Post
-		h.End = history.Point{TXID: t, State: up.Post, Time: up.Header.Time}
+		h.Append(up.Post, up.Header.Time)
 		appended = append(appended, history.Appended{Header: up.Header, Post: up.Post})
 	}
 	// The work on the replica goes with the version: when its part fails

@@ -96,6 +96,34 @@ func (r Run) Last() uint64 { return r.Hi }
 // Has says the run names the level 0 file of txid.
 func (r Run) Has(txid uint64) bool { return r.First() <= txid && txid <= r.Last() }
 
+// NewRun is the empty run of epoch after end, as an epoch begins, and the
+// run of the first version (epoch 1 after the snapshot of TXID 1).
+func NewRun(epoch uint64, end Point) Run {
+	return Run{Epoch: epoch, Lo: end.TXID + 1, Hi: end.TXID, Pre: end.State, Post: end.State}
+}
+
+// To is r ending at txid, in state post.
+func (r Run) To(txid uint64, post lsr.State) Run {
+	r.Hi, r.Post = txid, post
+	return r
+}
+
+// From is r starting at txid, after the state pre: the files before it
+// are no longer named.
+func (r Run) From(txid uint64, pre lsr.State) Run {
+	r.Lo, r.Pre = txid, pre
+	return r
+}
+
+// Append moves the end of h on by one TXID, a level 0 file of the run of
+// its epoch, the last, to the state post, whose last commit was at time.
+func (h *Head) Append(post lsr.State, time int64) {
+	i := len(h.Runs) - 1
+	t := h.End.TXID + 1
+	h.Runs[i] = h.Runs[i].To(t, post)
+	h.End = Point{TXID: t, State: post, Time: time}
+}
+
 // Span is the epochs From to To-1 that ended at the TXID of a start mark,
 // To being the epoch that began after it. The zero Span is no start.
 type Span struct{ From, To uint64 }

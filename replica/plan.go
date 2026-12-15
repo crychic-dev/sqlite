@@ -175,7 +175,7 @@ func (r *replicator) create(ctx context.Context, l capture.Local, layout history
 	s := f.Post
 	return history.Meta{
 		Head: history.Head{
-			Runs:     []history.Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}},
+			Runs:     []history.Run{history.NewRun(1, history.Point{TXID: 1, State: s})},
 			Marks:    []history.Mark{{TXID: 1, State: s, Snapshot: true}},
 			End:      history.Point{TXID: 1, State: s, Time: f.Header.Time},
 			Manifest: &history.ManifestRef{Epoch: 1, N: n, SHA256: sum},

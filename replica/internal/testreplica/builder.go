@@ -88,7 +88,7 @@ func New(store Store, path string, first DB, now time.Time) (*Builder, error) {
 	m := history.Meta{
 		Head: history.Head{
 			Format: history.Format, Replica: b.layout.Replica, Version: 1, Epoch: 1, Writer: b.writer(),
-			Runs:     []history.Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}},
+			Runs:     []history.Run{history.NewRun(1, history.Point{TXID: 1, State: s})},
 			Marks:    []history.Mark{{TXID: 1, State: s, Snapshot: true}},
 			End:      history.Point{TXID: 1, State: s, Time: b.times[1]},
 			Manifest: &history.ManifestRef{Epoch: 1, N: b.n, SHA256: sum},
@@ -341,9 +341,7 @@ func (b *Builder) commit(full bool, dbs []DB) error {
 		}
 		app = append(app, history.Appended{Header: fh, Post: s.Post})
 		times = append(times, fh.Time)
-		run := &h.Runs[len(h.Runs)-1]
-		run.Hi, run.Post = t, s.Post
-		h.End = history.Point{TXID: t, State: s.Post, Time: fh.Time}
+		h.Append(s.Post, fh.Time)
 		end, prev = t, db
 	}
 	if err := b.publish(next, false, app); err != nil {
@@ -481,9 +479,8 @@ func (b *Builder) DropL0(epoch, lo uint64) error {
 	if i < 0 {
 		return fmt.Errorf("testreplica: no run of epoch %d", epoch)
 	}
-	r := &h.Runs[i]
-	r.Lo, r.Pre = lo, b.dbs[lo-1].State()
-	if r.Empty() && epoch != b.epoch {
+	h.Runs[i] = h.Runs[i].From(lo, b.dbs[lo-1].State())
+	if h.Runs[i].Empty() && epoch != b.epoch {
 		h.Runs = slices.Delete(h.Runs, i, i+1)
 	}
 	return b.publish(next, false, nil)
@@ -535,7 +532,7 @@ func (b *Builder) Retain(s uint64) error {
 	var runs []history.Run
 	for _, r := range h.Runs {
 		if r.First() <= s {
-			r.Lo, r.Pre = s+1, b.dbs[s].State()
+			r = r.From(s+1, b.dbs[s].State())
 		}
 		if r.Empty() && r.Epoch != b.epoch {
 			continue
@@ -554,7 +551,7 @@ func (b *Builder) NewEpoch() error {
 	e := b.epoch + 1
 	h.Runs = slices.DeleteFunc(h.Runs, history.Run.Empty)
 	s := h.End.State
-	h.Runs = append(h.Runs, history.Run{Epoch: e, Lo: h.End.TXID + 1, Hi: h.End.TXID, Pre: s, Post: s})
+	h.Runs = append(h.Runs, history.NewRun(e, h.End))
 	marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: s, Start: history.Span{From: b.epoch, To: e}})
 	if err != nil {
 		return err

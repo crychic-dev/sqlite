@@ -207,7 +207,7 @@ func CheckFirst(m Meta) error {
 	files := m.Manifest.Files
 	if len(files) != 1 || files[0].Level != Snapshot || files[0].Epoch != 1 || files[0].Max != 1 ||
 		h.Manifest.Epoch != 1 ||
-		!slices.Equal(h.Runs, []Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}}) ||
+		!slices.Equal(h.Runs, []Run{NewRun(1, h.End)}) ||
 		!slices.Equal(h.Marks, []Mark{{TXID: 1, State: s, Snapshot: true}}) {
 		return fmt.Errorf("%w: the first version names more than the snapshot of TXID 1: runs %v, marks %v, files %d", ErrNotNext, h.Runs, h.Marks, len(files))
 	}
@@ -275,7 +275,7 @@ func (p *pair) checkEpoch() error {
 		return bad("changes the manifest")
 	}
 	runs := slices.DeleteFunc(slices.Clone(a.Runs), Run.Empty)
-	runs = append(runs, Run{Epoch: b.Epoch, Lo: a.End.TXID + 1, Hi: a.End.TXID, Pre: a.End.State, Post: a.End.State})
+	runs = append(runs, NewRun(b.Epoch, a.End))
 	if !slices.Equal(runs, b.Runs) {
 		return bad("changes the runs")
 	}

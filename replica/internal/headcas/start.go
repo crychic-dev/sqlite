@@ -640,7 +640,7 @@ func newEpoch(m history.Meta, epoch uint64) (history.Meta, error) {
 	next := m
 	next.Head.Epoch = epoch
 	runs := slices.DeleteFunc(slices.Clone(h.Runs), history.Run.Empty)
-	next.Head.Runs = append(runs, history.Run{Epoch: epoch, Lo: h.End.TXID + 1, Hi: h.End.TXID, Pre: h.End.State, Post: h.End.State})
+	next.Head.Runs = append(runs, history.NewRun(epoch, h.End))
 	marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Start: history.Span{From: h.Epoch, To: epoch}})
 	if err != nil {
 		return history.Meta{}, err

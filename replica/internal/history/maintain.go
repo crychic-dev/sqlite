@@ -178,7 +178,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 				continue
 			}
 			if x.First() <= keep.Max {
-				x.Lo, x.Pre = keep.Max+1, keep.Post
+				x = x.From(keep.Max+1, keep.Post)
 			}
 			runs = append(runs, x)
 		}
@@ -223,7 +223,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 			lo = f.Max + 1
 		}
 		if lo > x.First() {
-			x.Lo, x.Pre = lo, known[lo-1]
+			x = x.From(lo, known[lo-1])
 		}
 		if x.Empty() && x.Epoch != h.Epoch {
 			continue
