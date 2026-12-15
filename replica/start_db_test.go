@@ -1535,7 +1535,7 @@ func TestStartStaleFillMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := headcas.State{Lineage: h.Writer.Lineage, URL: cfg.URL, Replica: h.Replica, Epoch: h.Epoch, End: h.End.TXID,
-		Base: &headcas.Base{Version: h.Version, SHA256: sha256.Sum256(raw)}}
+		Base: &headcas.Base{Version: h.Version, SHA256: sha256.Sum256(raw), Owned: true}}
 	if err := headcas.SaveState(headState(real), st); err != nil {
 		t.Fatal(err)
 	}

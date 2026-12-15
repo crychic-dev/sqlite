@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -763,4 +764,46 @@ func TestNewReplicaKeepsAttempts(t *testing.T) {
 	if len(s.Others) != 1 || s.Others[0].URL != testURL || !bytes.Equal(s.Others[0].Raw, sent.Attempts[0]) {
 		t.Fatalf("the writes of unknown outcome at %s: %+v", testURL, s.Others)
 	}
+}
+
+// A takeover whose write of the head was refused leaves the head of the
+// other writer as the base of the state file, not as a head of this disk:
+// a start after it, with no token, is refused, and says it wrote nothing
+// (design 4.5, BaseOwned).
+func TestStartRefusedTakeoverBaseNotOwn(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 3)
+	token := TakeOverToken(e.head())
+	var refused atomic.Bool
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		refused.Store(true)
+		return s3mem.Fault{Action: s3mem.Fail, Status: 403, Code: "AccessDenied"}
+	}))
+	cfg := e.config("b")
+	stop := errors.New("given up")
+	cfg.Sleep = func(ctx context.Context, d time.Duration) error {
+		if refused.Load() {
+			return stop
+		}
+		return e.sleep(ctx, d)
+	}
+	if _, err := e.startWith(cfg, diverged(1, 9), Options{TakeOver: token}); !errors.Is(err, stop) {
+		t.Fatalf("takeover refused: %v", err)
+	}
+	e.store.SetFault(nil)
+	st, ok, err := LoadState(e.stateFile("b"))
+	if err != nil || !ok || st.Base == nil {
+		t.Fatalf("state of b: %+v %v %v", st, ok, err)
+	}
+	var out Outcome
+	_, err = e.start("b", diverged(1, 9), Options{Outcome: &out})
+	if !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start of b with no token: %v, want ErrOtherWriter", err)
+	}
+	if f, err := Fenced(e.stateFile("b"), out); err != nil || f != history.FencedNot {
+		t.Errorf("Fenced %v %v, want %v", f, err, history.FencedNot)
+	}
+	e.mustWrite(a, 4)
+	e.check()
 }

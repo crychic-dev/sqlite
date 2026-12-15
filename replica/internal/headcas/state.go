@@ -67,6 +67,12 @@ type Creating struct {
 type Base struct {
 	Version uint64
 	SHA256  history.Digest
+	// Owned says the version is a head of this disk (design 4.5,
+	// BaseOwned): one this disk confirmed it wrote, one a start found to
+	// be a write of this disk, or one that equals a base already owned. A
+	// head of another writer read for a takeover is not, even of the same
+	// lineage. Only an owned base makes the head this disk's.
+	Owned bool
 }
 
 const stateFormat = 1
@@ -99,6 +105,7 @@ type jsonCreating struct {
 type jsonBase struct {
 	Version uint64         `json:"version"`
 	SHA256  history.Digest `json:"sha256"`
+	Owned   bool           `json:"owned,omitempty"`
 }
 
 // LoadState reads the state file at path. ok is false when there is
@@ -129,7 +136,7 @@ func LoadState(path string) (s State, ok bool, err error) {
 		s.Creating = &Creating{URL: c.URL, Replica: c.Replica}
 	}
 	if b := j.Base; b != nil {
-		s.Base = &Base{Version: b.Version, SHA256: b.SHA256}
+		s.Base = &Base{Version: b.Version, SHA256: b.SHA256, Owned: b.Owned}
 	}
 	return s, true, nil
 }
@@ -150,7 +157,7 @@ func SaveState(path string, s State) error {
 		j.Creating = &jsonCreating{URL: c.URL, Replica: c.Replica}
 	}
 	if b := s.Base; b != nil {
-		j.Base = &jsonBase{Version: b.Version, SHA256: b.SHA256}
+		j.Base = &jsonBase{Version: b.Version, SHA256: b.SHA256, Owned: b.Owned}
 	}
 	b, err := json.Marshal(j)
 	if err != nil {

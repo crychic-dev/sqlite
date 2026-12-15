@@ -32,6 +32,8 @@ type Committer struct {
 	base     history.Meta
 	baseRaw  []byte
 	baseETag string
+	// baseOwned says base is a head of this disk (Base.Owned).
+	baseOwned bool
 
 	epoch uint64
 	// pending are the writes over base this process sent, whose outcome
@@ -279,8 +281,8 @@ func (c *Committer) record() error {
 // that nothing settled stay, among the others (design 4.5): a later
 // confirmed version settles them.
 func (c *Committer) track() {
-	base := Base{Version: c.base.Head.Version, SHA256: sha256.Sum256(c.baseRaw)}
-	if len(c.st.Attempts) > 0 && (c.st.Base == nil || *c.st.Base != base) {
+	base := Base{Version: c.base.Head.Version, SHA256: sha256.Sum256(c.baseRaw), Owned: c.baseOwned}
+	if len(c.st.Attempts) > 0 && (c.st.Base == nil || c.st.Base.Version != base.Version || c.st.Base.SHA256 != base.SHA256) {
 		c.stash()
 	}
 	c.st.Base = &base
@@ -434,7 +436,7 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 			c.dropped[k] = true
 		}
 	}
-	c.base, c.baseRaw, c.baseETag = a.meta, a.raw, etag
+	c.base, c.baseRaw, c.baseETag, c.baseOwned = a.meta, a.raw, etag, true
 	c.pending, c.previous = nil, nil
 	c.refused = 0
 	c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, a.meta.Head.Epoch

@@ -466,7 +466,7 @@ func (s *starter) created(etag string) (*Started, []byte, string, error) {
 	h := c.base.Head
 	c.st.URL, c.st.Replica, c.st.Creating = c.cfg.URL, h.Replica, nil
 	c.st.Epoch, c.st.End = 1, h.End.TXID
-	c.st.Base, c.st.Attempts = &Base{Version: 1, SHA256: sha256.Sum256(c.baseRaw)}, nil
+	c.st.Base, c.st.Attempts = &Base{Version: 1, SHA256: sha256.Sum256(c.baseRaw), Owned: true}, nil
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
 		return nil, nil, "", err
 	}
@@ -490,7 +490,11 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	sum := history.Digest(sha256.Sum256(raw))
 	// The base and the writes recorded are of the URL of the state file.
 	here := c.attemptsURL() == c.cfg.URL
-	atBase := here && st.Base != nil && st.Base.SHA256 == sum
+	// The head is the base the writes recorded go over, and a head of this
+	// disk only when the state file says it owned it: the head of another
+	// writer a takeover recorded before its write landed is not.
+	overBase := here && st.Base != nil && st.Base.SHA256 == sum
+	atBase := overBase && st.Base.Owned
 	restart := atBase || here && slices.ContainsFunc(st.Attempts, func(b []byte) bool { return bytes.Equal(b, raw) })
 	// A write this disk sent to this URL before it went to another, which
 	// landed: the head is this disk's (R5), and that write is settled.
@@ -555,9 +559,9 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 
 	// Step 6: the new epoch.
 	c.layout = l
-	c.base, c.baseRaw, c.baseETag = m, raw, etag
+	c.base, c.baseRaw, c.baseETag, c.baseOwned = m, raw, etag, restart
 	c.pending, c.previous = nil, nil
-	if atBase {
+	if overBase {
 		c.previous = slices.Clone(st.Attempts)
 	}
 	if st.Replica != h.Replica || st.URL != c.cfg.URL {

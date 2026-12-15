@@ -57,8 +57,8 @@ func TestFencedPreviousAttemptStillPending(t *testing.T) {
 
 	// An earlier takeover of the other machine sent its write of the head,
 	// over the head as it is, and saw no answer: the state file holds it.
-	// (A start that reads that head again takes it as its own base, and
-	// goes on: the token was for it.)
+	// The head it went over is not its own: a start that reads it again
+	// with no token is refused.
 	c, path, err := cfg.store().open()
 	if err != nil {
 		t.Fatal(err)
