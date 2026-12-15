@@ -92,6 +92,7 @@ import (
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/internal/vfs"
+	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
@@ -1848,6 +1849,10 @@ func (c *Capturer) checkpointHeld(limit int64) error {
 // stageLockedHook, when set by a test, runs as stageLocked starts.
 var stageLockedHook func()
 
+// keepHook, when set by a test, gets the verdict of maintenance on each
+// file of the staging folder (DoneKeeping) before it is carried out.
+var keepHook func(name string, k history.Keep)
+
 // beforeRestart, when set by a test, runs between the checkpoint of
 // checkpointHeld and the RESTART that follows it.
 var beforeRestart func()
@@ -2903,27 +2908,41 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 		name := filepath.Join(c.dir, e.Name())
 		kept := strings.HasSuffix(name, keptSuffix)
 		_, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix))
-		switch {
-		case !ok || max > done:
-		case kept && max <= keep:
-			c.keptMu.Lock()
-			ours := c.kept[name]
-			c.keptMu.Unlock()
-			if ours {
-				if err = remove(name); err == nil {
-					c.keptMu.Lock()
-					delete(c.kept, name)
-					c.keptMu.Unlock()
-				}
+		// The maintenance table (design 6.3), on what today's protocol knows: a
+		// file up to done is uploaded and named by a confirmed head, a kept
+		// file counts only when this run made it, and the files after keep
+		// are those merges read again. The last file whose name is synced
+		// is the one a start goes on from.
+		in := history.KeepIn{
+			Start: ok && !kept && max == durable,
+			Kept:  kept,
+			Ours:  ok,
+		}
+		if ok && max <= done {
+			in.Counted, in.Named, in.Merge = true, true, max > keep
+			if kept {
+				c.keptMu.Lock()
+				in.Counted = c.kept[name]
+				c.keptMu.Unlock()
 			}
-		case kept:
-		case max <= keep:
+		}
+		verdict, derr := history.Decide(in)
+		if derr != nil {
+			return derr
+		}
+		if keepHook != nil {
+			keepHook(name, verdict)
+		}
+		switch verdict {
+		case history.KeepStay:
+		case history.KeepRemove:
 			if err = remove(name); err == nil {
 				c.keptMu.Lock()
+				delete(c.kept, name)
 				delete(c.taken, name)
 				c.keptMu.Unlock()
 			}
-		default:
+		case history.KeepRename:
 			err = keepName(name)
 			if errors.Is(err, fs.ErrExist) {
 				c.keptMu.Lock()
