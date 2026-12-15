@@ -214,8 +214,37 @@ func (s *starter) run(ctx context.Context) (*Started, error) {
 // and sent again, for step 4.
 func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag string, err error) {
 	c, st := s.c, s.c.st
+	// The path is listed first, whatever this disk began there: a replica
+	// whose head is gone is never written over (design 4.5, item 22).
+	var ids []string
+	var newest time.Time
+	traces := false
+	for o, err := range c.cfg.Store.List(ctx, c.cfg.Path+"/", "") {
+		if err != nil {
+			return nil, nil, "", err
+		}
+		rest := strings.TrimPrefix(o.Key, c.cfg.Path+"/")
+		if strings.HasPrefix(rest, "probe/") || rest == "head" {
+			// A head made since the read: the write that makes one
+			// finds it.
+			continue
+		}
+		id, _, _ := strings.Cut(rest, "/")
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+		if o.LastModified.After(newest) {
+			newest = o.LastModified
+		}
+		if !beforeHead(c.cfg.Path, id, o.Key) {
+			traces = true
+		}
+	}
 	cr := st.Creating
 	switch {
+	case traces:
+		// Objects only a replica with a head puts: its head is gone.
+		return nil, nil, "", &HeadMissingError{Replicas: ids, Newest: newest}
 	case st.Base == nil && len(st.Attempts) == 1 && cr != nil && cr.URL == c.cfg.URL:
 		// A write that makes the head was sent, with no outcome known:
 		// the same bytes again, if what they name is still there.
@@ -241,28 +270,31 @@ func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag s
 	}
 	// A write that makes a head at another URL is left as it is: the
 	// objects it names are there, not here.
-	var ids []string
-	var newest time.Time
-	for o, err := range c.cfg.Store.List(ctx, c.cfg.Path+"/", "") {
-		if err != nil {
-			return nil, nil, "", err
-		}
-		rest := strings.TrimPrefix(o.Key, c.cfg.Path+"/")
-		if strings.HasPrefix(rest, "probe/") {
-			continue
-		}
-		id, _, _ := strings.Cut(rest, "/")
-		if !slices.Contains(ids, id) {
-			ids = append(ids, id)
-		}
-		if o.LastModified.After(newest) {
-			newest = o.LastModified
-		}
-	}
 	if len(ids) > 0 || st.URL == c.cfg.URL && st.Replica != (history.ID{}) {
 		return nil, nil, "", &HeadMissingError{Replicas: ids, Newest: newest}
 	}
 	return s.newReplica(ctx)
+}
+
+// beforeHead says the object key under the folder id of path is one of the
+// two a new replica puts before its head: the snapshot of TXID 1 of epoch
+// 1 and a manifest of epoch 1.
+func beforeHead(path, id, key string) bool {
+	var r history.ID
+	if r.UnmarshalText([]byte(id)) != nil {
+		return false
+	}
+	k, err := history.Layout{Path: path, Replica: r}.Parse(key)
+	if err != nil || k.Epoch != 1 {
+		return false
+	}
+	switch k.Kind {
+	case history.KeyFile:
+		return k.Level == history.Snapshot && k.Min == 1 && k.Max == 1
+	case history.KeyManifest:
+		return true
+	}
+	return false
 }
 
 // namedThere reads the manifest the first version raw names, and finds

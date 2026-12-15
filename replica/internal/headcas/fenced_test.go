@@ -240,3 +240,29 @@ func TestStartMarkAfterCrashBetweenWrites(t *testing.T) {
 	}
 	e.check()
 }
+
+// A disk began a replica at an empty path and died before it wrote its
+// head. Another made a replica there, wrote to it, and its head was then
+// deleted. The disk starts again: it lists the path first, finds that
+// replica, and makes no head over it (item 22).
+func TestNoHeadListsBeforeCreate(t *testing.T) {
+	e := newEnv(t)
+	cfg := e.config("a")
+	killed := errors.New("killed")
+	cfg.beforeCreate = func() error { return killed }
+	if _, err := Start(context.Background(), cfg, local(1), Options{}, e.create); !errors.Is(err, killed) {
+		t.Fatalf("Start a: %v", err)
+	}
+	b := e.mustStart("b", local(1), Options{})
+	e.put(b.Layout().L0(b.Epoch(), 2), []byte("the level 0 file of TXID 2"))
+	e.mustWrite(b, 2)
+	if err := e.store.Delete(context.Background(), testPath+"/head"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.start("a", local(1), Options{}); !errors.Is(err, ErrHeadMissing) {
+		t.Fatalf("Start a again: %v, want ErrHeadMissing", err)
+	}
+	if _, _, ok := e.store.Object(testPath + "/head"); ok {
+		t.Fatal("a made a head over the replica of b")
+	}
+}
