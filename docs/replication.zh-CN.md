@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 8dfef3e53536
+translatedFrom: 97e83bb0fc50
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -109,7 +109,7 @@ err := replica.Start(ctx, db, store, replica.TakeOver(os.Getenv("REPLICA_TAKEOVE
 
 迁移在每台机器上都放在 `Start` 返回之后跑：先跑的迁移会在新库里建表，`Start` 会报错，而且再也没法把副本恢复进这个库：之后的启动得到 `replica.ErrDiverged`。另一个进程跑的迁移也一样，比如服务启动前先跑的一条命令：它也要同样打开数据库并先调用 `replica.Start`，再迁移、再关掉，或者等服务的 `Start` 返回之后再跑。
 
-如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），`Start` 报错，什么也不拷。WAL 模式的库改不了页大小，而用另一种页大小重建副本（`VACUUM`）可能给没有 `INTEGER PRIMARY KEY` 的表重新编行号，那就不是副本里的状态了。错误里写明怎么办：删掉新库和它的 `-wal`、`-shm`（里面还什么都没有），再用副本的页大小打开，即 `_pragma=page_size(8192)`。每台机器都用同样方式打开数据库的程序不会碰到这种情况。
+如果副本的页大小和新库不同（比如 8192 字节对默认的 4096），`Start` 报错，什么也不拷。WAL 模式的库改不了页大小，而用另一种页大小重建副本（`VACUUM`）可能给没有 `INTEGER PRIMARY KEY` 的表重新编行号，那就不是副本里的状态了。错误里写明怎么办：停掉所有打开这个库的进程，确认库还是空的（没等 `Start` 返回的进程可能已经写进去了），把库和它的 `-wal`、`-shm` 移到旁边留着，再用副本的页大小打开库，即 `_pragma=page_size(8192)`，重新启动。每台机器都用同样方式打开数据库的程序不会碰到这种情况。
 
 ### 没有持久盘的机器
 

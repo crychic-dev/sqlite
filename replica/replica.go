@@ -691,7 +691,9 @@ func pageSizeError(name string, replica, local int) error {
 	// database's page size (VACUUM) would number anew the rows of a
 	// table with no INTEGER PRIMARY KEY and no index: not the state the
 	// replica holds.
-	return fmt.Errorf("replica: the replica has pages of %d bytes and the new database %s pages of %d, which a database in WAL mode cannot change: delete %s, %s-wal and %s-shm, which hold nothing, and open the database with _pragma=page_size(%d)",
+	// Another process may have the database open, and write to it once
+	// Start failed: the person stops them all, checks, and keeps the files.
+	return fmt.Errorf("replica: the replica has pages of %d bytes and the new database %s pages of %d, which a database in WAL mode cannot change: stop every process that has the database open, check that it is still empty, move %s, %s-wal and %s-shm aside (keep them), and start again with the database opened with _pragma=page_size(%d)",
 		replica, name, local, name, name, name, replica)
 }
 

@@ -788,6 +788,48 @@ func TestStartRestorePageSize(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
+// The exit of the page size error is safe to follow while another process
+// still has the database open and writes to it after Start failed: the
+// error says to stop every process first, to check that the database is
+// still empty, and to move its files aside, never to delete them (item 47).
+func TestPageSizeExitReopensRealDatabase(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	big := cfg
+	big.DSN = "_pragma=page_size(8192)"
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	r0 := newReplica(t, name0, big)
+	run(t, openDB(t, name0), "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, r0)
+	if err := r0.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg = cfg.with(AlwaysTakeOver())
+	name := filepath.Join(t.TempDir(), "app.db")
+	db, err := sqlite.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = start(ctx, db, cfg.store(), cfg.options())
+	if err == nil {
+		t.Fatal("Start restored pages of 8192 into pages of 4096")
+	}
+	// Another process of the program, which did not wait for Start.
+	other := openDB(t, name)
+	run(t, other, "CREATE TABLE kept(x)", "INSERT INTO kept VALUES ('a write')")
+	msg := err.Error()
+	for _, want := range []string{"stop every process", "still empty", "move ", "aside", "_pragma=page_size(8192)"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the error says no %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "delete") {
+		t.Errorf("the error says to delete the database, which now holds a write: %s", msg)
+	}
+}
+
 // A write to the new database while the replica is restored for it, by
 // another process, makes Start fail and leaves the database as it is.
 func TestStartRestoreWriteDuringDownload(t *testing.T) {
