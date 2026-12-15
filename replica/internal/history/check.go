@@ -248,16 +248,22 @@ func (p *pair) checkStates() error {
 }
 
 // checkEnd: the end does not go back, and does not change where it
-// is.
+// is. It moves on by sequence number: over a fence, to the TXID and state
+// it follows.
 func (p *pair) checkEnd() error {
 	a, b := p.prev.Head.End, p.next.Head.End
-	if b.TXID < a.TXID || b.TXID == a.TXID && b != a {
+	if b.Seq < a.Seq || b.TXID < a.TXID || b.Seq == a.Seq && b != a {
 		return fmt.Errorf("%w: end %+v after %+v", ErrEndBack, b, a)
 	}
 	return nil
 }
 
-// checkEpoch: a new epoch only begins. It keeps the end and the
+// checkEpoch: a new epoch only begins. Its head one (design 5.3 S6), whose
+// last run is open, takes in the tail after the end (Rules.Appended, take),
+// takes away the open run of a start before that stopped, opens its own run
+// and changes nothing else: the floor, the manifest and the marks but the
+// full marks of the tail stay. A new epoch with no open run is the one
+// write of a start of today, with no fence: it keeps the end and the
 // manifest, takes away the empty run of the epoch before, opens an empty
 // run after the end, and adds or extends a start mark at the end.
 func (p *pair) checkEpoch() error {
@@ -268,11 +274,33 @@ func (p *pair) checkEpoch() error {
 	bad := func(what string) error {
 		return fmt.Errorf("%w: epoch %d after %d %s", ErrEpochChange, b.Epoch, a.Epoch, what)
 	}
-	if b.End != a.End {
-		return bad("moves the end")
-	}
 	if !sameRef(a.Manifest, b.Manifest) || !slices.Equal(p.prev.Files(), p.next.Files()) {
 		return bad("changes the manifest")
+	}
+	if b.Runs[len(b.Runs)-1].Open() {
+		x := a
+		if x.Runs[len(x.Runs)-1].Open() {
+			x.Runs = x.Runs[:len(x.Runs)-1]
+		}
+		x, err := take(x, p.rules.Appended)
+		if err != nil {
+			return err
+		}
+		x.Runs = append(x.Runs, Run{Epoch: b.Epoch})
+		switch {
+		case b.End != x.End:
+			return bad(fmt.Sprintf("ends at %+v, the tail at %+v", b.End, x.End))
+		case b.Floor != a.Floor:
+			return bad("moves the floor")
+		case !slices.Equal(b.Runs, x.Runs):
+			return bad(fmt.Sprintf("has the runs %+v, the tail gives %+v", b.Runs, x.Runs))
+		case !slices.Equal(b.Marks, x.Marks):
+			return bad(fmt.Sprintf("has the marks %+v, the tail gives %+v", b.Marks, x.Marks))
+		}
+		return nil
+	}
+	if b.End != a.End {
+		return bad("moves the end")
 	}
 	runs := slices.DeleteFunc(slices.Clone(a.Runs), Run.Empty)
 	runs = append(runs, NewRun(b.Epoch, a.End))
@@ -635,15 +663,15 @@ type Appended struct {
 // counted (design 9.1 (a)): they follow the history one after the other
 // (take), the end of next is the last of them, a full one has a full mark
 // before it and no other one has, and each mark among them is in the
-// state they give there. None go on an open run (take). A new epoch takes
-// none (checkEpoch).
+// state they give there. None go on an open run (take). The head one of a
+// new epoch takes in the tail (checkEpoch), a new epoch of today none.
 func (p *pair) checkAppended() error {
 	return checkAppended(p.prev.Head, p.next.Head, p.rules.Appended)
 }
 
 func checkAppended(prev, next Head, objs []Appended) error {
 	if next.Epoch != prev.Epoch {
-		if len(objs) > 0 {
+		if len(objs) > 0 && !next.Runs[len(next.Runs)-1].Open() {
 			return fmt.Errorf("%w: %d log objects taken by a new epoch", ErrAppend, len(objs))
 		}
 		return nil
