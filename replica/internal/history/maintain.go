@@ -133,10 +133,17 @@ func (m Meta) copyLists() Meta {
 //     no way in (ErrStranded). They stay while a run starts inside the L2,
 //     after the first of them: the TXID before the run is the end of one of
 //     them, and nothing else reaches it. The next step pushes the run past
-//     them, and the next version takes them.
+//     them, and the next version takes them. They also stay while the L2
+//     reaches the end and a run starts at it: the L2 holds no level 0 file
+//     then, and the run goes on only by the ends of the L1 files.
 //   - The level 0 files that merged files made L0Keep ago hold, from the
 //     start of each run on: its lo goes past them. The run of a past epoch
 //     left with none goes, the run of the epoch stays empty.
+//
+// Neither the retention line nor a run's lo goes past a merged file or a
+// snapshot that reaches the end of m: the level 0 file of the end stays
+// named, so that a start at the end proves its own staged file by its
+// SHA-256 (keepsEnd).
 //
 // The manifest it names is not changed: the caller names a new one when the
 // files changed.
@@ -153,7 +160,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	line := r.Now.Add(-r.Retention).UnixMilli()
 	k := -1
 	for i, s := range snaps {
-		if s.Made <= line {
+		if s.Made <= line && m.keepsEnd(s.Max) {
 			k = i
 		}
 	}
@@ -178,7 +185,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	// The L1 files under an L2.
 	var drop []Key
 	for _, g := range n.Manifest.Files {
-		if g.Level != L2 || runInside(g, h.Runs) {
+		if g.Level != L2 || m.holdsWayIn(g, h.Runs) {
 			continue
 		}
 		var under []Key
@@ -195,9 +202,9 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	}
 	n.Manifest.Files = slices.DeleteFunc(n.Manifest.Files, func(f File) bool { return slices.Contains(drop, f.Key()) })
 	// The level 0 files under merged files made L0Keep ago.
-	holds := map[uint64]File{} // by Min: the one that goes farthest
+	holds := map[uint64]File{} // by Min: the one that goes farthest, before the end
 	for _, f := range n.Manifest.Files {
-		if f.Level != Snapshot && f.Made <= now-r.L0Keep.Milliseconds() {
+		if f.Level != Snapshot && f.Made <= now-r.L0Keep.Milliseconds() && m.keepsEnd(f.Max) {
 			if g, ok := holds[f.Min]; !ok || f.Max > g.Max {
 				holds[f.Min] = f
 			}
@@ -229,6 +236,26 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	return n, true
 }
 
+// keepsEnd says the lists may let go of what is up to txid and keep the
+// level 0 file of the end named: txid is before the end, or the end is the
+// first snapshot, which is no level 0 file. The next start compares the
+// staged file of the end with the object the head names for it.
+func (m Meta) keepsEnd(txid uint64) bool {
+	end := m.Head.End.TXID
+	return txid < end || end <= 1
+}
+
+// holdsWayIn says the L1 files under the L2 g must stay: a run starts
+// inside g (runInside), or at its start while g reaches the end of m. Then
+// the level 0 files of the end stay named (keepsEnd), and the run goes on
+// only by the ends of those L1 files.
+func (m Meta) holdsWayIn(g File, runs []Run) bool {
+	if runInside(g, runs) {
+		return true
+	}
+	return !m.keepsEnd(g.Max) && slices.ContainsFunc(runs, func(x Run) bool { return !x.Empty() && x.Lo == g.Min })
+}
+
 // runInside says a run starts inside the L2 g, after its first TXID: the
 // TXID before the run is the end of an L1 file g holds.
 func runInside(g File, runs []Run) bool {
@@ -248,10 +275,12 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 	}
 	snaps := m.snapshots()
 	for _, s := range snaps[min(1, len(snaps)):] {
-		soon(s.Made + r.Retention.Milliseconds())
+		if m.keepsEnd(s.Max) {
+			soon(s.Made + r.Retention.Milliseconds())
+		}
 	}
 	for _, g := range m.Manifest.Files {
-		if g.Level != L2 || runInside(g, m.Head.Runs) {
+		if g.Level != L2 || m.holdsWayIn(g, m.Head.Runs) {
 			// With a run inside, the L1 files go after the level 0 files,
 			// which come due below.
 			continue
@@ -269,7 +298,7 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 	}
 	for _, x := range m.Head.Runs {
 		for _, f := range m.Manifest.Files {
-			if f.Level != Snapshot && !x.Empty() && f.Min == x.Lo && f.Max <= x.Hi {
+			if f.Level != Snapshot && !x.Empty() && f.Min == x.Lo && f.Max <= x.Hi && m.keepsEnd(f.Max) {
 				soon(f.Made + r.L0Keep.Milliseconds())
 			}
 		}

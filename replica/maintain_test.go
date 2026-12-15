@@ -111,6 +111,28 @@ func named(t *testing.T, cfg config, m history.Meta) map[string]bool {
 	return out
 }
 
+// endSpanOnly checks that the level 0 files m names are those after the
+// last merged file that ends before the end, up to the end: the level 0
+// file of the end stays named, and no other is left once due.
+func endSpanOnly(t *testing.T, m history.Meta) {
+	t.Helper()
+	end := m.Head.End.TXID
+	var from uint64
+	for _, f := range m.Manifest.Files {
+		if f.Max < end {
+			from = max(from, f.Max+1)
+		}
+	}
+	for _, r := range m.Head.Runs {
+		if r.Empty() {
+			continue
+		}
+		if r.Lo != from || r.Hi != end {
+			t.Fatalf("the run %d to %d, want %d to %d (runs %v)", r.Lo, r.Hi, from, end, m.Head.Runs)
+		}
+	}
+}
+
 // levels counts the files of m by level, level 0 included.
 func levels(m history.Meta) map[int]int {
 	out := map[int]int{}
@@ -304,18 +326,18 @@ func TestRestorePrecision(t *testing.T) {
 	}
 	// A day later: the L1 files of the first hour went, those of the
 	// second stay. The L2 of the end of the second hour was made as the
-	// loop ended, and its L1 files go 24 hours after that.
+	// loop ended, and its L1 files go 24 hours after that. The level 0
+	// files left are those after the last merged file before the end: the
+	// level 0 file of the end stays named.
 	for range 23 {
 		m.clock.Add(time.Hour)
 		m.maintain()
 	}
 	m.clock.Add(30 * time.Minute)
 	m.maintain()
-	lv := levels(meta(t, m.cfg))
-	t.Logf("a day later, files by level %v", lv)
-	if lv[0] != 0 {
-		t.Fatalf("%d level 0 files a day later", lv[0])
-	}
+	v := meta(t, m.cfg)
+	t.Logf("a day later, files by level %v", levels(v))
+	endSpanOnly(t, v)
 	for d := 65 * time.Minute; d < 2*time.Hour; d += 4 * time.Minute {
 		at(start.Add(d), time.Minute+step)
 	}
@@ -744,8 +766,11 @@ func TestLatePassKeepsWayIntoRun(t *testing.T) {
 	if p := reported.Load(); p != nil {
 		t.Fatal(*p)
 	}
+	// The level 0 file of the end stays named, and with the run starting
+	// inside the L2, the L1 files under it stay too.
 	v = meta(t, m.cfg)
-	if lv := levels(v); lv[history.L1] != 0 || lv[0] != 0 {
+	endSpanOnly(t, v)
+	if lv := levels(v); lv[history.L1] != 2 || lv[0] != 1 {
 		t.Fatalf("files by level %v, runs %v", lv, v.Head.Runs)
 	}
 	m.restores(m.r.Status().Uploaded)
@@ -804,8 +829,17 @@ func TestIdle(t *testing.T) {
 	if made["/1/"] == 0 || made["/2/"] == 0 || made["/9/"] < 2 {
 		t.Fatalf("files made by level %v", made)
 	}
-	if v.Manifest.Files[0].Max == 1 {
-		t.Fatal("the first snapshot is still kept")
+	// Retention keeps one snapshot before the end: the newest snapshot is
+	// of the end, whose level 0 file stays named, and the files after the
+	// floor need one before them.
+	snaps := 0
+	for _, f := range v.Manifest.Files {
+		if f.Level == history.Snapshot && f.Max < v.Head.End.TXID {
+			snaps++
+		}
+	}
+	if snaps != 1 {
+		t.Fatalf("%d snapshots before the end %d kept", snaps, v.Head.End.TXID)
 	}
 	deleted := 0
 	cnt.puts.Range(func(k, _ any) bool {

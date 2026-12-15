@@ -110,6 +110,48 @@ func branch(t *testing.T, src, to string) {
 	}
 }
 
+// reencode writes the staged file to: src with its header changed by edit,
+// its pages and states as they are.
+func reencode(t *testing.T, src, to string, edit func(*lsr.Header)) {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := lsr.NewDecoder(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := d.Header()
+	edit(&h)
+	var out bytes.Buffer
+	enc, err := lsr.NewEncoder(&out, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		p, err := d.Next()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.WritePage(p.Pgno, p.Data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := d.Summary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Finish(s.Post.Sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(to, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // saveDB keeps the files of the database name, closed, and gives what
 // puts them back, as a power loss that keeps none of what came after, or a
 // copy put back, would.
@@ -595,4 +637,47 @@ func TestEmptyAtTNoOption(t *testing.T) {
 		t.Fatal(err)
 	}
 	sameAs(t, cfg, name)
+}
+
+// A restart after the replica idled past the merge of its level 0 files
+// and their 30 minutes, or past Retention, proves the staged file of its
+// end by its bytes: maintenance keeps the level 0 file of the end named.
+// No file goes aside, and the start goes on with no full copy.
+func TestRestartAfterIdleKeepsChainOrigin(t *testing.T) {
+	for _, idle := range []time.Duration{31 * time.Minute, 26 * time.Hour} {
+		t.Run(idle.String(), func(t *testing.T) {
+			m := newMaintained(t, testConfig(t))
+			for i := range 5 {
+				m.commit(i, time.Second)
+			}
+			end := m.r.Status().Uploaded
+			for passed := time.Duration(0); passed < idle; passed += time.Minute {
+				m.clock.Add(time.Minute)
+				m.maintain()
+			}
+			if err := m.r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var got events
+			r := newReplica(t, m.name, m.cfg.with(OnEvent(got.add)))
+			if n := r.c.FullCopies(); n != 0 {
+				t.Errorf("%d full copies", n)
+			}
+			if files := asideFiles(t, m.name); len(files) != 0 {
+				t.Errorf("moved aside: %v", files)
+			}
+			run(t, r.db, "INSERT INTO t VALUES (1)")
+			syncNow(t, r)
+			if got := r.Status().Uploaded; got != end+1 {
+				t.Errorf("the write after the restart is TXID %d, want %d", got, end+1)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(got.kinds(), EventMovedAside) {
+				t.Errorf("events %v", got.kinds())
+			}
+			sameAs(t, m.cfg, m.name)
+		})
+	}
 }
