@@ -314,7 +314,7 @@ type CutError struct {
 	Unstaged Loss
 	// Replica is the replica the TXIDs are of, and Generation the
 	// numbering: the times Damaged gave the TXIDs after a damaged file out
-	// again before the cut (Capturer.numbering).
+	// again in this run of the process before the cut (Capturer.numbering).
 	Replica    [16]byte
 	Generation int
 }

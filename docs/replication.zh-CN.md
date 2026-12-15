@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 2c29c8febe25
+translatedFrom: f599e512c086
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -152,7 +152,7 @@ err := replica.Start(ctx, db, store, replica.AlwaysTakeOver())
 - **写入从不等 S3。** 提交先复制进数据库旁边的暂存目录（`app.db-replica/`），再在后台上传。存储慢了或断了，写入既不变慢也不会失败。
 - **数据库保持 WAL 模式，检查点由复制器来做。** 复制运行期间，`PRAGMA wal_checkpoint`、设置 `wal_autocheckpoint`、WAL 以外的 `journal_mode` 和 `locking_mode=EXCLUSIVE` 都会报错，`Start` 之前就打开的连接和之前准备好的语句也一样。WAL 每增长 4000 帧（4 KiB 页约 16 MB），复制器做一次检查点。WAL 超过 `_wal_limit`（默认 64 MiB）后，检查点最多等读者 100 ms，好让 WAL 从头开始，和驱动对没开复制的数据库做的一样（[architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)）。读事务还在用的帧会留着，所以一个永远不结束的读会让 WAL 变长。复制器自己从这一次读 WAL 到下一次读之间一直开着一个读事务，这样帧在暂存之前不会离开 WAL。WAL 超过 `_wal_limit`、要等读者时，等所有帧都写回库文件，它把这个读事务换成一个只读库文件的读事务，暂存停下期间也不开，所以它不会挡着 WAL 从头开始。做整库拷贝时复制器会像别的读者一样把整个库读一遍，这期间的写入会让 WAL 变长。
 - **别的程序做检查点也丢不了变化。** 别的进程（比如 sqlite3 命令行或别的程序）的写入会和别的一起暂存、上传。因为复制器开着那个读事务，它们做的检查点只能把复制器已经暂存的帧写回库文件，WAL 也只有在里面的内容全都暂存过时才能从头开始。所以在那边跑 `PRAGMA wal_checkpoint(TRUNCATE)` 或 `(RESTART)` 通常会报 busy。只有复制器刚把整个 WAL 写回库文件、之后还没有新的写入时它才会成功，这时什么都不会丢：WAL 里的每个变化都已经暂存过了。如果复制器还是发现 WAL 的变化有它没看到的，它会暂存一份整库，并报告出来（`EventFullCopy`）。数据不会丢，但整个文件得重新上传一次。即便这样，也不要让别的程序对复制中的库做检查点：在一种很少见的先后顺序下，别的进程的检查点可能让复制器暂存一个从没存在过的状态。
-- **WAL 或数据库同步失败要传一份整库。** 在 linux 和 darwin 上，两种失败都会停掉 WAL（[architecture.zh-CN.md](architecture.zh-CN.md#wal-或数据库同步失败时)）。`synchronous=NORMAL` 下 WAL 同步失败时，驱动把上次同步成功之后的提交从 WAL 里截掉，和断电一样：`synchronous=NORMAL` 允许丢掉最后几次提交，`FULL` 不会，因为每次提交返回前都已经同步过。库现在的样子仍然算数：WAL 恢复后，复制器把它作为一份整库暂存在已经暂存的文件后面，写入和复制照常继续。截掉了提交时，`OnEvent` 收到 `EventFullCopy`，带一个 `*replica.CutError`，`Status.Err` 也给出它，直到下一次上传。它的 `Staged` 说截掉的提交里有没有已经暂存的：有的话副本里有它们，在 `Retention` 保留期内可以按 TXID（`From` 到 `To`）恢复。它的 `Unstaged` 说有没有截掉还没暂存的提交，这些哪个副本里都没有。哪一项驱动分不出截掉了什么，哪一项就是 `replica.MaybeLost`。`Replica` 和 `Generation` 说这些 TXID 是哪个副本、哪一套编号的：暂存文件坏了、驱动把它和之后的 TXID 重新分给新暂存的内容时（见下一条），`Generation` 加一，在那之前是 0。windows 上驱动保留 SQLite 自己的做法，不会停掉 WAL。
+- **WAL 或数据库同步失败要传一份整库。** 在 linux 和 darwin 上，两种失败都会停掉 WAL（[architecture.zh-CN.md](architecture.zh-CN.md#wal-或数据库同步失败时)）。`synchronous=NORMAL` 下 WAL 同步失败时，驱动把上次同步成功之后的提交从 WAL 里截掉，和断电一样：`synchronous=NORMAL` 允许丢掉最后几次提交，`FULL` 不会，因为每次提交返回前都已经同步过。库现在的样子仍然算数：WAL 恢复后，复制器把它作为一份整库暂存在已经暂存的文件后面，写入和复制照常继续。截掉了提交时，`OnEvent` 收到 `EventFullCopy`，带一个 `*replica.CutError`，`Status.Err` 也给出它，直到下一次上传。它的 `Staged` 说截掉的提交里有没有已经暂存的：有的话副本里有它们，在 `Retention` 保留期内可以按 TXID（`From` 到 `To`）恢复。它的 `Unstaged` 说有没有截掉还没暂存的提交，这些哪个副本里都没有。哪一项驱动分不出截掉了什么，哪一项就是 `replica.MaybeLost`。`Replica` 和 `Generation` 说这些 TXID 是哪个副本、哪一套编号的：暂存文件坏了、驱动把它和之后的 TXID 重新分给新暂存的内容时（见下一条），`Generation` 加一。它只在进程的一次运行里数：进程启动时是 0，所以两次运行各自的报告可能 `Generation` 相同，同样的 TXID 却是不同的状态。windows 上驱动保留 SQLite 自己的做法，不会停掉 WAL。
 - **暂存文件在本机磁盘上坏了要传一份整库。** 每个暂存文件读出来上传时，都要和写它时算的校验和对一遍。对不上的从不上传：库现在的样子作为整库拷贝顶替它传上去，`OnEvent` 收到带原因的 `EventFullCopy`（`Status.FullCopies` 也会计数）。坏了的文件和它之后暂存的文件挪进 `app.db-replica/aside/`（`EventMovedAside`），从不删除，它们的 TXID 重新分给之后暂存的内容。如果 WAL 同步失败截掉过这些文件里暂存的提交，整库的原因里会带着编号写明它们：库丢了它们，只有挪到旁边的文件里还有。数据不会丢，但会改动文件字节的磁盘已经在坏了：换掉它。
 - **别的机器接手了副本**（见[被接手](#被接手)），或者副本的头对象没了，写入就永久停下：这个进程里对这个库的每次写都报 `replica.ErrStopped`，读照常。只有新进程才能再写。
 - **同一时刻只有一个进程上传同一个数据库文件**（见[几个进程](#同一台机器上的几个进程)），一个进程里每个文件也只能 `Start` 一次：同一进程里的第二次会失败。

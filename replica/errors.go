@@ -238,11 +238,13 @@ type CutError struct {
 	// Replica is the ID of the replica the TXIDs are of, as in
 	// EventNewReplica.
 	Replica string
-	// Generation is the numbering the TXIDs are of: 0 at first, and one
-	// more each time a staged file was found damaged before its upload,
-	// whose TXID and those after it were then given out again to the
-	// states staged since (EventFullCopy says each time). A TXID of
-	// another generation names another state.
+	// Generation is the numbering the TXIDs are of, counted within one
+	// run of the process: 0 when the process starts, and one more each
+	// time a staged file was found damaged before its upload, whose TXID
+	// and those after it were then given out again to the states staged
+	// since (EventFullCopy says each time). A TXID of another generation
+	// names another state. Two reports of two runs may give the same
+	// Generation for TXIDs that name different states.
 	Generation int
 }
 
