@@ -292,9 +292,10 @@ func TestCheckNextAdoptTail(t *testing.T) {
 		"the start mark from the epoch of the head before": {objs: objs, next: func(m *Meta) {
 			m.Head.Marks[len(m.Head.Marks)-1].Start.From = 2
 		}},
-		"the run left open": {objs: objs, next: func(m *Meta) { m.Head.Runs = append(m.Head.Runs, Run{Epoch: 2}) }},
-		"a file named":      {objs: objs, next: func(m *Meta) { addFiles(m, file(2, L1, 121, 180, 7)) }},
-		"a new manifest":    {objs: objs, next: func(m *Meta) { rename(m) }},
+		"the run left open":       {objs: objs, next: func(m *Meta) { m.Head.Runs = append(m.Head.Runs, Run{Epoch: 2}) }},
+		"a file named":            {objs: objs, next: func(m *Meta) { addFiles(m, file(2, L1, 121, 180, 7)) }},
+		"a new manifest":          {objs: objs, next: func(m *Meta) { rename(m) }},
+		"the end at another time": {objs: objs, next: func(m *Meta) { m.Head.End.Time++ }},
 	} {
 		n := good.clone()
 		if c.next != nil {
