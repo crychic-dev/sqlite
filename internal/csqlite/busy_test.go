@@ -122,3 +122,34 @@ func TestSleepReservesTheWriteLock(t *testing.T) {
 		t.Fatalf("b with no sleep set on a: %v", err)
 	}
 }
+
+// With a database attached, the sleep reserves nothing: SQLite may be trying
+// to start a read of the attached one, whose wal-index another process is
+// still setting up, and the lock of main would then keep the other writers
+// of main out for a read of another file.
+func TestSleepWithAnAttachedDatabaseReservesNothing(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "r.db")
+	a, b := open(t, name), open(t, name)
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, `CREATE TABLE t(x)`, `SELECT * FROM t`} {
+		if err := a.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.Exec(`ATTACH '` + filepath.Join(dir, "other.db") + `' AS other`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Exec(`CREATE TABLE other.u(x)`); err != nil {
+		t.Fatal(err)
+	}
+	reserved := false
+	a.SetSleep(func(d time.Duration, reserve func() bool) { reserved = reserve() })
+	host_sleep(a.sp, 39)
+	if reserved {
+		a.DropReservedWriteLock()
+		t.Fatal("the sleep reserved the write lock of main with a database attached")
+	}
+	if err := b.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+		t.Fatalf("b: %v", err)
+	}
+}

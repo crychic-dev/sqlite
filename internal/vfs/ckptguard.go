@@ -189,9 +189,10 @@ func (f *File) ReserveWriteLock() bool {
 	return true
 }
 
-// MapsShm says whether the File has its wal-index mapped. Only the goroutine
-// that runs the C of the File's connection may call it.
-func (f *File) MapsShm() bool { return f.shm != nil }
+// IsDatabase says whether the File is a database: the main one of a
+// connection or one it attached, and not a journal, a WAL or a temporary
+// file.
+func (f *File) IsDatabase() bool { return !f.noLock }
 
 // DropReservedWriteLock lets go of the lock ReserveWriteLock took, when
 // SQLite did not take it. Only the goroutine that runs the C of the File's

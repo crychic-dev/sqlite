@@ -128,14 +128,17 @@ func host_sleep(sp, us uintptr) {
 // the goroutine that called SQLite, inside the call.
 type SleepFunc func(d time.Duration, reserve func() bool)
 
-// reserveWrite reserves WAL_WRITE_LOCK of the one database of the
-// connection that has a wal-index, and reports whether it did. With
-// several, which one SQLite tries to read is not known here, and it
-// reserves none.
+// reserveWrite reserves WAL_WRITE_LOCK of the database of the connection,
+// and reports whether it did. SQLite does not say which database it tries
+// to read: with another one attached, it may be that one, whose wal-index
+// another process is still setting up, and the reserve of main would keep
+// the writers of main out for a read of another file. So a connection with
+// a database attached reserves nothing, as one whose database has no
+// wal-index yet (vfs.File.ReserveWriteLock).
 func (st *stack) reserveWrite() bool {
 	var f *vfs.File
 	for _, h := range st.open {
-		if g := files.get(h); g.MapsShm() {
+		if g := files.get(h); g.IsDatabase() {
 			if f != nil {
 				return false
 			}
