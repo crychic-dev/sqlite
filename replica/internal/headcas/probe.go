@@ -134,7 +134,12 @@ func (s *starter) cleanProbes(ctx context.Context, current history.ID) {
 	}
 }
 
-type prober struct{ c *Committer }
+// prober runs the steps of the probe. body is the store again, for the
+// step of P5, which needs more of it than Store.
+type prober struct {
+	c    *Committer
+	body bodyStore
+}
 
 // errBroken is a step whose answer breaks the rules.
 func broken(format string, args ...any) error {
@@ -246,4 +251,52 @@ func (p prober) matchWrong(ctx context.Context, key string) error {
 		return refused(err, "412 to If-Match of another ETag")
 	}
 	return nil
+}
+
+// bodyStore is what the step of P5 needs of the store besides
+// Store. *s3.Client has these methods, and so has the store in memory of
+// the tests.
+type bodyStore interface {
+	GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) (body []byte, newETag string, modified bool, err error)
+}
+
+// probeRead is the most a step reads of an object of the probe.
+const probeRead = 1 << 10
+
+// conditionalGet (P5): a new key, read once (which fills a cache, if one
+// is in front), then written over with If-Match. A GET with If-None-Match
+// of the first ETag must give the object written, with its ETag. A 304,
+// the first ETag or bytes, or a 4xx is ErrStaleReads: a check of the head
+// would read an old one.
+func (p prober) conditionalGet(ctx context.Context, key string) error {
+	e1, err := p.created(ctx, key, false)
+	if err != nil {
+		return err
+	}
+	if _, _, err := p.c.cfg.Store.GetObject(ctx, key, probeRead); err != nil {
+		return stale(err, "a read of the object written")
+	}
+	e2, err := p.put(ctx, key, "2", s3.PutOptions{IfMatch: new(e1)})
+	if err != nil {
+		return refused(err, "a write with If-Match of the ETag of the object taken")
+	}
+	b, etag, modified, err := p.body.GetObjectIfNoneMatch(ctx, key, e1, probeRead)
+	switch {
+	case err != nil:
+		return stale(err, "a GET with If-None-Match of the ETag before a write")
+	case !modified:
+		return fmt.Errorf("%w: a GET with If-None-Match of the ETag before a write answered 304", ErrStaleReads)
+	case etag != e2 || string(b) != "2":
+		return fmt.Errorf("%w: a GET with If-None-Match of the ETag before a write gave %q of ETag %s, the write made %s", ErrStaleReads, b, etag, e2)
+	}
+	return nil
+}
+
+// stale is the error of a read of the step of P5 that failed: one that
+// may pass (no answer, 5xx, 429) as it is, any other ErrStaleReads.
+func stale(err error, what string) error {
+	if s3.Retryable(err) || errors.Is(err, ErrSlowDown) || status(err) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %w", ErrStaleReads, what, err)
 }

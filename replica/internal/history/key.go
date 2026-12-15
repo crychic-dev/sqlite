@@ -45,10 +45,12 @@ const (
 	ProbeMatchMissing = "match-missing" // If-Match on a key that is not there
 	ProbeMatchRight   = "match-right"   // If-Match with the right ETag
 	ProbeMatchWrong   = "match-wrong"   // If-Match with a wrong ETag
+	ProbeGetChanged   = "get-changed"   // a conditional GET after a write sees it (P5)
 )
 
 // ProbeSteps are the steps of the probe.
-var ProbeSteps = []string{ProbePut, ProbeMultipart, ProbeMatchMissing, ProbeMatchRight, ProbeMatchWrong}
+var ProbeSteps = []string{ProbePut, ProbeMultipart, ProbeMatchMissing, ProbeMatchRight, ProbeMatchWrong,
+	ProbeGetChanged}
 
 // Layout gives the keys of one replica.
 type Layout struct {

@@ -169,6 +169,11 @@ var (
 	// found by the probe or by two 412 answers to a write over the ETag
 	// the head still has. The writer stops.
 	ErrNoConditionalWrites = errors.New("headcas: the store does not keep conditional writes")
+	// ErrStaleReads: the probe read an object with If-None-Match of the
+	// ETag it had before a write, and the store did not give the object
+	// written: a cache in front of it, or a store that does not answer
+	// conditional reads. A check of the head would read an old one.
+	ErrStaleReads = errors.New("headcas: a conditional read of the store gave an old version")
 	// ErrSlowDown: the probe got 429 at a step four times in a row. The
 	// store limits the rate, which passes: start again later.
 	ErrSlowDown = errors.New("headcas: the store is limiting the rate of requests")

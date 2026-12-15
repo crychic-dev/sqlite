@@ -8,12 +8,14 @@ package headcas
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3"
 	"github.com/liustack/sqlite/replica/internal/s3mem"
 )
 
@@ -152,6 +154,114 @@ func TestProbeNoAnswer(t *testing.T) {
 					t.Errorf("%s, write %d, %+v: left %v", step, nth, f, got)
 				}
 			}
+		}
+	}
+}
+
+// probeKey is a key of the step step of a probe of the test.
+func probeKey(step string) string {
+	return history.ProbeKey(testPath, newID(), newID(), step)
+}
+
+// newProber is a prober on the store of e.
+func newProber(e *env) prober {
+	return prober{c: &Committer{cfg: e.config("a")}, body: e.store}
+}
+
+// P5: a store whose conditional reads see the object written last passes,
+// one with a cache in front fails with ErrStaleReads. A read that gets no
+// answer or a 5xx says nothing: the step may pass on a new key.
+func TestProbeConditionalGet(t *testing.T) {
+	e := newEnv(t)
+	p := newProber(e)
+	ctx := context.Background()
+	if err := p.conditionalGet(ctx, probeKey(history.ProbeGetChanged)); err != nil {
+		t.Fatal(err)
+	}
+
+	e.store.SetModes(s3mem.Modes{Cache: true})
+	err := p.conditionalGet(ctx, probeKey(history.ProbeGetChanged))
+	if !errors.Is(err, ErrStaleReads) || mayPass(err) {
+		t.Errorf("a cache in front: %v, want ErrStaleReads", err)
+	}
+	e.store.SetModes(s3mem.Modes{})
+
+	for _, f := range []s3mem.Fault{
+		{Action: s3mem.Drop},
+		{Action: s3mem.Fail, Status: 503, Code: "ServiceUnavailable"},
+	} {
+		e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+			if r.Op == "GET" && r.ETag != "" {
+				return f
+			}
+			return s3mem.Fault{}
+		})
+		if err := p.conditionalGet(ctx, probeKey(history.ProbeGetChanged)); err == nil || !mayPass(err) {
+			t.Errorf("%+v: %v, want an error that may pass", f, err)
+		}
+	}
+	// A 4xx to a conditional read: the store does not answer it as it must.
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		if r.Op == "GET" && r.ETag != "" {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 400, Code: "InvalidArgument"}
+		}
+		return s3mem.Fault{}
+	})
+	if err := p.conditionalGet(ctx, probeKey(history.ProbeGetChanged)); !errors.Is(err, ErrStaleReads) || mayPass(err) {
+		t.Errorf("a 400 to a conditional read: %v, want ErrStaleReads", err)
+	}
+}
+
+// liar is a store that answers a conditional GET with the bytes or the
+// ETag of the version before.
+type liar struct {
+	*s3mem.Store
+	oldGet   string               // "body", "etag" or "both": what a conditional GET gives of the version before
+	previous map[string][2]string // the body and ETag each key had
+}
+
+func (s *liar) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
+	if b, etag, ok := s.Store.Object(key); ok {
+		s.previous[key] = [2]string{string(b), etag}
+	}
+	return s.Store.PutObject(ctx, key, body, size, opt)
+}
+
+func (s *liar) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) ([]byte, string, bool, error) {
+	b, now, modified, err := s.Store.GetObjectIfNoneMatch(ctx, key, etag, limit)
+	p := s.previous[key]
+	if s.oldGet == "body" || s.oldGet == "both" {
+		b = []byte(p[0])
+	}
+	if s.oldGet == "etag" || s.oldGet == "both" {
+		now = p[1]
+	}
+	return b, now, modified, err
+}
+
+// Answers no store should give fail the step: a conditional GET of the
+// version before with 200.
+func TestProbeLiars(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		liar liar
+		step func(prober, context.Context, string) error
+		key  string
+		want error
+	}{
+		{"200 of the version before", liar{oldGet: "both"}, prober.conditionalGet, history.ProbeGetChanged, ErrStaleReads},
+		{"200 of the ETag before", liar{oldGet: "etag"}, prober.conditionalGet, history.ProbeGetChanged, ErrStaleReads},
+		{"200 of the bytes before", liar{oldGet: "body"}, prober.conditionalGet, history.ProbeGetChanged, ErrStaleReads},
+	} {
+		e := newEnv(t)
+		l := tc.liar
+		l.Store, l.previous = e.store, map[string][2]string{}
+		cfg := e.config("a")
+		cfg.Store = &l
+		p := prober{c: &Committer{cfg: cfg}, body: &l}
+		if err := tc.step(p, ctx, probeKey(tc.key)); !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
 		}
 	}
 }
