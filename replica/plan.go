@@ -112,7 +112,7 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 			return 0, fmt.Errorf("replica: the start of %s found %v", r.name, v.next)
 		},
 	}
-	opt := headcas.Options{TakeOver: r.opt.takeOver, AcceptLocal: r.opt.acceptLocal, AlwaysTakeOver: r.opt.alwaysTakeOver}
+	opt := headcas.Options{TakeOver: r.opt.takeOver, AcceptLocal: r.opt.acceptLocal, AlwaysTakeOver: r.opt.alwaysTakeOver, Outcome: r.outcome}
 	r.wall = r.sched.now()
 	started, err := headcas.Start(ctx, r.headConfig(), local, opt, func(ctx context.Context, layout history.Layout) (history.Meta, error) {
 		return r.create(ctx, l, layout)

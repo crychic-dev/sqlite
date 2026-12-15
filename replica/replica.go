@@ -235,13 +235,16 @@ type State struct {
 
 // A replicator copies one database file to S3.
 type replicator struct {
-	opt    options
-	store  Store
-	client storeAPI
-	path   string // of the replica in the bucket
-	name   string // the database, as SQLite names it
-	file   os.FileInfo
-	c      *capture.Capturer
+	opt options
+	// outcome, of the replicator Start runs, is what its start did to
+	// the head: nil for a takeover in the background.
+	outcome *headcas.Outcome
+	store   Store
+	client  storeAPI
+	path    string // of the replica in the bucket
+	name    string // the database, as SQLite names it
+	file    os.FileInfo
+	c       *capture.Capturer
 	// lk is the lock of the staging folder, which this process holds.
 	lk *capture.StagingLock
 	// schema gives a connection the functions and collations of db, for
@@ -336,6 +339,8 @@ type node struct {
 	unbind func()
 	// events gives OnEvent the events of the database, until close.
 	events *notifier
+	// outcome is what the Start of n did to the head, for its error.
+	outcome *headcas.Outcome
 
 	stop   context.Context // done once db.Close starts
 	cancel context.CancelFunc
@@ -401,6 +406,12 @@ func (n *node) holder() *replicator {
 // Start also fails for a database whose writes stopped in this process
 // (ErrStopped): only a new process starts it again.
 //
+// Every error of Start is a *StartError, whose Fenced says whether this
+// machine changed the head of the replica: HeadNotWritten when it never
+// sent a write of the head, HeadWritten when one landed, and
+// HeadMaybeWritten when one may have landed, or may still. errors.Is and
+// errors.As find the error under it.
+//
 // ctx bounds the requests, the restore, and the waits for the write lock
 // and for the process that replicates.
 func Start(ctx context.Context, db *sql.DB, store Store, opts ...Option) error {
@@ -411,6 +422,24 @@ func Start(ctx context.Context, db *sql.DB, store Store, opts ...Option) error {
 // start is Start. It returns the replicator when this process replicates,
 // nil when another does.
 func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replicator, error) {
+	var name string
+	var out headcas.Outcome
+	r, err := startOutcome(ctx, db, store, opts, &name, &out)
+	if err == nil {
+		return r, nil
+	}
+	if name == "" {
+		// It failed before it found the database: the state file of the
+		// head says whether a start before left a write on its way. A
+		// database it cannot find has none it can read.
+		name, _, _, _ = bind(ctx, db)
+	}
+	return nil, startError(err, name, out)
+}
+
+// startOutcome is start, which sets name once it found the database, and
+// out with what it did to the head.
+func startOutcome(ctx context.Context, db *sql.DB, store Store, opts []Option, nameOut *string, out *headcas.Outcome) (*replicator, error) {
 	o := options{syncInterval: time.Second, retention: 24 * time.Hour, stagingLimit: 1 << 30}
 	for _, opt := range opts {
 		opt(&o)
@@ -432,6 +461,7 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if err != nil {
 		return nil, err
 	}
+	*nameOut = name
 	if err := replhook.Stopped(name); err != nil {
 		return nil, fmt.Errorf("replica: %s: writes to it stopped in this process, and only a new process starts its replication again: %w", name, err)
 	}
@@ -460,7 +490,7 @@ func start(ctx context.Context, db *sql.DB, store Store, opts []Option) (*replic
 	if twice {
 		return nil, fmt.Errorf("replica: %s is replicated already, through another sql.DB: call replica.Start once for each database file", name)
 	}
-	n := &node{db: db, name: name, schema: schema, file: file, store: store, opt: o, waited: make(chan struct{}), setup: make(chan struct{})}
+	n := &node{db: db, name: name, schema: schema, file: file, store: store, opt: o, outcome: out, waited: make(chan struct{}), setup: make(chan struct{})}
 	n.stop, n.cancel = context.WithCancel(context.Background())
 	if o.boundHook != nil {
 		o.boundHook()
@@ -521,6 +551,7 @@ func (n *node) begin(ctx context.Context) error {
 	switch {
 	case err == nil:
 		r := n.newReplicator()
+		r.outcome = n.outcome
 		if err := r.open(ctx, lk); err != nil {
 			return err
 		}

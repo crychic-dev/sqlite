@@ -32,6 +32,34 @@ type Options struct {
 	// AlwaysTakeOver takes over with no token when the local database is
 	// empty, for a machine that restores at each start.
 	AlwaysTakeOver bool
+	// Outcome, when not nil, is filled with what the start did to the
+	// head, whether it fails or not: Fenced reads it.
+	Outcome *Outcome
+}
+
+// Outcome is what one start did to the head, as far as the state file
+// does not say it (design 6.6, table five).
+type Outcome struct {
+	// Confirmed says a write of the head of this disk landed, as this
+	// start found: one it sent and confirmed, or one a start before sent
+	// that it read as the head.
+	Confirmed bool
+	// Sent says a write this start sent may still land: it is neither
+	// confirmed nor settled as one that never lands.
+	Sent bool
+}
+
+// Fenced is table five for a start that did o, with the state file at
+// path as it is now: whether the start changed the head. An empty path
+// is a state file that cannot be read.
+func Fenced(path string, o Outcome) (history.Fenced, error) {
+	in := history.FencedIn{Confirmed: o.Confirmed, Sent: o.Sent}
+	if path != "" {
+		st, _, err := LoadState(path)
+		in.Readable = err == nil
+		in.Pending = len(st.Attempts) > 0 || len(st.Others) > 0
+	}
+	return history.Decide(in)
 }
 
 // Local is what Start needs to know of the local database.
@@ -130,7 +158,15 @@ func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create)
 			return nil, err
 		}
 	}
-	s := &starter{c: &Committer{cfg: cfg, st: st, dropped: map[history.Key]bool{}}, local: l, opt: opt, create: create}
+	out := opt.Outcome
+	if out == nil {
+		out = new(Outcome)
+	}
+	s := &starter{c: &Committer{cfg: cfg, st: st, dropped: map[history.Key]bool{}}, local: l, opt: opt, create: create, out: out}
+	defer func() {
+		// What this start sent and did not settle is pending.
+		out.Sent = len(s.c.pending) > 0
+	}()
 	return s.run(ctx)
 }
 
@@ -139,6 +175,7 @@ type starter struct {
 	local  Local
 	opt    Options
 	create Create
+	out    *Outcome
 	probed bool
 	// made says this start made the write that makes the head (newReplica),
 	// with the objects it names: not one a start before recorded, of this
@@ -366,10 +403,15 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 		case bytes.Equal(got, raw):
 			return s.created(getag)
 		}
-		// Another writer made the head first. The write of this one can
-		// land only where the head is gone, and a head gone from a path
-		// that had one is ErrHeadMissing, not a reason to send this write
-		// again: the state file forgets it. Its objects stay.
+		// Another writer made the head first, or wrote over the head
+		// this write made: a head of the replica this disk was making is
+		// one that write made, the only one that names its ID. The write
+		// can land only where the head is gone, and a head gone from a
+		// path that had one is ErrHeadMissing, not a reason to send this
+		// write again: the state file forgets it. Its objects stay.
+		if h, err := history.DecodeHead(got); err == nil && h.Replica == c.pending[0].meta.Head.Replica {
+			s.out.Confirmed = true
+		}
 		c.st.Creating, c.st.Base, c.st.Attempts = nil, nil, nil
 		c.pending = nil
 		if err := SaveState(c.cfg.StateFile, c.st); err != nil {
@@ -384,6 +426,7 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 func (s *starter) created(etag string) (*Started, []byte, string, error) {
 	c := s.c
 	c.confirm(0, etag)
+	s.out.Confirmed = true
 	h := c.base.Head
 	c.st.URL, c.st.Replica, c.st.Creating = c.cfg.URL, h.Replica, nil
 	c.st.Epoch, c.st.End = 1, h.End.TXID
@@ -418,6 +461,20 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if i := slices.IndexFunc(st.Others, func(a Attempt) bool { return a.URL == c.cfg.URL && bytes.Equal(a.Raw, raw) }); i >= 0 {
 		restart = true
 		c.st.Others = slices.Delete(slices.Clone(st.Others), i, i+1)
+	}
+	// The head is a write of this disk that landed: whatever this start
+	// does next, the disk wrote it.
+	landed := restart && !atBase
+	if landed {
+		s.out.Confirmed = true
+	}
+	// The writes the head proves can never land are settled (design 6.6,
+	// the fourth way), and the state file says so at once, so that a
+	// failure of this start does not count them. When it cannot be
+	// written, the next start settles them again: it only ever says more
+	// is unknown.
+	if c.dropNeverLands(h) {
+		_ = SaveState(c.cfg.StateFile, c.st)
 	}
 	// Table two: a head this disk wrote goes on (with a head written in
 	// every round, the tail after it is empty), another only with a token
@@ -466,11 +523,15 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		// The writes recorded are of the replica or URL before.
 		c.stash()
 		c.st.URL, c.st.Replica, c.st.Epoch, c.st.End = c.cfg.URL, h.Replica, 0, 0
-	} else if restart && !atBase {
+	} else if landed {
 		// The head is a write a process of this disk sent: confirmed now,
-		// and the state file gets its end with the next write, which
-		// no longer keeps the write among the attempts.
+		// and the state file gets its end with the next write. It settles
+		// every write over the base before it (design 4.5).
 		c.st.Epoch, c.st.End = h.Epoch, h.End.TXID
+		c.st.Attempts = nil
+	}
+	if landed {
+		c.settleOthers()
 	}
 	if cr := c.st.Creating; cr != nil && cr.URL == c.cfg.URL {
 		c.st.Creating = nil
@@ -488,6 +549,7 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		}
 		switch r.kind {
 		case confirmed:
+			s.out.Confirmed = true
 			return &Started{Committer: c, Mode: mode, TookOver: tookOver}, nil
 		case previous:
 			// A write of a process before landed: the head is this disk's.

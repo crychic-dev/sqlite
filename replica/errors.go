@@ -19,8 +19,10 @@ import (
 var (
 	// ErrOtherWriter is under the error of Start when another machine
 	// writes the replica, or wrote it last, and this one is not told to
-	// take it over (TakeOver, AlwaysTakeOver). Start wrote nothing to the
-	// store. The error is an *OtherWriterError, with the token.
+	// take it over (TakeOver, AlwaysTakeOver). The error of Start is a
+	// *StartError, whose Fenced says whether this machine changed the head
+	// (HeadNotWritten when it never sent a write of it), over an
+	// *OtherWriterError, with the token.
 	ErrOtherWriter = errors.New("replica: another machine writes this replica")
 	// ErrTakenOver is under the error of a replicator another machine
 	// took the replica over from, with a token or AlwaysTakeOver: it
@@ -42,8 +44,9 @@ var (
 	// replica over with a database that is not where the replica ends, nor
 	// goes on from there, as an old disk image, or when another program
 	// wrote to an empty database while Start restored the replica into it.
-	// Start wrote nothing to the store. The error is a *DivergedError, with
-	// the token that puts the database after the replica (AcceptLocal). On
+	// The error of Start is a *StartError, whose Fenced says whether this
+	// machine changed the head, over a *DivergedError, with the token that
+	// puts the database after the replica (AcceptLocal). On
 	// the machine that writes the replica, such a database goes after the
 	// end as a full copy instead.
 	ErrDiverged = errors.New("replica: the database and the replica went apart")
@@ -269,6 +272,79 @@ func when(t time.Time) string {
 		return "no time known"
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+// A StartError is every error of Start. Fenced says whether the Start
+// changed the head of the replica, which stops the machine that wrote it
+// before at its next write. errors.Is and errors.As find the error under
+// it (Err), such as an *OtherWriterError.
+type StartError struct {
+	Fenced Fenced
+	Err    error
+}
+
+// Fenced says whether a Start changed the head of the replica (StartError).
+type Fenced int
+
+const (
+	// HeadNotWritten: the Start changed no head, and no write of the head
+	// this machine sent is on its way.
+	HeadNotWritten Fenced = iota + 1
+	// HeadWritten: a write of the head of this machine landed. Another
+	// machine that wrote the replica before stops at its next write
+	// (ErrTakenOver).
+	HeadWritten
+	// HeadMaybeWritten: a write of the head of this machine may have
+	// landed, or may still land, such as one that got no answer: the
+	// machine that wrote the replica before may have stopped.
+	HeadMaybeWritten
+)
+
+func (f Fenced) String() string {
+	switch f {
+	case HeadNotWritten:
+		return "head not written"
+	case HeadWritten:
+		return "head written"
+	case HeadMaybeWritten:
+		return "head maybe written"
+	}
+	return fmt.Sprintf("Fenced(%d)", int(f))
+}
+
+func (e *StartError) Error() string {
+	switch e.Fenced {
+	case HeadWritten:
+		return fmt.Sprintf("%v (this machine wrote the head of the replica: a machine that wrote it before stops its writes)", e.Err)
+	case HeadMaybeWritten:
+		return fmt.Sprintf("%v (this machine may already have changed the head of the replica, and the machine that wrote it before may have stopped its writes)", e.Err)
+	}
+	return e.Err.Error()
+}
+
+func (e *StartError) Unwrap() error { return e.Err }
+
+// startError is err of a Start, which did o to the head of the database
+// name ("" when not known), as a *StartError (design 6.6, table five).
+func startError(err error, name string, o headcas.Outcome) error {
+	path := ""
+	if name != "" {
+		path = headState(name)
+	}
+	f, ferr := headcas.Fenced(path, o)
+	switch {
+	case ferr != nil:
+	case f == history.FencedNot:
+		return &StartError{Fenced: HeadNotWritten, Err: err}
+	case f == history.FencedWrote:
+		return &StartError{Fenced: HeadWritten, Err: err}
+	case f == history.FencedMaybe:
+		return &StartError{Fenced: HeadMaybeWritten, Err: err}
+	default:
+		ferr = fmt.Errorf("replica: table five gave %v", f)
+	}
+	// A bug of table five: what the Start did is not known.
+	return &StartError{Fenced: HeadMaybeWritten, Err: errors.Join(err, ferr)}
 }
 
 // A StoppedError is the error of a write to a database whose replicator

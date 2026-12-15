@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 5693c6fc7106
+translatedFrom: 53c24a520284
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -61,7 +61,7 @@ if err := replica.Start(ctx, db, replica.Store{URL: url}); err != nil {
 
 就这些：比不复制只多一行。库名只出现在打开它的那一行里，`db.Close()` 结束复制。打开数据库后马上调用 `Start`，放在迁移和 `queue.New` 之前：如果本进程的语句在它之前经这个驱动写过这个库文件，`Start` 会报错，这样顺序写错在程序第一次运行时就会暴露。算进去的是进程第一次打开这个文件以来、没在复制时的每一次写入，经任何一个 `*sql.DB`，包括已经关掉的，也包括 `db.Close` 结束复制之后、某个还在用的连接又写的：之后同一进程里再 `Start` 就会报错。DSN 里的 `PRAGMA` 设置，比如 `_pragma=user_version(3)`，不算写入。别的数据库的连接用 `ATTACH` 挂上这个文件、写完又 DETACH 的写入，检查不到。这个检查是为了在开发时抓住写错的顺序，不是用来保护数据的：一个进程只记得它见过被写的最近 1024 个文件，而在不记录文件创建时间的文件系统上（Linux 上有一些），改了名的文件，或者删掉后在原路径重建的文件，可能被当成另一个。`Start` 照样会核对它在库里看到的内容（[新机器](#新机器)）。
 
-每次 `Start` 都会核对存储守不守副本需要的条件写入（见[存储](#存储)），读一次副本的头对象（`<path>/head`，唯一一个说明副本里有什么的对象），再写它，从此这个进程就是它唯一的写者。存储连不上（指负责上传的进程，见[几个进程](#同一台机器上的几个进程)）、别的机器在写这份副本（`replica.ErrOtherWriter`，见[新机器](#新机器)）、接手副本的机器上的库不在副本的末尾（`replica.ErrDiverged`，见[下文](#库和副本走岔了时)）、库不在 WAL 模式（比如用 `_pragma=journal_mode(delete)` 打开的，`sqlite.Open` 和 `sql.Open` 默认用 WAL）、内存库或只读打开的库，`Start` 都会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。因为别的机器在写副本、或者因为接手时库不在副本的末尾而失败的 `Start`，什么都没写进存储。
+每次 `Start` 都会核对存储守不守副本需要的条件写入（见[存储](#存储)），读一次副本的头对象（`<path>/head`，唯一一个说明副本里有什么的对象），再写它，从此这个进程就是它唯一的写者。存储连不上（指负责上传的进程，见[几个进程](#同一台机器上的几个进程)）、别的机器在写这份副本（`replica.ErrOtherWriter`，见[新机器](#新机器)）、接手副本的机器上的库不在副本的末尾（`replica.ErrDiverged`，见[下文](#库和副本走岔了时)）、库不在 WAL 模式（比如用 `_pragma=journal_mode(delete)` 打开的，`sqlite.Open` 和 `sql.Open` 默认用 WAL）、内存库或只读打开的库，`Start` 都会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。`Start` 的每个错误都是 `*replica.StartError`，它的 `Fenced` 说这台机器有没有改过副本的头对象：`replica.HeadNotWritten` 是没有发出过还可能落地的头对象写，`replica.HeadWritten` 是有一次落地了（之前写这份副本的机器在它下一次写时停下），`replica.HeadMaybeWritten` 是有一次可能落地了，或者之后还可能落地，比如以前一次启动发出、没等到回应的写。`errors.Is` 和 `errors.As` 照样能找到里面的错误，比如 `replica.ErrOtherWriter`。因为别的机器在写副本、或者因为接手时库不在副本的末尾而被拒的 `Start`，不发出头对象的写。
 
 `Start` 返回之前什么都不要写。本进程在调用它之前写，它会报错。它把副本恢复进新库的过程中有写入，它也会报错，报的是 `replica.ErrDiverged`，不会把任何东西拷到这次写入上面。它把恢复好的副本拷进新库时持有写锁，每 GB 大约一秒：别的进程这时的写入要等它，等得比自己的 busy timeout 还久就会报 `database is locked`。
 

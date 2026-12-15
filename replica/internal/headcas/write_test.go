@@ -558,8 +558,9 @@ func TestWriteRefusedLeaveTheStateFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The one with no answer, and the last one, recorded before it went.
-	if len(st.Attempts) != 2 || len(c.pending) != 1 {
+	// The one with no answer: each refused one went from the state file
+	// once refused.
+	if len(st.Attempts) != 1 || len(c.pending) != 1 {
 		t.Fatalf("%d writes in the state file, %d pending, after 200 answered 429", len(st.Attempts), len(c.pending))
 	}
 	if info, _ := os.Stat(e.stateFile("a")); info.Size() > 16<<10 {
