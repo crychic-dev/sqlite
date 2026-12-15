@@ -467,3 +467,76 @@ func TestHeadV2RoundTrip(t *testing.T) {
 func txRun(epoch, lo, hi uint64, pre, post lsr.State) Run {
 	return Run{Epoch: epoch, FLo: lo - 1, FHi: lo - 2, Lo: lo - 1, Hi: hi - 1, TXID: lo, Pre: pre, Post: post}
 }
+
+// TestSeqMap: a sequence number from the floor to the end has one TXID,
+// that of the data object there, or the one a fence follows. A TXID has the
+// last sequence number at which the history is at it: the fences after its
+// data object come after it.
+func TestSeqMap(t *testing.T) {
+	type pair struct{ seq, txid uint64 }
+	cut := v2()
+	cut.Runs[0] = cut.Runs[0].From(4, st(3))
+	cut.SetFloor()
+	bare := v2()
+	bare.Runs = []Run{{Epoch: 4}}
+	bare.SetFloor()
+	fenced := v2()
+	fenced.Runs[1] = Run{Epoch: 3, FLo: 5, FHi: 6, Lo: 7, Hi: 6, TXID: 6, Pre: st(5), Post: st(5)}
+	fenced.End = Point{Seq: 6, TXID: 5, State: st(5), Time: 5_000}
+	for name, c := range map[string]struct {
+		h      Head
+		at     []pair // TXIDAt(seq)
+		seq    []pair // SeqOf(txid)
+		noSeq  []uint64
+		noTXID []uint64
+	}{
+		"v2": {h: v2(),
+			at:     []pair{{0, 1}, {1, 2}, {4, 5}, {5, 5}, {6, 5}, {7, 6}, {9, 8}},
+			seq:    []pair{{0, 1}, {1, 2}, {3, 4}, {6, 5}, {7, 6}, {9, 8}},
+			noSeq:  []uint64{0, 9, 10},
+			noTXID: []uint64{10, 1 << 63},
+		},
+		"floor above 0": {h: cut,
+			at:     []pair{{2, 3}, {3, 4}, {4, 5}, {9, 8}},
+			seq:    []pair{{2, 3}, {3, 4}, {9, 8}},
+			noSeq:  []uint64{1, 2, 9},
+			noTXID: []uint64{0, 1, 10},
+		},
+		"only the open run": {h: bare,
+			at:     []pair{{9, 8}},
+			seq:    []pair{{9, 8}},
+			noSeq:  []uint64{7, 9},
+			noTXID: []uint64{8, 10},
+		},
+		"fences at the end": {h: fenced,
+			at:     []pair{{0, 1}, {4, 5}, {5, 5}, {6, 5}},
+			seq:    []pair{{0, 1}, {3, 4}, {6, 5}},
+			noSeq:  []uint64{6},
+			noTXID: []uint64{7},
+		},
+	} {
+		if err := c.h.Validate(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, p := range c.at {
+			if txid, ok := c.h.TXIDAt(p.seq); !ok || txid != p.txid {
+				t.Errorf("%s: TXIDAt(%d) = %d, %v, want %d", name, p.seq, txid, ok, p.txid)
+			}
+		}
+		for _, p := range c.seq {
+			if seq, ok := c.h.SeqOf(p.txid); !ok || seq != p.seq {
+				t.Errorf("%s: SeqOf(%d) = %d, %v, want %d", name, p.txid, seq, ok, p.seq)
+			}
+		}
+		for _, x := range c.noSeq {
+			if seq, ok := c.h.SeqOf(x); ok {
+				t.Errorf("%s: SeqOf(%d) = %d, want none", name, x, seq)
+			}
+		}
+		for _, x := range c.noTXID {
+			if txid, ok := c.h.TXIDAt(x); ok {
+				t.Errorf("%s: TXIDAt(%d) = %d, want none", name, x, txid)
+			}
+		}
+	}
+}

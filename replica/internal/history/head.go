@@ -157,6 +157,44 @@ func (h *Head) SetFloor() {
 	}
 }
 
+// TXIDAt is the TXID of the history at sequence number seq, from the floor
+// to the end: that of the data object at seq, or, at a fence and at the
+// floor, the one before the first data object of its run. h is valid.
+func (h Head) TXIDAt(seq uint64) (uint64, bool) {
+	if seq < h.Floor || seq > h.End.Seq {
+		return 0, false
+	}
+	for _, r := range h.Runs {
+		if r.Open() || seq > r.Hi {
+			continue
+		}
+		if seq < r.Lo {
+			return r.TXID - 1, true
+		}
+		return r.TXID + seq - r.Lo, true
+	}
+	return h.End.TXID, true // no closed run: the floor is the end
+}
+
+// SeqOf is the last sequence number at which the history is at txid: its
+// data object, or the last fence after it. h is valid.
+func (h Head) SeqOf(txid uint64) (uint64, bool) {
+	for i := len(h.Runs) - 1; i >= 0; i-- {
+		r := h.Runs[i]
+		switch {
+		case r.Open():
+		case r.Has(txid):
+			return r.Lo + txid - r.TXID, true
+		case txid == r.TXID-1:
+			return r.FHi, true
+		}
+	}
+	if txid == h.End.TXID {
+		return h.End.Seq, true // no closed run
+	}
+	return 0, false
+}
+
 // Span is the epochs From to To-1 that ended at the TXID of a start mark,
 // To being the epoch that began after it. The zero Span is no start.
 type Span struct{ From, To uint64 }
