@@ -606,8 +606,13 @@ func (c *Capturer) open(ctx context.Context) error {
 		return err
 	}
 	// A snapshot left by an earlier process is not uploaded: after a
-	// restart its TXIDs may name other states.
+	// restart its TXIDs may name other states. Nor is the first file of a
+	// new replica it did not put in place: the store and the database hold
+	// what it holds.
 	if err := os.RemoveAll(SnapshotDir(c.path)); err != nil {
+		return err
+	}
+	if err := dropNew(c.path); err != nil {
 		return err
 	}
 	// A writer of the driver does not wait for the start (committed).
@@ -716,19 +721,52 @@ func (c *Capturer) goesOnFrom(f StagedFile) (bool, error) {
 	return true, nil
 }
 
-// snapshotFirst is Local.Snapshot. The files of the staging folder are
-// not of the new replica: they go aside, never removed (design 5.9), but
-// the temporary files of writes that did not finish.
+// snapshotFirst is Local.Snapshot. The file of TXID 1 of the new replica
+// is staged in NewDir, not in the staging folder, which stays as the start
+// found it until the head of the new replica is confirmed: a head that
+// another machine made first leaves the start with what it decided on
+// those files (design 5.9). Plan FromSnapshot then puts it in place
+// (finishCreate).
 func (c *Capturer) snapshotFirst(replica [16]byte) (StagedFile, error) {
-	list, err := os.ReadDir(c.dir)
+	dir := NewDir(c.path)
+	if err := os.RemoveAll(dir); err != nil {
+		return StagedFile{}, err
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return StagedFile{}, err
+	}
+	if err := syncDir(filepath.Dir(dir)); err != nil {
+		return StagedFile{}, err
+	}
+	if err := c.dropFullMark(); err != nil {
+		return StagedFile{}, err
+	}
+	c.replica = replica
+	c.txid, c.state, c.time = 0, lsr.Empty(uint32(c.pageSize)), 0
+	stage := c.dir
+	c.dir = dir
+	err := c.fullCopy(nil)
+	c.dir = stage
 	if err != nil {
 		return StagedFile{}, err
+	}
+	return readStaged(filepath.Join(dir, FileName(1, 1)))
+}
+
+// finishCreate puts the file of TXID 1 of a new replica whose head is
+// confirmed into the staging folder: the files there are not of the new
+// replica, and go aside first, never removed, but the temporary files of
+// writes that did not finish. The rename takes no name a file has.
+func (c *Capturer) finishCreate() error {
+	list, err := os.ReadDir(c.dir)
+	if err != nil {
+		return err
 	}
 	var aside []Aside
 	for _, e := range list {
 		if strings.HasSuffix(e.Name(), ".tmp") {
 			if err := remove(filepath.Join(c.dir, e.Name())); err != nil {
-				return StagedFile{}, err
+				return err
 			}
 			continue
 		}
@@ -739,20 +777,30 @@ func (c *Capturer) snapshotFirst(replica [16]byte) (StagedFile, error) {
 		c.opt.OnMoved(m)
 	}
 	if err != nil {
-		return StagedFile{}, err
+		return err
 	}
 	if err := syncDir(c.dir); err != nil {
-		return StagedFile{}, err
+		return err
 	}
-	if err := c.dropFullMark(); err != nil {
-		return StagedFile{}, err
+	dir, name := NewDir(c.path), FileName(1, 1)
+	if err := place(filepath.Join(dir, name), filepath.Join(c.dir, name)); err != nil {
+		return err
 	}
-	c.replica = replica
-	c.txid, c.state, c.time = 0, lsr.Empty(uint32(c.pageSize)), 0
-	if err := c.fullCopy(nil); err != nil {
-		return StagedFile{}, err
+	if err := syncDir(c.dir); err != nil {
+		return err
 	}
-	return readStaged(filepath.Join(c.dir, FileName(1, 1)))
+	return dropNew(c.path)
+}
+
+// dropNew removes NewDir of the database path: a file of a new replica
+// whose head was not confirmed, which no head names, or one a start put in
+// place already.
+func dropNew(path string) error {
+	dir := NewDir(path)
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dir))
 }
 
 // pinnedDB is the database as a read transaction sees it: the hash of each
@@ -1064,12 +1112,19 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	c.fullMarked = marked
 	c.replica = p.Replica
 	c.since = p.Since
+	if p.How != FromSnapshot {
+		// A new replica whose head another machine made first: its first
+		// file is of a replica no head names.
+		if err := dropNew(c.path); err != nil {
+			return err
+		}
+	}
 	switch p.How {
 	case FromSnapshot:
 		if c.txid != 1 {
 			return errors.New("capture: no snapshot staged to go on from")
 		}
-		return nil
+		return c.finishCreate()
 	case GoOn:
 		return c.goOnFrom(p)
 	case Full:

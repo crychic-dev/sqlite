@@ -10,10 +10,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -713,4 +715,95 @@ func TestCreateKeepsForeignStaged(t *testing.T) {
 	if txid := sameAs(t, to, name); txid != 1 {
 		t.Fatalf("the new replica ends at TXID %d, want 1", txid)
 	}
+}
+
+// A disk with files staged for another replica starts a new one at an
+// empty path, and another machine makes its replica there first: the head
+// of this one is refused (412), and the disk, empty, takes the other
+// replica over (AlwaysTakeOver). Its staging folder was not touched before
+// the head of its replica was confirmed, so what the start decides holds
+// to the files there: the old file goes aside once, as of another replica,
+// and no file of the replica that was never made is left (item 21).
+func TestCreateRaceKeepsStage(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	// An empty database, and the file of TXID 1 of a first replica staged.
+	r := newReplica(t, name, cfg)
+	syncNow(t, r)
+	first := [16]byte(head(t, cfg).Replica)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.ReadFile(stagedName(name, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	to := moved(t, cfg, "race")
+	toA, cnt := countingStore(t, to.with(AlwaysTakeOver()))
+	var once sync.Once
+	cnt.put.Store(new(func(key string) {
+		if strings.Contains(key, "/e/") {
+			once.Do(func() {
+				// The other machine makes its replica as this one uploads
+				// the snapshot of its own.
+				newReplica(t, filepath.Join(t.TempDir(), "app.db"), to)
+			})
+		}
+	}))
+	r = newReplica(t, name, toA)
+	cnt.put.Store(nil)
+	other := [16]byte(head(t, to).Replica)
+	if other == first {
+		t.Fatal("the other machine has the replica of the first")
+	}
+	replicaOf := func(path string) [16]byte {
+		t.Helper()
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, _, err := lsr.ReadEnds(f, st.Size())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Replica
+	}
+	var aside int
+	err = filepath.WalkDir(capture.AsideDir(name), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(b, old) {
+			t.Errorf("aside: %s, of replica %x, not the file staged before", path, replicaOf(path))
+		}
+		aside++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aside != 1 {
+		t.Errorf("%d files aside, want the one staged before", aside)
+	}
+	list, err := os.ReadDir(stageDir(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range list {
+		if got := replicaOf(filepath.Join(stageDir(name), e.Name())); got != other {
+			t.Errorf("staged %s of replica %x, want %x", e.Name(), got, other)
+		}
+	}
+	syncNow(t, r)
+	sameAs(t, to, name)
 }

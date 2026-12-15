@@ -33,6 +33,10 @@ import (
 // StageDir is the folder of the staged files of the database path.
 func StageDir(path string) string { return filepath.Join(path+"-replica", "stage") }
 
+// NewDir is where the file of TXID 1 of a new replica of the database
+// path waits until the head of the replica is confirmed.
+func NewDir(path string) string { return filepath.Join(path+"-replica", "new") }
+
 // FileName is the name of the staged file of TXIDs min to max.
 func FileName(min, max uint64) string { return fmt.Sprintf("%016x-%016x.lsr", min, max) }
 
