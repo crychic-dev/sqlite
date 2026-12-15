@@ -1059,3 +1059,109 @@ func TestPutChecksWhole(t *testing.T) {
 		t.Errorf("sent %q", got)
 	}
 }
+
+// The steps of a multipart upload, one call each, each sent once: a part
+// signed with the SHA-256 the caller gives, a completion that names the
+// parts given and takes If-None-Match, and an abort.
+func TestMultipartSteps(t *testing.T) {
+	var mu sync.Mutex
+	var steps []string
+	status := 0
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := r.URL.Query()
+		mu.Lock()
+		defer mu.Unlock()
+		var step string
+		switch {
+		case q.Has("uploads"):
+			step = "create " + r.Header.Get("X-Amz-Meta-Sha256")
+		case q.Has("partNumber"):
+			step = fmt.Sprintf("part %s %s %s %s", q.Get("uploadId"), q.Get("partNumber"), r.Header.Get("X-Amz-Content-Sha256"), body)
+		case r.Method == http.MethodPost:
+			step = fmt.Sprintf("complete %s %q %s", q.Get("uploadId"), r.Header.Get("If-None-Match"), body)
+		case r.Method == http.MethodDelete:
+			step = "abort " + q.Get("uploadId")
+		}
+		steps = append(steps, step)
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		switch strings.Fields(step)[0] {
+		case "create":
+			io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>`)
+		case "part":
+			w.Header().Set("ETag", `"p`+q.Get("partNumber")+`"`)
+		case "complete":
+			io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"e-2"</ETag></CompleteMultipartUploadResult>`)
+		case "abort":
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+	take := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		s := steps
+		steps = nil
+		return s
+	}
+	ctx := context.Background()
+	id, err := c.CreateMultipartUpload(ctx, "k", PutOptions{Metadata: map[string]string{"sha256": "ab"}})
+	if err != nil || id != "U1" {
+		t.Fatalf("CreateMultipartUpload: %q, %v", id, err)
+	}
+	wrong := sha256.Sum256([]byte("other"))
+	e1, err := c.UploadPart(ctx, "k", id, 1, []byte("0123"), wrong)
+	if err != nil || e1 != `"p1"` {
+		t.Fatalf("UploadPart: %q, %v", e1, err)
+	}
+	etag, err := c.CompleteMultipartUpload(ctx, "k", id, []Part{{1, e1}}, true)
+	if err != nil || etag != `"e-2"` {
+		t.Fatalf("CompleteMultipartUpload: %q, %v", etag, err)
+	}
+	if err := c.AbortMultipartUpload(ctx, "k", id); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"create ab",
+		"part U1 1 " + hexSum([]byte("other")) + " 0123",
+		`complete U1 "*" <CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&#34;p1&#34;</ETag></Part></CompleteMultipartUpload>`,
+		"abort U1",
+	}
+	if got := take(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent\n%q\nwant\n%q", got, want)
+	}
+	if _, err := c.CompleteMultipartUpload(ctx, "k", id, []Part{{1, e1}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := take(); len(got) != 1 || !strings.HasPrefix(got[0], `complete U1 "" `) {
+		t.Errorf("sent %q", got)
+	}
+
+	// Each sent once.
+	mu.Lock()
+	status = http.StatusServiceUnavailable
+	mu.Unlock()
+	for name, call := range map[string]func() error{
+		"create":   func() error { _, err := c.CreateMultipartUpload(ctx, "k", PutOptions{}); return err },
+		"part":     func() error { _, err := c.UploadPart(ctx, "k", id, 1, []byte("0123"), wrong); return err },
+		"complete": func() error { _, err := c.CompleteMultipartUpload(ctx, "k", id, []Part{{1, e1}}, true); return err },
+		"abort":    func() error { return c.AbortMultipartUpload(ctx, "k", id) },
+	} {
+		if err := call(); statusOf(err) != http.StatusServiceUnavailable {
+			t.Errorf("%s: %v, want 503", name, err)
+		}
+		if got := take(); len(got) != 1 {
+			t.Errorf("%s: sent %d times", name, len(got))
+		}
+	}
+}
+
+func statusOf(err error) int {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.StatusCode
+	}
+	return 0
+}

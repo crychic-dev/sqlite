@@ -179,18 +179,10 @@ func (o PutOptions) trusted() PutOptions {
 func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions, h http.Header) (etag string, err error) {
 	once := opt.Once
 	partSize := max(c.partSize, (size+9999)/10000)
-	resp, err := c.do(ctx, request{op: "CreateMultipartUpload", method: http.MethodPost, key: key, query: query("uploads", ""), header: h, once: once})
+	id, shown, err := c.createUpload(ctx, key, h, once)
 	if err != nil {
 		return "", err
 	}
-	var created struct{ UploadId string }
-	err = readXML(resp, 64<<10, &created)
-	done(resp)
-	if err != nil || created.UploadId == "" {
-		return "", fmt.Errorf("s3: CreateMultipartUpload %s: no upload ID in the answer (%v)", key, err)
-	}
-	id := created.UploadId
-	shown := scrub(resp.Request, id) // in an error
 	defer func() {
 		if err == nil {
 			return
@@ -198,19 +190,12 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		// Parts left behind are billed until aborted, also when ctx is done.
 		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		resp, aerr := c.do(actx, request{op: "AbortMultipartUpload", method: http.MethodDelete, key: key, query: query("uploadId", id)})
-		if aerr != nil {
+		if aerr := c.abortUpload(actx, key, id, false); aerr != nil {
 			err = fmt.Errorf("%w (and the upload %s was not aborted: %v)", err, shown, aerr)
-			return
 		}
-		done(resp)
 	}()
 
-	type part struct {
-		PartNumber int
-		ETag       string
-	}
-	var parts []part
+	var parts []Part
 	var whole hash.Hash // of the parts as read, with opt.SHA256
 	if opt.SHA256 != nil {
 		whole = sha256.New()
@@ -227,37 +212,118 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		if err != nil {
 			return "", fmt.Errorf("s3: UploadPart %s: reading the body: %w", key, err)
 		}
-		resp, err := c.do(ctx, request{op: "UploadPart", method: http.MethodPut, key: key,
-			query: query("partNumber", strconv.Itoa(num), "uploadId", id), body: body, off: off, size: n, hash: partHash, once: once})
+		partETag, err := c.uploadPart(ctx, key, id, num, body, off, n, partHash, once)
 		if err != nil {
 			return "", err
 		}
-		partETag := resp.Header.Get("ETag")
-		done(resp)
-		if partETag == "" {
-			return "", fmt.Errorf("s3: UploadPart %s: no ETag in the answer of part %d", key, num)
-		}
-		parts = append(parts, part{num, partETag})
+		parts = append(parts, Part{num, partETag})
 	}
 	if whole != nil {
 		if got := whole.Sum(nil); !bytes.Equal(got, opt.SHA256[:]) {
 			return "", fmt.Errorf("s3: CompleteMultipartUpload %s: %w: read %x, not %x", key, ErrBodyChanged, got, opt.SHA256[:])
 		}
 	}
+	return c.completeUpload(ctx, key, id, parts, opt.IfNoneMatch, once)
+}
 
+// Part is a part of a multipart upload, as its completion names it.
+type Part struct {
+	PartNumber int
+	ETag       string
+}
+
+// The steps of a multipart upload, for a caller that sends each itself,
+// such as a probe of what the store checks. Each request is sent once,
+// never again after an error. PutObject sends large objects in parts by
+// itself.
+
+// CreateMultipartUpload begins a multipart upload of key, with the
+// metadata of opt, and gives its ID.
+func (c *Client) CreateMultipartUpload(ctx context.Context, key string, opt PutOptions) (uploadID string, err error) {
+	if err := checkKey(key); err != nil {
+		return "", err
+	}
+	h, err := opt.header()
+	if err != nil {
+		return "", err
+	}
+	id, _, err := c.createUpload(ctx, key, h, true)
+	return id, err
+}
+
+// UploadPart sends body as part num of the upload, signed with sum as it
+// is given, and gives the ETag of the part.
+func (c *Client) UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (etag string, err error) {
+	if err := checkKey(key); err != nil {
+		return "", err
+	}
+	return c.uploadPart(ctx, key, uploadID, num, bytes.NewReader(body), 0, int64(len(body)), hex.EncodeToString(sum[:]), true)
+}
+
+// CompleteMultipartUpload makes the object of the parts, only if the key
+// has none when ifNoneMatch, and gives its ETag.
+func (c *Client) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []Part, ifNoneMatch bool) (etag string, err error) {
+	if err := checkKey(key); err != nil {
+		return "", err
+	}
+	return c.completeUpload(ctx, key, uploadID, parts, ifNoneMatch, true)
+}
+
+// AbortMultipartUpload ends the upload and drops its parts.
+func (c *Client) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	return c.abortUpload(ctx, key, uploadID, true)
+}
+
+// createUpload begins a multipart upload and gives its ID, and the ID as
+// an error may show it.
+func (c *Client) createUpload(ctx context.Context, key string, h http.Header, once bool) (id, shown string, err error) {
+	resp, err := c.do(ctx, request{op: "CreateMultipartUpload", method: http.MethodPost, key: key, query: query("uploads", ""), header: h, once: once})
+	if err != nil {
+		return "", "", err
+	}
+	var created struct{ UploadId string }
+	err = readXML(resp, 64<<10, &created)
+	done(resp)
+	if err != nil || created.UploadId == "" {
+		return "", "", fmt.Errorf("s3: CreateMultipartUpload %s: no upload ID in the answer (%v)", key, err)
+	}
+	return created.UploadId, scrub(resp.Request, created.UploadId), nil
+}
+
+// uploadPart sends n bytes of body from off, whose SHA-256 is hash, as
+// part num, and gives its ETag.
+func (c *Client) uploadPart(ctx context.Context, key, id string, num int, body io.ReaderAt, off, n int64, hash string, once bool) (string, error) {
+	resp, err := c.do(ctx, request{op: "UploadPart", method: http.MethodPut, key: key,
+		query: query("partNumber", strconv.Itoa(num), "uploadId", id), body: body, off: off, size: n, hash: hash, once: once})
+	if err != nil {
+		return "", err
+	}
+	etag := resp.Header.Get("ETag")
+	done(resp)
+	if etag == "" {
+		return "", fmt.Errorf("s3: UploadPart %s: no ETag in the answer of part %d", key, num)
+	}
+	return etag, nil
+}
+
+// completeUpload makes the object of the parts and gives its ETag.
+func (c *Client) completeUpload(ctx context.Context, key, id string, parts []Part, ifNoneMatch, once bool) (string, error) {
 	doc, err := xml.Marshal(struct {
 		XMLName xml.Name `xml:"CompleteMultipartUpload"`
-		Parts   []part   `xml:"Part"`
+		Parts   []Part   `xml:"Part"`
 	}{Parts: parts})
 	if err != nil {
 		return "", err
 	}
 	ch := http.Header{}
-	if opt.IfNoneMatch {
+	if ifNoneMatch {
 		ch.Set("If-None-Match", "*")
 	}
 	sum := sha256.Sum256(doc)
-	resp, err = c.do(ctx, request{op: "CompleteMultipartUpload", method: http.MethodPost, key: key, query: query("uploadId", id),
+	resp, err := c.do(ctx, request{op: "CompleteMultipartUpload", method: http.MethodPost, key: key, query: query("uploadId", id),
 		header: ch, body: bytes.NewReader(doc), size: int64(len(doc)), hash: hex.EncodeToString(sum[:]), once: once})
 	if err != nil {
 		return "", err
@@ -276,6 +342,16 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		return "", c.errorOf(resp, "CompleteMultipartUpload", key, answer)
 	}
 	return root.ETag, nil
+}
+
+// abortUpload ends the upload.
+func (c *Client) abortUpload(ctx context.Context, key, id string, once bool) error {
+	resp, err := c.do(ctx, request{op: "AbortMultipartUpload", method: http.MethodDelete, key: key, query: query("uploadId", id), once: once})
+	if err != nil {
+		return err
+	}
+	done(resp)
+	return nil
 }
 
 // Get reads the object at key: n bytes from byte off, or all from off when

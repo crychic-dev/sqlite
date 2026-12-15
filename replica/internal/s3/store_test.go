@@ -514,3 +514,35 @@ func TestPutBodyHash(t *testing.T) {
 		t.Errorf("%d uploads left", n)
 	}
 }
+
+// The store checks the SHA-256 of each part: a part signed with a wrong
+// one is refused, the same part signed with its own is taken, and the
+// upload completes to the right bytes.
+func TestPartHashChecked(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	key := prefix + "probe"
+	id, err := c.CreateMultipartUpload(ctx, key, PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.AbortMultipartUpload(ctx, key, id)
+	part := []byte("0123456789")
+	wrong := sha256.Sum256([]byte("other"))
+	_, err = c.UploadPart(ctx, key, id, 1, part, wrong)
+	var e *Error
+	if !errors.As(err, &e) || e.StatusCode != http.StatusBadRequest {
+		t.Fatalf("a part of a wrong SHA-256: %v, want a 400", err)
+	}
+	t.Logf("a part of a wrong SHA-256: %v", err)
+	etag, err := c.UploadPart(ctx, key, id, 1, part, sha256.Sum256(part))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CompleteMultipartUpload(ctx, key, id, []Part{{1, etag}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := get(t, c, key, 0, -1); err != nil || !bytes.Equal(got, part) {
+		t.Errorf("read back %q, %v", got, err)
+	}
+}
