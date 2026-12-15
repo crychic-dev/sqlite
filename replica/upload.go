@@ -212,7 +212,8 @@ func (r *replicator) commitRound(ctx context.Context, files []capture.StagedFile
 
 // restage has the capturer stage a full copy of the database after at, in
 // place of the staged file after it, which is damaged (why, under
-// errDamaged), and gives errRestaged: uploads go on from at.
+// errDamaged), the files from it on moved aside, and gives errRestaged:
+// uploads go on from at.
 func (r *replicator) restage(ctx context.Context, at history.Point, why error) error {
 	if r.c == nil {
 		return why

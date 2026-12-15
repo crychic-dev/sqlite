@@ -599,9 +599,71 @@ func TestSyncDirFails(t *testing.T) {
 	sameAs(t, c, name)
 }
 
+// A damaged staged file and the files staged after it, a full copy that
+// restores alone among them, are never deleted: Damaged moves them aside
+// and puts its full copy at the name of the damaged one.
+func TestDamagedKeepsRecoverableFull(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	for range 2 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	c.mu.Lock()
+	err := c.fullCopy(errors.New("a full copy for the test"))
+	c.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := c.StagedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !files[len(files)-1].Header.Full {
+		t.Fatal("the last staged file is not a full copy")
+	}
+	prev := files[len(files)-4]
+	at := Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}
+	var after [][]byte
+	var names []string
+	for _, f := range files[len(files)-3:] {
+		b, err := os.ReadFile(f.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, names = append(after, b), append(names, filepath.Base(f.Name))
+	}
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); err != nil {
+		t.Fatalf("Damaged: %v", err)
+	}
+	dirs, err := os.ReadDir(AsideDir(c.path))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("the folders aside: %v %v", dirs, err)
+	}
+	for i, n := range names {
+		b, err := os.ReadFile(filepath.Join(AsideDir(c.path), dirs[0].Name(), n))
+		if err != nil || !bytes.Equal(b, after[i]) {
+			t.Errorf("%s aside: %v, the same bytes %v", n, err, bytes.Equal(b, after[i]))
+		}
+	}
+	if files, err = c.StagedFiles(); err != nil {
+		t.Fatal(err)
+	}
+	if last := files[len(files)-1]; last.TXID() != at.TXID+1 || !last.Header.Full {
+		t.Fatalf("the last staged file is %s", last.Name)
+	}
+	run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+	step(t, c)
+	sameAs(t, c, name)
+}
+
 // A full copy in place of a damaged staged file goes on even when its
-// folder then fails to sync: the files staged after the damaged one go,
-// and the staged files rebuild the database.
+// folder then fails to sync: the files staged after the damaged one went
+// aside, and the staged files rebuild the database. A sync of the folders
+// aside that fails before any file moved changes nothing.
 func TestDamagedSyncDirFails(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
@@ -621,6 +683,15 @@ func TestDamagedSyncDirFails(t *testing.T) {
 	fail := errors.New("no sync")
 	syncDir = func(string) error { return fail }
 	t.Cleanup(func() { syncDir = syncDirFS })
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); !errors.Is(err, fail) || c.TXID() != files[len(files)-1].TXID() {
+		t.Fatalf("Damaged with no sync at all: %v, at TXID %d", err, c.TXID())
+	}
+	syncDir = func(dir string) error {
+		if dir == c.Dir() {
+			return fail
+		}
+		return syncDirFS(dir)
+	}
 	if err := c.Damaged(context.Background(), at, errors.New("damaged")); !errors.Is(err, fail) {
 		t.Fatalf("Damaged: %v", err)
 	}

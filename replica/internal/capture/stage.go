@@ -71,9 +71,11 @@ func (f StagedFile) TXID() uint64 { return f.Header.MaxTXID }
 // page in order and returns the sum of the database after it. The file is
 // written to a temporary name, synced, given the time of h, renamed and its
 // folder synced. Without durable it is not synced, nor its folder: a file
-// that a crash need not keep. placed is true once it has its name, even when the folder
+// that a crash need not keep. clear, when not nil, runs once the file is
+// written and synced, before it takes its name: its error leaves the
+// file unnamed. placed is true once it has its name, even when the folder
 // then fails to sync: the TXID is taken, and another file must not get it.
-func stageFile(dir string, mode os.FileMode, durable bool, h lsr.Header, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
+func stageFile(dir string, mode os.FileMode, durable bool, h lsr.Header, clear func() error, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
 	name := filepath.Join(dir, FileName(h.MinTXID, h.MaxTXID))
 	tmp := name + ".tmp"
 	// A file of that name left by a write that failed is written over.
@@ -120,8 +122,15 @@ func stageFile(dir string, mode os.FileMode, durable bool, h lsr.Header, pages f
 		t := time.UnixMilli(h.Time)
 		err = os.Chtimes(tmp, t, t)
 	}
+	if err == nil && clear != nil {
+		err = clear()
+	}
 	if err == nil {
-		err = rename(tmp, name)
+		// Each TXID is staged once: a file at its name is not this
+		// staging's, and is left as it is.
+		if err = place(tmp, name); errors.Is(err, fs.ErrExist) {
+			err = fmt.Errorf("capture: a file is at the name of the staged file %s, which staging never writes over: it is left as it is: %w", name, err)
+		}
 	}
 	if err != nil {
 		remove(tmp)

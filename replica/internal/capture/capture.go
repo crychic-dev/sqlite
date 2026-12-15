@@ -2386,7 +2386,7 @@ func (c *Capturer) stageFrames(wal *os.File, wh walHeader, last map[uint32]versi
 	for p := size + 1; p <= old; p++ {
 		sum = sum.Sub(c.sums[p-1]) // the database got shorter
 	}
-	placed, s, err := stageFile(c.dir, c.mode, true, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, h, nil, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		for i, p := range pgnos {
 			v := last[p]
 			data, err := readFrame(wal, wh, v.n, v.prev, c.frame)
@@ -2456,15 +2456,16 @@ func (c *Capturer) headerAfter(p Point, size uint32) lsr.Header {
 // fullCopy stages every page of the database as the next TXID, a full
 // file: a snapshot for TXID 1. why is the reason when the WAL was lost.
 func (c *Capturer) fullCopy(why error) error {
-	return c.fullCopyAfter(c.last(), why, nil)
+	return c.fullCopyAfter(c.last(), why, nil, nil)
 }
 
 // fullCopyAfter stages every page of the database as a full file that goes
 // on from from, as TXID from.TXID+1. Nothing of the capturer moves until
 // the file has its name: a copy that fails before leaves staging where it
-// was. Once it has, took runs first, when not nil, and then the capturer
-// goes on from the copy, even if it then returns an error.
-func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
+// was. clear, when not nil, runs before the file takes its name
+// (stageFile). Once it has, took runs first, when not nil, and then the
+// capturer goes on from the copy, even if it then returns an error.
+func (c *Capturer) fullCopyAfter(from Point, why error, clear func() error, took func()) error {
 	defer c.goLong()()
 	if err := c.beginRead(); err != nil {
 		return err
@@ -2484,7 +2485,7 @@ func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
 	hdr.Full = true
 	hdr.WALSalt, hdr.FrameFrom, hdr.FrameTo = h.Salt, h.MaxFrame, h.MaxFrame
 	page := make([]byte, c.pageSize)
-	placed, s, err := stageFile(c.dir, c.mode, true, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, hdr, clear, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		var sum lsr.Hash
 		for p := uint32(1); p <= size; p++ {
 			if p == lock {
@@ -2772,7 +2773,7 @@ func (c *Capturer) stagePages(page1 []byte, size uint32, h csqlite.WALHeader) er
 		hash = c.hasher.Page(1, page1)
 		sum = sum.Sub(c.sums[0]).Add(hash)
 	}
-	placed, s, err := stageFile(c.dir, c.mode, true, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, hdr, nil, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		if page1 != nil {
 			return sum, put(1, page1)
 		}
@@ -3002,15 +3003,19 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 // Damaged stages again from at, where the replica goes on, once the staged
 // file of TXID at.TXID+1, which goes on from it, was found damaged as it
 // was read for its upload (why): the database as it is now is staged as a
-// full copy of that TXID in its place, and the staged files after it,
-// which went on from what it held, go. They were never uploaded: uploads
-// go in TXID order. The full copy is told (FullCopyError). A copy that
-// cannot be written changes nothing: staging goes on after the files there.
+// full copy of that TXID in its place. The damaged file and the staged
+// files after it, which went on from what it held, were never uploaded
+// (uploads go in TXID order): they are moved into a folder aside, never
+// removed, a full copy among them that restores alone too. The full copy
+// is told (FullCopyError), and the move (Options.OnMoved). A copy that
+// cannot be written changes nothing: staging goes on after the files
+// there.
 //
-// The copy takes the name of the damaged file before the files after it
-// go: a crash in between leaves those files after a full copy they do not
-// go on from, and the next start fails with the database out of reach
-// (ErrDiverged), never with something staged that was not.
+// The copy is written and synced under a temporary name first, then the
+// files move aside, then the copy takes the name of the damaged file,
+// never over a file: a crash in between leaves the files after at in the
+// staging folder, or aside with no file at at.TXID+1, and the next start
+// decides on what it finds, as on any staged file.
 func (c *Capturer) Damaged(ctx context.Context, at Point, why error) error {
 	if err := c.mu.LockCtx(ctx); err != nil {
 		return err
@@ -3036,9 +3041,41 @@ func (c *Capturer) damaged(at Point, why error) error {
 	// from the files staged after it as before, the WAL position and the
 	// hash of each page theirs: a copy that fails changes nothing, and the
 	// next upload finds the damaged file again.
-	took := false
-	err := c.fullCopyAfter(at, fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why), func() {
-		took = true
+	// The files after at go aside. When the last sync of the move fails,
+	// every file moved all the same: the copy takes its name, and the
+	// error is returned after.
+	var syncErr error
+	clear := func() error {
+		files, err := entries(c.dir)
+		if err != nil {
+			return err
+		}
+		var aside []Aside
+		for _, e := range files {
+			// What the replica goes on from (uploaded and kept files
+			// among them) stays.
+			if e.Err == nil && e.File.Min() <= at.TXID {
+				continue
+			}
+			why := "staged after the damaged file, not uploaded"
+			switch {
+			case e.Err != nil:
+				why = "damaged or not readable: " + e.Err.Error()
+			case e.File.Min() == at.TXID+1:
+				why = "damaged, not uploaded"
+			}
+			aside = append(aside, Aside{Name: e.Name, Why: why})
+		}
+		m, err := moveAside(c.path, c.dir, "damaged", aside, c.opt.Now())
+		if len(m.Files) > 0 && c.opt.OnMoved != nil {
+			c.opt.OnMoved(m)
+		}
+		if err != nil && len(m.Files) == len(aside) {
+			syncErr, err = err, nil
+		}
+		return err
+	}
+	err := c.fullCopyAfter(at, fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why), clear, func() {
 		c.sizeMu.Lock()
 		keep := 0
 		for keep < len(c.pending) && c.pending[keep].txid <= at.TXID {
@@ -3070,12 +3107,7 @@ func (c *Capturer) damaged(at Point, why error) error {
 			cut.To = Point{TXID: at.TXID, Time: at.Time}
 		}
 	})
-	if !took {
-		return err
-	}
-	// The capturer goes on from the copy: the files after it go, also when
-	// the copy then failed (its name not synced).
-	return errors.Join(err, dropStaged(c.dir, func(f StagedFile) bool { return f.Min() > at.TXID+1 }))
+	return errors.Join(err, syncErr)
 }
 
 // Unlock lets another process stage the database, after Close with

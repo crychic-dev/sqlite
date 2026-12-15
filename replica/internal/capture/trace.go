@@ -84,6 +84,16 @@ func rename(from, to string) error {
 	return err
 }
 
+// place gives the file from the name to, which must not be taken (moveFS):
+// a file there is never written over.
+func place(from, to string) error {
+	err := moveFS(from, to)
+	if err == nil {
+		tell(ChangeRename, from, to)
+	}
+	return err
+}
+
 // keepName gives the staged file name its KeptName, never over a file there
 // (keepFS).
 func keepName(name string) error {

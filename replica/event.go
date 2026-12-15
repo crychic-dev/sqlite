@@ -84,7 +84,7 @@ const (
 	EventNewReplica                      // this machine, which wrote another replica, made a new one at an empty path: OldURL, OldReplica, OldEnd and Replica say which
 	EventTookOver                        // this process took over from another of this machine
 	EventTakeoverFailed                  // this process could not take over from another of this machine, and tries again: the first failure, then once a minute at most
-	EventMovedAside                      // Start moved files of the staging folder that the replica does not hold into a folder of their own, where they stay: Dir and Moved say where and why
+	EventMovedAside                      // files of the staging folder that the replica does not hold, found by Start or damaged, were moved into a folder of their own, where they stay: Dir and Moved say where and why
 )
 
 var eventNames = [...]string{"restored", "full-copy", "upload-failed", "uploads-resumed", "staging-full", "taken-over",
