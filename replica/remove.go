@@ -31,8 +31,9 @@ type Removal struct {
 	MovedTo string
 	// Why says why the files were moved and not removed: the database is
 	// not the latest state of the replica, this machine staged writes the
-	// replica does not hold, or the replica could not be read. Nil when
-	// they were removed.
+	// replica does not hold, a staged file is damaged or of another
+	// replica, or the replica could not be read. Nil when they were
+	// removed.
 	Why error
 	// End is where the replica ends, zero when it could not be read.
 	End Point
@@ -55,10 +56,11 @@ type Removal struct {
 //
 // It restores the latest state of the replica with every check
 // RestoreFile makes, and removes the files only when the restored database
-// is the local one, page for page, and nothing staged is after the end of
-// the replica. It never uploads or stages anything. Otherwise (the
-// database went apart, its last commits are only staged, the replica
-// cannot be restored, or the store cannot be reached), it moves the files
+// is the local one, page for page, and every staged file, read whole,
+// checks, is of the replica and is not after its end. It never uploads or
+// stages anything. Otherwise (the database went apart, its last commits
+// are only staged, a staged file is damaged or of another replica, the
+// replica cannot be restored, or the store cannot be reached), it moves the files
 // into a new folder beside the database instead, and says where and why,
 // with the fork point when this machine wrote the replica: nothing is
 // ever lost. Before it removes or moves anything, it writes the name of
@@ -123,7 +125,14 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	if moving {
 		return Removal{MovedTo: dir, Why: errors.New("replica: a RemoveLocal that stopped half way moved the files aside")}, moveAside(name, dir, db, lk)
 	}
-	rm := compareLocal(ctx, name, store, db, o)
+	rm, err := compareLocal(ctx, name, store, db, o)
+	if err != nil {
+		if db != nil {
+			db.Close()
+		}
+		lk.Unlock()
+		return Removal{}, err
+	}
 	// From the note on, no connection of the driver opens the database, in
 	// any process (replhook.OpenGuard): nothing writes to it between the
 	// check and the removal, also once db is closed where an open file
@@ -165,38 +174,39 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 }
 
 // compareLocal restores the latest state of the replica and compares it
-// with the database db holds locked, and with the staged files (design
-// 6.11): the Removal says why the files stay, nil when they go. It never
-// writes to the store.
-func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Conn, o restoreOptions) Removal {
+// with the database db holds locked, and with the staged files, each read
+// whole (design 6.3, the RemoveLocal table): the Removal says why the
+// files stay, nil when they go. It fails, touching nothing, when the
+// staging folder cannot be read. It never writes to the store.
+func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Conn, o restoreOptions) (Removal, error) {
+	entries, err := capture.StagedEntries(name)
+	if err != nil {
+		return Removal{}, fmt.Errorf("replica: reading the staging folder of %s: %w", name, err)
+	}
 	if db == nil {
-		return Removal{Why: fmt.Errorf("replica: %s has staged files and no database", name)}
+		return Removal{Why: fmt.Errorf("replica: %s has staged files and no database", name)}, nil
 	}
 	client, path, err := store.open()
 	if err != nil {
-		return Removal{Why: err}
+		return Removal{Why: err}, nil
 	}
 	local := restore.Local{DB: db}
-	staged, err := capture.Staged(name)
-	if err != nil {
-		return Removal{Why: err}
-	}
-	for _, f := range staged {
-		local.Staged = append(local.Staged, f.Header)
+	for _, e := range entries {
+		local.Staged = append(local.Staged, restore.Staged{Name: e.Name, Header: e.File.Header, Err: e.Err})
 	}
 	if st, ok, err := headcas.LoadState(headState(name)); err != nil {
-		return Removal{Why: err}
+		return Removal{Why: err}, nil
 	} else if ok {
 		local.State = &st
 	}
 	if err := beginRead(db); err != nil {
-		return Removal{Why: err}
+		return Removal{Why: err}, nil
 	}
 	defer db.Exec("ROLLBACK")
 	local.PageSize = uint32(db.PageSize())
 	c, err := restore.CheckLocal(ctx, restore.Config{Store: client, Path: path, Beside: name, Schema: o.schema}, local)
 	if err != nil {
-		return Removal{Why: fmt.Errorf("replica: reading the replica: %w", restoreErr(err))}
+		return Removal{Why: fmt.Errorf("replica: reading the replica: %w", restoreErr(err))}, nil
 	}
 	rm := Removal{End: point(c.End), UnsentFrom: c.Unsent.From, UnsentTo: c.Unsent.To}
 	if c.Fork != nil {
@@ -210,10 +220,14 @@ func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Con
 		rm.Why = fmt.Errorf("replica: the replica could not be restored to compare it: %w", restoreErr(c.RestoreErr))
 	case !c.Same:
 		rm.Why = fmt.Errorf("replica: %s is not the latest state of the replica, at TXID %d", name, c.End.TXID)
-	default:
+	case c.Unsent.To > 0:
 		rm.Why = fmt.Errorf("replica: this machine staged TXIDs %d to %d, which the replica does not hold", c.Unsent.From, c.Unsent.To)
+	case len(c.Foreign) > 0:
+		rm.Why = fmt.Errorf("replica: the staging folder holds files of another replica: %s", strings.Join(c.Foreign, ", "))
+	default:
+		rm.Why = fmt.Errorf("replica: staged files do not read: %s", strings.Join(c.Unreadable, ", "))
 	}
-	return rm
+	return rm, nil
 }
 
 // resolvedName is the name SQLite gives the file it opens at name (its

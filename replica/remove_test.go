@@ -19,6 +19,8 @@ import (
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/vfs"
+	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
 // replicated makes the database name with queries, replicates it and
@@ -564,5 +566,87 @@ func TestFirstLockSeesRemoveNote(t *testing.T) {
 	// Once the note is gone, the same connection goes on.
 	if err := raw.Exec("INSERT INTO t VALUES (3)"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// removable gives a database name replicated and closed, equal to the
+// latest state of the replica, with one staged file left at the end: the
+// path of that file.
+func removable(t *testing.T, cfg config) (name, staged string) {
+	t.Helper()
+	name = filepath.Join(t.TempDir(), "app.db")
+	replicated(t, name, cfg, "INSERT INTO t VALUES (1)")
+	files, err := os.ReadDir(stageDir(name))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("staged files: %v %v", files, err)
+	}
+	return name, filepath.Join(stageDir(name), files[len(files)-1].Name())
+}
+
+// A staged file of another replica beside a database the replica holds is
+// not this replica's to judge: RemoveLocal moves everything aside, the
+// file with it, and deletes nothing (design 6.3, item 2).
+func TestRemoveLocalKeepsForeignStaged(t *testing.T) {
+	cfg := testConfig(t)
+	name, staged := removable(t, cfg)
+	foreign := filepath.Join(stageDir(name), capture.FileName(99, 99))
+	reencode(t, staged, foreign, func(h *lsr.Header) { h.Replica = [16]byte{9}; h.MinTXID, h.MaxTXID = 99, 99 })
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.Why == nil {
+		t.Fatalf("RemoveLocal: %+v %v, want the files moved aside", rm, err)
+	}
+	if _, err := os.Stat(filepath.Join(rm.MovedTo, filepath.Base(name)+"-replica", "stage", capture.FileName(99, 99))); err != nil {
+		t.Fatalf("the staged file of another replica: %v", err)
+	}
+}
+
+// A staged file whose header and trailer read right and whose pages do not
+// is not taken by its header: RemoveLocal reads it whole, and moves
+// everything aside (item 2).
+func TestAccountRejectsUncheckedTrailer(t *testing.T) {
+	cfg := testConfig(t)
+	name, staged := removable(t, cfg)
+	b, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[lsr.HeaderSize+40] ^= 0xff
+	if err := os.WriteFile(staged, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.Why == nil {
+		t.Fatalf("RemoveLocal: %+v %v, want the files moved aside", rm, err)
+	}
+}
+
+// A staged file that cannot be opened leaves nothing to judge by:
+// RemoveLocal fails and touches nothing (design 6.3, the first row of the
+// RemoveLocal table).
+func TestRemoveLocalStagingUnreadable(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("takes the read permission of a file away")
+	}
+	cfg := testConfig(t)
+	name, staged := removable(t, cfg)
+	if err := os.Chmod(staged, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(staged, 0o644)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err == nil || rm.MovedTo != "" {
+		t.Fatalf("RemoveLocal: %+v %v, want an error", rm, err)
+	}
+	for _, f := range []string{name, staged} {
+		if _, err := os.Lstat(f); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+	}
+	if _, err := os.Lstat(intentName(sqliteName(t, name))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the note of RemoveLocal: %v", err)
+	}
+	os.Chmod(staged, 0o644)
+	if rm, err := RemoveLocal(context.Background(), name, cfg.store()); err != nil || rm.Why != nil {
+		t.Fatalf("RemoveLocal once the file reads: %+v %v", rm, err)
 	}
 }

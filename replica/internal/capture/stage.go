@@ -703,6 +703,11 @@ func Staged(path string) ([]StagedFile, error) {
 	return files, err
 }
 
+// StagedEntries reads every file of the staging folder of the database
+// path whole, as a start does (entries). A folder that is not there is an
+// empty one.
+func StagedEntries(path string) ([]Entry, error) { return entries(StageDir(path)) }
+
 // SyncDir syncs the folder dir, so that what was made, renamed or removed
 // in it stays after a crash.
 func SyncDir(dir string) error { return syncDir(dir) }

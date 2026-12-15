@@ -30,7 +30,15 @@ func (d dbPages) ReadPage(pgno uint32, buf []byte) error {
 }
 
 func local(d testreplica.DB, st *headcas.State, staged ...lsr.Header) Local {
-	return Local{DB: dbPages{d}, PageSize: d.PageSize, State: st, Staged: staged}
+	return Local{DB: dbPages{d}, PageSize: d.PageSize, State: st, Staged: stagedOf(staged...)}
+}
+
+func stagedOf(hs ...lsr.Header) []Staged {
+	var out []Staged
+	for _, h := range hs {
+		out = append(out, Staged{Name: fmt.Sprintf("%d-%d.lsr", h.MinTXID, h.MaxTXID), Header: h})
+	}
+	return out
 }
 
 func TestCheckLocal(t *testing.T) {
@@ -97,16 +105,38 @@ func TestCheckLocal(t *testing.T) {
 		if r.Remove || !r.Same || r.Unsent.From != 6 || r.Unsent.To != 7 || r.Fork == nil {
 			t.Errorf("%+v", r)
 		}
-		// Staged files of another replica are not of this one.
-		other := after
+	})
+	// A staged file of another replica, or one that does not check, is not
+	// for this replica to judge: the database does not go, whatever its
+	// TXIDs (design 6.3).
+	t.Run("staged of another replica", func(t *testing.T) {
+		e := build(t)
+		other := lsr.Header{Replica: e.b.Replica(), MinTXID: 3, MaxTXID: 3}
 		other.Replica[0] ^= 1
-		if r := check(e, local(e.b.DB(5), mine(e), other)); !r.Remove {
-			t.Errorf("staged files of another replica: %+v", r)
+		r := check(e, local(e.b.DB(5), mine(e), other))
+		if r.Remove || !r.Same || len(r.Foreign) != 1 || r.Fork == nil {
+			t.Errorf("%+v", r)
+		}
+	})
+	t.Run("staged that does not check", func(t *testing.T) {
+		e := build(t)
+		l := local(e.b.DB(5), mine(e))
+		l.Staged = []Staged{{Name: "x.lsr", Err: errors.New("bad")}}
+		r := check(e, l)
+		if r.Remove || !r.Same || len(r.Unreadable) != 1 {
+			t.Errorf("%+v", r)
+		}
+	})
+	t.Run("staged up to the end", func(t *testing.T) {
+		e := build(t)
+		r := check(e, local(e.b.DB(5), mine(e), lsr.Header{Replica: e.b.Replica(), MinTXID: 4, MaxTXID: 5}))
+		if !r.Remove || r.Fork != nil {
+			t.Errorf("%+v", r)
 		}
 	})
 	t.Run("no database", func(t *testing.T) {
 		e := build(t)
-		r := check(e, Local{State: mine(e), Staged: []lsr.Header{{Replica: e.b.Replica(), MinTXID: 6, MaxTXID: 6}}})
+		r := check(e, Local{State: mine(e), Staged: stagedOf(lsr.Header{Replica: e.b.Replica(), MinTXID: 6, MaxTXID: 6})})
 		if r.Remove || r.Same {
 			t.Errorf("%+v", r)
 		}
