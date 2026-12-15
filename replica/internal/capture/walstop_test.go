@@ -204,12 +204,11 @@ func TestDatabaseSyncStopped(t *testing.T) {
 	}
 }
 
-// Staging stopped at the limit writes the mark of a full copy, which says
-// where in the WAL staging ended. A failed sync of the WAL then cuts frames
-// staged before it: the capturer writes the mark again where the cut left
-// the WAL, so that a start after a crash stages the full copy this process
-// would have, not ErrDiverged for frames the WAL no longer has.
-func TestWALCutMarked(t *testing.T) {
+// Staging stopped at the limit, then a failed sync of the WAL cuts frames
+// staged before it, and the process crashes: a start after it finds that
+// the database does not go on from the staged files, as the WAL no longer
+// has their frames, and stages the full copy this process would have.
+func TestWALCutCrashFullCopy(t *testing.T) {
 	ctx := context.Background()
 	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
 	opt := testOptions(t)
@@ -229,15 +228,11 @@ func TestWALCutMarked(t *testing.T) {
 	if err := c.Sync(ctx); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("staging past the limit: %v", err)
 	}
-	before, ok, err := readFullMark(name)
-	if !ok || err != nil {
-		t.Fatalf("no mark of a full copy: %v", err)
-	}
 	failed := failNextSync(t, name+"-wal")
 	if err := c.checkpoint(ctx); err == nil || !failed.Load() {
 		t.Fatalf("checkpoint: %v, sync failed %v", err, failed.Load())
 	}
-	ok = false
+	ok := false
 	for range 10 {
 		c.Sync(ctx)
 		if _, err := db.Exec("INSERT INTO t VALUES (3)"); err == nil {
@@ -247,13 +242,6 @@ func TestWALCutMarked(t *testing.T) {
 	}
 	if !ok {
 		t.Fatal("the database does not take writes again")
-	}
-	after, ok, err := readFullMark(name)
-	if !ok || err != nil {
-		t.Fatalf("no mark of a full copy after the cut: %v", err)
-	}
-	if after.at.pos >= before.at.pos {
-		t.Fatalf("the mark says frame %d after the cut, %d before", after.at.pos, before.at.pos)
 	}
 	copy := crashImage(t, name)
 	var got Local
@@ -265,8 +253,8 @@ func TestWALCutMarked(t *testing.T) {
 	if _, err := Open(ctx, copy, opt); !errors.Is(err, stop) {
 		t.Fatalf("Open: %v", err)
 	}
-	if !got.Lost {
-		t.Fatal("the start after the cut does not stage the full copy the mark says")
+	if got.GoesOn {
+		t.Fatal("the start after the cut takes the database for one that goes on from the staged files")
 	}
 }
 

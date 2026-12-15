@@ -17,6 +17,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -278,6 +279,9 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	meta := maps.Clone(opt.Metadata)
 	var etag string
 	put := func() error {
+		if err := signed(key, body, b, opt); err != nil {
+			return err
+		}
 		var err error
 		etag, err = s.put(key, b, meta, opt)
 		return err
@@ -300,6 +304,33 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 		return "", err
 	}
 	return etag, nil
+}
+
+// signed refuses the bytes b of a PUT of key when body gave the client the
+// SHA-256 it signed the request with (s3.Summed) and b does not have it, as
+// S3 does (XAmzContentSHA256Mismatch): of the whole object in one PUT, of
+// each part in parts.
+func signed(key string, body io.ReaderAt, b []byte, opt s3.PutOptions) error {
+	sb, ok := body.(s3.Summed)
+	if !ok {
+		return nil
+	}
+	size := int64(len(b))
+	part := size
+	if opt.Multipart {
+		part = s3.PartSize(size)
+	}
+	for off := int64(0); off < size || off == 0; off += part {
+		n := min(part, size-off)
+		want, ok := sb.SHA256(off, n)
+		if ok && sha256.Sum256(b[off:off+n]) != want {
+			return errorOf("PUT", key, http.StatusBadRequest, "XAmzContentSHA256Mismatch")
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return nil
 }
 
 // ifMatch is the ETag of the If-Match of opt, empty for none.

@@ -115,14 +115,14 @@ func TestTrim(t *testing.T) {
 		{"level 0", example, func(m *Meta) {
 			m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 121, st(120)
 		}},
-		// An L1 that holds the whole run: the run of the epoch stays,
-		// empty.
+		// An L1 that holds the whole run up to the end: the level 0 file
+		// of the end stays named, so the run does not go past the L1.
 		{"level 0 all", func() Meta {
 			m := example()
 			addFiles(&m, file(1, L1, 121, 200, 4))
 			return m
 		}, func(m *Meta) {
-			m.Head.Runs[0] = Run{Epoch: 1, Lo: 201, Hi: 200, Pre: st(200), Post: st(200)}
+			m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 121, st(120)
 		}},
 		// The L1 files under an L2 go together once the youngest is a day
 		// old.
@@ -508,25 +508,50 @@ func TestTrimLateKeepsWayIntoRun(t *testing.T) {
 	s := newSim(t, 0)
 	s.commit(3, false) // 2 to 4
 	s.merge(L1)
+	s.commit(1, false) // 5, the end: its level 0 file stays named
 	s.now = s.now.Add(31 * time.Minute)
 	s.trim()
 	if lo := s.m.Head.Runs[0].Lo; lo != 5 {
 		t.Fatalf("the run starts at %d, want 5", lo)
 	}
-	s.commit(3, false) // 5 to 7
+	s.commit(3, false) // 6 to 8
 	s.merge(L1)
 	s.merge(L2)
+	s.commit(1, false) // 9
 	// No trim for a day: the writer was down, or busy.
 	s.now = s.now.Add(25 * time.Hour)
 	s.trim()
 	s.check()
-	if r := s.m.Head.Runs[0]; r.Lo != 8 {
-		t.Fatalf("the run starts at %d after the trim, want 8", r.Lo)
+	if r := s.m.Head.Runs[0]; r.Lo != 9 {
+		t.Fatalf("the run starts at %d after the trim, want 9", r.Lo)
 	}
 	s.trim()
 	s.check()
 	if lv := slices.IndexFunc(s.m.Manifest.Files, func(f File) bool { return f.Level == L1 }); lv >= 0 {
 		t.Fatalf("an L1 the L2 holds is kept: %v", keysOf(s.m))
+	}
+	if _, err := s.m.Plan(8); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An idle writer whose last L2 reaches the end: the level 0 file of the end
+// stays named, the L2 cannot hold the run, so the L1 files under it stay
+// and the run goes past the level 0 files of the first of them.
+func TestTrimIdleKeepsWayToEnd(t *testing.T) {
+	s := newSim(t, 0)
+	s.commit(3, false) // 2 to 4
+	s.merge(L1)
+	s.commit(3, false) // 5 to 7, the end
+	s.merge(L1)
+	s.merge(L2)
+	s.now = s.now.Add(25 * time.Hour)
+	for range 3 {
+		s.trim()
+		s.check()
+	}
+	if lo := s.m.Head.Runs[0].Lo; lo != 5 {
+		t.Fatalf("the run starts at %d, want 5: %v", lo, keysOf(s.m))
 	}
 	if _, err := s.m.Plan(7); err != nil {
 		t.Fatal(err)

@@ -136,9 +136,12 @@ func startAlways(ctx context.Context, db *sql.DB, store replica.Store) error {
 	return err
 }
 
-// startAccept is the start of the docs that keeps the local database.
+// startAccept is the start of the docs that takes the replica over and
+// keeps the local database.
 func startAccept(ctx context.Context, db *sql.DB, store replica.Store) error {
-	err := replica.Start(ctx, db, store, replica.AcceptLocal(os.Getenv("REPLICA_ACCEPT")))
+	err := replica.Start(ctx, db, store,
+		replica.TakeOver(os.Getenv("REPLICA_TAKEOVER")),
+		replica.AcceptLocal(os.Getenv("REPLICA_ACCEPT")))
 	return err
 }
 
@@ -182,8 +185,8 @@ func TestDocStart(t *testing.T) {
 
 // A machine with no disk that lasts restores at each start, with no token.
 // One that kept its disk goes on as it is, and a database written by hand
-// is put after the replica with the token of ErrDiverged.
-func TestDocAlwaysAccept(t *testing.T) {
+// goes after the replica as a full copy.
+func TestDocAlwaysByHand(t *testing.T) {
 	ctx := t.Context()
 	url, store := docStore(t)
 	if err := runApp(ctx, url, func(db *sql.DB) error { _, err := write(ctx, db, "a"); return err }); err != nil {
@@ -210,23 +213,13 @@ func TestDocAlwaysAccept(t *testing.T) {
 		t.Fatal(err)
 	}
 	byHand.Close()
-	err = runApp(ctx, url, func(*sql.DB) error { return nil })
-	var de *replica.DivergedError
-	if !errors.As(err, &de) || de.Token == "" {
-		t.Fatalf("Start after a write by hand: %v, want ErrDiverged with a token", err)
-	}
-	t.Setenv("REPLICA_ACCEPT", de.Token)
-	db, err = sqlite.Open("app.db")
+	err = runApp(ctx, url, func(db *sql.DB) error {
+		_, err := replica.Sync(ctx, db)
+		return err
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Start after a write by hand: %v", err)
 	}
-	if err := startAccept(ctx, db, store); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := replica.Sync(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
 	if _, err := replica.RestoreFile(ctx, "copy.db", store); err != nil {
 		t.Fatal(err)
 	}
@@ -653,5 +646,58 @@ func TestDocOnEvent(t *testing.T) {
 	}))
 	if s, err := replica.Status(db); err != nil || s.Phase != replica.PhaseReplicating {
 		t.Fatalf("Status: %+v %v", s, err)
+	}
+}
+
+// A machine that takes the replica over with a database of its own gets
+// ErrDiverged, and with both tokens puts its database after the replica.
+func TestDocAccept(t *testing.T) {
+	ctx := t.Context()
+	url, store := docStore(t)
+	if err := runApp(ctx, url, func(db *sql.DB) error { _, err := write(ctx, db, "a"); return err }); err != nil {
+		t.Fatal(err)
+	}
+	machine(t)
+	mine, err := csqlite.Open("app.db", csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mine.Exec("PRAGMA journal_mode=wal; CREATE TABLE t(x); INSERT INTO t VALUES ('mine')"); err != nil {
+		t.Fatal(err)
+	}
+	mine.Close()
+	err = runApp(ctx, url, func(*sql.DB) error { return nil })
+	var ow *replica.OtherWriterError
+	if !errors.As(err, &ow) || ow.Token == "" {
+		t.Fatalf("Start on a machine with its own database: %v, want ErrOtherWriter with a token", err)
+	}
+	t.Setenv("REPLICA_TAKEOVER", ow.Token)
+	db, err := sqlite.Open("app.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = startAccept(ctx, db, store)
+	db.Close()
+	var de *replica.DivergedError
+	if !errors.As(err, &de) || de.Token == "" {
+		t.Fatalf("Start with the token of the takeover: %v, want ErrDiverged with a token", err)
+	}
+	t.Setenv("REPLICA_ACCEPT", de.Token)
+	db, err = sqlite.Open("app.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := startAccept(ctx, db, store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replica.Sync(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if _, err := replica.RestoreFile(ctx, "copy.db", store); err != nil {
+		t.Fatal(err)
+	}
+	if got := rowsOf(t, "copy.db"); got != "mine" {
+		t.Fatalf("the replica holds %q", got)
 	}
 }

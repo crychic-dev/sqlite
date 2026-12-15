@@ -92,6 +92,7 @@ import (
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/internal/vfs"
+	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
@@ -131,6 +132,9 @@ type Options struct {
 	// taken by the caller, which Open uses instead of taking it: the
 	// capturer lets it go as it would its own, also when Open fails.
 	Locked *StagingLock
+	// OnMoved, if set, gets each move of files of the staging folder into a
+	// folder aside, once it is durable. It is called as OnError is.
+	OnMoved func(Moved)
 	// Now is the clock of the times written in the staged files: when each
 	// was staged. A snapshot has the time of its last TXID. Nil is the
 	// machine's.
@@ -150,8 +154,12 @@ type Point struct {
 // Local is what Open finds once it attached and pinned the database, for
 // Options.Start.
 type Local struct {
-	// Staged are the staged files in TXID order (their headers and
-	// trailers), of any replica.
+	// Entries are the files of the staging folder, each read whole, in
+	// TXID order: staged and kept files of any replica, and those whose name
+	// or bytes do not read as one (Entry.Err).
+	Entries []Entry
+	// Staged are the staged files of Entries that check, kept files left
+	// out, in TXID order, of any replica.
 	Staged []StagedFile
 	// Empty says the database is new: a page or none, nothing in
 	// sqlite_schema and a schema cookie of 0 (no change of the schema ever
@@ -164,15 +172,12 @@ type Local struct {
 	State    lsr.State
 	// GoesOn says the database is where the last staged file ends, from
 	// its file and the frames of the WAL up to where that file stopped
-	// (Plan.GoOn stages the frames after). Lost says a mark, written for
-	// this database file, says the WAL was lost after the last staged file,
-	// and the WAL did not lose frames staged (walCut): the next
-	// stage is a full copy, which goes on from it all the same.
-	GoesOn, Lost bool
-	// Fill is the mark of a copy into the database (WriteFill), nil for
-	// none, and FillReached says the database is its state but for page 1.
-	Fill        *FillMark
-	FillReached bool
+	// (Plan.GoOn stages the frames after).
+	GoesOn bool
+	// GoesOnFrom says whether the database, as it is pinned, goes on from
+	// the staged file f: its file and the frames of the WAL up to where f
+	// stopped are the state f leaves (Plan.From).
+	GoesOnFrom func(f StagedFile) (bool, error)
 	// Snapshot drops every staged file and stages the database, as it is
 	// pinned, as TXID 1 of replica: a full file from the empty database.
 	// Plan.FromSnapshot goes on from it.
@@ -183,18 +188,17 @@ type Local struct {
 type How int
 
 const (
-	// GoOn goes on from the last staged file, of Plan.Replica: it stages
-	// the frames of the WAL after it, or a full copy after it when the WAL
-	// was lost (Local.Lost). The staged files of other replicas go.
+	// GoOn goes on from the staged file Plan.From, of Plan.Replica, which
+	// the database goes on from (Local.GoesOnFrom): it stages the frames of
+	// the WAL after it.
 	GoOn How = iota + 1
 	// At goes on from Plan.At, where the database is (or is but for page
 	// 1, with Plan.Page1, as after a Fill), else Open fails with ErrNotAt.
-	// Every staged file goes, and a file of no page, or of page 1, is
-	// staged as At.TXID+1, which says where in the WAL staging goes on.
+	// A file of no page, or of page 1, is staged as At.TXID+1, which says
+	// where in the WAL staging goes on.
 	At
-	// Full stages the database as a full file after Plan.At: a local
-	// database accepted after the end of the replica. Every staged file
-	// goes.
+	// Full stages the database as a full file after Plan.At: a database
+	// that nothing proves goes on from the end of the replica.
 	Full
 	// Fill copies the database Plan.Fill, in rollback journal mode, into
 	// the database (SQLite's backup, one transaction), under the driver's
@@ -203,7 +207,7 @@ const (
 	// Plan.At, whose page 1 is Plan.Page1. Before the copy, Open writes a
 	// mark with that state and Page1 (WriteFill), which the caller drops
 	// once Open returned: after a crash, the next Open finds it
-	// (Local.Fill). It then goes on as At does. Every staged file goes.
+	// (it then stages a full copy). It then goes on as At does.
 	Fill
 	// FromSnapshot goes on from the snapshot Local.Snapshot staged.
 	FromSnapshot
@@ -226,6 +230,18 @@ type Plan struct {
 	// file staged from now on has an earlier time, also when this
 	// machine's clock is behind the one that staged the end.
 	Since int64
+	// From is the staged file GoOn goes on from, by its path.
+	From string
+	// Aside are the files of the staging folder Open moves into a folder
+	// aside before it goes on, Drop those it removes, by base name. Nothing
+	// else in the folder is moved or removed. Aside are never uploaded nor
+	// removed: Options.OnMoved gets where they went.
+	Aside []Aside
+	Drop  []string
+	// Unproven are files of the staging folder up to Uploaded the start
+	// could not compare with the replica, by base name: this run never
+	// counts them, so they stay until a start judges them.
+	Unproven []string
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
@@ -296,6 +312,11 @@ type CutError struct {
 	Staged   Loss
 	From, To Point
 	Unstaged Loss
+	// Replica is the replica the TXIDs are of, and Generation the
+	// numbering: the times Damaged gave the TXIDs after a damaged file out
+	// again in this run of the process before the cut (Capturer.numbering).
+	Replica    [16]byte
+	Generation int
 }
 
 // A Loss says whether a cut of the WAL took commits.
@@ -384,17 +405,26 @@ type Capturer struct {
 	// lost, when not nil, says why the WAL can no longer be followed: the
 	// next step stages a full copy.
 	lost error
-	// fullMarked says the mark that the next stage is a full copy is
-	// written (writeFullMark): the next full copy drops it.
-	fullMarked bool
 	// cutCheck says a failed sync stopped the WAL: until the cuts of the WAL
 	// are checked and the WAL opens again, nothing is staged, checkpointed
 	// or marked (checkCuts). cuts are those taken and not checked yet.
 	// cutLost, when not nil, is the commits the cuts took, staged or not:
 	// the next full copy names them.
+	// A report of cuts is of one numbering: Damaged tells the one it holds
+	// with its full copy, before the TXIDs are given out again.
 	cutCheck bool
 	cuts     []vfs.WALCut
 	cutLost  *CutError
+	// checkedSeq is the Seq of the last cut checked, and lossSeq of the
+	// last one that took commits, staged or not, with lossReport the
+	// commits the cuts took up to it (CutSince).
+	// cutTook says the cut checkCut checked last took commits.
+	checkedSeq, lossSeq uint64
+	lossReport          *CutError
+	cutTook             bool
+	// numbering is the times Damaged gave the TXIDs after a damaged file
+	// out again (CutError.Generation).
+	numbering int
 	// ends is where each TXID staged from the WAL generation endsGen
 	// ends in it, in order, so that a cut tells which commits it took. A
 	// generation holds at most a few thousand commits unless a read keeps
@@ -412,6 +442,8 @@ type Capturer struct {
 	state   lsr.State  // of the database it leaves
 	sums    []lsr.Hash // the hash of each page there, of pgno-1, 0 for the lock page
 	hasher  *lsr.Hasher
+	// entries are the files of the staging folder as Open found them.
+	entries []Entry
 	// resuming is what Open found of the last staged file, for GoOn.
 	resuming *resumption
 	// pinned1 is the database as the start read it pinned.
@@ -468,6 +500,9 @@ type Capturer struct {
 	// file took, told once.
 	keptMu      sync.Mutex
 	kept, taken map[string]bool
+	// unproven are the files of Plan.Unproven, by name: set before staging
+	// begins, read only after.
+	unproven map[string]bool
 }
 
 // Open starts staging the changes of the database name, which the driver
@@ -573,8 +608,13 @@ func (c *Capturer) open(ctx context.Context) error {
 		return err
 	}
 	// A snapshot left by an earlier process is not uploaded: after a
-	// restart its TXIDs may name other states.
+	// restart its TXIDs may name other states. Nor is the first file of a
+	// new replica it did not put in place: the store and the database hold
+	// what it holds.
 	if err := os.RemoveAll(SnapshotDir(c.path)); err != nil {
+		return err
+	}
+	if err := dropNew(c.path); err != nil {
 		return err
 	}
 	// A writer of the driver does not wait for the start (committed).
@@ -606,15 +646,19 @@ func (c *Capturer) open(ctx context.Context) error {
 }
 
 // local is what the start found, for Options.Start, read in the read
-// transaction the start pinned.
+// transaction the start pinned. It reads every file of the staging folder
+// whole, and changes none: what happens to each is the start's to decide.
 func (c *Capturer) local() (Local, error) {
 	l := Local{PageSize: c.pageSize}
-	if err := dropKept(c.dir); err != nil {
+	var err error
+	if l.Entries, err = entries(c.dir); err != nil {
 		return l, err
 	}
-	var err error
-	if l.Staged, err = stagedFiles(c.dir); err != nil {
-		return l, err
+	c.entries = l.Entries
+	for _, e := range l.Entries {
+		if e.Err == nil && !e.Kept {
+			l.Staged = append(l.Staged, e.File)
+		}
 	}
 	if l.Empty, err = c.empty(); err != nil {
 		return l, err
@@ -625,66 +669,115 @@ func (c *Capturer) local() (Local, error) {
 	}
 	l.State = all.state
 	c.pinned1 = all
-	mark, marked, err := readFullMark(c.path)
-	if err != nil {
-		return l, err
-	}
-	// A mark written for another file says nothing of this one, which
-	// was put in its place: neither the mark nor the WAL ties it to the
-	// staged files, so it reaches the replica by its content alone.
-	other := false
-	if marked {
-		same, err := mark.of(c.path)
-		if err != nil {
+	l.GoesOnFrom = c.goesOnFrom
+	// A full copy owed when the process before ended is not written down:
+	// the WAL it lost, or the frames it checkpointed unstaged, leave a
+	// database the last staged file does not go on to (goesOnFrom).
+	if n := len(l.Staged); n > 0 {
+		if l.GoesOn, err = c.goesOnFrom(l.Staged[n-1]); err != nil {
 			return l, err
 		}
-		l.Lost, other = same, !same
-	}
-	last, ok, err := lastStaged(c.dir)
-	switch {
-	case err != nil:
-		return l, err
-	case ok && l.Lost:
-		// The mark says the WAL was lost after the last staged file, not
-		// that the database holds what that file staged: with
-		// synchronous=NORMAL a power loss takes the frames written since
-		// the WAL was last synced, staged or not, and so does the cut after
-		// a failed sync.
-		cut, err := c.walCut(mark.at)
-		if err != nil {
-			return l, err
-		}
-		l.Lost = !cut
-	case ok && !other:
-		if c.resuming, err = c.prepareResume(last, all); err != nil {
-			return l, err
-		}
-		l.GoesOn = c.resuming != nil
-	}
-	if m, ok, err := ReadFill(c.path); err != nil {
-		return l, err
-	} else if ok {
-		l.Fill = &m
-		_, l.FillReached = all.butPage1(c, m.State, m.Page1)
 	}
 	l.Snapshot = c.snapshotFirst
 	return l, nil
 }
 
-// snapshotFirst is Local.Snapshot.
+// goesOnFrom is Local.GoesOnFrom. What it found of the last file it said
+// yes to is kept for GoOn.
+func (c *Capturer) goesOnFrom(f StagedFile) (bool, error) {
+	if r := c.resuming; r != nil && r.last.Name == f.Name {
+		return true, nil
+	}
+	r, err := c.prepareResume(f, c.pinned1)
+	if err != nil || r == nil {
+		return false, err
+	}
+	c.resuming = r
+	return true, nil
+}
+
+// snapshotFirst is Local.Snapshot. The file of TXID 1 of the new replica
+// is staged in NewDir, not in the staging folder, which stays as the start
+// found it until the head of the new replica is confirmed: a head that
+// another machine made first leaves the start with what it decided on
+// those files (design 5.9). Plan FromSnapshot then puts it in place
+// (finishCreate).
 func (c *Capturer) snapshotFirst(replica [16]byte) (StagedFile, error) {
-	if err := dropStaged(c.dir, func(StagedFile) bool { return true }); err != nil {
+	dir := NewDir(c.path)
+	if err := os.RemoveAll(dir); err != nil {
 		return StagedFile{}, err
 	}
-	if err := c.dropFullMark(); err != nil {
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return StagedFile{}, err
+	}
+	if err := syncDir(filepath.Dir(dir)); err != nil {
 		return StagedFile{}, err
 	}
 	c.replica = replica
 	c.txid, c.state, c.time = 0, lsr.Empty(uint32(c.pageSize)), 0
-	if err := c.fullCopy(nil); err != nil {
+	stage := c.dir
+	c.dir = dir
+	err := c.fullCopy(nil)
+	c.dir = stage
+	if err != nil {
 		return StagedFile{}, err
 	}
-	return readStaged(filepath.Join(c.dir, FileName(1, 1)))
+	return readStaged(filepath.Join(dir, FileName(1, 1)))
+}
+
+// finishCreate puts the file of TXID 1 of a new replica whose head is
+// confirmed into the staging folder: the files there are not of the new
+// replica, and go aside first, never removed, but the temporary files of
+// writes that did not finish. The rename takes no name a file has.
+func (c *Capturer) finishCreate() error {
+	list, err := os.ReadDir(c.dir)
+	if err != nil {
+		return err
+	}
+	var aside []Aside
+	for _, e := range list {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			if err := remove(filepath.Join(c.dir, e.Name())); err != nil {
+				return err
+			}
+			continue
+		}
+		in := history.KeepIn{Why: history.KeepOnNewReplica, Kept: strings.HasSuffix(e.Name(), keptSuffix)}
+		if v, err := decideKeep(filepath.Join(c.dir, e.Name()), in); err != nil {
+			return err
+		} else if v == history.KeepAside {
+			aside = append(aside, Aside{Name: e.Name(), Why: "staged before a new replica"})
+		}
+	}
+	m, err := moveAside(c.path, c.dir, "new", aside, c.opt.Now())
+	if err != nil {
+		return err
+	}
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
+	}
+	if err := syncDir(c.dir); err != nil {
+		return err
+	}
+	dir, name := NewDir(c.path), FileName(1, 1)
+	if err := place(filepath.Join(dir, name), filepath.Join(c.dir, name)); err != nil {
+		return err
+	}
+	if err := syncDir(c.dir); err != nil {
+		return err
+	}
+	return dropNew(c.path)
+}
+
+// dropNew removes NewDir of the database path: a file of a new replica
+// whose head was not confirmed, which no head names, or one a start put in
+// place already.
+func dropNew(path string) error {
+	dir := NewDir(path)
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(dir))
 }
 
 // pinnedDB is the database as a read transaction sees it: the hash of each
@@ -982,43 +1075,44 @@ func (c *Capturer) release(hold bool) {
 
 // start goes on as p says.
 func (c *Capturer) start(ctx context.Context, p Plan) error {
+	if err := c.settle(p); err != nil {
+		return err
+	}
+	c.unproven = map[string]bool{}
+	for _, name := range p.Unproven {
+		c.unproven[filepath.Join(c.dir, name)] = true
+	}
+	if p.How == FromSnapshot {
+		// The files of the replica before go aside, and the first file of
+		// the new one takes its place, before the staging is counted:
+		// only files of the new replica count.
+		if c.txid != 1 {
+			return errors.New("capture: no snapshot staged to go on from")
+		}
+		if err := c.finishCreate(); err != nil {
+			return err
+		}
+	} else if err := dropNew(c.path); err != nil {
+		// A new replica whose head another machine made first: its first
+		// file is of a replica no head names.
+		return err
+	}
 	// Before anything is staged, for the limit.
 	if err := c.countPending(p.Uploaded); err != nil {
 		return err
 	}
-	_, marked, err := readFullMark(c.path)
-	if err != nil {
-		return err
-	}
-	c.fullMarked = marked
 	c.replica = p.Replica
 	c.since = p.Since
-	all := func(StagedFile) bool { return true }
 	switch p.How {
 	case FromSnapshot:
-		if c.txid != 1 {
-			return errors.New("capture: no snapshot staged to go on from")
-		}
 		return nil
 	case GoOn:
 		return c.goOnFrom(p)
 	case Full:
-		if err := dropStaged(c.dir, all); err != nil {
-			return err
-		}
-		if err := c.dropFullMark(); err != nil {
-			return err
-		}
 		c.txid, c.state, c.time = p.At.TXID, p.At.State, p.At.Time
 		return c.fullCopy(p.Why)
 	case At, Fill:
-		if err := dropStaged(c.dir, all); err != nil {
-			return err
-		}
-		if err := c.dropFullMark(); err != nil {
-			return err
-		}
-		d := c.pinned1
+		d, err := c.pinned1, error(nil)
 		if p.How == Fill {
 			c.unpin()
 			if err := c.fill(ctx, p); err != nil {
@@ -1037,17 +1131,48 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	return fmt.Errorf("capture: a plan of how %d", p.How)
 }
 
-// goOnFrom goes on from the last staged file, of p.Replica (GoOn).
-func (c *Capturer) goOnFrom(p Plan) error {
-	if err := dropStaged(c.dir, func(f StagedFile) bool { return f.Header.Replica != p.Replica }); err != nil {
-		return err
-	}
-	last, ok, err := lastStaged(c.dir)
+// settle does to the files of the staging folder what p says, before
+// anything is staged: the temporary files of writes that did not finish go,
+// p.Aside go into a folder aside, p.Drop are removed, and the folder is
+// synced. A move is told (Options.OnMoved) once durable, whatever fails
+// after it.
+func (c *Capturer) settle(p Plan) error {
+	list, err := os.ReadDir(c.dir)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return errors.New("capture: no staged file of the replica to go on from")
+	for _, e := range list {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			if err := remove(filepath.Join(c.dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	m, err := moveAside(c.path, c.dir, "start", p.Aside, c.opt.Now())
+	if err != nil {
+		return err
+	}
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
+	}
+	for _, name := range p.Drop {
+		if err := remove(filepath.Join(c.dir, name)); err != nil {
+			return err
+		}
+	}
+	return syncDir(c.dir)
+}
+
+// goOnFrom goes on from the staged file p.From, of p.Replica (GoOn).
+func (c *Capturer) goOnFrom(p Plan) error {
+	var last StagedFile
+	for _, e := range c.entries {
+		if e.Err == nil && e.File.Name == p.From {
+			last = e.File
+		}
+	}
+	if last.Name == "" {
+		return fmt.Errorf("capture: no staged file %s to go on from", p.From)
 	}
 	c.txid, c.state, c.time = last.TXID(), last.Post, last.Header.Time
 	switch {
@@ -1056,19 +1181,8 @@ func (c *Capturer) goOnFrom(p Plan) error {
 		// full copy follows the upload of what is staged.
 		c.note(c.stop())
 		return nil
-	case c.fullMarked:
-		m, _, err := readFullMark(c.path)
-		if err != nil {
-			return err
-		}
-		if same, err := m.of(c.path); err != nil {
-			return err
-		} else if !same {
-			return fmt.Errorf("%w: the database file is not the one the mark of a full copy was written for", ErrNotAt)
-		}
-		return c.fullCopy(fmt.Errorf("the WAL was lost before the process ended: %s", m.why))
-	case c.resuming == nil || c.resuming.last.Name != last.Name:
-		return fmt.Errorf("%w: the database is not where the staged file %s ends", ErrNotAt, last.Name)
+	case c.resuming == nil || c.resuming.last.Name != p.From:
+		return fmt.Errorf("%w: the database does not go on from the staged file %s", ErrNotAt, p.From)
 	}
 	return c.resume(c.resuming)
 }
@@ -1150,8 +1264,8 @@ func (c *Capturer) bind(ctx context.Context) (context.Context, context.CancelFun
 // Close stages what is left, checkpoints and stops. With staging stopped at
 // the limit, it stages nothing and gives an error under ErrStagingFull. When
 // a write transaction keeps the driver's write lock longer than closeWait,
-// the WAL is left as it is, staged, with the mark of a full copy for the
-// next Open. Connections of the driver to the database are as before
+// the WAL is left as it is, staged: the next Open stages a full copy when
+// the database no longer goes on from the staged files. Connections of the driver to the database are as before
 // replication from their next statement on.
 func (c *Capturer) Close() error { return c.CloseBy(context.Background()) }
 
@@ -1188,26 +1302,18 @@ func (c *Capturer) close(ctx context.Context) ([]error, error) {
 	// left as it is, staged, for the next Open. What that transaction
 	// commits once replication ended is not staged, and the connections
 	// then checkpoint as they like, the last one as it closes: it may reach
-	// the database file only. The mark of a full copy goes on disk first,
-	// so that the next Open finds the WAL lost.
-	busy := false
+	// the database file only. The next Open then finds that the database
+	// does not go on from the staged files, and stages a full copy.
 	if err == nil {
 		ctx, cancel := context.WithTimeout(ctx, closeWait)
 		err = c.checkpoint(ctx)
 		cancel()
 		if errors.Is(err, context.DeadlineExceeded) {
-			err, busy = nil, true
+			err = nil
 		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if busy && !c.fullMarked {
-		if werr := writeFullMark(c.path, c.withCut(errCloseBusy), c.walAt()); werr != nil {
-			err = fmt.Errorf("capture: a write transaction held the write lock as replication ended, and the mark of the full copy that follows could not be written: %w", werr)
-		} else {
-			c.fullMarked = true
-		}
-	}
 	// What was committed since staging stopped is in the database only:
 	// the next Open stages it as a full copy.
 	if c.full {
@@ -1299,10 +1405,6 @@ func (c *Capturer) step() error {
 	return c.stageAndCheckpoint()
 }
 
-// errCloseBusy is why a full copy follows a Close that a write transaction
-// kept from the write lock.
-var errCloseBusy = errors.New("a write transaction held the write lock as replication ended, and what it committed after was not staged")
-
 // errWALStopped is why a full copy follows after a failed sync stopped the
 // WAL. When the cut took commits, the full copy names them
 // (FullCopyError.Cut).
@@ -1318,13 +1420,43 @@ var errWALWaits = errors.New("capture: a failed sync stopped the WAL, which does
 func (c *Capturer) checkCuts() error {
 	c.cuts = append(c.cuts, vfs.TakeWALCuts(c.path)...)
 	for len(c.cuts) > 0 {
-		if err := c.checkCut(c.cuts[0]); err != nil {
+		cut := c.cuts[0]
+		if err := c.checkCut(cut); err != nil {
 			return err
+		}
+		c.checkedSeq = cut.Seq
+		if c.cutTook {
+			r := *c.cutLost
+			c.lossSeq, c.lossReport = cut.Seq, &r
 		}
 		c.cuts = c.cuts[1:]
 	}
 	return nil
 }
+
+// CutSeq is the number of the last cut of a WAL the process made
+// (vfs.WALCutSeq): a Sync notes it as it begins, for CutSince.
+func CutSeq() uint64 { return vfs.WALCutSeq() }
+
+// CutSince says whether a failed sync cut commits from the WAL after the
+// cut numbered seq (CutSeq): the commits the cuts took, a *CutError, when
+// one checked did. A cut made since that no step checked yet may have:
+// an error says so.
+func (c *Capturer) CutSince(seq uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lossSeq > seq {
+		r := *c.lossReport
+		return &r
+	}
+	if last := vfs.WALCutSeqOf(c.path); last > seq && last > c.checkedSeq {
+		return errCutUnchecked
+	}
+	return nil
+}
+
+// errCutUnchecked is the error of CutSince for a cut no step checked yet.
+var errCutUnchecked = errors.New("capture: a failed sync of the WAL cut it, which may have taken commits, and is not checked yet")
 
 // checkCut notes the commits cut took (cutLost), from what the cut says
 // and what was staged. Staged ones: of the generation staged, fewer frames
@@ -1340,18 +1472,31 @@ func (c *Capturer) checkCuts() error {
 // The database lost those commits, as synchronous=NORMAL allows, and the
 // staged files hold the staged ones: the full copy that follows goes after
 // them, and names them. Staging is taken to end where the cut left the
-// WAL, so that the mark of the full copy, written or rewritten now, holds
-// to the WAL as it is: a start after a crash stages the full copy, as this
-// process would have.
+// WAL. A start after a crash finds that the database does not go on from
+// the staged files the cut took, and stages the full copy, as this process
+// would have.
 func (c *Capturer) checkCut(cut vfs.WALCut) error {
-	var staged, unstaged Loss
+	// The report held and this one become one (table six): of the same
+	// replica and numbering only.
+	if l := c.cutLost; l != nil {
+		merge, err := history.Decide(history.MergeIn{SameKind: true, SameReplica: l.Replica == c.replica, SameGeneration: l.Generation == c.numbering})
+		if err != nil {
+			return err
+		}
+		if !merge {
+			return fmt.Errorf("capture: a report of cuts of numbering %d is held at numbering %d: Damaged tells it first", l.Generation, c.numbering)
+		}
+	}
+	// What the cut took of each kind of commit, as far as it can be told.
+	// The cut is recorded only once its Ftruncate returned with no error.
+	tookStaged, tookUnstaged := history.TookNone, history.TookNone
 	var end uint32 // the last frame staged of the generation cut
 	switch {
 	case !cut.Header:
 		if c.pos > 0 {
-			staged = LossMaybe
+			tookStaged = history.TookUnknown
 		}
-		unstaged = LossMaybe
+		tookUnstaged = history.TookUnknown
 	default:
 		if cut.Salt == c.gen {
 			end = c.pos
@@ -1360,26 +1505,35 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 		case cut.Frames >= end:
 		case cut.Partial:
 			// The frames cut may only repeat the last commit staged.
-			staged = LossMaybe
+			tookStaged = history.TookUnknown
 		default:
-			staged = LossCut
+			tookStaged = history.TookSome
 		}
 		switch kept := max(cut.Frames, end); {
 		case cut.Index && cut.MaxFrame > kept:
-			unstaged = LossCut
+			tookUnstaged = history.TookSome
 		case !cut.Index && cut.Before > kept:
-			unstaged = LossMaybe
+			tookUnstaged = history.TookUnknown
 		}
 	}
+	staged, err := lossOf(tookStaged)
+	if err != nil {
+		return err
+	}
+	unstaged, err := lossOf(tookUnstaged)
+	if err != nil {
+		return err
+	}
+	c.cutTook = staged != LossNone || unstaged != LossNone
 	if unstaged != LossNone {
-		c.cutLost = c.cutLost.merge(&CutError{Unstaged: unstaged})
+		c.cutLost = c.cutLost.merge(&CutError{Unstaged: unstaged, Replica: c.replica, Generation: c.numbering})
 	}
 	if staged == LossNone {
 		return nil
 	}
 	// The commits lost are those past the frames the cut kept. Staging is
-	// taken to end there when the WAL still holds them, as the mark checks
-	// (walCut), and at no frame otherwise.
+	// taken to end there when the WAL still holds them, and at no frame
+	// otherwise.
 	var named, kept uint32
 	var cksum [2]uint32
 	if cut.Header {
@@ -1398,15 +1552,29 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 	if c.endsGen != c.gen || i == len(c.ends) {
 		return fmt.Errorf("capture: no staged TXID ends past frame %d of the WAL, where a cut left it, and frame %d was staged", named, c.pos)
 	}
-	c.cutLost = c.cutLost.merge(&CutError{Staged: staged, From: Point{TXID: c.ends[i].txid, Time: c.ends[i].time}, To: Point{TXID: c.txid, Time: c.time}})
+	c.cutLost = c.cutLost.merge(&CutError{Staged: staged, From: Point{TXID: c.ends[i].txid, Time: c.ends[i].time}, To: Point{TXID: c.txid, Time: c.time},
+		Replica: c.replica, Generation: c.numbering})
 	c.ends = c.ends[:i]
 	c.pos, c.cksum = kept, cksum
-	if !c.fullMarked {
-		return nil
+	return nil
+}
+
+// lossOf is how one column of the report of a cut tells what it took
+// (table six).
+func lossOf(took history.Took) (Loss, error) {
+	l, err := history.Decide(history.LossIn{Took: took})
+	if err != nil {
+		return LossNone, err
 	}
-	// The mark holds to frames the WAL no longer has.
-	c.fullMarked = false
-	return c.markFull()
+	switch l {
+	case history.LossNone:
+		return LossNone, nil
+	case history.LossCut:
+		return LossCut, nil
+	case history.LossMaybe:
+		return LossMaybe, nil
+	}
+	return LossNone, fmt.Errorf("capture: a loss %v", l)
 }
 
 // merge is the commits e and f say were cut, both, e or f nil for none.
@@ -1487,18 +1655,6 @@ func (c *Capturer) moved() {
 	if n := len(c.ends); c.pos > 0 && (n == 0 || c.ends[n-1].to < c.pos) {
 		c.ends = append(c.ends, walEnd{txid: c.txid, time: c.time, to: c.pos})
 	}
-}
-
-// withCut is why, the reason of a full copy as its mark says it, with the
-// commits the cuts took (cutLost) named, if any.
-func (c *Capturer) withCut(why error) error {
-	switch {
-	case c.cutLost == nil || why == nil:
-		return why
-	case why == errWALStopped:
-		return c.cutLost
-	}
-	return fmt.Errorf("%w, and %w", why, c.cutLost)
 }
 
 // walStopped closes the connections of the capturer after a failed sync
@@ -1672,11 +1828,9 @@ func (c *Capturer) committed(frames, salt uint32, limit int64) {
 	switch {
 	case err != nil:
 	case c.full:
-		// Staging stopped: the frames are not staged, a full copy follows,
-		// marked on disk first (checkpointLost).
-		if err = c.markFull(); err == nil {
-			err = c.checkpointAt(frames, limit)
-		}
+		// Staging stopped: the frames are not staged, a full copy follows
+		// (checkpointLost).
+		err = c.checkpointAt(frames, limit)
 	case c.lost == nil:
 		err = c.checkpointHeld(limit)
 	}
@@ -1837,8 +1991,7 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 	staging := !c.full && c.lost == nil
 	// A panic as it stages fails the RESTART, which the VFS then lets have
 	// no write lock: the capturer no longer knows what it staged, and stages
-	// a full copy next. So does a lost WAL whose mark could not be written
-	// (stageLocked).
+	// a full copy next.
 	var refused error
 	locked := func() (err error) {
 		returned := false
@@ -1898,13 +2051,11 @@ func (c *Capturer) restartWAL(frames uint32, limit int64) error {
 // end, so the RESTART copies every frame, and holdAlone moves it before the
 // RESTART starts the WAL over. When staging fails, or finds the WAL lost,
 // the WAL is lost: the next step stages a full copy, whatever the count of
-// commits says (it may have been set back to 0 meanwhile, see keep), and so
-// does the next start should the process end before that step, for the mark
-// written first (writeFullMark). Then the kept read goes, and the checkpoint
-// goes on and copies frames not staged. When the mark cannot be written, it
-// returns the error, which fails the RESTART before it copies a frame, and
-// the kept read stays. It runs inside the checkpoint, on the goroutine that
-// holds mu.
+// commits says (it may have been set back to 0 meanwhile, see keep). Then
+// the kept read goes, and the checkpoint goes on and copies frames not
+// staged: should the process end before that step, the next start finds
+// that the database does not go on from the staged files, and stages a full
+// copy too. It runs inside the checkpoint, on the goroutine that holds mu.
 func (c *Capturer) stageLocked() error {
 	if stageLockedHook != nil {
 		stageLockedHook()
@@ -1919,23 +2070,7 @@ func (c *Capturer) stageLocked() error {
 	if c.lost == nil {
 		return nil
 	}
-	if err := c.markFull(); err != nil {
-		return fmt.Errorf("capture: the WAL is lost, and the mark of the full copy that follows could not be written: %w", err)
-	}
 	c.letGo()
-	return nil
-}
-
-// markFull writes the mark that the next stage is a full copy, for c.lost,
-// unless written already.
-func (c *Capturer) markFull() error {
-	if c.fullMarked {
-		return nil
-	}
-	if err := writeFullMark(c.path, c.withCut(c.lost), c.walAt()); err != nil {
-		return err
-	}
-	c.fullMarked = true
 	return nil
 }
 
@@ -2031,10 +2166,6 @@ func (c *Capturer) checkpoint(ctx context.Context) error {
 	defer c.mu.Unlock()
 	if c.full {
 		defer unlock()
-		// Marked on disk first (checkpointLost).
-		if err := c.markFull(); err != nil {
-			return err
-		}
 		return c.truncate()
 	}
 	err = func() error {
@@ -2069,14 +2200,11 @@ func (c *Capturer) truncate() error {
 // checkpointLost checkpoints without staging, when the WAL is long enough:
 // once the WAL is lost, its frames are not staged. It does when no writer
 // holds the driver's write lock: one that does checkpoints as it gives the
-// lock back (committed). The mark of the full copy is on disk first: a
-// start after the process ended finds the WAL lost (Local.Lost) and goes on
-// from the staged files with a full copy, as the frames the checkpoint
-// copies are in no staged file.
+// lock back (committed). The full copy that follows is known in memory
+// only: a start after the process ended finds that the database does not go
+// on from the staged files, as the frames the checkpoint copies are in no
+// staged file, and stages a full copy after them.
 func (c *Capturer) checkpointLost() error {
-	if err := c.markFull(); err != nil {
-		return fmt.Errorf("capture: the mark of the full copy that follows the stop of staging could not be written: %w", err)
-	}
 	if err := c.beginRead(); err != nil {
 		return err
 	}
@@ -2331,7 +2459,7 @@ func (c *Capturer) stageFrames(wal *os.File, wh walHeader, last map[uint32]versi
 	for p := size + 1; p <= old; p++ {
 		sum = sum.Sub(c.sums[p-1]) // the database got shorter
 	}
-	placed, s, err := stageFile(c.dir, c.mode, true, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, h, nil, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		for i, p := range pgnos {
 			v := last[p]
 			data, err := readFrame(wal, wh, v.n, v.prev, c.frame)
@@ -2401,15 +2529,16 @@ func (c *Capturer) headerAfter(p Point, size uint32) lsr.Header {
 // fullCopy stages every page of the database as the next TXID, a full
 // file: a snapshot for TXID 1. why is the reason when the WAL was lost.
 func (c *Capturer) fullCopy(why error) error {
-	return c.fullCopyAfter(c.last(), why, nil)
+	return c.fullCopyAfter(c.last(), why, nil, nil)
 }
 
 // fullCopyAfter stages every page of the database as a full file that goes
 // on from from, as TXID from.TXID+1. Nothing of the capturer moves until
 // the file has its name: a copy that fails before leaves staging where it
-// was. Once it has, took runs first, when not nil, and then the capturer
-// goes on from the copy, even if it then returns an error.
-func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
+// was. clear, when not nil, runs before the file takes its name
+// (stageFile). Once it has, took runs first, when not nil, and then the
+// capturer goes on from the copy, even if it then returns an error.
+func (c *Capturer) fullCopyAfter(from Point, why error, clear func() error, took func()) error {
 	defer c.goLong()()
 	if err := c.beginRead(); err != nil {
 		return err
@@ -2429,7 +2558,7 @@ func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
 	hdr.Full = true
 	hdr.WALSalt, hdr.FrameFrom, hdr.FrameTo = h.Salt, h.MaxFrame, h.MaxFrame
 	page := make([]byte, c.pageSize)
-	placed, s, err := stageFile(c.dir, c.mode, true, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, hdr, clear, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		var sum lsr.Hash
 		for p := uint32(1); p <= size; p++ {
 			if p == lock {
@@ -2455,6 +2584,12 @@ func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
 	c.addPending(hdr.MaxTXID, s.Size, true, hdr.Time)
 	if err == nil {
 		defer c.setDurable(hdr.MaxTXID)
+	} else if d := c.Durable(); d > from.TXID {
+		// The copy has its name, which the failed sync of the folder did
+		// not make durable, and the names after from it took the place of
+		// are gone: Durable covers only the names before it, until the
+		// next sync of the folder (syncNames).
+		c.setDurable(from.TXID)
 	}
 	c.txid, c.state, c.sums = hdr.MaxTXID, s.Post, sums
 	c.time = hdr.Time
@@ -2469,75 +2604,7 @@ func (c *Capturer) fullCopyAfter(from Point, why error, took func()) error {
 		c.fullCopies++
 		c.note(&FullCopyError{TXID: hdr.MaxTXID, Time: time.UnixMilli(hdr.Time), Why: why, Cut: cut})
 	}
-	if err != nil {
-		return err
-	}
-	// The copy is durable: a start after it goes on from it.
-	return c.dropFullMark()
-}
-
-// dropFullMark drops the mark that the next stage is a full copy, if
-// written (writeFullMark). When it fails, the mark stays, and the next start
-// stages a full copy again.
-func (c *Capturer) dropFullMark() error {
-	if !c.fullMarked {
-		return nil
-	}
-	if err := dropFullMark(c.path); err != nil {
-		return err
-	}
-	c.fullMarked = false
-	return nil
-}
-
-// walAt is where in the WAL staging ended.
-func (c *Capturer) walAt() walPos {
-	return walPos{salt: c.gen, pos: c.pos, cksum: c.cksum}
-}
-
-// walCut says whether the WAL file lost frames staged from it, up to at
-// (the mark of a full copy): it still starts with the header of their
-// generation, and its frames, as SQLite's recovery checks them, end before
-// frame at.pos, or frame at.pos is another than the one staged (its
-// checksum carries every frame before it): SQLite went on over frames it
-// lost. A WAL of another generation, or none, is taken to say that the
-// database file holds every frame of that one: SQLite syncs the header of a
-// generation before its first frame, and starts a new generation, or
-// truncates or deletes the WAL, only once every frame is copied into the
-// database and the database synced (synchronous NORMAL or FULL). A WAL that
-// lost every frame of the generation, which a writer then began again with
-// new salts before this start, is not told from it.
-func (c *Capturer) walCut(at walPos) (bool, error) {
-	if at.pos == 0 {
-		return false, nil
-	}
-	wal, err := os.Open(c.path + "-wal")
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	defer wal.Close()
-	wh, err := readWALHeader(wal)
-	var pe *fs.PathError
-	switch {
-	case errors.As(err, &pe):
-		return false, err
-	case err != nil:
-		// Not a whole header: the header of a new generation that a
-		// power loss cut.
-		return false, nil
-	case wh.salt != at.salt || wh.pageSize != c.pageSize:
-		return false, nil
-	}
-	ck, err := scanFrames(wal, wh, 0, at.pos, wh.cksum, func(*frame) error { return nil })
-	switch {
-	case errors.Is(err, errFrame):
-		return true, nil
-	case err != nil:
-		return false, err
-	}
-	return ck != at.cksum, nil
+	return err
 }
 
 // A resumption is what prepareResume found: the database pinned goes on
@@ -2717,7 +2784,7 @@ func (c *Capturer) stagePages(page1 []byte, size uint32, h csqlite.WALHeader) er
 		hash = c.hasher.Page(1, page1)
 		sum = sum.Sub(c.sums[0]).Add(hash)
 	}
-	placed, s, err := stageFile(c.dir, c.mode, true, hdr, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, s, err := stageFile(c.dir, c.mode, true, hdr, nil, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		if page1 != nil {
 			return sum, put(1, page1)
 		}
@@ -2900,27 +2967,38 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 		name := filepath.Join(c.dir, e.Name())
 		kept := strings.HasSuffix(name, keptSuffix)
 		_, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix))
-		switch {
-		case !ok || max > done:
-		case kept && max <= keep:
-			c.keptMu.Lock()
-			ours := c.kept[name]
-			c.keptMu.Unlock()
-			if ours {
-				if err = remove(name); err == nil {
-					c.keptMu.Lock()
-					delete(c.kept, name)
-					c.keptMu.Unlock()
-				}
+		// The maintenance table (design 6.3), on what today's protocol knows: a
+		// file up to done is uploaded and named by a confirmed head, a kept
+		// file counts only when this run made it, and the files after keep
+		// are those merges read again. The last file whose name is synced
+		// is the one a start goes on from.
+		in := history.KeepIn{
+			Start: ok && !kept && max == durable,
+			Kept:  kept,
+			Ours:  ok,
+		}
+		if ok && max <= done && !c.unproven[name] {
+			in.Counted, in.Named, in.Merge = true, true, max > keep
+			if kept {
+				c.keptMu.Lock()
+				in.Counted = c.kept[name]
+				c.keptMu.Unlock()
 			}
-		case kept:
-		case max <= keep:
+		}
+		verdict, err := decideKeep(name, in)
+		if err != nil {
+			return err
+		}
+		switch verdict {
+		case history.KeepStay:
+		case history.KeepRemove:
 			if err = remove(name); err == nil {
 				c.keptMu.Lock()
+				delete(c.kept, name)
 				delete(c.taken, name)
 				c.keptMu.Unlock()
 			}
-		default:
+		case history.KeepRename:
 			err = keepName(name)
 			if errors.Is(err, fs.ErrExist) {
 				c.keptMu.Lock()
@@ -2947,15 +3025,19 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 // Damaged stages again from at, where the replica goes on, once the staged
 // file of TXID at.TXID+1, which goes on from it, was found damaged as it
 // was read for its upload (why): the database as it is now is staged as a
-// full copy of that TXID in its place, and the staged files after it,
-// which went on from what it held, go. They were never uploaded: uploads
-// go in TXID order. The full copy is told (FullCopyError). A copy that
-// cannot be written changes nothing: staging goes on after the files there.
+// full copy of that TXID in its place. The damaged file and the staged
+// files after it, which went on from what it held, were never uploaded
+// (uploads go in TXID order): they are moved into a folder aside, never
+// removed, a full copy among them that restores alone too. The full copy
+// is told (FullCopyError), and the move (Options.OnMoved). A copy that
+// cannot be written changes nothing: staging goes on after the files
+// there.
 //
-// The copy takes the name of the damaged file before the files after it
-// go: a crash in between leaves those files after a full copy they do not
-// go on from, and the next start fails with the database out of reach
-// (ErrDiverged), never with something staged that was not.
+// The copy is written and synced under a temporary name first, then the
+// files move aside, then the copy takes the name of the damaged file,
+// never over a file: a crash in between leaves the files after at in the
+// staging folder, or aside with no file at at.TXID+1, and the next start
+// decides on what it finds, as on any staged file.
 func (c *Capturer) Damaged(ctx context.Context, at Point, why error) error {
 	if err := c.mu.LockCtx(ctx); err != nil {
 		return err
@@ -2981,9 +3063,63 @@ func (c *Capturer) damaged(at Point, why error) error {
 	// from the files staged after it as before, the WAL position and the
 	// hash of each page theirs: a copy that fails changes nothing, and the
 	// next upload finds the damaged file again.
-	took := false
-	err := c.fullCopyAfter(at, fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why), func() {
-		took = true
+	// The files after at go aside. When only the sync of the staging folder
+	// fails after the folder aside synced, every file is durable aside: the
+	// copy takes its name, and the error is returned after. Any other
+	// failure of the move places no copy.
+	var syncErr error
+	clear := func() error {
+		files, err := entries(c.dir)
+		if err != nil {
+			return err
+		}
+		var aside []Aside
+		for _, e := range files {
+			// What the replica goes on from (uploaded and kept files
+			// among them) stays.
+			in := history.KeepIn{Why: history.KeepOnDamage, Kept: e.Kept,
+				Ours:  e.Err == nil && e.File.Header.Replica == c.replica,
+				After: e.Err != nil || e.File.Min() > at.TXID}
+			if v, err := decideKeep(filepath.Join(c.dir, e.Name), in); err != nil {
+				return err
+			} else if v != history.KeepAside {
+				continue
+			}
+			why := "staged after the damaged file, not uploaded"
+			switch {
+			case e.Err != nil:
+				why = "damaged or not readable: " + e.Err.Error()
+			case e.File.Min() == at.TXID+1:
+				why = "damaged, not uploaded"
+			}
+			aside = append(aside, Aside{Name: e.Name, Why: why})
+		}
+		m, err := moveAside(c.path, c.dir, "damaged", aside, c.opt.Now())
+		var fse *fromSyncError
+		if errors.As(err, &fse) {
+			// Durable aside: the copy may take the name of the damaged
+			// file. The move is not told, since a crash may leave the
+			// files in the staging folder too.
+			syncErr, err = err, nil
+		} else if err == nil && len(m.Files) > 0 && c.opt.OnMoved != nil {
+			c.opt.OnMoved(m)
+		}
+		return err
+	}
+	why = fmt.Errorf("the staged file of TXID %d was damaged on the local disk, and was not uploaded: %w", at.TXID+1, why)
+	// Staged commits after at that a cut took are only in the files that go
+	// aside, never uploaded: told here, with the numbering they are of, as
+	// the TXIDs after at are given out again. Those up to at stay in the
+	// report of the cut, which the replica holds.
+	if cut := c.cutLost; cut != nil && cut.Staged != LossNone && cut.To.TXID > at.TXID {
+		verb := "cut"
+		if cut.Staged == LossMaybe {
+			verb = "may have cut"
+		}
+		why = fmt.Errorf("%w, and a failed sync of the WAL %s the commits of TXID %d to %d (numbering %d), which the database lost and only the staged files moved aside hold",
+			why, verb, max(cut.From.TXID, at.TXID+1), cut.To.TXID, cut.Generation)
+	}
+	err := c.fullCopyAfter(at, why, clear, func() {
 		c.sizeMu.Lock()
 		keep := 0
 		for keep < len(c.pending) && c.pending[keep].txid <= at.TXID {
@@ -3003,24 +3139,22 @@ func (c *Capturer) damaged(at Point, why error) error {
 		for n := len(c.ends); n > 0 && c.ends[n-1].txid > at.TXID; n-- {
 			c.ends = c.ends[:n-1]
 		}
+		// The staged commits a cut took after at are in why. The rest of
+		// the report stays, of the numbering before, and is told with the
+		// copy.
 		switch cut := c.cutLost; {
 		case cut == nil || cut.Staged == LossNone:
 		case cut.From.TXID > at.TXID:
-			// Commits not staged that a cut took stay told.
 			c.cutLost = nil
 			if cut.Unstaged != LossNone {
-				c.cutLost = &CutError{Unstaged: cut.Unstaged}
+				c.cutLost = &CutError{Unstaged: cut.Unstaged, Replica: cut.Replica, Generation: cut.Generation}
 			}
 		case cut.To.TXID > at.TXID:
 			cut.To = Point{TXID: at.TXID, Time: at.Time}
 		}
+		c.numbering++
 	})
-	if !took {
-		return err
-	}
-	// The capturer goes on from the copy: the files after it go, also when
-	// the copy then failed (its name not synced).
-	return errors.Join(err, dropStaged(c.dir, func(f StagedFile) bool { return f.Min() > at.TXID+1 }))
+	return errors.Join(err, syncErr)
 }
 
 // Unlock lets another process stage the database, after Close with
@@ -3073,9 +3207,9 @@ func (c *Capturer) checkpointMode(mode int) (log, ckpt int, err error) {
 }
 
 // standalone is the Start of a capturer with none, of no replica: it goes
-// on from the staged files when the database goes on from them, from a
-// full copy after them when it does not, and from a snapshot when none is
-// staged.
+// on from the last staged file when the database goes on from it, from a
+// full copy after it when it does not, with every file of the folder moved aside, and from a snapshot when
+// none is staged.
 func standalone(l Local) (Plan, error) {
 	if len(l.Staged) == 0 {
 		_, err := l.Snapshot([16]byte{})
@@ -3083,11 +3217,14 @@ func standalone(l Local) (Plan, error) {
 	}
 	last := l.Staged[len(l.Staged)-1]
 	p := Plan{Replica: last.Header.Replica}
-	if l.GoesOn || l.Lost {
-		p.How = GoOn
-	} else {
-		p.How, p.At = Full, Point{TXID: last.TXID(), State: last.Post}
-		p.Why = errors.New("the database is not where the staged files end")
+	if l.GoesOn {
+		p.How, p.From = GoOn, last.Name
+		return p, nil
+	}
+	p.How, p.At = Full, Point{TXID: last.TXID(), State: last.Post}
+	p.Why = errors.New("the database is not where the staged files end")
+	for _, e := range l.Entries {
+		p.Aside = append(p.Aside, Aside{Name: e.Name, Why: "standalone"})
 	}
 	return p, nil
 }

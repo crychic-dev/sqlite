@@ -72,7 +72,7 @@ func (c *Capturer) Snapshot(ctx context.Context) (snap string, _ uint64, err err
 	hasher := lsr.NewHasher()
 	// Not synced: it is uploaded and removed, and a start removes the
 	// folder. The upload checks it against its trailer.
-	placed, _, err := stageFile(dir, c.mode, false, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+	placed, _, err := stageFile(dir, c.mode, false, h, nil, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 		var sum lsr.Hash
 		for p := uint32(1); p <= size; p++ {
 			if p == lock {

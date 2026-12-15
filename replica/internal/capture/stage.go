@@ -33,6 +33,10 @@ import (
 // StageDir is the folder of the staged files of the database path.
 func StageDir(path string) string { return filepath.Join(path+"-replica", "stage") }
 
+// NewDir is where the file of TXID 1 of a new replica of the database
+// path waits until the head of the replica is confirmed.
+func NewDir(path string) string { return filepath.Join(path+"-replica", "new") }
+
 // FileName is the name of the staged file of TXIDs min to max.
 func FileName(min, max uint64) string { return fmt.Sprintf("%016x-%016x.lsr", min, max) }
 
@@ -67,55 +71,15 @@ type StagedFile struct {
 func (f StagedFile) Min() uint64  { return f.Header.MinTXID }
 func (f StagedFile) TXID() uint64 { return f.Header.MaxTXID }
 
-// lastStaged is the staged file with the highest TXID, read whole so that
-// it is checked, ok false when there is none. Files left from a write that
-// did not finish are removed.
-func lastStaged(dir string) (f StagedFile, ok bool, err error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return f, false, err
-	}
-	var last string
-	var min, max uint64
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasSuffix(name, ".tmp") {
-			if err := remove(filepath.Join(dir, name)); err != nil {
-				return f, false, err
-			}
-			continue
-		}
-		mn, mx, ok := parseName(name)
-		if ok && mx > max {
-			min, max, last = mn, mx, name
-		}
-	}
-	if last == "" {
-		return f, false, nil
-	}
-	name := filepath.Join(dir, last)
-	file, err := os.Open(name)
-	if err != nil {
-		return f, false, err
-	}
-	defer file.Close()
-	h, s, err := lsr.Verify(bufio.NewReaderSize(file, 1<<20))
-	if err != nil {
-		return f, false, fmt.Errorf("the staged file %s: %w", last, err)
-	}
-	if h.MinTXID != min || h.MaxTXID != max {
-		return f, false, fmt.Errorf("the staged file %s holds TXIDs %d to %d", last, h.MinTXID, h.MaxTXID)
-	}
-	return StagedFile{Header: h, Post: s.Post, Size: s.Size, Name: name}, true, nil
-}
-
 // stageFile writes the file of header h into dir: pages calls put for each
 // page in order and returns the sum of the database after it. The file is
 // written to a temporary name, synced, given the time of h, renamed and its
 // folder synced. Without durable it is not synced, nor its folder: a file
-// that a crash need not keep. placed is true once it has its name, even when the folder
+// that a crash need not keep. clear, when not nil, runs once the file is
+// written and synced, before it takes its name: its error leaves the
+// file unnamed. placed is true once it has its name, even when the folder
 // then fails to sync: the TXID is taken, and another file must not get it.
-func stageFile(dir string, mode os.FileMode, durable bool, h lsr.Header, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
+func stageFile(dir string, mode os.FileMode, durable bool, h lsr.Header, clear func() error, pages func(put func(pgno uint32, data []byte) error) (lsr.Hash, error)) (placed bool, sum lsr.Summary, err error) {
 	name := filepath.Join(dir, FileName(h.MinTXID, h.MaxTXID))
 	tmp := name + ".tmp"
 	// A file of that name left by a write that failed is written over.
@@ -162,8 +126,15 @@ func stageFile(dir string, mode os.FileMode, durable bool, h lsr.Header, pages f
 		t := time.UnixMilli(h.Time)
 		err = os.Chtimes(tmp, t, t)
 	}
+	if err == nil && clear != nil {
+		err = clear()
+	}
 	if err == nil {
-		err = rename(tmp, name)
+		// Each TXID is staged once: a file at its name is not this
+		// staging's, and is left as it is.
+		if err = place(tmp, name); errors.Is(err, fs.ErrExist) {
+			err = fmt.Errorf("capture: a file is at the name of the staged file %s, which staging never writes over: it is left as it is: %w", name, err)
+		}
 	}
 	if err != nil {
 		remove(tmp)
@@ -234,33 +205,6 @@ func readStaged(name string) (StagedFile, error) {
 		return StagedFile{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
 	return StagedFile{Header: h, Post: post, Size: st.Size(), Name: name}, nil
-}
-
-// dropStaged removes the staged files of dir whose file drop says, and the
-// temporary ones.
-func dropStaged(dir string, drop func(StagedFile) bool) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if _, _, ok := parseName(name); ok {
-			f, err := readStaged(filepath.Join(dir, name))
-			if err != nil {
-				return err
-			}
-			if !drop(f) {
-				continue
-			}
-		} else if !strings.HasSuffix(name, ".tmp") {
-			continue
-		}
-		if err := remove(filepath.Join(dir, name)); err != nil {
-			return err
-		}
-	}
-	return syncDir(dir)
 }
 
 // syncUp syncs the staging folder of path and each folder above it, up to
@@ -601,140 +545,16 @@ func DropFill(path string) error {
 	return syncDir(filepath.Dir(fillName(path)))
 }
 
-// fullName is the file of the mark that the next stage of the database path
-// is a full copy: the WAL was lost as a checkpoint went on to copy frames
-// not staged into the database. It holds the identity of the database file
-// it was written for, and why.
-func fullName(path string) string { return filepath.Join(path+"-replica", "full") }
-
-// fileIdentity is what file a database file is, as the system knows it:
-// its device and inode, on windows its volume and file index, and its
-// birth time in nanoseconds since 1970, 0 when the file system keeps none.
-// A file moved or copied over the name is another file, one overwritten in
-// place is the same.
-type fileIdentity struct {
-	Dev, Ino uint64
-	Birth    int64
-}
-
-// same says a and b are one file. A birth time counts when both have one:
-// a new file can get the inode of one deleted.
-func (a fileIdentity) same(b fileIdentity) bool {
-	return a.Dev == b.Dev && a.Ino == b.Ino && (a.Birth == 0 || b.Birth == 0 || a.Birth == b.Birth)
-}
-
-// A fullMark is the mark of writeFullMark: the database file it was
-// written for, where in the WAL staging ended, and why the next stage is a
-// full copy.
-type fullMark struct {
-	file fileIdentity
-	at   walPos
-	why  string
-}
-
-// A walPos is where in the WAL staging ended: frames 1 to pos of the
-// generation salt, cksum the checksum of frame pos. pos 0 says no frame was
-// staged from the WAL.
-type walPos struct {
-	salt  [8]byte
-	pos   uint32
-	cksum [2]uint32
-}
-
-// writeFullMark writes the mark that the next stage of the database path is a
-// full copy, for why, durably: a start that finds it, beside the same
-// database file, stages a full copy, whatever the staged files and the WAL
-// say, as long as the WAL holds what was staged from it, at (walCut). It
-// is written whole under another name and then renamed: a mark there is
-// whole.
-func writeFullMark(path string, why error, at walPos) error {
-	id, err := identify(path)
-	if err != nil {
-		return err
-	}
-	name := fullName(path)
-	tmp := name + ".new"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(f, "file %d %d %d\nwal %x %d %d %d\n%s", id.Dev, id.Ino, id.Birth, at.salt, at.pos, at.cksum[0], at.cksum[1], why.Error())
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = renameFS(tmp, name)
-	}
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return syncDir(filepath.Dir(name))
-}
-
-// readFullMark reads the mark of writeFullMark: ok is false when there is
-// none. A mark that does not read is an error: it is written whole, so
-// something else changed it.
-func readFullMark(path string) (m fullMark, ok bool, err error) {
-	name := fullName(path)
-	b, err := os.ReadFile(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return fullMark{}, false, nil
-	} else if err != nil {
-		return fullMark{}, false, err
-	}
-	line, rest, found := strings.Cut(string(b), "\n")
-	walLine, why, found2 := strings.Cut(rest, "\n")
-	if !found || !found2 {
-		return fullMark{}, false, fmt.Errorf("capture: the mark of a full copy %s does not read: %q", name, b)
-	}
-	if _, err := fmt.Sscanf(line, "file %d %d %d", &m.file.Dev, &m.file.Ino, &m.file.Birth); err != nil {
-		return fullMark{}, false, fmt.Errorf("capture: the mark of a full copy %s does not read: %q: %w", name, line, err)
-	}
-	var salt []byte
-	if _, err := fmt.Sscanf(walLine, "wal %x %d %d %d", &salt, &m.at.pos, &m.at.cksum[0], &m.at.cksum[1]); err != nil || len(salt) != 8 {
-		return fullMark{}, false, fmt.Errorf("capture: the mark of a full copy %s does not read: %q: %v", name, walLine, err)
-	}
-	m.at.salt = [8]byte(salt)
-	m.why = why
-	return m, true, nil
-}
-
-// of says the mark was written for the database file path, as it is now.
-func (m fullMark) of(path string) (bool, error) {
-	id, err := identify(path)
-	if err != nil {
-		return false, err
-	}
-	return m.file.same(id), nil
-}
-
-// dropFullMark removes the mark of writeFullMark, durably.
-func dropFullMark(path string) error {
-	if err := os.Remove(fullName(path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return syncDir(filepath.Dir(fullName(path)))
-}
-
 // ReadStaged reads the header and the trailer of the staged file of txid
 // of the database path, not checked.
 func ReadStaged(path string, txid uint64) (StagedFile, error) {
 	return readStaged(filepath.Join(StageDir(path), FileName(txid, txid)))
 }
 
-// Staged are the staged files of the database path, in TXID order (their
-// headers and trailers, not checked), none when it has no staging folder.
-func Staged(path string) ([]StagedFile, error) {
-	files, err := stagedFiles(StageDir(path))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	return files, err
-}
+// StagedEntries reads every file of the staging folder of the database
+// path whole, as a start does (entries). A folder that is not there is an
+// empty one.
+func StagedEntries(path string) ([]Entry, error) { return entries(StageDir(path)) }
 
 // SyncDir syncs the folder dir, so that what was made, renamed or removed
 // in it stays after a crash.
@@ -756,26 +576,4 @@ func readHeader(name string) (lsr.Header, error) {
 		return lsr.Header{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
 	return h, nil
-}
-
-// dropKept removes the files of dir kept for a merge (KeptName): a start
-// needs none of them. It also leaves one name of a staged file that a
-// crash left with two (keepFS). It goes by the name alone: a file put at a
-// kept name by hand while no process replicated, such as the last copy of
-// another branch, goes too. Removing only files whose content the replica
-// holds needs the SHA-256 of each level 0 file in the history, which the
-// head does not hold yet: it comes with the protocol of sequential keys.
-func dropKept(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), keptSuffix) {
-			if err := remove(filepath.Join(dir, e.Name())); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }

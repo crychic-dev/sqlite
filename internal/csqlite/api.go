@@ -184,6 +184,13 @@ const maxName = 1 << 16
 // one shadow stack, so two goroutines cannot run on it at once, and a mutex
 // of SQLite could not tell them apart.
 func Open(name string, flags int, vfs string) (*Conn, error) {
+	return OpenAllowed(name, flags, vfs, nil)
+}
+
+// OpenAllowed is Open for a connection whose files are opened and locked
+// with allow given to vfs.OpenGuard and vfs.LockGuard: only this
+// connection passes with it.
+func OpenAllowed(name string, flags int, vfs string, allow any) (*Conn, error) {
 	if flags&OpenFullMutex != 0 {
 		return nil, &Error{code: 21, msg: "OpenFullMutex is not supported: a connection is used by one goroutine at a time"}
 	}
@@ -197,6 +204,7 @@ func Open(name string, flags int, vfs string) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	st.allow = allow
 	c := &Conn{st: st, sp: st.sp()}
 	a := c.args()
 	pdb := a.word()

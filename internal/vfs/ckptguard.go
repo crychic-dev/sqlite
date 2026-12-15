@@ -223,13 +223,14 @@ func (f *File) ckptLetGo() {
 var ExclusiveGuard func(name string) (done func(), ok bool)
 
 // LockGuard, when set, is asked once a main database File took its first
-// lock, by its name as SQLite gives it: an error refuses the lock, which
+// lock, by its name as SQLite gives it and what its connection was given
+// to pass with (OpenOptions.Allow): an error refuses the lock, which
 // is let go and fails with SQLITE_CANTOPEN (Refused says why). The open of
 // the File was asked of OpenGuard, but a while may pass between the open
 // and the first lock, as when the lock waits: whatever came in between is
 // told here, where the lock holds it off from then on. Package sqlite sets
 // it before any file opens.
-var LockGuard func(name string) error
+var LockGuard func(name string, allow any) error
 
 // Lock raises the lock to level, as the xLock of os_unix and os_win, and
 // asks ExclusiveGuard first for EXCLUSIVE in WAL mode. The first lock of a
@@ -246,7 +247,7 @@ func (f *File) Lock(level int) int {
 	if f.HasMoved() {
 		err = fmt.Errorf("%s is no longer the file this connection opened: it was moved or deleted since", f.path)
 	} else if LockGuard != nil {
-		err = LockGuard(f.path)
+		err = LockGuard(f.path, f.allow)
 	}
 	if err != nil {
 		f.Unlock(LockNone)

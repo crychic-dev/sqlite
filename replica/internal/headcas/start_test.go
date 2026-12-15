@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,34 +331,21 @@ func TestStartAlwaysTakeOver(t *testing.T) {
 	e.check()
 }
 
-// The database does not reach the end of the replica: ErrDiverged with a
-// token, and nothing written. The token accepts the database.
+// The database does not reach the end of the replica: Start goes on, with
+// the database as a full copy after the end (table three).
 func TestStartDiverged(t *testing.T) {
 	e := newEnv(t)
 	c := e.mustStart("a", local(1), Options{})
 	e.mustWrite(c, 5)
-	before := e.store.Keys()
-	l := diverged(3, 7)
-	_, err := e.start("a", l, Options{})
-	var dv *DivergedError
-	if !errors.Is(err, ErrDiverged) || !errors.As(err, &dv) || dv.Local != 7 || dv.End.TXID != 5 {
-		t.Fatalf("Start: %v %+v", err, dv)
-	}
-	if !slices.Equal(e.store.Keys(), before) {
-		t.Errorf("keys %v, before %v", e.store.Keys(), before)
-	}
-	// A token of another local state does not do.
-	if _, err := e.start("a", diverged(3, 8), Options{AcceptLocal: dv.Token}); !errors.Is(err, ErrDiverged) {
-		t.Fatalf("Start with a token of another database: %v", err)
-	}
-	s, err := e.start("a", l, Options{AcceptLocal: dv.Token})
-	if err != nil || s.Mode != Accept {
-		t.Fatalf("Start with the token: %v", err)
+	s, err := e.start("a", diverged(3, 7), Options{})
+	if err != nil || s.Mode != FullCopy {
+		t.Fatalf("Start: %v %+v", err, s)
 	}
 	e.check()
 }
 
-// A machine that takes over and does not reach the end gives both tokens.
+// A machine that takes over and does not reach the end goes on with a full
+// copy: the token of the takeover is all it needs.
 func TestStartTakeOverAndAccept(t *testing.T) {
 	e := newEnv(t)
 	c := e.mustStart("a", local(1), Options{})
@@ -367,13 +355,9 @@ func TestStartTakeOverAndAccept(t *testing.T) {
 	if _, err := e.start("b", l, Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	var dv *DivergedError
-	if _, err := e.start("b", l, Options{TakeOver: ow.Token}); !errors.As(err, &dv) {
-		t.Fatal(err)
-	}
-	s, err := e.start("b", l, Options{TakeOver: ow.Token, AcceptLocal: dv.Token})
-	if err != nil || s.Mode != Accept || !s.TookOver {
-		t.Fatalf("Start with both tokens: %v", err)
+	s, err := e.start("b", l, Options{TakeOver: ow.Token})
+	if err != nil || s.Mode != FullCopy || !s.TookOver {
+		t.Fatalf("Start with the token: %v", err)
 	}
 	e.check()
 }
@@ -629,11 +613,6 @@ func TestStartRefusedWritesNothing(t *testing.T) {
 	e.mustWrite(c, 5)
 	st, _ := os.ReadFile(e.stateFile("a"))
 	before := e.store.Keys()
-	for name, l := range map[string]Local{"diverged": diverged(2, 6)} {
-		if _, err := e.start("a", l, Options{}); err == nil {
-			t.Fatalf("%s: no error", name)
-		}
-	}
 	if _, err := e.start("b", local(5), Options{}); err == nil {
 		t.Fatal("other writer: no error")
 	}
@@ -646,21 +625,14 @@ func TestStartRefusedWritesNothing(t *testing.T) {
 }
 
 // An empty database is restored from the replica, never put after it:
-// AcceptLocal with one is refused, and a DivergedError of one has no
-// token.
+// AcceptLocal with one is refused.
 func TestStartAcceptEmpty(t *testing.T) {
 	e := newEnv(t)
 	c := e.mustStart("a", local(1), Options{})
 	e.mustWrite(c, 5)
 	before := e.store.Keys()
-	empty := Local{Empty: true, State: st(0), Reaches: func(history.ID, history.Point) bool { return false }}
-	_, err := e.start("a", empty, Options{})
-	var dv *DivergedError
-	if !errors.As(err, &dv) || dv.Token != "" || !strings.Contains(err.Error(), "restore") {
-		t.Fatalf("Start with an empty database and staged files that do not follow: %v", err)
-	}
-	for _, l := range []Local{empty, local(0)} {
-		_, err := e.start("a", l, Options{AcceptLocal: AcceptToken(e.head(), l.State)})
+	for _, l := range []Local{local(0)} {
+		_, err := e.start("a", l, Options{AcceptLocal: AcceptToken(e.head(), st(0))})
 		if !errors.Is(err, ErrAcceptEmpty) || !strings.Contains(err.Error(), "restore") {
 			t.Fatalf("AcceptLocal with an empty database: %v", err)
 		}
@@ -670,8 +642,8 @@ func TestStartAcceptEmpty(t *testing.T) {
 	}
 }
 
-// Local.Check sees the head once the database reaches its end, and its
-// error stops Start before anything is written, not even a probe.
+// Local.Decide sees the head, and its error stops Start before anything
+// is written, not even a probe.
 func TestStartCheckRefuses(t *testing.T) {
 	e := newEnv(t)
 	c := e.mustStart("a", local(1), Options{})
@@ -680,9 +652,9 @@ func TestStartCheckRefuses(t *testing.T) {
 	refuse := errors.New("refused")
 	l := local(0)
 	var seen uint64
-	l.Check = func(h history.Head) error {
-		seen = h.End.TXID
-		return refuse
+	l.Decide = func(_ context.Context, m history.Meta, _ bool) (Mode, error) {
+		seen = m.Head.End.TXID
+		return 0, refuse
 	}
 	if _, err := e.start("a", l, Options{}); !errors.Is(err, refuse) || seen != 3 {
 		t.Fatalf("Start: %v, the check saw TXID %d", err, seen)
@@ -755,4 +727,83 @@ func TestStartCreateMovedURL(t *testing.T) {
 	if _, _, ok := e.store.Object(testPath + "/head"); ok {
 		t.Error("the head of the old URL was sent")
 	}
+}
+
+// A write of the head of unknown outcome stays in the state file when the
+// disk starts a new replica at another URL: it may still land there, and
+// only a head of its URL settles it (design 4.5, item 42).
+func TestNewReplicaKeepsAttempts(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		switch {
+		case r.Op == "PUT" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Fail, Status: 500}
+		case r.Op == "GET" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Drop}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := e.write(c, 2); err == nil {
+		t.Fatal("Write: no error")
+	}
+	e.store.SetFault(nil)
+	sent, _, err := LoadState(e.stateFile("a"))
+	if err != nil || len(sent.Attempts) != 1 {
+		t.Fatalf("the state file: %+v %v", sent, err)
+	}
+	cfg := e.config("a")
+	cfg.Path, cfg.URL = "bkt/other", "s3://bkt/other"
+	if _, err := e.startWith(cfg, local(2), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := LoadState(e.stateFile("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Others) != 1 || s.Others[0].URL != testURL || !bytes.Equal(s.Others[0].Raw, sent.Attempts[0]) {
+		t.Fatalf("the writes of unknown outcome at %s: %+v", testURL, s.Others)
+	}
+}
+
+// A takeover whose write of the head was refused leaves the head of the
+// other writer as the base of the state file, not as a head of this disk:
+// a start after it, with no token, is refused, and says it wrote nothing
+// (design 4.5, BaseOwned).
+func TestStartRefusedTakeoverBaseNotOwn(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 3)
+	token := TakeOverToken(e.head())
+	var refused atomic.Bool
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		refused.Store(true)
+		return s3mem.Fault{Action: s3mem.Fail, Status: 403, Code: "AccessDenied"}
+	}))
+	cfg := e.config("b")
+	stop := errors.New("given up")
+	cfg.Sleep = func(ctx context.Context, d time.Duration) error {
+		if refused.Load() {
+			return stop
+		}
+		return e.sleep(ctx, d)
+	}
+	if _, err := e.startWith(cfg, diverged(1, 9), Options{TakeOver: token}); !errors.Is(err, stop) {
+		t.Fatalf("takeover refused: %v", err)
+	}
+	e.store.SetFault(nil)
+	st, ok, err := LoadState(e.stateFile("b"))
+	if err != nil || !ok || st.Base == nil {
+		t.Fatalf("state of b: %+v %v %v", st, ok, err)
+	}
+	var out Outcome
+	_, err = e.start("b", diverged(1, 9), Options{Outcome: &out})
+	if !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start of b with no token: %v, want ErrOtherWriter", err)
+	}
+	if f, err := Fenced(e.stateFile("b"), out); err != nil || f != history.FencedNot {
+		t.Errorf("Fenced %v %v, want %v", f, err, history.FencedNot)
+	}
+	e.mustWrite(a, 4)
+	e.check()
 }

@@ -19,8 +19,10 @@ import (
 var (
 	// ErrOtherWriter is under the error of Start when another machine
 	// writes the replica, or wrote it last, and this one is not told to
-	// take it over (TakeOver, AlwaysTakeOver). Start wrote nothing to the
-	// store. The error is an *OtherWriterError, with the token.
+	// take it over (TakeOver, AlwaysTakeOver). The error of Start is a
+	// *StartError, whose Fenced says whether this machine changed the head
+	// (HeadNotWritten when it never sent a write of it), over an
+	// *OtherWriterError, with the token.
 	ErrOtherWriter = errors.New("replica: another machine writes this replica")
 	// ErrTakenOver is under the error of a replicator another machine
 	// took the replica over from, with a token or AlwaysTakeOver: it
@@ -38,12 +40,15 @@ var (
 	// ErrNoConditionalWrites), and of Sync. Reads go on. Only a new
 	// process ends it. The error is a *StoppedError, under which is why.
 	ErrStopped = errors.New("replica: writes to this database are stopped in this process")
-	// ErrDiverged is under the error of Start when the database is not
-	// where the replica ends, nor goes on from there: another program
-	// wrote to it while it was not replicated, it was replaced, or it is
-	// an old copy. Start wrote nothing to the store. The error is a
-	// *DivergedError, with the token that puts the database after the
-	// replica (AcceptLocal).
+	// ErrDiverged is under the error of Start when a machine takes the
+	// replica over with a database that is not where the replica ends, nor
+	// goes on from there, as an old disk image, or when another program
+	// wrote to an empty database while Start restored the replica into it.
+	// The error of Start is a *StartError, whose Fenced says whether this
+	// machine changed the head, over a *DivergedError, with the token that
+	// puts the database after the replica (AcceptLocal). On
+	// the machine that writes the replica, such a database goes after the
+	// end as a full copy instead.
 	ErrDiverged = errors.New("replica: the database and the replica went apart")
 	// ErrNoConditionalWrites is under the error of Start, and of a
 	// replicator that stops, on a store that does not keep conditional
@@ -74,21 +79,32 @@ type ForkPoint struct {
 	// same epoch). TXID is the end of the last version of the head it
 	// wrote: the replica holds it, and may hold some writes after.
 	LowerBound bool
-	// BeforeOldest says the fork is before the oldest snapshot the
-	// replica keeps, at Oldest. TXID is 0.
+	// BeforeOldest says TXID, a lower bound, is before the oldest
+	// snapshot the replica keeps, at Oldest: the fork may be before that
+	// snapshot or after it, which cannot be told. TXID no longer restores:
+	// Oldest does.
 	BeforeOldest bool
 	Oldest       uint64
 }
 
+// String says the fork point, and that the database of the machine may
+// be before it: the fork point is where the history of the replica leaves
+// the machine, not where its database is now (design 6.5).
 func (f ForkPoint) String() string {
+	var at string
 	switch {
 	case f.BeforeOldest:
-		return fmt.Sprintf("a TXID before the oldest snapshot of the replica, at TXID %d", f.Oldest)
+		at = fmt.Sprintf("TXID %d or later, before the oldest snapshot of the replica, at TXID %d, or after it: which cannot be told", f.TXID, f.Oldest)
 	case f.LowerBound:
-		return fmt.Sprintf("TXID %d or later", f.TXID)
+		at = fmt.Sprintf("TXID %d or later", f.TXID)
+	default:
+		at = fmt.Sprintf("TXID %d", f.TXID)
 	}
-	return fmt.Sprintf("TXID %d", f.TXID)
+	return at + " (" + forkCaveat + ")"
 }
+
+// forkCaveat is what each fork point says of the local database.
+const forkCaveat = "the database of this machine may be before it, after a power loss under synchronous=NORMAL, a failed sync or a database put in its place, and a diff of it against the replica may hold changes backward: do not write such a diff back as it is"
 
 func forkPoint(f headcas.Fork) ForkPoint {
 	return ForkPoint{TXID: f.TXID, LowerBound: f.LowerBound, BeforeOldest: f.BeforeOldest, Oldest: f.Oldest}
@@ -141,7 +157,7 @@ type TakenOverError struct {
 }
 
 func (e *TakenOverError) Error() string {
-	return fmt.Sprintf("%v: %s pid %d writes %s now; the replica holds the writes of %s up to %v, and the writes after are only on this machine",
+	return fmt.Sprintf("%v: %s pid %d writes %s now. The replica holds the writes of %s up to %v, and what this machine wrote after it is only on its disk",
 		ErrTakenOver, e.Host, e.PID, e.URL, e.Path, e.Fork)
 }
 
@@ -219,6 +235,17 @@ type CutError struct {
 	Staged    Loss
 	From, To  Point
 	Unstaged  Loss
+	// Replica is the ID of the replica the TXIDs are of, as in
+	// EventNewReplica.
+	Replica string
+	// Generation is the numbering the TXIDs are of, counted within one
+	// run of the process: 0 when the process starts, and one more each
+	// time a staged file was found damaged before its upload, whose TXID
+	// and those after it were then given out again to the states staged
+	// since (EventFullCopy says each time). A TXID of another generation
+	// names another state. Two reports of two runs may give the same
+	// Generation for TXIDs that name different states.
+	Generation int
 }
 
 // A Loss says whether a cut of the WAL took commits (CutError).
@@ -232,13 +259,17 @@ const (
 
 func (e *CutError) Error() string {
 	var took []string
+	numbering := ""
+	if e.Generation > 0 {
+		numbering = fmt.Sprintf(" of numbering %d", e.Generation)
+	}
 	switch e.Staged {
 	case Lost:
-		took = append(took, fmt.Sprintf("cut the commits of TXID %d (%s) to %d (%s), which the database lost: %s holds them, restorable by TXID",
-			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL))
+		took = append(took, fmt.Sprintf("cut the commits of TXID %d (%s) to %d (%s)%s, which the database lost: %s holds them, restorable by TXID",
+			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), numbering, e.URL))
 	case MaybeLost:
-		took = append(took, fmt.Sprintf("may have cut the commits of TXID %d (%s) to %d (%s): %s holds them, restorable by TXID",
-			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), e.URL))
+		took = append(took, fmt.Sprintf("may have cut the commits of TXID %d (%s) to %d (%s)%s: %s holds them, restorable by TXID",
+			e.From.TXID, when(e.From.Time), e.To.TXID, when(e.To.Time), numbering, e.URL))
 	}
 	switch e.Unstaged {
 	case Lost:
@@ -254,6 +285,81 @@ func when(t time.Time) string {
 		return "no time known"
 	}
 	return t.UTC().Format(time.RFC3339)
+}
+
+// A StartError is every error of Start. Fenced says whether the Start
+// changed the head of the replica, which stops the machine that wrote it
+// before at its next write. errors.Is and errors.As find the error under
+// it (Err), such as an *OtherWriterError.
+type StartError struct {
+	Fenced Fenced
+	Err    error
+}
+
+// Fenced says whether a Start changed the head of the replica (StartError).
+type Fenced int
+
+const (
+	// HeadNotWritten: the Start changed no head, no write of the head
+	// this machine sent is on its way, and the head it read is not the
+	// one this machine last wrote.
+	HeadNotWritten Fenced = iota + 1
+	// HeadWritten: a write of the head of this machine landed, in this
+	// Start or in one before it whose head this Start read. Another
+	// machine that wrote the replica before stops at its next write
+	// (ErrTakenOver).
+	HeadWritten
+	// HeadMaybeWritten: a write of the head of this machine may have
+	// landed, or may still land, such as one that got no answer: the
+	// machine that wrote the replica before may have stopped.
+	HeadMaybeWritten
+)
+
+func (f Fenced) String() string {
+	switch f {
+	case HeadNotWritten:
+		return "head not written"
+	case HeadWritten:
+		return "head written"
+	case HeadMaybeWritten:
+		return "head maybe written"
+	}
+	return fmt.Sprintf("Fenced(%d)", int(f))
+}
+
+func (e *StartError) Error() string {
+	switch e.Fenced {
+	case HeadWritten:
+		return fmt.Sprintf("%v (this machine wrote the head of the replica: a machine that wrote it before stops its writes)", e.Err)
+	case HeadMaybeWritten:
+		return fmt.Sprintf("%v (this machine may already have changed the head of the replica, and the machine that wrote it before may have stopped its writes)", e.Err)
+	}
+	return e.Err.Error()
+}
+
+func (e *StartError) Unwrap() error { return e.Err }
+
+// startError is err of a Start, which did o to the head of the database
+// name ("" when not known), as a *StartError (design 6.6, table five).
+func startError(err error, name string, o headcas.Outcome) error {
+	path := ""
+	if name != "" {
+		path = headState(name)
+	}
+	f, ferr := headcas.Fenced(path, o)
+	switch {
+	case ferr != nil:
+	case f == history.FencedNot:
+		return &StartError{Fenced: HeadNotWritten, Err: err}
+	case f == history.FencedWrote:
+		return &StartError{Fenced: HeadWritten, Err: err}
+	case f == history.FencedMaybe:
+		return &StartError{Fenced: HeadMaybeWritten, Err: err}
+	default:
+		ferr = fmt.Errorf("replica: table five gave %v", f)
+	}
+	// A bug of table five: what the Start did is not known.
+	return &StartError{Fenced: HeadMaybeWritten, Err: errors.Join(err, ferr)}
 }
 
 // A StoppedError is the error of a write to a database whose replicator

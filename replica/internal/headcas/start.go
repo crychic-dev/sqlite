@@ -32,27 +32,51 @@ type Options struct {
 	// AlwaysTakeOver takes over with no token when the local database is
 	// empty, for a machine that restores at each start.
 	AlwaysTakeOver bool
+	// Outcome, when not nil, is filled with what the start did to the
+	// head, whether it fails or not: Fenced reads it.
+	Outcome *Outcome
+}
+
+// Outcome is what one start did to the head, as far as the state file
+// does not say it (design 6.6, table five).
+type Outcome struct {
+	// Confirmed says a write of the head of this disk landed, as this
+	// start found: one it sent and confirmed, or one a start before sent
+	// that it read as the head.
+	Confirmed bool
+	// Sent says a write this start sent may still land: it is neither
+	// confirmed nor settled as one that never lands.
+	Sent bool
+	// OpenOwn says the head this start read is the base the state file
+	// records: a write of this disk that landed, such as the new epoch of
+	// a start before that failed after it.
+	OpenOwn bool
+}
+
+// Fenced is table five for a start that did o, with the state file at
+// path as it is now: whether the start changed the head. An empty path
+// is a state file that cannot be read.
+func Fenced(path string, o Outcome) (history.Fenced, error) {
+	in := history.FencedIn{Confirmed: o.Confirmed, OpenOwn: o.OpenOwn, Sent: o.Sent}
+	if path != "" {
+		st, _, err := LoadState(path)
+		in.Readable = err == nil
+		in.Pending = len(st.Attempts) > 0 || len(st.Others) > 0
+	}
+	return history.Decide(in)
 }
 
 // Local is what Start needs to know of the local database.
 type Local struct {
 	// Empty says the database holds nothing.
 	Empty bool
-	// State, TXID and Time are where the local history ends, for
-	// DivergedError and its token.
-	State lsr.State
-	TXID  uint64
-	Time  int64
-	// Reaches says whether the local history gets to end of replica: it
-	// has end.TXID in end.State, or the database is in end.State. For an
-	// empty database: the staged files of replica after end follow it, or
-	// there are none. The staged files of another replica never reach it.
-	Reaches func(replica history.ID, end history.Point) bool
-	// Check, when not nil, is called with the head once the database
-	// reaches its end (or a token accepts it), before anything is written
-	// to the bucket: its error stops Start, such as an empty database of
-	// another page size than the replica, which a fill cannot change.
-	Check func(h history.Head) error
+	// Decide says how the database goes on from the version m of the head
+	// (history.Decide, table three), before anything is written to the
+	// bucket: Resume, Fill or FullCopy. takeOver says this disk takes the
+	// replica over: no staged file goes on across it. Its error stops
+	// Start, such as an empty database of another page size than the
+	// replica, which a fill cannot change.
+	Decide func(ctx context.Context, m history.Meta, takeOver bool) (Mode, error)
 }
 
 // Mode is what Start found to do after the head.
@@ -62,13 +86,13 @@ const (
 	// Created: a new replica, whose first version names the snapshot
 	// Create uploaded. Nothing else to upload.
 	Created Mode = iota + 1
-	// Resume: the database reaches the end. Upload what it has after it.
+	// Resume: the database goes on from the end. Upload what it has after it.
 	Resume
 	// Fill: the database is empty. Restore the end into it.
 	Fill
-	// Accept: the database does not reach the end, and a token accepts it
-	// as it is: it goes after the end as a full file.
-	Accept
+	// FullCopy: nothing proves the database goes on from the end: it goes
+	// after the end as a full file.
+	FullCopy
 )
 
 func (m Mode) String() string {
@@ -79,8 +103,8 @@ func (m Mode) String() string {
 		return "resume"
 	case Fill:
 		return "fill"
-	case Accept:
-		return "accept"
+	case FullCopy:
+		return "full copy"
 	}
 	return fmt.Sprintf("Mode(%d)", int(m))
 }
@@ -138,7 +162,15 @@ func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create)
 			return nil, err
 		}
 	}
-	s := &starter{c: &Committer{cfg: cfg, st: st, dropped: map[history.Key]bool{}}, local: l, opt: opt, create: create}
+	out := opt.Outcome
+	if out == nil {
+		out = new(Outcome)
+	}
+	s := &starter{c: &Committer{cfg: cfg, st: st, dropped: map[history.Key]bool{}}, local: l, opt: opt, create: create, out: out}
+	defer func() {
+		// What this start sent and did not settle is pending.
+		out.Sent = len(s.c.pending) > 0
+	}()
 	return s.run(ctx)
 }
 
@@ -147,6 +179,7 @@ type starter struct {
 	local  Local
 	opt    Options
 	create Create
+	out    *Outcome
 	probed bool
 	// made says this start made the write that makes the head (newReplica),
 	// with the objects it names: not one a start before recorded, of this
@@ -185,8 +218,37 @@ func (s *starter) run(ctx context.Context) (*Started, error) {
 // and sent again, for step 4.
 func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag string, err error) {
 	c, st := s.c, s.c.st
+	// The path is listed first, whatever this disk began there: a replica
+	// whose head is gone is never written over (design 4.5, item 22).
+	var ids []string
+	var newest time.Time
+	traces := false
+	for o, err := range c.cfg.Store.List(ctx, c.cfg.Path+"/", "") {
+		if err != nil {
+			return nil, nil, "", err
+		}
+		rest := strings.TrimPrefix(o.Key, c.cfg.Path+"/")
+		if strings.HasPrefix(rest, "probe/") || rest == "head" {
+			// A head made since the read: the write that makes one
+			// finds it.
+			continue
+		}
+		id, _, _ := strings.Cut(rest, "/")
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+		if o.LastModified.After(newest) {
+			newest = o.LastModified
+		}
+		if !beforeHead(c.cfg.Path, id, o.Key) {
+			traces = true
+		}
+	}
 	cr := st.Creating
 	switch {
+	case traces:
+		// Objects only a replica with a head puts: its head is gone.
+		return nil, nil, "", &HeadMissingError{Replicas: ids, Newest: newest}
 	case st.Base == nil && len(st.Attempts) == 1 && cr != nil && cr.URL == c.cfg.URL:
 		// A write that makes the head was sent, with no outcome known:
 		// the same bytes again, if what they name is still there.
@@ -212,28 +274,31 @@ func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag s
 	}
 	// A write that makes a head at another URL is left as it is: the
 	// objects it names are there, not here.
-	var ids []string
-	var newest time.Time
-	for o, err := range c.cfg.Store.List(ctx, c.cfg.Path+"/", "") {
-		if err != nil {
-			return nil, nil, "", err
-		}
-		rest := strings.TrimPrefix(o.Key, c.cfg.Path+"/")
-		if strings.HasPrefix(rest, "probe/") {
-			continue
-		}
-		id, _, _ := strings.Cut(rest, "/")
-		if !slices.Contains(ids, id) {
-			ids = append(ids, id)
-		}
-		if o.LastModified.After(newest) {
-			newest = o.LastModified
-		}
-	}
 	if len(ids) > 0 || st.URL == c.cfg.URL && st.Replica != (history.ID{}) {
 		return nil, nil, "", &HeadMissingError{Replicas: ids, Newest: newest}
 	}
 	return s.newReplica(ctx)
+}
+
+// beforeHead says the object key under the folder id of path is one of the
+// two a new replica puts before its head: the snapshot of TXID 1 of epoch
+// 1 and a manifest of epoch 1.
+func beforeHead(path, id, key string) bool {
+	var r history.ID
+	if r.UnmarshalText([]byte(id)) != nil {
+		return false
+	}
+	k, err := history.Layout{Path: path, Replica: r}.Parse(key)
+	if err != nil || k.Epoch != 1 {
+		return false
+	}
+	switch k.Kind {
+	case history.KeyFile:
+		return k.Level == history.Snapshot && k.Min == 1 && k.Max == 1
+	case history.KeyManifest:
+		return true
+	}
+	return false
 }
 
 // namedThere reads the manifest the first version raw names, and finds
@@ -287,8 +352,10 @@ func (s *starter) newReplica(ctx context.Context) (*Started, []byte, string, err
 		ev = &NewReplica{OldURL: c.st.URL, OldReplica: c.st.Replica, OldEnd: c.st.End, Replica: id}
 	}
 	// The attempts recorded are of another replica, or of another URL: they
-	// go in the same write, so that none is taken for a write of this one.
-	c.st.Creating, c.st.Attempts = &Creating{URL: c.cfg.URL, Replica: id}, nil
+	// stay among the others, unsettled, in the same write, so that none is
+	// taken for a write of this one.
+	c.stash()
+	c.st.Creating = &Creating{URL: c.cfg.URL, Replica: id}
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
 		return nil, nil, "", err
 	}
@@ -372,10 +439,15 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 		case bytes.Equal(got, raw):
 			return s.created(getag)
 		}
-		// Another writer made the head first. The write of this one can
-		// land only where the head is gone, and a head gone from a path
-		// that had one is ErrHeadMissing, not a reason to send this write
-		// again: the state file forgets it. Its objects stay.
+		// Another writer made the head first, or wrote over the head
+		// this write made: a head of the replica this disk was making is
+		// one that write made, the only one that names its ID. The write
+		// can land only where the head is gone, and a head gone from a
+		// path that had one is ErrHeadMissing, not a reason to send this
+		// write again: the state file forgets it. Its objects stay.
+		if h, err := history.DecodeHead(got); err == nil && h.Replica == c.pending[0].meta.Head.Replica {
+			s.out.Confirmed = true
+		}
 		c.st.Creating, c.st.Base, c.st.Attempts = nil, nil, nil
 		c.pending = nil
 		if err := SaveState(c.cfg.StateFile, c.st); err != nil {
@@ -390,10 +462,11 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 func (s *starter) created(etag string) (*Started, []byte, string, error) {
 	c := s.c
 	c.confirm(0, etag)
+	s.out.Confirmed = true
 	h := c.base.Head
 	c.st.URL, c.st.Replica, c.st.Creating = c.cfg.URL, h.Replica, nil
 	c.st.Epoch, c.st.End = 1, h.End.TXID
-	c.st.Base, c.st.Attempts = &Base{Version: 1, SHA256: sha256.Sum256(c.baseRaw)}, nil
+	c.st.Base, c.st.Attempts = &Base{Version: 1, SHA256: sha256.Sum256(c.baseRaw), Owned: true}, nil
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
 		return nil, nil, "", err
 	}
@@ -415,17 +488,57 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		return nil, fmt.Errorf("headcas: the head: %w", err)
 	}
 	sum := history.Digest(sha256.Sum256(raw))
-	atBase := st.Base != nil && st.Base.SHA256 == sum
-	restart := atBase || slices.ContainsFunc(st.Attempts, func(b []byte) bool { return bytes.Equal(b, raw) })
-	tookOver := false
-	if !restart {
-		switch {
-		case s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h):
-		case s.opt.AlwaysTakeOver && s.local.Empty:
-		default:
-			return nil, c.otherWriter(h)
-		}
-		tookOver = true
+	// The base and the writes recorded are of the URL of the state file.
+	here := c.attemptsURL() == c.cfg.URL
+	// The head is the base the writes recorded go over, and a head of this
+	// disk only when the state file says it owned it: the head of another
+	// writer a takeover recorded before its write landed is not.
+	overBase := here && st.Base != nil && st.Base.SHA256 == sum
+	atBase := overBase && st.Base.Owned
+	restart := atBase || here && slices.ContainsFunc(st.Attempts, func(b []byte) bool { return bytes.Equal(b, raw) })
+	// A write this disk sent to this URL before it went to another, which
+	// landed: the head is this disk's (R5), and that write is settled.
+	if i := slices.IndexFunc(st.Others, func(a Attempt) bool { return a.URL == c.cfg.URL && bytes.Equal(a.Raw, raw) }); i >= 0 {
+		restart = true
+		c.st.Others = slices.Delete(slices.Clone(st.Others), i, i+1)
+	}
+	// The head is a write of this disk that landed: whatever this start
+	// does next, the disk wrote it.
+	landed := restart && !atBase
+	if landed {
+		s.out.Confirmed = true
+	}
+	// The head is the base this disk confirmed: whatever this start does
+	// next, the writer before it is fenced (table five, row 1b).
+	if atBase {
+		s.out.OpenOwn = true
+	}
+	// The writes the head proves can never land are settled (design 6.6,
+	// the fourth way), and the state file says so at once, so that a
+	// failure of this start does not count them. When it cannot be
+	// written, the next start settles them again: it only ever says more
+	// is unknown.
+	if c.dropNeverLands(h) {
+		_ = SaveState(c.cfg.StateFile, c.st)
+	}
+	// Table two: a head this disk wrote goes on (with a head written in
+	// every round, the tail after it is empty), another only with a token
+	// or AlwaysTakeOver on an empty database.
+	seen := history.HeadOther
+	if restart {
+		seen = history.HeadOwn
+	}
+	may, err := history.Decide(history.Eligible{Head: seen, Tail: true,
+		RestoreIfEmpty: s.opt.AlwaysTakeOver && s.local.Empty,
+		TakeOver:       s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h)})
+	if err != nil {
+		return nil, err
+	}
+	tookOver := may == history.GoOnTakeOver
+	if may == history.StopOther {
+		return nil, c.otherWriter(h)
+	} else if may != history.GoOnRestart && !tookOver {
+		return nil, fmt.Errorf("headcas: table two says %v to a head that is there", may)
 	}
 	l := history.Layout{Path: c.cfg.Path, Replica: h.Replica}
 	m, err := c.readManifest(ctx, l, h)
@@ -433,24 +546,9 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		return nil, fmt.Errorf("headcas: the manifest of the head: %w", err)
 	}
 
-	mode := Resume
-	if s.local.Empty {
-		mode = Fill
-	}
-	if !s.local.Reaches(h.Replica, h.End) {
-		if s.opt.AcceptLocal == "" || s.opt.AcceptLocal != AcceptToken(h, s.local.State) {
-			e := &DivergedError{Local: s.local.TXID, LocalTime: s.local.Time, LocalState: s.local.State, End: h.End}
-			if !s.local.Empty {
-				e.Token = AcceptToken(h, s.local.State)
-			}
-			return nil, e
-		}
-		mode = Accept
-	}
-	if s.local.Check != nil {
-		if err := s.local.Check(h); err != nil {
-			return nil, err
-		}
+	mode, err := s.local.Decide(ctx, m, tookOver)
+	if err != nil {
+		return nil, err
 	}
 
 	if !s.probed {
@@ -461,18 +559,24 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 
 	// Step 6: the new epoch.
 	c.layout = l
-	c.base, c.baseRaw, c.baseETag = m, raw, etag
+	c.base, c.baseRaw, c.baseETag, c.baseOwned = m, raw, etag, restart
 	c.pending, c.previous = nil, nil
-	if atBase {
+	if overBase {
 		c.previous = slices.Clone(st.Attempts)
 	}
 	if st.Replica != h.Replica || st.URL != c.cfg.URL {
+		// The writes recorded are of the replica or URL before.
+		c.stash()
 		c.st.URL, c.st.Replica, c.st.Epoch, c.st.End = c.cfg.URL, h.Replica, 0, 0
-	} else if restart && !atBase {
+	} else if landed {
 		// The head is a write a process of this disk sent: confirmed now,
-		// and the state file gets its end with the next write, which
-		// no longer keeps the write among the attempts.
+		// and the state file gets its end with the next write. It settles
+		// every write over the base before it (design 4.5).
 		c.st.Epoch, c.st.End = h.Epoch, h.End.TXID
+		c.st.Attempts = nil
+	}
+	if landed {
+		c.settleOthers()
 	}
 	if cr := c.st.Creating; cr != nil && cr.URL == c.cfg.URL {
 		c.st.Creating = nil
@@ -490,6 +594,7 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		}
 		switch r.kind {
 		case confirmed:
+			s.out.Confirmed = true
 			return &Started{Committer: c, Mode: mode, TookOver: tookOver}, nil
 		case previous:
 			// A write of a process before landed: the head is this disk's.
@@ -518,7 +623,10 @@ func (c *Committer) otherWriter(h history.Head) error {
 	e := &OtherWriterError{Token: TakeOverToken(h), Replica: h.Replica, Version: h.Version,
 		Host: h.Writer.Host, PID: h.Writer.PID, End: h.End}
 	if st := c.st; st.Replica == h.Replica && st.Epoch > 0 {
-		f := st.Fork(h)
+		f, err := st.Fork(h)
+		if err != nil {
+			return errors.Join(e, err)
+		}
 		e.Fork = &f
 	}
 	return e

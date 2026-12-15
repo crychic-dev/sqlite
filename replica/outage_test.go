@@ -457,11 +457,11 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
-// The mark that the next stage is a full copy holds for the database file
-// it was written beside, not for another put in its place: with the mark
-// and the staged files kept, a database moved over the name fails Start
-// with ErrDiverged, and the replica stays as it was.
-func TestStartReplacedFileFullMark(t *testing.T) {
+// Staging stopped at the limit with the staged files kept, and a database
+// moved over the name while the program was stopped: it follows the replica
+// as a full copy after its end, and nothing staged from the old file is
+// uploaded.
+func TestStartReplacedFileStagingStopped(t *testing.T) {
 	cfg, cnt, r, name := stopStaging(t, testConfig(t))
 	if cfg.mem != nil {
 		cnt.fail.Store(1)
@@ -470,9 +470,6 @@ func TestStartReplacedFileFullMark(t *testing.T) {
 	}
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
-	}
-	if _, err := os.Stat(filepath.Join(name+"-replica", "full")); err != nil {
-		t.Fatalf("the mark of a full copy: %v", err)
 	}
 	before := head(t, cfg)
 
@@ -486,13 +483,18 @@ func TestStartReplacedFileFullMark(t *testing.T) {
 	if err := os.Rename(other, name); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(context.Background(), name, cfg); !errors.Is(err, ErrDiverged) {
-		t.Fatalf("Start on another database file: %v, want ErrDiverged", err)
+	r = newReplica(t, name, cfg)
+	if r.c.FullCopies() != 1 {
+		t.Fatalf("%d full copies, want 1", r.c.FullCopies())
 	}
-	if after := head(t, cfg); after.Version != before.Version || after.End != before.End {
-		t.Fatalf("the head went from version %d at TXID %d to version %d at TXID %d",
-			before.Version, before.End.TXID, after.Version, after.End.TXID)
+	syncNow(t, r)
+	if after := head(t, cfg); after.End.TXID != before.End.TXID+1 {
+		t.Fatalf("the head went from TXID %d to %d, want the full copy right after", before.End.TXID, after.End.TXID)
 	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
 }
 
 // stopStaging gives a replicator whose staging stopped at the limit while

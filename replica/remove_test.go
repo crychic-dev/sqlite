@@ -9,16 +9,20 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/vfs"
+	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
 // replicated makes the database name with queries, replicates it and
@@ -565,4 +569,366 @@ func TestFirstLockSeesRemoveNote(t *testing.T) {
 	if err := raw.Exec("INSERT INTO t VALUES (3)"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// removable gives a database name replicated and closed, equal to the
+// latest state of the replica, with one staged file left at the end: the
+// path of that file.
+func removable(t *testing.T, cfg config) (name, staged string) {
+	t.Helper()
+	name = filepath.Join(t.TempDir(), "app.db")
+	replicated(t, name, cfg, "INSERT INTO t VALUES (1)")
+	files, err := os.ReadDir(stageDir(name))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("staged files: %v %v", files, err)
+	}
+	return name, filepath.Join(stageDir(name), files[len(files)-1].Name())
+}
+
+// A staged file of another replica beside a database the replica holds is
+// not this replica's to judge: RemoveLocal moves everything aside, the
+// file with it, and deletes nothing (design 6.3, item 2).
+func TestRemoveLocalKeepsForeignStaged(t *testing.T) {
+	cfg := testConfig(t)
+	name, staged := removable(t, cfg)
+	foreign := filepath.Join(stageDir(name), capture.FileName(99, 99))
+	reencode(t, staged, foreign, func(h *lsr.Header) { h.Replica = [16]byte{9}; h.MinTXID, h.MaxTXID = 99, 99 })
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.Why == nil {
+		t.Fatalf("RemoveLocal: %+v %v, want the files moved aside", rm, err)
+	}
+	if _, err := os.Stat(filepath.Join(rm.MovedTo, filepath.Base(name)+"-replica", "stage", capture.FileName(99, 99))); err != nil {
+		t.Fatalf("the staged file of another replica: %v", err)
+	}
+}
+
+// A staged file whose header and trailer read right and whose pages do not
+// is not taken by its header: RemoveLocal reads it whole, and moves
+// everything aside (item 2).
+func TestAccountRejectsUncheckedTrailer(t *testing.T) {
+	cfg := testConfig(t)
+	name, staged := removable(t, cfg)
+	b, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[lsr.HeaderSize+40] ^= 0xff
+	if err := os.WriteFile(staged, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.Why == nil {
+		t.Fatalf("RemoveLocal: %+v %v, want the files moved aside", rm, err)
+	}
+}
+
+// A staged file that cannot be opened leaves nothing to judge by:
+// RemoveLocal fails and touches nothing (design 6.3, the first row of the
+// RemoveLocal table).
+func TestRemoveLocalStagingUnreadable(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("takes the read permission of a file away")
+	}
+	cfg := testConfig(t)
+	name, staged := removable(t, cfg)
+	if err := os.Chmod(staged, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(staged, 0o644)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err == nil || rm.MovedTo != "" {
+		t.Fatalf("RemoveLocal: %+v %v, want an error", rm, err)
+	}
+	for _, f := range []string{name, staged} {
+		if _, err := os.Lstat(f); err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+	}
+	if _, err := os.Lstat(intentName(sqliteName(t, name))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the note of RemoveLocal: %v", err)
+	}
+	os.Chmod(staged, 0o644)
+	if rm, err := RemoveLocal(context.Background(), name, cfg.store()); err != nil || rm.Why != nil {
+		t.Fatalf("RemoveLocal once the file reads: %+v %v", rm, err)
+	}
+}
+
+// A file of the replica folder that the driver does not write, such as a
+// note a person left there, is never deleted: RemoveLocal deletes the
+// files it knows, then moves what is left aside (design 6.3, item 20).
+func TestRemoveLocalKeepsUnknownFiles(t *testing.T) {
+	cfg := testConfig(t)
+	name, _ := removable(t, cfg)
+	note := filepath.Join(name+"-replica", "notes.txt")
+	if err := os.WriteFile(note, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" {
+		t.Fatalf("RemoveLocal: %+v %v, want the note moved aside", rm, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(rm.MovedTo, filepath.Base(name)+"-replica", "notes.txt")); err != nil || string(b) != "keep me" {
+		t.Fatalf("the note: %q %v", b, err)
+	}
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left at the path: %v", left)
+	}
+	// Only what the driver does not write went aside.
+	var moved []string
+	filepath.WalkDir(rm.MovedTo, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			moved = append(moved, strings.TrimPrefix(p, rm.MovedTo))
+		}
+		return nil
+	})
+	if len(moved) != 1 {
+		t.Fatalf("moved aside: %v", moved)
+	}
+}
+
+// The folder RemoveLocal moves files into is on disk before the first file
+// goes into it, and the files moved in it are on disk before RemoveLocal
+// returns: a power loss never leaves a moved file under no name (design
+// 6.7, item 25). Also when a RemoveLocal stopped before it made the folder.
+func TestAsideDirectoryPowerLoss(t *testing.T) {
+	cfg := testConfig(t)
+	name, _ := removable(t, cfg)
+	// A write the replica does not hold: the files go aside.
+	outside(t, name, "INSERT INTO t VALUES (2)")
+	opened := sqliteName(t, name)
+	parent := filepath.Dir(opened)
+	var mu sync.Mutex
+	var ops []string
+	capture.SetTrace(func(c capture.Change) {
+		if c.Kind == capture.ChangeDirSync {
+			mu.Lock()
+			ops = append(ops, "sync "+c.Path)
+			mu.Unlock()
+		}
+	})
+	defer capture.SetTrace(nil)
+	stop := errors.New("stopped")
+	first := true
+	movingHook = func(f string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if first {
+			first = false
+			return stop
+		}
+		ops = append(ops, "move "+f)
+		return nil
+	}
+	defer func() { movingHook = nil }()
+	if _, err := RemoveLocal(context.Background(), name, cfg.store()); !errors.Is(err, stop) {
+		t.Fatalf("RemoveLocal stopped: %v", err)
+	}
+	// Stopped between its note and the folder: no folder.
+	dir, _, err := readIntent(opened)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	ops = nil
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo != dir {
+		t.Fatalf("RemoveLocal again: %+v %v", rm, err)
+	}
+	firstMove := slices.IndexFunc(ops, func(s string) bool { return strings.HasPrefix(s, "move ") })
+	lastMove := -1
+	for i, s := range ops {
+		if strings.HasPrefix(s, "move ") {
+			lastMove = i
+		}
+	}
+	if firstMove < 0 || !slices.Contains(ops[:firstMove], "sync "+parent) {
+		t.Errorf("no sync of %s before the first move: %v", parent, ops)
+	}
+	if after := ops[lastMove+1:]; !slices.Contains(after, "sync "+dir) || !slices.Contains(after, "sync "+parent) {
+		t.Errorf("after the last move, want syncs of %s and %s: %v", dir, parent, ops)
+	}
+}
+
+// A RemoveLocal that goes on from a note reads the note under the lock of
+// the staging: another RemoveLocal may have ended the move meanwhile, and
+// a program made a new database at the path and committed to it. The
+// note is gone then, and the new database is judged, never moved by the
+// old note (design 5.12, item 50).
+func TestRemoveResumeReadsIntentUnderLock(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (4)")
+	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opened := sqliteName(t, name)
+	stop := errors.New("stopped")
+	movingHook = func(f string) error {
+		if f == opened+"-replica" {
+			return stop
+		}
+		return nil
+	}
+	first, err := removeLocal(context.Background(), name, cfg.store())
+	movingHook = nil
+	if !errors.Is(err, stop) {
+		t.Fatalf("RemoveLocal stopped: %q %v", first, err)
+	}
+	intentHook = func() {
+		intentHook = nil
+		// Another RemoveLocal ends the move, then a program makes a new
+		// database at the path.
+		if again, err := removeLocal(context.Background(), name, cfg.store()); err != nil || again != first {
+			t.Errorf("the other RemoveLocal: %q %v", again, err)
+		}
+		outside(t, name, "CREATE TABLE n(x)", "INSERT INTO n VALUES (7)")
+	}
+	defer func() { intentHook = nil }()
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.MovedTo == first || rm.Why == nil {
+		t.Fatalf("RemoveLocal: %+v %v, want the new database judged and moved into a folder of its own", rm, err)
+	}
+	if got := dump(t, filepath.Join(rm.MovedTo, filepath.Base(opened))); !strings.Contains(got, "n 37") {
+		t.Fatalf("moved aside:\n%s", got)
+	}
+	if got := dump(t, filepath.Join(first, filepath.Base(opened))); !strings.Contains(got, "t 34") {
+		t.Fatalf("the first move:\n%s", got)
+	}
+}
+
+// While a RemoveLocal that goes on from its note opens the database, its
+// allowance is for its own connection: another connection of the process
+// that opens the database then is refused, so nothing it commits goes
+// away with the database (design 5.12, item 50).
+func TestRemoveResumeAllowOpenConcurrent(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (4)")
+	opened := sqliteName(t, name)
+	stop := errors.New("stopped")
+	movingHook = func(f string) error {
+		if f == opened {
+			return stop
+		}
+		return nil
+	}
+	_, err := removeLocal(context.Background(), name, cfg.store())
+	movingHook = nil
+	if !errors.Is(err, stop) {
+		t.Fatalf("RemoveLocal stopped: %v", err)
+	}
+	var otherErr error
+	allowHook = func() {
+		allowHook = nil
+		db, err := sql.Open("sqlite", name)
+		if err != nil {
+			otherErr = err
+			return
+		}
+		defer db.Close()
+		_, otherErr = db.Exec("INSERT INTO t VALUES (5)")
+	}
+	defer func() { allowHook = nil }()
+	if _, err := removeLocal(context.Background(), name, cfg.store()); err != nil {
+		t.Fatal(err)
+	}
+	if otherErr == nil || !strings.Contains(otherErr.Error(), "RemoveLocal") {
+		t.Fatalf("a commit of another connection while RemoveLocal opened the database: %v", otherErr)
+	}
+}
+
+// A staged file of this replica up to its end whose bytes are not the
+// ones the replica holds for its TXID, such as one of a branch the
+// replica never took, is not proven by its name: RemoveLocal moves
+// everything aside, the file with it, as Start would (design 6.3).
+func TestRemoveLocalKeepsOtherBranchStaged(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	foreign := capture.KeptName(stagedName(name, end))
+	branch(t, stagedName(name, end), foreign)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.Why == nil {
+		t.Fatalf("RemoveLocal: %+v %v, want the files moved aside", rm, err)
+	}
+	if _, err := os.Stat(filepath.Join(rm.MovedTo, filepath.Base(name)+"-replica", "stage", filepath.Base(foreign))); err != nil {
+		t.Fatalf("the staged file of another branch: %v", err)
+	}
+}
+
+// The file of a new replica a start left in new/ before its head was
+// written is judged with the staging (design 6.3, the RemoveLocal table):
+// a complete one moves the database and its replica folder aside whole,
+// one that cannot be listed fails RemoveLocal, touching nothing, and the
+// temporary file of a write that did not finish goes with the database.
+func TestRemoveLocalJudgesNew(t *testing.T) {
+	t.Run("complete", func(t *testing.T) {
+		cfg := testConfig(t)
+		name, staged := removable(t, cfg)
+		dir := capture.NewDir(name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		reencode(t, staged, filepath.Join(dir, capture.FileName(1, 1)), func(h *lsr.Header) { h.Replica = [16]byte{9} })
+		rm, err := RemoveLocal(context.Background(), name, cfg.store())
+		if err != nil || rm.MovedTo == "" || rm.Why == nil {
+			t.Fatalf("RemoveLocal: %+v %v, want the files moved aside", rm, err)
+		}
+		for _, f := range []string{filepath.Base(name), filepath.Join(filepath.Base(name)+"-replica", "new", capture.FileName(1, 1))} {
+			if _, err := os.Stat(filepath.Join(rm.MovedTo, f)); err != nil {
+				t.Errorf("moved aside: %v", err)
+			}
+		}
+	})
+	t.Run("temporary", func(t *testing.T) {
+		cfg := testConfig(t)
+		name, _ := removable(t, cfg)
+		dir := capture.NewDir(name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, capture.FileName(1, 1)+".tmp"), []byte("half"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rm, err := RemoveLocal(context.Background(), name, cfg.store())
+		if err != nil || rm.MovedTo != "" || rm.Why != nil {
+			t.Fatalf("RemoveLocal: %+v %v, want the database removed", rm, err)
+		}
+		if _, err := os.Lstat(name + "-replica"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the replica folder: %v", err)
+		}
+	})
+	t.Run("not listed", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("takes the read permission of a folder away")
+		}
+		cfg := testConfig(t)
+		name, _ := removable(t, cfg)
+		dir := capture.NewDir(name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(dir, 0o755)
+		rm, err := RemoveLocal(context.Background(), name, cfg.store())
+		if err == nil || rm.MovedTo != "" {
+			t.Fatalf("RemoveLocal: %+v %v, want an error", rm, err)
+		}
+		if _, err := os.Lstat(name); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -20,8 +20,16 @@ type WALCut struct {
 	Index    bool
 	MaxFrame uint32
 	Partial  bool
+	Seq      uint64
 }
 
 // TakeWALCuts gives the cuts of the WAL of the database name: none on
 // windows.
 func TakeWALCuts(name string) []WALCut { return nil }
+
+// WALCutSeq is the number of the last cut of any WAL: 0 on windows.
+func WALCutSeq() uint64 { return 0 }
+
+// WALCutSeqOf is the number of the last cut of the WAL of the database
+// name: 0 on windows.
+func WALCutSeqOf(name string) uint64 { return 0 }

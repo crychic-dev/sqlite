@@ -269,50 +269,55 @@ func LockShared(f *os.File) (unlock func(), ok bool) {
 // (OpenGuard).
 func RemovingFile(db string) string { return db + ".removing" }
 
-// The names of the databases this process opens while their RemovingFile
-// is there (AllowOpen), by name, with the number of opens under way.
+// A ticket lets the one connection opened with it (csqlite.OpenAllowed)
+// open the database db while its RemovingFile is there (AllowOpen).
+type ticket struct{ db string }
+
+// allowed are the tickets that let a connection in, until their done.
 var allowed struct {
 	sync.Mutex
-	names map[string]int
+	tickets map[*ticket]bool
 }
 
-// AllowOpen lets this process open the database file db while its
-// RemovingFile is there, until done: RemoveLocal opens it so.
-func AllowOpen(db string) (done func()) {
+// AllowOpen gives allow, which lets the connection opened with it
+// (csqlite.OpenAllowed) open the database file db while its RemovingFile
+// is there, until done: RemoveLocal opens it so. Any other connection,
+// of this process too, stays out.
+func AllowOpen(db string) (allow any, done func()) {
+	t := &ticket{db: db}
 	allowed.Lock()
-	if allowed.names == nil {
-		allowed.names = map[string]int{}
+	if allowed.tickets == nil {
+		allowed.tickets = map[*ticket]bool{}
 	}
-	allowed.names[db]++
+	allowed.tickets[t] = true
 	allowed.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			allowed.Lock()
-			defer allowed.Unlock()
-			if allowed.names[db]--; allowed.names[db] == 0 {
-				delete(allowed.names, db)
-			}
-		})
+	return t, func() {
+		allowed.Lock()
+		defer allowed.Unlock()
+		delete(allowed.tickets, t)
 	}
 }
 
-// OpenGuard is vfs.OpenGuard: a database whose RemovingFile is there does
-// not open, so that no program makes an empty database at its path, whose
-// first connection would delete the WAL a RemoveLocal stopped half way left
-// there, nor writes to it as RemoveLocal removes it. It costs a look at one
-// name each time a connection opens a database file.
-func OpenGuard(db string) error {
+// OpenGuard is vfs.OpenGuard and vfs.LockGuard: a database whose
+// RemovingFile is there does not open, so that no program makes an empty
+// database at its path, whose first connection would delete the WAL a
+// RemoveLocal stopped half way left there, nor writes to it as RemoveLocal
+// removes it. Only the connection given a ticket of AllowOpen for db
+// passes. It costs a look at one name each time a connection opens a
+// database file, and at its first lock.
+func OpenGuard(db string, allow any) error {
 	if _, err := os.Lstat(RemovingFile(db)); err != nil {
 		// Not there, or not to be seen: then the database cannot be opened
 		// either.
 		return nil
 	}
-	allowed.Lock()
-	n := allowed.names[db]
-	allowed.Unlock()
-	if n > 0 {
-		return nil
+	if t, ok := allow.(*ticket); ok && t.db == db {
+		allowed.Lock()
+		live := allowed.tickets[t]
+		allowed.Unlock()
+		if live {
+			return nil
+		}
 	}
 	return fmt.Errorf("a replica.RemoveLocal of %s did not end (%s is there): run it again before opening the database", db, RemovingFile(db))
 }

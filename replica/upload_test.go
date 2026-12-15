@@ -6,6 +6,7 @@
 package replica
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -355,4 +356,61 @@ func TestSumFile(t *testing.T) {
 			t.Fatalf("%d bytes in parts: a SHA-256 of the whole as a request", size)
 		}
 	}
+}
+
+// A staged file whose bytes change after the upload checked them, before
+// the PUT reads them, leaves no object of those bytes in the store: the
+// request is signed with the SHA-256 checked, and the store refuses a body
+// that does not have it. The next upload finds the file damaged, and a
+// full copy follows.
+func TestPutBodyBound(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.manual = true
+	cfg, cnt := countingStore(t, cfg)
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	run(t, r.db, "INSERT INTO t VALUES (randomblob(4096))")
+	if err := r.c.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	staged := stagedName(name, r.c.Durable())
+	var changed atomic.Bool
+	cnt.put.Store(new(func(key string) {
+		if strings.HasSuffix(key, ".lsr") && changed.CompareAndSwap(false, true) {
+			b, err := os.ReadFile(staged)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			b[len(b)/2] ^= 0x10
+			if err := os.WriteFile(staged, b, 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+	}))
+	r.Sync(context.Background())
+	cnt.put.Store(nil)
+	if !changed.Load() {
+		t.Fatal("no file was changed")
+	}
+	syncNow(t, r)
+	c, _, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys(t, cfg) {
+		if !strings.HasSuffix(k, ".lsr") {
+			continue
+		}
+		b, _, err := c.GetObject(context.Background(), k, 1<<30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := lsr.Verify(bytes.NewReader(b)); err != nil {
+			t.Fatalf("the store holds %s, which does not check: %v", k, err)
+		}
+	}
+	sameAs(t, cfg, name)
 }

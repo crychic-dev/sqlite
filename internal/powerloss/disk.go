@@ -169,6 +169,27 @@ func (d *Disk) Rename(from, to string) error {
 	return nil
 }
 
+// Move gives the file from the name from to the name to of the directory
+// of dst, which has no file of that name. Each directory has its own
+// names: until a directory is synced, a power loss may leave the file under
+// its name there or not.
+func (d *Disk) Move(from string, dst *Disk, to string) error {
+	f, err := d.file(from)
+	if err != nil {
+		return err
+	}
+	if dst.names[to] != nil {
+		return fmt.Errorf("%s is there", to)
+	}
+	dst.names[to] = f
+	dst.loose[to] = true
+	dst.named()
+	delete(d.names, from)
+	d.loose[from] = true
+	d.named()
+	return nil
+}
+
 // do is b after o, or after the first n bytes of its write.
 func (o op) do(b []byte, n int) []byte {
 	if o.trunc {

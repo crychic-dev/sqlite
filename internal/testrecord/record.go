@@ -202,17 +202,56 @@ func MS(d time.Duration) string {
 // Beat records the times the goroutines of the process did not run: a
 // heartbeat due each millisecond that comes more than 10ms late. With it
 // go the CPU time the process used meanwhile, GOMAXPROCS, and how long its
-// threads waited for a CPU (procstat) in a span that ends with the stall
-// and holds it, read each 10ms or so, as on linux it reads a file for each
-// thread. A stall in which the process used little CPU, or its threads
-// waited for a CPU as long as the span, is one in which the system did not
-// run the process. In one in which it ran, the Go runtime did not run the
-// heartbeat: the collector stopped every goroutine, or a timer came late.
-// With the race detector on, a stall in which the memory of the process in
-// RAM fell by resetFall or more is one in which the race detector reset
-// its memory (linux only): ResetDuring counts it. It runs until t ends.
+// threads waited for a CPU and how many of its page faults read the disk
+// (procstat) in a span that ends with the stall and holds it, read each
+// 10ms or so, as on linux it reads a file for each thread. A stall in which
+// the process used little CPU, or its threads waited for a CPU as long as
+// the span, is one in which the system did not run the process: its threads
+// waited for a CPU, or in the system, as for the disk to page in the memory
+// they touched, which the page faults tell. In one in which it ran, the Go
+// runtime did not run the heartbeat: the collector stopped every goroutine,
+// or a timer came late. With the race detector on, a stall in which the
+// memory of the process in RAM fell by resetFall or more is one in which
+// the race detector reset its memory (linux only): ResetDuring counts it.
+// It runs until t ends.
 func (r *Record) Beat(t testing.TB) {
 	t.Cleanup(r.StartBeat())
+}
+
+// A stall is what Beat knows of a stalled heartbeat: how long it was late
+// (span), GOMAXPROCS, the CPU the process used meanwhile, and how long its
+// threads waited for a CPU and how many of its page faults read the disk
+// in waitSpan, which ends with the stall and holds it. A count not known
+// is -1.
+type stall struct {
+	span     time.Duration
+	procs    int
+	cpu      time.Duration
+	wait     time.Duration
+	waitSpan time.Duration
+	pages    int64
+}
+
+// what is what the record says of s.
+func (s stall) what() string {
+	c, w, p, ran := "?", "?", "?", "whether the system ran the process is not known"
+	if s.cpu >= 0 {
+		c = MS(s.cpu)
+		ran = "the process ran"
+		if 10*s.cpu < s.span*time.Duration(s.procs) {
+			ran = "the system did not run the process: it used under a tenth of the CPU it could"
+		}
+	}
+	if s.wait >= 0 {
+		w = fmt.Sprintf("%s in the last %s", MS(s.wait), MS(s.waitSpan))
+		if s.wait >= max(s.span, s.waitSpan) {
+			ran = "the system did not run the process: its threads waited for a CPU as long as the stall"
+		}
+	}
+	if s.pages >= 0 {
+		p = fmt.Sprintf("%d in the last %s", s.pages, MS(s.waitSpan))
+	}
+	return fmt.Sprintf("the heartbeat stalled, %s (it used %s of CPU on %d procs, its threads waited for a CPU %s, page faults that read the disk %s)", ran, c, s.procs, w, p)
 }
 
 // StartBeat is Beat until stop, for a process that runs no test.
@@ -227,8 +266,14 @@ func (r *Record) StartBeat() (stop func()) {
 			}
 			return -1
 		}
+		count := func(f func() (int64, error)) int64 {
+			if n, err := f(); err == nil {
+				return n
+			}
+			return -1
+		}
 		last, cpu := time.Now(), read(procstat.CPU)
-		waitAt, wait := last, read(procstat.Wait)
+		waitAt, wait, pages := last, read(procstat.Wait), count(procstat.PageIns)
 		res := resident()
 		for {
 			select {
@@ -238,24 +283,19 @@ func (r *Record) StartBeat() (stop func()) {
 			}
 			now, used := time.Now(), read(procstat.CPU)
 			if now.Sub(last) > 10*time.Millisecond+step {
-				span, procs := now.Sub(last.Add(step)), runtime.GOMAXPROCS(0)
-				c, w, ran := "?", "?", "whether the system ran the process is not known"
+				s := stall{span: now.Sub(last.Add(step)), procs: runtime.GOMAXPROCS(0), cpu: -1, wait: -1, waitSpan: now.Sub(waitAt), pages: -1}
 				if used >= 0 && cpu >= 0 {
-					c = MS(used - cpu)
-					ran = "the process ran"
-					if 10*(used-cpu) < span*time.Duration(procs) {
-						ran = "the system did not run the process: it used under a tenth of the CPU it could"
-					}
+					s.cpu = used - cpu
 				}
-				waited := read(procstat.Wait)
+				waited, paged := read(procstat.Wait), count(procstat.PageIns)
 				if waited >= 0 && wait >= 0 {
-					w = fmt.Sprintf("%s in the last %s", MS(waited-wait), MS(now.Sub(waitAt)))
-					if waited-wait >= max(span, now.Sub(waitAt)) {
-						ran = "the system did not run the process: its threads waited for a CPU as long as the stall"
-					}
+					s.wait = waited - wait
 				}
-				waitAt, wait = now, waited
-				e := event{from: last.Add(step), to: now, what: fmt.Sprintf("the heartbeat stalled, %s (it used %s of CPU on %d procs, its threads waited for a CPU %s)", ran, c, procs, w)}
+				if paged >= 0 && pages >= 0 {
+					s.pages = paged - pages
+				}
+				waitAt, wait, pages = now, waited, paged
+				e := event{from: last.Add(step), to: now, what: s.what()}
 				was := res
 				if res = resident(); was >= 0 && res >= 0 && was-res >= resetFall {
 					e.what += fmt.Sprintf(", and its memory in RAM fell by %dMB: the race detector reset its shadow memory", (was-res)>>20)
@@ -265,7 +305,7 @@ func (r *Record) StartBeat() (stop func()) {
 				r.events = append(r.events, e)
 				r.mu.Unlock()
 			} else if now.Sub(waitAt) >= 10*time.Millisecond {
-				waitAt, wait = now, read(procstat.Wait)
+				waitAt, wait, pages = now, read(procstat.Wait), count(procstat.PageIns)
 				res = resident()
 			}
 			last, cpu = now, used

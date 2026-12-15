@@ -466,10 +466,9 @@ func writeOutside(t *testing.T, name string, queries ...string) {
 }
 
 // Another process that wrote to the database and checkpointed before Start
-// leaves a database the staged files do not reach: Start fails with
-// ErrDiverged and writes nothing. With the token of the error, the database
-// goes on after the replica, as a full copy, and nothing is lost. A write
-// that is still in the WAL is staged as any other.
+// leaves a database the staged files do not reach: the database goes on
+// after the replica, as a full copy, and nothing is lost. A write that is
+// still in the WAL is staged as any other.
 func TestStartOtherProcessWrote(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -503,16 +502,8 @@ func TestStartOtherProcessWrote(t *testing.T) {
 
 	// Checkpointed into the database file.
 	writeOutside(t, name, "INSERT INTO t VALUES (3)")
-	before := keys(t, cfg)
 	db = openApp(t, name)
-	var de *DivergedError
-	if err := Start(context.Background(), db, cfg.store(), cfg.options()...); !errors.As(err, &de) || de.Token == "" {
-		t.Fatalf("Start: %v, want ErrDiverged with a token", err)
-	}
-	if after := keys(t, cfg); !slices.Equal(after, before) {
-		t.Fatalf("Start that failed wrote %v, before %v", after, before)
-	}
-	r2 := startOn(t, db, cfg, AcceptLocal(de.Token))
+	r2 := startOn(t, db, cfg)
 	syncNow(t, &testReplica{r2, db})
 	sameAs(t, cfg, name)
 	if n := r2.c.FullCopies(); n != 1 {
@@ -795,6 +786,48 @@ func TestStartRestorePageSize(t *testing.T) {
 	run(t, db, "INSERT INTO t VALUES ('c')")
 	syncNow(t, &testReplica{r, db})
 	sameAs(t, cfg, name)
+}
+
+// The exit of the page size error is safe to follow while another process
+// still has the database open and writes to it after Start failed: the
+// error says to stop every process first, to check that the database is
+// still empty, and to move its files aside, never to delete them (item 47).
+func TestPageSizeExitReopensRealDatabase(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	big := cfg
+	big.DSN = "_pragma=page_size(8192)"
+	name0 := filepath.Join(t.TempDir(), "app.db")
+	r0 := newReplica(t, name0, big)
+	run(t, openDB(t, name0), "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, r0)
+	if err := r0.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg = cfg.with(AlwaysTakeOver())
+	name := filepath.Join(t.TempDir(), "app.db")
+	db, err := sqlite.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = start(ctx, db, cfg.store(), cfg.options())
+	if err == nil {
+		t.Fatal("Start restored pages of 8192 into pages of 4096")
+	}
+	// Another process of the program, which did not wait for Start.
+	other := openDB(t, name)
+	run(t, other, "CREATE TABLE kept(x)", "INSERT INTO kept VALUES ('a write')")
+	msg := err.Error()
+	for _, want := range []string{"stop every process", "still empty", "move ", "aside", "_pragma=page_size(8192)"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the error says no %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "delete") {
+		t.Errorf("the error says to delete the database, which now holds a write: %s", msg)
+	}
 }
 
 // A write to the new database while the replica is restored for it, by
@@ -1472,13 +1505,12 @@ func TestRemoveLocalRefusesOpen(t *testing.T) {
 
 // A mark of a copy into the database that did not happen, with a database
 // that holds what another writer put there, on the disk that wrote the
-// replica, fails Start with ErrDiverged: the database is never taken as
-// the next state of the replica, and the bucket is not written.
+// replica, proves nothing: the database is not taken as the state of the
+// mark, it follows the replica as a full copy, and the mark is dropped.
 func TestStartStaleFillMark(t *testing.T) {
 	cfg := testConfig(t)
 	history0(t, cfg)
 	h := head(t, cfg)
-	before := keys(t, cfg)
 	ctx := context.Background()
 	name := filepath.Join(t.TempDir(), "app.db")
 	setUp(t, name, "INSERT INTO t VALUES (42)")
@@ -1503,23 +1535,33 @@ func TestStartStaleFillMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := headcas.State{Lineage: h.Writer.Lineage, URL: cfg.URL, Replica: h.Replica, Epoch: h.Epoch, End: h.End.TXID,
-		Base: &headcas.Base{Version: h.Version, SHA256: sha256.Sum256(raw)}}
+		Base: &headcas.Base{Version: h.Version, SHA256: sha256.Sum256(raw), Owned: true}}
 	if err := headcas.SaveState(headState(real), st); err != nil {
 		t.Fatal(err)
 	}
 	if err := capture.WriteFill(real, capture.FillMark{Replica: h.Replica, TXID: h.End.TXID, State: h.End.State}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = start(ctx, db, cfg.store(), cfg.options())
-	if !errors.Is(err, ErrDiverged) {
-		t.Fatalf("Start: %v, want ErrDiverged", err)
+	r, err := start(ctx, db, cfg.store(), cfg.options())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
 	}
-	if after := keys(t, cfg); !slices.Equal(after, before) {
-		t.Fatalf("the replica holds %v, before %v", after, before)
+	if n := r.c.FullCopies(); n != 1 {
+		t.Fatalf("%d full copies, want 1", n)
 	}
 	var x int
 	if err := db.QueryRow("SELECT x FROM t").Scan(&x); err != nil || x != 42 {
 		t.Fatalf("the database: %d %v", x, err)
+	}
+	if _, ok, err := capture.ReadFill(real); ok || err != nil {
+		t.Fatalf("the mark after Start: %v %v", ok, err)
+	}
+	syncNow(t, &testReplica{r, db})
+	if txid := sameAs(t, cfg, name); txid != h.End.TXID+1 {
+		t.Fatalf("the replica ends at TXID %d, want the full copy at %d", txid, h.End.TXID+1)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1542,9 +1584,8 @@ func TestStartRefusesHardLink(t *testing.T) {
 
 // A database whose tables were all dropped, and then vacuumed down to one
 // page, holds nothing, but it is not new: its schema changed. Dropped by
-// another program while the database was not replicated, Start fails with
-// ErrDiverged and the token, never restores the replica over the drop, and
-// with the token goes on from it with a full copy.
+// another program while the database was not replicated, Start never
+// restores the replica over the drop: it goes on from it with a full copy.
 func TestStartAfterDropAll(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -1553,11 +1594,7 @@ func TestStartAfterDropAll(t *testing.T) {
 	// killed right after the drop.
 	outside(t, name, "DROP TABLE t", "VACUUM")
 	db := openApp(t, name)
-	var de *DivergedError
-	if err := Start(context.Background(), db, cfg.store(), cfg.options()...); !errors.As(err, &de) || de.Token == "" {
-		t.Fatalf("Start after the drop: %v, want ErrDiverged with a token", err)
-	}
-	r := startOn(t, db, cfg, AcceptLocal(de.Token))
+	r := startOn(t, db, cfg)
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil || n != 0 {
 		t.Fatalf("%d objects in the schema after Start (%v): the replica was restored over the drop", n, err)
@@ -1754,9 +1791,10 @@ func TestStartFillTakenOver(t *testing.T) {
 }
 
 // A staged file whose name an earlier process left unsynced (killed before
-// the sync of the staging folder) is uploaded by the fill of an empty
+// the sync of the staging folder) is decided on by the fill of an empty
 // database only once the folder is synced: before, a power loss could take
-// the name of a file the replica already names.
+// a name the start already acted on. The fill uploads none of it: the
+// staged file after the end goes aside.
 func TestFillAfterKilledBeforeDirSync(t *testing.T) {
 	cfg, cnt := countingStore(t, testConfig(t))
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -1782,11 +1820,15 @@ func TestFillAfterKilledBeforeDirSync(t *testing.T) {
 
 	var mu sync.Mutex
 	var seen []string
+	file := filepath.Join(dir, capture.FileName(staged, staged))
 	capture.SetTrace(func(c capture.Change) {
-		if c.Kind == capture.ChangeDirSync && c.Path == dir {
-			mu.Lock()
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case c.Kind == capture.ChangeDirSync && c.Path == dir:
 			seen = append(seen, "sync")
-			mu.Unlock()
+		case c.Kind == capture.ChangeRename && c.Path == file:
+			seen = append(seen, "aside")
 		}
 	})
 	t.Cleanup(func() { capture.SetTrace(nil) })
@@ -1802,16 +1844,16 @@ func TestFillAfterKilledBeforeDirSync(t *testing.T) {
 	t.Cleanup(func() { cnt.put.Store(nil) })
 	cnt.down.Store(0)
 	s := newReplica(t, name, cfg)
-	if got := s.Status().Latest.TXID; got < staged {
-		t.Fatalf("the replica ends at %d, the staged file was %d", got, staged)
+	if got := s.Status().Latest.TXID; got >= staged {
+		t.Fatalf("the replica ends at %d, the staged file was %d: the fill uploaded it", got, staged)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	i := slices.Index(seen, "put")
-	if i < 0 {
-		t.Fatalf("TXID %d was not uploaded: %v", staged, seen)
+	i := slices.Index(seen, "aside")
+	if i < 0 || slices.Contains(seen, "put") {
+		t.Fatalf("TXID %d was not moved aside, or was uploaded: %v", staged, seen)
 	}
 	if !slices.Contains(seen[:i], "sync") {
-		t.Fatalf("TXID %d was uploaded before the staging folder was synced: %v", staged, seen)
+		t.Fatalf("TXID %d was moved aside before the staging folder was synced: %v", staged, seen)
 	}
 }

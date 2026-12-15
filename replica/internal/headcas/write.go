@@ -32,6 +32,8 @@ type Committer struct {
 	base     history.Meta
 	baseRaw  []byte
 	baseETag string
+	// baseOwned says base is a head of this disk (Base.Owned).
+	baseOwned bool
 
 	epoch uint64
 	// pending are the writes over base this process sent, whose outcome
@@ -183,12 +185,16 @@ func (c *Committer) takenOver(raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: the head now does not decode: %w", ErrTakenOver, err)
 	}
-	return &TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: c.fork(h)}
+	f, err := c.fork(h)
+	if err != nil {
+		return fmt.Errorf("%w: %s pid %d writes it in epoch %d, and the fork point: %w", ErrTakenOver, h.Writer.Host, h.Writer.PID, h.Epoch, err)
+	}
+	return &TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: f}
 }
 
 // fork is the fork of this writer, read from the head h of a writer after
 // it.
-func (c *Committer) fork(h history.Head) Fork {
+func (c *Committer) fork(h history.Head) (Fork, error) {
 	sent := make([]history.Head, len(c.pending))
 	for i, a := range c.pending {
 		sent[i] = a.meta.Head
@@ -266,7 +272,20 @@ func (c *Committer) writer() history.Writer {
 // record writes the state file: the base and every write sent over it,
 // the last one to go out included.
 func (c *Committer) record() error {
-	c.st.Base = &Base{Version: c.base.Head.Version, SHA256: sha256.Sum256(c.baseRaw)}
+	c.track()
+	return SaveState(c.cfg.StateFile, c.st)
+}
+
+// track sets the state the next write of the state file records: the base
+// and every write sent over it. The writes recorded over another base
+// that nothing settled stay, among the others (design 4.5): a later
+// confirmed version settles them.
+func (c *Committer) track() {
+	base := Base{Version: c.base.Head.Version, SHA256: sha256.Sum256(c.baseRaw), Owned: c.baseOwned}
+	if len(c.st.Attempts) > 0 && (c.st.Base == nil || c.st.Base.Version != base.Version || c.st.Base.SHA256 != base.SHA256) {
+		c.stash()
+	}
+	c.st.Base = &base
 	c.st.Attempts = slices.Clone(c.previous)
 	for _, a := range c.pending {
 		c.st.Attempts = append(c.st.Attempts, a.raw)
@@ -274,7 +293,65 @@ func (c *Committer) record() error {
 	if c.confirmedEnd > 0 {
 		c.st.Epoch, c.st.End = c.confirmedEpoch, c.confirmedEnd
 	}
-	return SaveState(c.cfg.StateFile, c.st)
+}
+
+// stash moves the writes of unknown outcome the state file holds for its
+// URL among the others, before it begins with another URL or replica:
+// they stay until a head of their URL settles them.
+func (c *Committer) stash() {
+	url := c.attemptsURL()
+	for _, raw := range c.st.Attempts {
+		c.st.Others = append(c.st.Others, Attempt{URL: url, Raw: raw})
+	}
+	c.st.Attempts, c.previous = nil, nil
+}
+
+// attemptsURL is the URL the writes the state file records are sent to:
+// the one of Creating for writes that make a head, else its URL.
+func (c *Committer) attemptsURL() string {
+	if c.st.Base == nil && c.st.Creating != nil {
+		return c.st.Creating.URL
+	}
+	return c.st.URL
+}
+
+// settleOthers drops the others of this URL that the confirmed base
+// settles: those of another replica, whose head is gone for good, and
+// those over a version before it, which can no longer land (design 4.5).
+func (c *Committer) settleOthers() {
+	h := c.base.Head
+	c.st.Others = slices.DeleteFunc(c.st.Others, func(a Attempt) bool {
+		if a.URL != c.cfg.URL {
+			return false
+		}
+		o, err := history.DecodeHead(a.Raw)
+		// A write that does not decode proves nothing: it stays, and says
+		// more is unknown.
+		return err == nil && (o.Replica != h.Replica || o.Version <= h.Version)
+	})
+}
+
+// dropNeverLands drops the writes the head h proves never land, and says
+// whether it dropped one (design 6.6, the fourth way): a write that
+// begins an epoch, over a version of the epoch before, when h is a later
+// version of that epoch. A write that begins an epoch and landed is
+// followed only by versions of a later epoch, and the version it was
+// written over is gone for good. A write that does not begin an epoch is
+// over a version of its own epoch, which no later version of the epoch
+// before can follow: it is never dropped.
+func (c *Committer) dropNeverLands(h history.Head) bool {
+	never := func(raw []byte) bool {
+		a, err := history.DecodeHead(raw)
+		return err == nil && a.Replica == h.Replica && h.Epoch+1 == a.Epoch && h.Version >= a.Version
+	}
+	n := len(c.pending) + len(c.previous) + len(c.st.Attempts) + len(c.st.Others)
+	c.pending = slices.DeleteFunc(c.pending, func(a attempt) bool { return never(a.raw) })
+	c.previous = slices.DeleteFunc(c.previous, never)
+	if c.attemptsURL() == c.cfg.URL {
+		c.st.Attempts = slices.DeleteFunc(slices.Clone(c.st.Attempts), never)
+	}
+	c.st.Others = slices.DeleteFunc(slices.Clone(c.st.Others), func(a Attempt) bool { return a.URL == c.cfg.URL && never(a.Raw) })
+	return len(c.pending)+len(c.previous)+len(c.st.Attempts)+len(c.st.Others) < n
 }
 
 // settle reads the head after a write that had no 200 (R5).
@@ -293,11 +370,23 @@ func (c *Committer) settle(ctx context.Context, putErr error) result {
 			return result{kind: confirmed, confirmed: c.confirm(i, etag)}
 		}
 	}
+	settled := false
 	if status >= 400 && status < 500 {
 		// The store answered the write and refused it: it never lands.
-		// It leaves the writes pending, and the state file at the next
-		// write, which keeps only writes whose outcome is not known.
 		c.pending = c.pending[:len(c.pending)-1]
+		settled = true
+	}
+	if err == nil {
+		if h, derr := history.DecodeHead(raw); derr == nil && c.dropNeverLands(h) {
+			settled = true
+		}
+	}
+	if settled {
+		// The state file keeps only writes whose outcome is not known,
+		// now, so that a start that fails here does not count them. When
+		// it cannot be written, the next start settles them again: it only
+		// ever says more is unknown.
+		_ = c.record()
 	}
 	switch {
 	case errors.Is(err, s3.ErrNotFound):
@@ -347,10 +436,19 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 			c.dropped[k] = true
 		}
 	}
-	c.base, c.baseRaw, c.baseETag = a.meta, a.raw, etag
+	c.base, c.baseRaw, c.baseETag, c.baseOwned = a.meta, a.raw, etag, true
 	c.pending, c.previous = nil, nil
 	c.refused = 0
 	c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, a.meta.Head.Epoch
+	// Every write over the old base is settled: none can land over the new
+	// one. The state file says so now, not at the next write, so that a
+	// start after a crash finds no write of unknown outcome (design 4.5).
+	// When it cannot be written, it keeps writes the next start settles
+	// by reading the head (R5): it only ever says more is unknown.
+	c.st.Attempts = nil
+	c.track()
+	c.settleOthers()
+	_ = SaveState(c.cfg.StateFile, c.st)
 	return Confirmed{Meta: a.meta, Intent: a.intent, Removed: removed}
 }
 

@@ -492,6 +492,7 @@ func (s *stopped) cut(name string, fd, shm int) bool {
 // frames that repeat the last frame of a commit up to a sector boundary
 // (psow=0, synchronous=FULL), and wrote the rest after the sync, so the
 // frames cut may be only those repeats.
+// Seq numbers the cuts of the process, of any WAL, from 1 (WALCutSeq).
 type WALCut struct {
 	Salt     [8]byte
 	Frames   uint32
@@ -500,13 +501,32 @@ type WALCut struct {
 	Index    bool
 	MaxFrame uint32
 	Partial  bool
+	Seq      uint64
 }
 
 // walCuts are the cuts made in the process and not taken yet, by the name
-// of the WAL.
+// of the WAL, and the number of the last cut of each WAL.
 var walCuts struct {
 	sync.Mutex
-	m map[string][]WALCut
+	m    map[string][]WALCut
+	last map[string]uint64
+	seq  uint64
+}
+
+// WALCutSeq is the number of the last cut the process made of any WAL, 0
+// for none: a cut of a WAL with a larger Seq was made after.
+func WALCutSeq() uint64 {
+	walCuts.Lock()
+	defer walCuts.Unlock()
+	return walCuts.seq
+}
+
+// WALCutSeqOf is the number of the last cut of the WAL of the database
+// name, taken or not, 0 for none.
+func WALCutSeqOf(name string) uint64 {
+	walCuts.Lock()
+	defer walCuts.Unlock()
+	return walCuts.last[name+"-wal"]
 }
 
 // TakeWALCuts gives the cuts of the WAL of the database name made since the
@@ -557,7 +577,11 @@ func addCut(name string, c WALCut) {
 	defer walCuts.Unlock()
 	if walCuts.m == nil {
 		walCuts.m = make(map[string][]WALCut)
+		walCuts.last = make(map[string]uint64)
 	}
+	walCuts.seq++
+	c.Seq = walCuts.seq
+	walCuts.last[name] = c.Seq
 	walCuts.m[name] = append(walCuts.m[name], c)
 }
 

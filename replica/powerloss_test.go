@@ -144,8 +144,9 @@ func (l *plLog) entries() []plEntry {
 }
 
 // plRecord starts the log of the database in dir, of its staging folder
-// stage and of the state file of its head, head, until stop.
-func plRecord(t *testing.T, dir, stage, head string) (l *plLog, stop func()) {
+// stage and the folder fresh of the first file of a new replica, and of the
+// state file of its head, head, until stop.
+func plRecord(t *testing.T, dir, stage, fresh, head string) (l *plLog, stop func()) {
 	l = &plLog{}
 	prefix := dir + string(filepath.Separator)
 	vfs.SetTrace(func(c vfs.Change) {
@@ -158,7 +159,7 @@ func plRecord(t *testing.T, dir, stage, head string) (l *plLog, stop func()) {
 		if c.Kind != capture.ChangeDirSync {
 			at = filepath.Dir(at)
 		}
-		if at != stage {
+		if at != stage && at != fresh {
 			return // a folder above, synced when the folders are made
 		}
 		e := plEntry{kind: plStage, stage: c}
@@ -294,13 +295,27 @@ func (s *plAPI) Delete(ctx context.Context, key string) error {
 // plState is the machine and the store at a moment of the log.
 type plState struct {
 	db, stage *powerloss.Disk
-	store     map[string]*plObject
-	going     map[*plObject]bool // the uploads under way
-	leaving   map[string]int     // the deletes under way of each key
+	// fresh is the folder of the first file of a new replica (NewDir).
+	fresh   *powerloss.Disk
+	store   map[string]*plObject
+	going   map[*plObject]bool // the uploads under way
+	leaving map[string]int     // the deletes under way of each key
 	// head is the folder of the state file of the head.
 	head   *powerloss.Disk
 	acked  int // the last commit that returned, -1 for none
 	synced int // the last commit a Sync returned after
+}
+
+// folder is the disk of the folder of the staged file path, or of the
+// folder path for capture.ChangeDirSync.
+func (s *plState) folder(path string, kind capture.ChangeKind) *powerloss.Disk {
+	if kind != capture.ChangeDirSync {
+		path = filepath.Dir(path)
+	}
+	if filepath.Base(path) == filepath.Base(capture.NewDir("x")) {
+		return s.fresh
+	}
+	return s.stage
 }
 
 // apply is entry seq of the log.
@@ -310,20 +325,25 @@ func (s *plState) apply(seq int, e plEntry) (err error) {
 		return s.db.Apply(seq, e.db)
 	case plStage:
 		name := filepath.Base(e.stage.Path)
+		d := s.folder(e.stage.Path, e.stage.Kind)
 		switch e.stage.Kind {
 		case capture.ChangeCreate:
-			s.stage.Create(name)
-			err = s.stage.Truncate(seq, name, 0)
+			d.Create(name)
+			err = d.Truncate(seq, name, 0)
 		case capture.ChangeWritten:
-			err = s.stage.Write(seq, name, 0, e.data)
+			err = d.Write(seq, name, 0, e.data)
 		case capture.ChangeSync:
-			err = s.stage.Sync(name)
+			err = d.Sync(name)
 		case capture.ChangeRename:
-			err = s.stage.Rename(name, filepath.Base(e.stage.To))
+			if to := s.folder(e.stage.To, e.stage.Kind); to != d {
+				err = d.Move(name, to, filepath.Base(e.stage.To))
+			} else {
+				err = d.Rename(name, filepath.Base(e.stage.To))
+			}
 		case capture.ChangeRemove:
-			err = s.stage.Delete(name)
+			err = d.Delete(name)
 		case capture.ChangeDirSync:
-			s.stage.SyncDir()
+			d.SyncDir()
 		}
 		if err != nil {
 			return fmt.Errorf("entry %d: %v: %w", seq, e, err)
@@ -516,11 +536,11 @@ func TestPowerLoss(t *testing.T) {
 			// The run that is logged: the replicator starts on the database,
 			// which has no replica yet, and a program writes. The staged
 			// files go up in the background, and every few commits at a Sync.
-			start := &plState{stage: powerloss.Empty(), head: powerloss.Empty(), store: map[string]*plObject{}, going: map[*plObject]bool{}, leaving: map[string]int{}, acked: -1, synced: -1}
+			start := &plState{stage: powerloss.Empty(), fresh: powerloss.Empty(), head: powerloss.Empty(), store: map[string]*plObject{}, going: map[*plObject]bool{}, leaving: map[string]int{}, acked: -1, synced: -1}
 			if start.db, err = powerloss.Start(dir); err != nil {
 				t.Fatal(err)
 			}
-			l, stop := plRecord(t, dir, capture.StageDir(name), headState(name))
+			l, stop := plRecord(t, dir, capture.StageDir(name), capture.NewDir(name), headState(name))
 			rcfg, closeStore := plStore(t, cfg, l)
 			rcfg.SyncInterval = 2 * time.Millisecond
 			rcfg.DSN = tc.pragmas
@@ -660,6 +680,17 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 			t.Fatal(err)
 		}
 	}
+	if files := s.fresh.Crash(kind, true, rng); len(files) > 0 {
+		fresh := capture.NewDir(name)
+		if err := os.MkdirAll(fresh, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for file, b := range files {
+			if err := os.WriteFile(filepath.Join(fresh, file), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	// The store has what it answered for. An upload or a delete under way
 	// arrived or did not.
 	arrived := func() bool { return kind == powerloss.All || kind != powerloss.None && rng.IntN(2) == 0 }
@@ -744,15 +775,10 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 		mu.Unlock()
 	}
 	cfg.DSN = tc.pragmas
-	r, err := New(ctx, name, cfg)
 	// With synchronous=NORMAL the database can lose commits the staged
-	// files hold: it is behind them then, which Start cannot tell from a
-	// database another program wrote, and a person puts it after the
-	// replica with the token.
-	var de *DivergedError
-	if !tc.durable && errors.As(err, &de) && de.Token != "" {
-		r, err = New(ctx, name, cfg.with(AcceptLocal(de.Token)))
-	}
+	// files hold: it is the truth then, and follows the replica as a full
+	// copy after its end.
+	r, err := New(ctx, name, cfg)
 	if err != nil {
 		return 0, fmt.Errorf("Start: %w", err)
 	}
@@ -833,10 +859,10 @@ func plHeadFile(t *testing.T, path string, b []byte, url string) error {
 
 // A power loss with synchronous=NORMAL once staging stopped at the limit:
 // the database can lose commits the replica holds, the WAL not synced
-// since. Start must then refuse it (ErrDiverged), as it does without the
-// stop, and write nothing: a full copy after the staged files would make
-// the end of the replica an older state. With nothing lost, Start goes on
-// with a full copy, and the replica holds every commit.
+// since. The database is the truth: Start puts it after the end of the
+// replica as a full copy, as it does without the stop (the loss is the one
+// synchronous=NORMAL allows). With nothing lost, Start goes on with a full
+// copy, and the replica holds every commit.
 func TestPowerLossStagingStopped(t *testing.T) {
 	for _, lost := range []bool{true, false} {
 		t.Run(map[bool]string{true: "lost", false: "kept"}[lost], func(t *testing.T) {
@@ -928,23 +954,24 @@ func TestPowerLossStagingStopped(t *testing.T) {
 			}
 
 			r, err = startReplica(ctx, name, cfg)
-			if lost {
-				if err == nil {
-					r.Close()
-				}
-				if !errors.Is(err, ErrDiverged) {
-					t.Fatalf("Start on a database that lost commits of the replica: %v, want ErrDiverged", err)
-				}
-				if after := head(t, cfg); after.Version != before.Version || after.End != before.End {
-					t.Fatalf("the head went from version %d at TXID %d to version %d at TXID %d",
-						before.Version, before.End.TXID, after.Version, after.End.TXID)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("Start: %v", err)
 			}
 			defer r.Close()
+			if lost {
+				// The database lost commits the replica holds: it is the
+				// truth, and follows the replica as a full copy after the
+				// end.
+				if r.c.FullCopies() != 1 {
+					t.Fatalf("%d full copies, want 1", r.c.FullCopies())
+				}
+				syncNow(t, r)
+				if after := head(t, cfg); after.End.TXID != before.End.TXID+1 {
+					t.Fatalf("the head went from TXID %d to %d, want the full copy right after", before.End.TXID, after.End.TXID)
+				}
+				sameAs(t, cfg, name)
+				return
+			}
 			run(t, r.db, "INSERT INTO t VALUES (3)")
 			syncNow(t, r)
 			out, _ := rebuild(t, cfg)

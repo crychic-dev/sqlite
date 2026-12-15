@@ -123,7 +123,8 @@ func TestDoneKeepsForeignKept(t *testing.T) {
 
 // A crash between the two steps of the rename to the kept name (a link,
 // then the removal of the old name) leaves two names of one file: the
-// next start goes on from the staged file, and leaves one name.
+// next start goes on from the staged file. What becomes of the kept name
+// is the replicator's to decide: a capturer alone leaves it.
 func TestStartTwoNamesOfOneStaged(t *testing.T) {
 	c, _, _ := keptSetUp(t)
 	last := filepath.Join(c.Dir(), FileName(c.Durable(), c.Durable()))
@@ -141,7 +142,7 @@ func TestStartTwoNamesOfOneStaged(t *testing.T) {
 	if _, err := os.Stat(last); err != nil {
 		t.Fatalf("the staged file: %v", err)
 	}
-	if _, err := os.Stat(KeptName(last)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("both names stay after the start: %v", err)
+	if _, err := os.Stat(KeptName(last)); err != nil {
+		t.Fatalf("the kept name: %v", err)
 	}
 }

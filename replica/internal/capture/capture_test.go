@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
@@ -400,7 +402,9 @@ func crashImage(t *testing.T, name string) string {
 	copy := filepath.Join(t.TempDir(), "crashed.db")
 	for _, suffix := range []string{"", "-wal"} {
 		b, err := os.ReadFile(name + suffix)
-		if err != nil {
+		if suffix != "" && errors.Is(err, os.ErrNotExist) {
+			continue // the last connection checkpointed it and deleted it
+		} else if err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(copy+suffix, b, 0o644); err != nil {
@@ -424,15 +428,6 @@ func crashImage(t *testing.T, name string) string {
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	// A crash leaves the database file the file it was: the mark of a full
-	// copy, written for it, holds for the image.
-	if m, ok, err := readFullMark(copy); err != nil {
-		t.Fatal(err)
-	} else if ok {
-		if err := writeFullMark(copy, errors.New(m.why), m.at); err != nil {
-			t.Fatal(err)
-		}
 	}
 	return copy
 }
@@ -599,9 +594,71 @@ func TestSyncDirFails(t *testing.T) {
 	sameAs(t, c, name)
 }
 
+// A damaged staged file and the files staged after it, a full copy that
+// restores alone among them, are never deleted: Damaged moves them aside
+// and puts its full copy at the name of the damaged one.
+func TestDamagedKeepsRecoverableFull(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	for range 2 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	c.mu.Lock()
+	err := c.fullCopy(errors.New("a full copy for the test"))
+	c.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := c.StagedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !files[len(files)-1].Header.Full {
+		t.Fatal("the last staged file is not a full copy")
+	}
+	prev := files[len(files)-4]
+	at := Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}
+	var after [][]byte
+	var names []string
+	for _, f := range files[len(files)-3:] {
+		b, err := os.ReadFile(f.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, names = append(after, b), append(names, filepath.Base(f.Name))
+	}
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); err != nil {
+		t.Fatalf("Damaged: %v", err)
+	}
+	dirs, err := os.ReadDir(AsideDir(c.path))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("the folders aside: %v %v", dirs, err)
+	}
+	for i, n := range names {
+		b, err := os.ReadFile(filepath.Join(AsideDir(c.path), dirs[0].Name(), n))
+		if err != nil || !bytes.Equal(b, after[i]) {
+			t.Errorf("%s aside: %v, the same bytes %v", n, err, bytes.Equal(b, after[i]))
+		}
+	}
+	if files, err = c.StagedFiles(); err != nil {
+		t.Fatal(err)
+	}
+	if last := files[len(files)-1]; last.TXID() != at.TXID+1 || !last.Header.Full {
+		t.Fatalf("the last staged file is %s", last.Name)
+	}
+	run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+	step(t, c)
+	sameAs(t, c, name)
+}
+
 // A full copy in place of a damaged staged file goes on even when its
-// folder then fails to sync: the files staged after the damaged one go,
-// and the staged files rebuild the database.
+// folder then fails to sync: the files staged after the damaged one went
+// aside, and the staged files rebuild the database. A sync of the folders
+// aside that fails before any file moved changes nothing.
 func TestDamagedSyncDirFails(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
@@ -621,6 +678,15 @@ func TestDamagedSyncDirFails(t *testing.T) {
 	fail := errors.New("no sync")
 	syncDir = func(string) error { return fail }
 	t.Cleanup(func() { syncDir = syncDirFS })
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); !errors.Is(err, fail) || c.TXID() != files[len(files)-1].TXID() {
+		t.Fatalf("Damaged with no sync at all: %v, at TXID %d", err, c.TXID())
+	}
+	syncDir = func(dir string) error {
+		if dir == c.Dir() {
+			return fail
+		}
+		return syncDirFS(dir)
+	}
 	if err := c.Damaged(context.Background(), at, errors.New("damaged")); !errors.Is(err, fail) {
 		t.Fatalf("Damaged: %v", err)
 	}
@@ -634,9 +700,67 @@ func TestDamagedSyncDirFails(t *testing.T) {
 	if last := files[len(files)-1]; last.TXID() != at.TXID+1 || !last.Header.Full {
 		t.Fatalf("the last staged file is %s", last.Name)
 	}
+	// The name of the copy is not synced: Durable does not reach it, nor
+	// stays at the files moved aside, until the folder is synced.
+	if d := c.Durable(); d > at.TXID {
+		t.Fatalf("Durable %d with the name of TXID %d not synced", d, at.TXID+1)
+	}
+	c.mu.Lock()
+	err = c.syncNames()
+	c.mu.Unlock()
+	if err != nil || c.Durable() != at.TXID+1 {
+		t.Fatalf("Durable %d after the folder synced (%v), want %d", c.Durable(), err, at.TXID+1)
+	}
 	run(t, db, "INSERT INTO t VALUES (randomblob(100))")
 	step(t, c)
 	sameAs(t, c, name)
+}
+
+// A move aside whose folder aside did not sync is not durable: Damaged
+// puts no copy in the place of the damaged file, OnMoved is not told, and
+// the error says so (design 6.7). The next start decides on what it finds.
+func TestDamagedAsideSyncFails(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	var moved []Moved
+	opt.OnMoved = func(m Moved) { moved = append(moved, m) }
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	for range 2 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	files, err := c.StagedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := files[len(files)-3]
+	at := Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}
+	before := c.TXID()
+	fail := errors.New("no sync")
+	asideDir := AsideDir(c.path)
+	syncDir = func(dir string) error {
+		if filepath.Dir(dir) == asideDir {
+			return fail
+		}
+		return syncDirFS(dir)
+	}
+	t.Cleanup(func() { syncDir = syncDirFS })
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); !errors.Is(err, fail) {
+		t.Fatalf("Damaged: %v", err)
+	}
+	syncDir = syncDirFS
+	if c.TXID() != before {
+		t.Fatalf("TXID %d after a move aside that did not sync, want %d", c.TXID(), before)
+	}
+	if _, err := os.Stat(filepath.Join(c.Dir(), FileName(at.TXID+1, at.TXID+1))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a file at TXID %d: %v", at.TXID+1, err)
+	}
+	if len(moved) != 0 {
+		t.Fatalf("OnMoved told %+v", moved)
+	}
 }
 
 // A checkpoint that finds the WAL lost stages a full copy, and the next
@@ -799,7 +923,7 @@ func TestStartPlans(t *testing.T) {
 	opt := testOptions(t)
 	opt.Start = func(l Local) (Plan, error) {
 		seen = l
-		return Plan{How: GoOn}, nil
+		return Plan{How: GoOn, From: l.Staged[len(l.Staged)-1].Name}, nil
 	}
 	c = open(t, name, opt)
 	if len(seen.Staged) != 4 || !seen.GoesOn || seen.Empty || seen.State != state {
@@ -833,8 +957,8 @@ func TestStartPlans(t *testing.T) {
 	}
 
 	// A full copy after it.
-	opt.Start = func(Local) (Plan, error) {
-		return Plan{How: Full, Replica: replica, At: Point{TXID: 10, State: other}}, nil
+	opt.Start = func(l Local) (Plan, error) {
+		return Plan{How: Full, Replica: replica, At: Point{TXID: 10, State: other}, Drop: names(l)}, nil
 	}
 	c = open(t, name, opt)
 	files, err := stagedFiles(c.Dir())
@@ -853,8 +977,8 @@ func TestStartPlans(t *testing.T) {
 	}
 
 	// At the state the database is in: a file of no page says where.
-	opt.Start = func(Local) (Plan, error) {
-		return Plan{How: At, Replica: replica, At: Point{TXID: 20, State: state}}, nil
+	opt.Start = func(l Local) (Plan, error) {
+		return Plan{How: At, Replica: replica, At: Point{TXID: 20, State: state}, Drop: names(l)}, nil
 	}
 	c = open(t, name, opt)
 	if files, err = stagedFiles(c.Dir()); err != nil {
@@ -1454,6 +1578,48 @@ func TestStagingLimitAtCommitSyncDir(t *testing.T) {
 	run(t, db, "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)")
 	if salt() != before {
 		t.Fatalf("the WAL started over with TXID %d staged and %d durable", c.TXID(), c.Durable())
+	}
+}
+
+// A commit that finds staging past the limit adds no sync to the commit:
+// the full copy that follows is kept in memory, never marked on disk with a
+// write and two syncs (item 48). The only folder a commit syncs is the
+// staging folder, for the names of the files staged before.
+func TestStagingLimitAddsNoSyncOnCommit(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.CheckpointFrames = 1
+	opt.Limit = 1
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.Done(c.Durable()); err != nil {
+		t.Fatal(err)
+	}
+	// Staged, not uploaded: past the limit.
+	run(t, db, "INSERT INTO t VALUES (1)")
+	var mu sync.Mutex
+	var synced []string
+	SetTrace(func(e Change) {
+		if e.Kind == ChangeDirSync && strings.Contains(string(debug.Stack()), ").committed(") {
+			mu.Lock()
+			synced = append(synced, e.Path)
+			mu.Unlock()
+		}
+	})
+	t.Cleanup(func() { SetTrace(nil) })
+	// The commit that finds staging past the limit, and one after.
+	run(t, db, "INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)")
+	SetTrace(nil)
+	if err := c.Stopped(); !errors.Is(err, ErrStagingFull) {
+		t.Fatalf("staging past the limit: %v, want ErrStagingFull", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, dir := range synced {
+		if dir != c.Dir() {
+			t.Errorf("a commit past the limit synced %s", dir)
+		}
 	}
 }
 
@@ -2103,10 +2269,10 @@ func TestCloseLeavesCommitInWAL(t *testing.T) {
 }
 
 // Staging stopped at the limit, a checkpoint drops frames the staged files
-// never held. The mark of the full copy is on disk before it does: a start
-// after the process ended finds the WAL lost (Local.Lost), and goes on from
-// the staged files with a full copy, not from a database they do not reach.
-func TestStagingStoppedMarksLost(t *testing.T) {
+// never held. A start after the process ended finds that the database does
+// not go on from the last staged file, and stages a full copy after it, not
+// the WAL from a database the staged files do not reach.
+func TestStagingStoppedFullCopyAfterRestart(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	opt := testOptions(t)
 	opt.Limit = 1
@@ -2141,23 +2307,23 @@ func TestStagingStoppedMarksLost(t *testing.T) {
 	opt = testOptions(t)
 	opt.Start = func(l Local) (Plan, error) {
 		seen = l
-		return Plan{How: GoOn}, nil
+		return standalone(l)
 	}
 	c = open(t, name, opt)
-	if !seen.Lost {
-		t.Fatalf("Start saw the WAL not lost: %+v", seen)
+	if seen.GoesOn {
+		t.Fatalf("Start took the database for one that goes on from the staged files: %+v", seen)
 	}
 	if c.FullCopies() != 1 {
 		t.Fatalf("%d full copies, want 1", c.FullCopies())
 	}
 }
 
-// Close that gives up on a write transaction writes the mark of the full
-// copy first: what that transaction commits after replication ended can
-// reach the database file unstaged, as the last connection checkpoints as
-// it closes, and a start after finds the WAL lost (Local.Lost) and makes a
-// full copy.
-func TestCloseBusyMarksLost(t *testing.T) {
+// Close that gives up on a write transaction leaves the WAL as it is: what
+// that transaction commits after replication ended can reach the database
+// file unstaged, as the last connection checkpoints as it closes, and a
+// start after finds that the database does not go on from the staged
+// files, and makes a full copy.
+func TestCloseBusyFullCopyAfterRestart(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
 	db := openApp(t, name)
@@ -2181,9 +2347,20 @@ func TestCloseBusyMarksLost(t *testing.T) {
 	}
 	db.Close()
 	// This process wrote after replication ended: only another starts it
-	// again, and finds the mark.
-	if _, ok, err := readFullMark(name); !ok || err != nil {
-		t.Fatalf("no mark of the full copy: %v", err)
+	// again, here on a copy of its disk.
+	copy := crashImage(t, name)
+	var seen Local
+	opt := testOptions(t)
+	opt.Start = func(l Local) (Plan, error) {
+		seen = l
+		return standalone(l)
+	}
+	c = open(t, copy, opt)
+	if seen.GoesOn {
+		t.Fatalf("Start took the database for one that goes on from the staged files: %+v", seen)
+	}
+	if c.FullCopies() != 1 {
+		t.Fatalf("%d full copies, want 1", c.FullCopies())
 	}
 }
 
@@ -2229,7 +2406,9 @@ func TestTimesNeverGoBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	// One whose replica ends later than this clock says.
-	opt.Start = func(Local) (Plan, error) { return Plan{How: GoOn, Since: t0.Add(time.Minute).UnixMilli()}, nil }
+	opt.Start = func(l Local) (Plan, error) {
+		return Plan{How: GoOn, From: l.Staged[len(l.Staged)-1].Name, Since: t0.Add(time.Minute).UnixMilli()}, nil
+	}
 	c = open(t, name, opt)
 	db = openApp(t, name)
 	run(t, db, "CREATE TABLE v(x)")
@@ -2247,14 +2426,13 @@ func TestTimesNeverGoBack(t *testing.T) {
 	}
 }
 
-// The mark of a full copy counts only while the WAL still holds what was
-// staged from it. Here staging stopped at the limit and wrote the mark,
-// then the WAL lost the frames staged (a cut after a failed sync, or a
-// power loss) and the process crashed, and another program wrote to the
-// database before the next start: SQLite went on in the same generation of
-// the WAL over the frames lost, so the WAL reaches as far as staging did,
-// with other frames. The next start must not take the mark (Local.Lost).
-func TestFullMarkWALRewritten(t *testing.T) {
+// Staging stopped at the limit, then the WAL lost the frames staged (a cut
+// after a failed sync, or a power loss) and the process crashed, and
+// another program wrote to the database before the next start: SQLite went
+// on in the same generation of the WAL over the frames lost, so the WAL
+// reaches as far as staging did, with other frames. The next start does
+// not take the database for one that goes on from the staged files.
+func TestStagingStoppedWALRewritten(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	opt := testOptions(t)
 	c := open(t, name, opt)
@@ -2274,9 +2452,6 @@ func TestFullMarkWALRewritten(t *testing.T) {
 	c.mu.Unlock()
 	if err := c.Sync(context.Background()); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("staging past the limit: %v", err)
-	}
-	if _, ok, err := readFullMark(name); !ok || err != nil {
-		t.Fatalf("no mark of a full copy: %v", err)
 	}
 	staged, err := stagedFiles(c.Dir())
 	if err != nil {
@@ -2324,8 +2499,8 @@ func TestFullMarkWALRewritten(t *testing.T) {
 	if _, err := Open(context.Background(), copy, opt); !errors.Is(err, stop) {
 		t.Fatalf("Open: %v", err)
 	}
-	if got.Lost || got.GoesOn {
-		t.Fatalf("the start takes the database for one that goes on from the staged files: lost %v, goes on %v", got.Lost, got.GoesOn)
+	if got.GoesOn {
+		t.Fatal("the start takes the database for one that goes on from the staged files")
 	}
 }
 
@@ -2371,7 +2546,99 @@ func TestKeptDamagedStart(t *testing.T) {
 	if c.TXID() != txid {
 		t.Fatalf("TXID %d after the start, was %d", c.TXID(), txid)
 	}
-	if _, err := os.Stat(kept); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the kept file is still there after the start: %v", err)
+	// The start of a capturer alone decides nothing of the kept file: the
+	// replicator does (a damaged one goes aside).
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("the kept file after the start: %v", err)
+	}
+}
+
+// names are the base names of the files of the staging folder l found.
+func names(l Local) []string {
+	var n []string
+	for _, e := range l.Entries {
+		n = append(n, e.Name)
+	}
+	return n
+}
+
+// damagedWithCut stages files after a point at, notes a cut of staged
+// commits that took some after at, and calls Damaged at at: it gives the
+// full copy Damaged told, and the cut noted.
+func damagedWithCut(t *testing.T) (*Capturer, *FullCopyError, CutError) {
+	t.Helper()
+	name := filepath.Join(t.TempDir(), "x.db")
+	var mu sync.Mutex
+	var told []error
+	opt := testOptions(t)
+	opt.OnError = func(err error) {
+		mu.Lock()
+		told = append(told, err)
+		mu.Unlock()
+	}
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	for range 3 {
+		run(t, db, "INSERT INTO t VALUES (randomblob(100))")
+		step(t, c)
+	}
+	files, err := c.StagedFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev, last := files[len(files)-3], files[len(files)-1]
+	at := Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}
+	cut := CutError{Staged: LossCut, From: Point{TXID: at.TXID}, To: Point{TXID: last.TXID()}, Replica: c.replica}
+	held := cut
+	c.mu.Lock()
+	c.cutLost = &held
+	c.mu.Unlock()
+	if err := c.Damaged(context.Background(), at, errors.New("damaged")); err != nil {
+		t.Fatalf("Damaged: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, e := range told {
+		var full *FullCopyError
+		if errors.As(e, &full) {
+			return c, full, cut
+		}
+	}
+	t.Fatalf("no full copy told: %v", told)
+	return nil, nil, cut
+}
+
+// A cut of staged commits across the damaged file is told with the full
+// copy of Damaged, not dropped: the part up to the file before it in the
+// report of the cut, which the replica holds, and the part after it, which
+// only the files moved aside hold, in why (design 6.7, item 17).
+func TestDamagedKeepsCutReport(t *testing.T) {
+	_, full, cut := damagedWithCut(t)
+	at := cut.From.TXID // the cut starts at the last file before the damaged one
+	if full.Cut == nil || full.Cut.Staged != LossCut || full.Cut.From.TXID != at || full.Cut.To.TXID != at {
+		t.Fatalf("the full copy of Damaged: %v, cut %+v, want the cut of TXID %d", full, full.Cut, at)
+	}
+	if want := fmt.Sprintf("TXID %d to %d (numbering 0)", at+1, cut.To.TXID); !strings.Contains(full.Why.Error(), want) {
+		t.Fatalf("why: %v, want it to name %s", full.Why, want)
+	}
+}
+
+// Damaged gives the TXIDs after the damaged file out again: a report of a
+// cut says the numbering it is of, the one before for a cut told with
+// Damaged, the next for one after (design 6.7, item 10).
+func TestDamagedReportsGeneration(t *testing.T) {
+	c, full, _ := damagedWithCut(t)
+	if full.Cut == nil || full.Cut.Generation != 0 {
+		t.Fatalf("the cut told with Damaged: %+v", full.Cut)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.checkCut(vfs.WALCut{}); err != nil {
+		t.Fatal(err)
+	}
+	if c.cutLost == nil || c.cutLost.Generation != 1 || c.cutLost.Replica != c.replica {
+		t.Fatalf("a cut after Damaged: %+v, want generation 1 of replica %x", c.cutLost, c.replica)
 	}
 }

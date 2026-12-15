@@ -389,3 +389,43 @@ func blockStateFile(t *testing.T, r *replicator) string {
 	}
 	return tmp
 }
+
+// While OnEvent is busy, an event that tells what was lost or where files
+// went never takes the place of one of its kind that waits: each is told
+// (design 6.7, item 10). Other kinds keep only the latest.
+func TestEventFullCopyMerged(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var got []Event
+	n := newNotifier(func(e Event) {
+		<-release
+		mu.Lock()
+		got = append(got, e)
+		mu.Unlock()
+	}, "x.db")
+	n.add(Event{Kind: EventUploadsResumed}) // OnEvent is busy with it
+	time.Sleep(10 * time.Millisecond)
+	first, second := errors.New("first cut"), errors.New("second cut")
+	n.add(Event{Kind: EventFullCopy, Err: first})
+	n.add(Event{Kind: EventMovedAside, Dir: "a"})
+	n.add(Event{Kind: EventUploadFailed, Err: first})
+	n.add(Event{Kind: EventFullCopy, Err: second})
+	n.add(Event{Kind: EventMovedAside, Dir: "b"})
+	n.add(Event{Kind: EventUploadFailed, Err: second})
+	close(release)
+	n.end()
+	var full, moved, failed []string
+	for _, e := range got {
+		switch e.Kind {
+		case EventFullCopy:
+			full = append(full, e.Err.Error())
+		case EventMovedAside:
+			moved = append(moved, e.Dir)
+		case EventUploadFailed:
+			failed = append(failed, e.Err.Error())
+		}
+	}
+	if !slices.Equal(full, []string{"first cut", "second cut"}) || !slices.Equal(moved, []string{"a", "b"}) || !slices.Equal(failed, []string{"second cut"}) {
+		t.Fatalf("full copies %v, moves %v, failures %v", full, moved, failed)
+	}
+}

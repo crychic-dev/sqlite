@@ -425,6 +425,9 @@ type counter struct {
 	get atomic.Pointer[func(key string)]
 	// put, if set, runs before each PUT, given its key.
 	put atomic.Pointer[func(key string)]
+	// head, if set, runs before each HEAD of an object, given its key: the
+	// request fails with 503 when it says so.
+	head atomic.Pointer[func(key string) bool]
 }
 
 // testLog writes what it gets to the log of a test.
@@ -537,6 +540,10 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 		if f := cnt.get.Load(); f != nil && req.Method == http.MethodGet && req.URL.Query().Get("list-type") == "" {
 			(*f)(key)
 		}
+		if f := cnt.head.Load(); f != nil && req.Method == http.MethodHead && (*f)(key) {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
 		proxy.ServeHTTP(w, req)
 	}))
 	t.Cleanup(srv.Close)
@@ -602,6 +609,9 @@ func (s *countedStore) fault(ctx context.Context, op, key string) (err error, lo
 		if err := hook(ctx, *f, key); err != nil {
 			return err, false
 		}
+	}
+	if f := cnt.head.Load(); f != nil && op == "HEAD" && (*f)(key) {
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, false
 	}
 	return nil, false
 }

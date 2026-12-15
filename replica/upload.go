@@ -212,7 +212,8 @@ func (r *replicator) commitRound(ctx context.Context, files []capture.StagedFile
 
 // restage has the capturer stage a full copy of the database after at, in
 // place of the staged file after it, which is damaged (why, under
-// errDamaged), and gives errRestaged: uploads go on from at.
+// errDamaged), the files from it on moved aside, and gives errRestaged:
+// uploads go on from at.
 func (r *replicator) restage(ctx context.Context, at history.Point, why error) error {
 	if r.c == nil {
 		return why
@@ -600,8 +601,11 @@ func (r *replicator) takenOverAt(ctx context.Context, key string) error {
 	}
 	// The writes of the head sent and not settled are the commit path's,
 	// not read here: without them the fork is at worst a lower bound.
-	return &headcas.TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch,
-		Fork: headcas.ForkOf(h, r.com.Epoch(), r.confirmedEnd(), nil)}
+	f, ferr := headcas.ForkOf(h, r.com.Epoch(), r.confirmedEnd(), nil)
+	if ferr != nil {
+		return fmt.Errorf("%w, and the fork point: %w", err, ferr)
+	}
+	return &headcas.TakenOverError{Host: h.Writer.Host, PID: h.Writer.PID, Epoch: h.Epoch, Fork: f}
 }
 
 // halt stops replication for good, for why (design 6.6): writes to the

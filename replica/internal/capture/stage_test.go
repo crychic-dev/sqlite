@@ -8,6 +8,8 @@ package capture
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,7 +54,7 @@ func BenchmarkStageSmall(b *testing.B) {
 	b.Run("write", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			_, _, err := stageFile(stage, 0o600, true, h, func(put func(uint32, []byte) error) (lsr.Hash, error) {
+			_, _, err := stageFile(stage, 0o600, true, h, nil, func(put func(uint32, []byte) error) (lsr.Hash, error) {
 				for pgno := uint32(1); pgno <= 3; pgno++ {
 					page[0] = byte(pgno)
 					if err := put(pgno, page); err != nil {
@@ -108,4 +110,25 @@ func lsrVerify(name string) error {
 	defer f.Close()
 	_, _, err = lsr.Verify(f)
 	return err
+}
+
+// A file at the name of the next staged file, as one a person put there,
+// is never written over by staging: the stage fails and says so, and the
+// file stays as it was.
+func TestStageNeverOverwrites(t *testing.T) {
+	c, _, _ := keptSetUp(t)
+	db := openApp(t, c.path)
+	next := filepath.Join(c.Dir(), FileName(c.Durable()+1, c.Durable()+1))
+	theirs := []byte("a file of this TXID put here by hand")
+	if err := os.WriteFile(next, theirs, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, "INSERT INTO t VALUES (99)")
+	err := c.Sync(context.Background())
+	if !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("staging over a file there: %v, want an error that is fs.ErrExist", err)
+	}
+	if b, err := os.ReadFile(next); err != nil || !bytes.Equal(b, theirs) {
+		t.Fatalf("the file at the name was written over: %q %v", b, err)
+	}
 }

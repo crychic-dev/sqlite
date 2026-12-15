@@ -270,12 +270,14 @@ func (e *TakenOverError) Unwrap() error { return ErrTakenOver }
 type Fork struct {
 	TXID uint64
 	// LowerBound: the replica marks no place where the writer's history
-	// leaves it. A twin of the same epoch, cloned with its memory, may
-	// have written the versions after TXID, the end of the last version
-	// the writer confirmed: in the replica, and the fork may be later.
+	// leaves it at or before TXID, the end of the last version the writer
+	// confirmed. A twin of the same epoch, cloned with its memory, may
+	// have written the versions after it: in the replica, and the fork
+	// may be later.
 	LowerBound bool
-	// BeforeOldest: the fork is before the oldest snapshot of the
-	// replica, at Oldest, and TXID is 0.
+	// BeforeOldest: the lower bound TXID is before the oldest snapshot of
+	// the replica, at Oldest. The fork may be before that snapshot or
+	// after it: which cannot be told.
 	BeforeOldest bool
 	Oldest       uint64
 }
@@ -283,7 +285,7 @@ type Fork struct {
 func (f Fork) String() string {
 	switch {
 	case f.BeforeOldest:
-		return fmt.Sprintf("a TXID before the oldest snapshot, at %d", f.Oldest)
+		return fmt.Sprintf("TXID %d or later, before the oldest snapshot, at %d, or after it: which cannot be told", f.TXID, f.Oldest)
 	case f.LowerBound:
 		return fmt.Sprintf("TXID %d or later", f.TXID)
 	}
@@ -291,20 +293,21 @@ func (f Fork) String() string {
 }
 
 // ForkOf is the fork of a writer of epoch, read from the head h of a
-// writer after it. end is the end of the last version the writer
-// confirmed, and sent are the versions it sent after that one whose
-// outcome it does not know.
+// writer after it (history.Decide, table four). end is the end of the last
+// version the writer confirmed, and sent are the versions it sent after
+// that one whose outcome it does not know.
 //
-// The start mark that ended epoch is at the end of the last version of
-// epoch. It is the fork when it is at end, or at the end of a version of
-// sent: each level 0 file a version of the writer names past end, the
-// writer uploaded to a key of its epoch with If-None-Match, so a version
-// of epoch that ends there names the writer's own files, whoever wrote
-// it. Anywhere else the mark can be at the end of a twin, cloned with its
-// memory, that went its own way after end: the fork is end, as a lower
-// bound. So it is when h is of epoch, with no mark yet. It is before the
-// oldest snapshot when retention took the mark away, or end is older.
-func ForkOf(h history.Head, epoch, end uint64, sent []history.Head) Fork {
+// The local point L is end, or the end of a version of sent at which the
+// start mark that ended epoch is: each level 0 file a version of the
+// writer names past end, the writer uploaded to a key of its epoch with
+// If-None-Match, so a version of epoch that ends there names the writer's
+// own files, whoever wrote it, and the replica holds them. The mark is at
+// the end of the last version of epoch: it is the fork when it is not after
+// L. Anywhere else it can be at the end of a twin, cloned with its memory,
+// that went its own way after L, and so can a head of epoch, with no mark
+// yet: the fork is L, as a lower bound. When L is before the oldest
+// snapshot, the fork may be before it or after it.
+func ForkOf(h history.Head, epoch, end uint64, sent []history.Head) (Fork, error) {
 	var oldest uint64
 	for _, m := range h.Marks {
 		if m.Snapshot {
@@ -312,28 +315,42 @@ func ForkOf(h history.Head, epoch, end uint64, sent []history.Head) Fork {
 			break
 		}
 	}
-	marked := false
+	local, at := end, uint64(0)
+	in := history.ForkIn{Local: true, Mark: history.ForkMarkNone}
 	for _, m := range h.Marks {
 		if s := m.Start; s == (history.Span{}) || epoch < s.From || epoch >= s.To {
 			continue
 		}
-		if m.TXID <= end || slices.ContainsFunc(sent, func(v history.Head) bool {
+		if m.TXID > local && slices.ContainsFunc(sent, func(v history.Head) bool {
 			return v.Epoch == epoch && v.End.TXID == m.TXID && v.End.State == m.State
 		}) {
-			return Fork{TXID: m.TXID}
+			local = m.TXID
 		}
-		marked = true
+		at, in.Mark = m.TXID, history.ForkMarkAfter
+		if m.TXID <= local {
+			in.Mark = history.ForkMarkAtOrBefore
+		}
 		break
 	}
-	if (marked || h.Epoch <= epoch) && end >= oldest {
-		return Fork{TXID: end, LowerBound: true}
+	in.NotBeforeOldest = local >= oldest
+	kind, err := history.Decide(in)
+	if err != nil {
+		return Fork{}, err
 	}
-	return Fork{BeforeOldest: true, Oldest: oldest}
+	switch kind {
+	case history.ForkExact:
+		return Fork{TXID: at}, nil
+	case history.ForkLowerBound:
+		return Fork{TXID: local, LowerBound: true}, nil
+	case history.ForkUnknownBeforeOld:
+		return Fork{TXID: local, LowerBound: true, BeforeOldest: true, Oldest: oldest}, nil
+	}
+	return Fork{}, fmt.Errorf("headcas: the fork of a writer with a local point is %v", kind)
 }
 
 // Fork is the fork of this disk, from what its state file says, read
 // from the head h of a writer after it, of the replica of s.
-func (s State) Fork(h history.Head) Fork {
+func (s State) Fork(h history.Head) (Fork, error) {
 	var sent []history.Head
 	for _, raw := range s.Attempts {
 		// A write recorded that does not decode proves nothing: without

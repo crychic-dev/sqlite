@@ -224,6 +224,56 @@ func TestDiskImageIdle(t *testing.T) {
 	}
 }
 
+// A machine made from an image of the disk taken as the original was
+// writing a version of the head, which then landed, is taken for the
+// original as well: the head is byte for byte the write its state file
+// recorded. It takes the replica over with no person, and the original
+// stops at its next write, as for an image of an idle disk (item 37: the
+// exception the docs state, nothing tells the two disks apart).
+func TestDiskImageAttemptLandsAfter(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "x.db")
+	a := newReplica(t, name, cfg)
+	dbA := openDB(t, name)
+	run(t, dbA, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, a)
+
+	image := filepath.Join(t.TempDir(), "image.db")
+	var once sync.Once
+	took := false
+	cnt.put.Store(new(func(key string) {
+		if key == "head" || strings.HasSuffix(key, "/head") {
+			once.Do(func() {
+				// The head write is recorded in the state file and on its
+				// way: the image is taken now.
+				copyDir(t, image+"-replica", name+"-replica")
+				if err := os.WriteFile(image, readDB(t, dbA, name), 0o644); err != nil {
+					t.Error(err)
+				}
+				took = true
+			})
+		}
+	}))
+	run(t, dbA, "INSERT INTO t VALUES (2)")
+	syncNow(t, a)
+	cnt.put.Store(nil)
+	if !took {
+		t.Fatal("no write of the head after the image was armed")
+	}
+	fork := a.Status().Uploaded
+
+	b := newReplica(t, image, cfg)
+	if s := b.Status(); s.Epoch <= a.Status().Epoch {
+		t.Fatalf("the image did not take the replica over: epoch %d, the original %d", s.Epoch, a.Status().Epoch)
+	}
+	run(t, dbA, "INSERT INTO t VALUES (3)")
+	var to *TakenOverError
+	if err := a.Sync(context.Background()); !errors.As(err, &to) || to.Fork.TXID != fork {
+		t.Fatalf("Sync of the original: %v, want ErrTakenOver at TXID %d", err, fork)
+	}
+	sameAs(t, cfg, image)
+}
+
 // readDB is the database name, which db has open, as one file: its WAL
 // checkpointed into it.
 func readDB(t *testing.T, db *sql.DB, name string) []byte {
@@ -348,9 +398,9 @@ func TestAlwaysTakeOver(t *testing.T) {
 	}
 }
 
-// A database replaced while replication was off is refused with
-// ErrDiverged, which says where each is. Its token puts the database after
-// the replica, whose states before stay.
+// A database replaced while replication was off is the truth: it follows
+// the replica as a full copy after its end, with EventFullCopy saying why,
+// and the states of the replica before stay.
 func TestDiverged(t *testing.T) {
 	cfg := testConfig(t)
 	dir := t.TempDir()
@@ -372,23 +422,17 @@ func TestDiverged(t *testing.T) {
 	if err := os.Rename(other, name); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New(context.Background(), name, cfg)
-	var dv *DivergedError
-	if !errors.As(err, &dv) || dv.Token == "" || dv.End.TXID != end {
-		t.Fatalf("Start of another database: %v, want ErrDiverged with a token", err)
+	var got events
+	r = newReplica(t, name, cfg.with(OnEvent(got.add)))
+	if full := got.wait(t, EventFullCopy); full.Err == nil || full.Point.TXID != end+1 {
+		t.Fatalf("the event of the full copy: %+v, want one at TXID %d with why", full, end+1)
 	}
-	for _, want := range []string{fmt.Sprint(end), realPath(t, name), "replica.AcceptLocal", "replica.RemoveLocal", cfg.URL} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the error does not say %s: %v", want, err)
-		}
-	}
-	r = newReplica(t, name, cfg.with(AcceptLocal(dv.Token)))
 	syncNow(t, r)
 	if txid := sameAs(t, cfg, name); txid != end+1 {
 		t.Fatalf("the replica ends at TXID %d, want %d", txid, end+1)
 	}
 	if out, _ := restoreTo(t, cfg, restoreAt{TXID: end}); dump(t, out) != want {
-		t.Fatal("the end before AcceptLocal does not restore")
+		t.Fatal("the end before the full copy does not restore")
 	}
 	// The TXIDs go on with no gap.
 	run(t, openDB(t, name), "INSERT INTO t VALUES ('c')")

@@ -16,8 +16,10 @@ import (
 // in the background, as they happen. f is called in a goroutine of its own
 // for each database, one event at a time and in the order they came, with
 // no lock of the replica held: it may call Sync and Status. While f does
-// not return, at most one event of each kind waits for it, the latest: f
-// should return soon. db.Close gives f the events that wait, and returns
+// not return, at most one event of each kind waits for it, the latest, but
+// for EventRestored, EventFullCopy, EventNewReplica and EventMovedAside,
+// which each tell what happened once: every one of those waits. f should
+// return soon. db.Close gives f the events that wait, and returns
 // once f did: f must not call db.Close. Without OnEvent, nothing is
 // reported: Status says the same at any time. Nothing is ever printed.
 //
@@ -38,6 +40,16 @@ type Event struct {
 	OldReplica string
 	OldEnd     uint64
 	Replica    string
+	// For EventMovedAside: the folder the files went into, and each file.
+	Dir   string
+	Moved []MovedFile
+}
+
+// A MovedFile is a file of the staging folder moved aside: its name, which
+// it keeps, and why it was neither uploaded nor removed.
+type MovedFile struct {
+	Name string
+	Why  string
 }
 
 // LogValue gives the event to log/slog as a group: kind and path, txid
@@ -49,6 +61,9 @@ func (e Event) LogValue() slog.Value {
 	}
 	if e.Err != nil {
 		attrs = append(attrs, slog.String("err", e.Err.Error()))
+	}
+	if e.Kind == EventMovedAside {
+		attrs = append(attrs, slog.String("dir", e.Dir), slog.Int("files", len(e.Moved)))
 	}
 	if e.Kind == EventNewReplica {
 		attrs = append(attrs, slog.String("old_url", e.OldURL), slog.String("old_replica", e.OldReplica),
@@ -71,10 +86,11 @@ const (
 	EventNewReplica                      // this machine, which wrote another replica, made a new one at an empty path: OldURL, OldReplica, OldEnd and Replica say which
 	EventTookOver                        // this process took over from another of this machine
 	EventTakeoverFailed                  // this process could not take over from another of this machine, and tries again: the first failure, then once a minute at most
+	EventMovedAside                      // files of the staging folder that the replica does not hold, found by Start or damaged, were moved into a folder of their own, where they stay: Dir and Moved say where and why
 )
 
 var eventNames = [...]string{"restored", "full-copy", "upload-failed", "uploads-resumed", "staging-full", "taken-over",
-	"stopped", "new-replica", "took-over", "takeover-failed"}
+	"stopped", "new-replica", "took-over", "takeover-failed", "moved-aside"}
 
 func (k EventKind) String() string {
 	if k >= 0 && int(k) < len(eventNames) {
@@ -108,7 +124,8 @@ func (p Phase) String() string {
 // work that met an event never waits for it, one at a time and in the
 // order they came. While f does not return, at most one event of each kind
 // waits: a newer one of the kind takes the place of the one that waits, at
-// the end of the list.
+// the end of the list. An event that tells what was lost, restored or
+// moved (kept) never takes the place of another.
 type notifier struct {
 	f     func(Event)
 	path  string
@@ -146,13 +163,26 @@ func (n *notifier) add(e Event) {
 		n.mu.Unlock()
 		return
 	}
-	n.list = slices.DeleteFunc(n.list, func(w Event) bool { return w.Kind == e.Kind })
+	if !kept(e.Kind) {
+		n.list = slices.DeleteFunc(n.list, func(w Event) bool { return w.Kind == e.Kind })
+	}
 	n.list = append(n.list, e)
 	n.mu.Unlock()
 	select {
 	case n.wake <- struct{}{}:
 	default:
 	}
+}
+
+// kept says each event of kind k is told, none taking the place of another:
+// it tells what happened once, a loss, a restore, a new replica or files
+// moved aside (design 6.7).
+func kept(k EventKind) bool {
+	switch k {
+	case EventRestored, EventFullCopy, EventNewReplica, EventMovedAside:
+		return true
+	}
+	return false
 }
 
 // run gives the events to f until end, and those that wait then.

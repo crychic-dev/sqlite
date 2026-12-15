@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/vfs"
+	"github.com/liustack/sqlite/replica/internal/history"
 )
 
 // ChangeKind is what a Change did.
@@ -60,6 +61,34 @@ func SetTrace(f func(Change)) {
 	trace.Store(&f)
 }
 
+// keepTrace is the function SetKeepTrace set, nil when none is.
+var keepTrace atomic.Pointer[func(string, history.Keep)]
+
+// SetKeepTrace has the capturers tell f each verdict of the maintenance
+// table (history.KeepIn) on a file of the staging folder, by its path,
+// before they carry it out. It is for tests that check every change of the
+// staging folder follows a verdict. nil turns it off.
+func SetKeepTrace(f func(path string, k history.Keep)) {
+	if f == nil {
+		keepTrace.Store(nil)
+		return
+	}
+	keepTrace.Store(&f)
+}
+
+// decideKeep is the verdict of the maintenance table on the file path for in,
+// told to the function of SetKeepTrace.
+func decideKeep(path string, in history.KeepIn) (history.Keep, error) {
+	v, err := history.Decide(in)
+	if err != nil {
+		return v, err
+	}
+	if p := keepTrace.Load(); p != nil {
+		(*p)(path, v)
+	}
+	return v, nil
+}
+
 func tell(kind ChangeKind, path, to string) {
 	if p := trace.Load(); p != nil {
 		(*p)(Change{Kind: kind, Path: path, To: to})
@@ -78,6 +107,16 @@ func remove(name string) error {
 // rename moves a staged file to its name. syncDir makes it durable.
 func rename(from, to string) error {
 	err := renameFS(from, to)
+	if err == nil {
+		tell(ChangeRename, from, to)
+	}
+	return err
+}
+
+// place gives the file from the name to, which must not be taken (moveFS):
+// a file there is never written over.
+func place(from, to string) error {
+	err := moveFS(from, to)
 	if err == nil {
 		tell(ChangeRename, from, to)
 	}

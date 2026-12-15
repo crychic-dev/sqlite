@@ -21,18 +21,22 @@ import (
 	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
+	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/restore"
 )
 
 // A Removal is what RemoveLocal did.
 type Removal struct {
 	// MovedTo is the folder the files were moved into, "" when they were
-	// removed or there were none.
+	// removed or there were none. When the database was removed and the
+	// replica folder held files the driver does not write, MovedTo holds
+	// them, and Why says so.
 	MovedTo string
 	// Why says why the files were moved and not removed: the database is
 	// not the latest state of the replica, this machine staged writes the
-	// replica does not hold, or the replica could not be read. Nil when
-	// they were removed.
+	// replica does not hold, a staged file is damaged or of another
+	// replica, or the replica could not be read. Nil when they were
+	// removed.
 	Why error
 	// End is where the replica ends, zero when it could not be read.
 	End Point
@@ -55,10 +59,11 @@ type Removal struct {
 //
 // It restores the latest state of the replica with every check
 // RestoreFile makes, and removes the files only when the restored database
-// is the local one, page for page, and nothing staged is after the end of
-// the replica. It never uploads or stages anything. Otherwise (the
-// database went apart, its last commits are only staged, the replica
-// cannot be restored, or the store cannot be reached), it moves the files
+// is the local one, page for page, and every staged file, read whole,
+// checks, is of the replica and is not after its end. It never uploads or
+// stages anything. Otherwise (the database went apart, its last commits
+// are only staged, a staged file is damaged or of another replica, the
+// replica cannot be restored, or the store cannot be reached), it moves the files
 // into a new folder beside the database instead, and says where and why,
 // with the fork point when this machine wrote the replica: nothing is
 // ever lost. Before it removes or moves anything, it writes the name of
@@ -90,12 +95,13 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	if name, err = resolvedName(name); err != nil {
 		return Removal{}, err
 	}
-	dir, moving, err := readIntent(name)
-	if err != nil {
+	if _, moving, err := readIntent(name); err != nil {
 		return Removal{}, err
-	}
-	if !moving && len(localFiles(name)) == 0 {
+	} else if !moving && len(localFiles(name)) == 0 {
 		return Removal{}, nil
+	}
+	if intentHook != nil {
+		intentHook()
 	}
 	// No process replicates the database or opens it until the end.
 	lk, err := capture.TryLockStaging(name)
@@ -104,12 +110,28 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	} else if err != nil {
 		return Removal{}, err
 	}
+	// The note is read under the lock: another RemoveLocal may have ended
+	// the move since the look above, and a program made a new database at
+	// the path. That one is judged, never moved by the note of the move
+	// before.
+	dir, moving, err := readIntent(name)
+	if err != nil {
+		lk.Unlock()
+		return Removal{}, err
+	}
+	if !moving && !hasLocal(name) {
+		lk.Unlock()
+		return Removal{}, nil
+	}
 	var db *csqlite.Conn
 	if _, err := os.Lstat(name); err == nil {
 		// The note of a move that stopped keeps every other open out.
-		allow := replhook.AllowOpen(name)
-		db, err = lockDB(name)
-		allow()
+		allow, done := replhook.AllowOpen(name)
+		if allowHook != nil {
+			allowHook()
+		}
+		db, err = lockDB(name, allow)
+		done()
 		if err != nil {
 			lk.Unlock()
 			return Removal{}, err
@@ -123,7 +145,14 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	if moving {
 		return Removal{MovedTo: dir, Why: errors.New("replica: a RemoveLocal that stopped half way moved the files aside")}, moveAside(name, dir, db, lk)
 	}
-	rm := compareLocal(ctx, name, store, db, o)
+	rm, judged, err := compareLocal(ctx, name, store, db, o)
+	if err != nil {
+		if db != nil {
+			db.Close()
+		}
+		lk.Unlock()
+		return Removal{}, err
+	}
 	// From the note on, no connection of the driver opens the database, in
 	// any process (replhook.OpenGuard): nothing writes to it between the
 	// check and the removal, also once db is closed where an open file
@@ -156,7 +185,12 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 		if removeChecked != nil {
 			removeChecked()
 		}
-		return rm, removeFiles(name, dir, db, lk)
+		left, err := removeFiles(name, dir, db, lk, judged)
+		if left {
+			rm.MovedTo = dir
+			rm.Why = fmt.Errorf("replica: %s was removed, and the files of %s-replica the driver does not write were moved aside", name, name)
+		}
+		return rm, err
 	}
 	// Staged files with no database, or a database the replica does not
 	// hold: kept.
@@ -165,40 +199,49 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 }
 
 // compareLocal restores the latest state of the replica and compares it
-// with the database db holds locked, and with the staged files (design
-// 6.11): the Removal says why the files stay, nil when they go. It never
-// writes to the store.
-func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Conn, o restoreOptions) Removal {
+// with the database db holds locked, and with the staged files, each read
+// whole (design 6.3, the RemoveLocal table): the Removal says why the
+// files stay, nil when they go. It fails, touching nothing, when the
+// staging folder or new/ cannot be read. It never writes to the store.
+func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Conn, o restoreOptions) (rm Removal, judged []string, err error) {
+	entries, err := capture.StagedEntries(name)
+	if err != nil {
+		return Removal{}, nil, fmt.Errorf("replica: reading the staging folder of %s: %w", name, err)
+	}
+	made, err := newFiles(name)
+	if err != nil {
+		return Removal{}, nil, fmt.Errorf("replica: reading the folder of the first file of a new replica of %s: %w", name, err)
+	}
 	if db == nil {
-		return Removal{Why: fmt.Errorf("replica: %s has staged files and no database", name)}
+		return Removal{Why: fmt.Errorf("replica: %s has staged files and no database", name)}, nil, nil
 	}
 	client, path, err := store.open()
 	if err != nil {
-		return Removal{Why: err}
+		return Removal{Why: err}, nil, nil
 	}
-	local := restore.Local{DB: db}
-	staged, err := capture.Staged(name)
-	if err != nil {
-		return Removal{Why: err}
-	}
-	for _, f := range staged {
-		local.Staged = append(local.Staged, f.Header)
+	named := storeNamedSum(client, path)
+	local := restore.Local{DB: db, New: made, Named: func(ctx context.Context, m history.Meta, txids []uint64) ([]restore.Named, error) {
+		return namedSums(ctx, m, named, txids)
+	}}
+	for _, e := range entries {
+		local.Staged = append(local.Staged, restore.Staged{Name: e.Name, Header: e.File.Header, SHA256: e.SHA256, Err: e.Err})
+		judged = append(judged, e.Name)
 	}
 	if st, ok, err := headcas.LoadState(headState(name)); err != nil {
-		return Removal{Why: err}
+		return Removal{Why: err}, nil, nil
 	} else if ok {
 		local.State = &st
 	}
 	if err := beginRead(db); err != nil {
-		return Removal{Why: err}
+		return Removal{Why: err}, nil, nil
 	}
 	defer db.Exec("ROLLBACK")
 	local.PageSize = uint32(db.PageSize())
 	c, err := restore.CheckLocal(ctx, restore.Config{Store: client, Path: path, Beside: name, Schema: o.schema}, local)
 	if err != nil {
-		return Removal{Why: fmt.Errorf("replica: reading the replica: %w", restoreErr(err))}
+		return Removal{Why: fmt.Errorf("replica: reading the replica: %w", restoreErr(err))}, nil, nil
 	}
-	rm := Removal{End: point(c.End), UnsentFrom: c.Unsent.From, UnsentTo: c.Unsent.To}
+	rm = Removal{End: point(c.End), UnsentFrom: c.Unsent.From, UnsentTo: c.Unsent.To}
 	if c.Fork != nil {
 		f := forkPoint(*c.Fork)
 		rm.Fork = &f
@@ -210,10 +253,18 @@ func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Con
 		rm.Why = fmt.Errorf("replica: the replica could not be restored to compare it: %w", restoreErr(c.RestoreErr))
 	case !c.Same:
 		rm.Why = fmt.Errorf("replica: %s is not the latest state of the replica, at TXID %d", name, c.End.TXID)
-	default:
+	case c.Unsent.To > 0:
 		rm.Why = fmt.Errorf("replica: this machine staged TXIDs %d to %d, which the replica does not hold", c.Unsent.From, c.Unsent.To)
+	case len(c.Foreign) > 0:
+		rm.Why = fmt.Errorf("replica: the staging folder holds files of another replica: %s", strings.Join(c.Foreign, ", "))
+	case len(c.New) > 0:
+		rm.Why = fmt.Errorf("replica: a start of a new replica left its first file, which no head may name: %s", strings.Join(c.New, ", "))
+	case len(c.Unproven) > 0:
+		rm.Why = fmt.Errorf("replica: staged files are not shown to be what the replica holds: %s", strings.Join(c.Unproven, ", "))
+	default:
+		rm.Why = fmt.Errorf("replica: staged files do not read: %s", strings.Join(c.Unreadable, ", "))
 	}
-	return rm
+	return rm, judged, nil
 }
 
 // resolvedName is the name SQLite gives the file it opens at name (its
@@ -241,12 +292,24 @@ func localFiles(name string) []string {
 	return there
 }
 
+// hasLocal says files of the database name are there, but for a staging
+// folder that holds only the locks RemoveLocal itself takes.
+func hasLocal(name string) bool {
+	for _, f := range localFiles(name) {
+		if f != name+"-replica" || !onlyLocks(f) {
+			return true
+		}
+	}
+	return false
+}
+
 // lockDB opens the database name and holds its exclusive lock until the
 // connection closes, so that no connection of any process reads or writes
 // it meanwhile. It fails while a connection has the database open: in WAL
-// mode an idle connection holds a shared lock.
-func lockDB(name string) (*csqlite.Conn, error) {
-	c, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+// mode an idle connection holds a shared lock. allow, of AllowOpen, lets
+// this connection alone open it while the note of RemoveLocal is there.
+func lockDB(name string, allow any) (*csqlite.Conn, error) {
+	c, err := csqlite.OpenAllowed(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "", allow)
 	if err != nil {
 		return nil, err
 	}
@@ -269,13 +332,28 @@ func beginRead(conn *csqlite.Conn) error {
 	return nil
 }
 
+// The files of the replica folder the driver writes, which removeFiles
+// deletes with the database: the state of the head and of the staging,
+// their temporary files, the locks and marks, and the work folders of
+// snapshots and merges. aside/ is not among them: it holds files the
+// replica may not hold.
+var (
+	driverFiles   = []string{"head.json", "head.json.tmp", "state", "state.tmp", "lock", "start", "ready", "fill", "fill.tmp"}
+	driverFolders = []string{"snapshot", "merge", "merged"}
+)
+
 // removeFiles removes the files of the database name, which db holds
 // locked, and lk, the lock of its staging, let go at the end, then dir,
 // the empty folder writeIntent made, and the note. Its WAL goes into the
 // database first, so that the database file alone is the database: a
 // removal that stops half way leaves no commit in a WAL alone, and the
 // next RemoveLocal moves what is left into dir.
-func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) error {
+//
+// Of the replica folder it deletes only what the driver writes, and of the
+// staging folder the files judged (the names compareLocal read) and the
+// temporary files of a write that did not finish. Anything else is moved
+// into dir with the folder that holds it, and left says so.
+func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock, judged []string) (left bool, err error) {
 	unlocked := false
 	defer func() {
 		if !unlocked {
@@ -284,7 +362,7 @@ func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) er
 	}()
 	if _, _, err := db.Checkpoint(csqlite.CheckpointTruncate); err != nil {
 		db.Close()
-		return err
+		return false, err
 	}
 	if runtime.GOOS == "windows" {
 		// An open file cannot be removed there.
@@ -293,26 +371,101 @@ func removeFiles(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) er
 	for _, f := range []string{name, name + "-wal", name + "-shm", name + "-journal"} {
 		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			db.Close()
-			return err
+			return false, err
 		}
 	}
 	db.Close()
-	// The lock of the staging is in it: on unix it goes on as the folder
-	// goes. Windows removes no folder with a file open in it.
+	// The lock of the staging is in the replica folder: on unix it goes on
+	// as its file goes. Windows removes no file open.
 	if runtime.GOOS == "windows" {
 		lk.Unlock()
 		unlocked = true
 	}
-	if err := os.RemoveAll(name + "-replica"); err != nil {
-		return err
+	top := name + "-replica"
+	stage, made := capture.StageDir(name), capture.NewDir(name)
+	var files []string
+	for _, f := range judged {
+		files = append(files, filepath.Join(stage, f))
 	}
-	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+	for _, d := range []string{stage, made} {
+		if list, err := os.ReadDir(d); err == nil {
+			for _, e := range list {
+				if strings.HasSuffix(e.Name(), ".tmp") && e.Type().IsRegular() {
+					files = append(files, filepath.Join(d, e.Name()))
+				}
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return false, err
+		}
+	}
+	for _, f := range driverFiles {
+		files = append(files, filepath.Join(top, f))
+	}
+	for _, f := range files {
+		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return false, err
+		}
+	}
+	for _, f := range driverFolders {
+		if err := os.RemoveAll(filepath.Join(top, f)); err != nil {
+			return false, err
+		}
+	}
+	for _, d := range []string{stage, made, top} {
+		if err := removeEmpty(d); err != nil {
+			return false, err
+		}
+	}
+	if _, err := os.Lstat(top); err == nil {
+		// What is left is not the driver's: it goes aside, never deleted.
+		left = true
+		if err := moveFile(top, filepath.Join(dir, filepath.Base(top))); err != nil {
+			return true, fmt.Errorf("replica: moving %s aside into %s: %w (RemoveLocal again goes on)", top, dir, err)
+		}
+		if err := capture.SyncDir(dir); err != nil {
+			return true, err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	} else if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
 	}
 	if err := capture.SyncDir(filepath.Dir(name)); err != nil {
+		return left, err
+	}
+	return left, os.Remove(intentName(name))
+}
+
+// removeEmpty removes the folder dir when it is there and holds nothing.
+// newFiles are the files in new/ of the database name (capture.NewDir)
+// but the temporary files of a write that did not finish, by name.
+func newFiles(name string) ([]string, error) {
+	list, err := os.ReadDir(capture.NewDir(name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range list {
+		if !(strings.HasSuffix(e.Name(), ".tmp") && e.Type().IsRegular()) {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
+func removeEmpty(dir string) error {
+	list, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
 		return err
 	}
-	return os.Remove(intentName(name))
+	if len(list) > 0 {
+		return nil
+	}
+	return os.Remove(dir)
 }
 
 // Set by tests: removeChecked runs once RemoveLocal found the replica
@@ -323,6 +476,10 @@ var (
 	movingHook    func(string) error
 	// noDBHook runs once RemoveLocal found no database file.
 	noDBHook func()
+	// intentHook runs before RemoveLocal takes the lock of the staging,
+	// and allowHook once it let itself open the database, before it opens
+	// it.
+	intentHook, allowHook func()
 )
 
 // intentName is the file that holds the folder a move aside of the
@@ -384,8 +541,13 @@ func moveAside(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) erro
 		}
 	}()
 	// A RemoveLocal stopped between its note and the folder left no folder:
-	// a rename into it would fail as if the file were gone.
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// a rename into it would fail as if the file were gone. The folder is
+	// on disk before anything moves into it (design 6.7).
+	err := os.MkdirAll(dir, 0o755)
+	if err == nil {
+		err = capture.SyncDir(filepath.Dir(name))
+	}
+	if err != nil {
 		if db != nil {
 			db.Close()
 		}
@@ -426,6 +588,11 @@ func moveAside(name, dir string, db *csqlite.Conn, lk *capture.StagingLock) erro
 	}
 	if db != nil {
 		db.Close()
+	}
+	// The names the files took in dir, then the names they left, are on
+	// disk before the note goes.
+	if err := capture.SyncDir(dir); err != nil {
+		return err
 	}
 	if err := capture.SyncDir(filepath.Dir(name)); err != nil {
 		return err

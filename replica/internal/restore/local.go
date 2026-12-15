@@ -8,6 +8,7 @@ package restore
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 
 	"github.com/liustack/sqlite/replica/internal/headcas"
@@ -28,18 +29,44 @@ type Local struct {
 	// database file. PageSize is its page size.
 	DB       Pages
 	PageSize uint32
-	// Staged is the headers of the files in the staging folder.
-	Staged []lsr.Header
+	// Staged is the files of the staging folder, each read whole.
+	Staged []Staged
+	// New is the files a start of a new replica left in new/ before its
+	// head was written, but temporary ones, by name.
+	New []string
 	// State is the state file of the staging folder, nil when there is
 	// none.
 	State *headcas.State
+	// Named gives, for the version m of the head, the SHA-256 of the
+	// object the history of m names for each TXID of txids, as Start
+	// compares its staged files with them.
+	Named func(ctx context.Context, m history.Meta, txids []uint64) ([]Named, error)
+}
+
+// Named is the SHA-256 of the object the history names for a TXID: OK
+// false when it names none, Err when the store did not tell.
+type Named struct {
+	Sum history.Digest
+	OK  bool
+	Err error
+}
+
+// A Staged is a file of the staging folder.
+type Staged struct {
+	Name string
+	// Header is its header, and SHA256 the SHA-256 of its bytes, when Err
+	// is nil: the file read whole and checked.
+	Header lsr.Header
+	SHA256 [32]byte
+	// Err says why the file is not a staged file that checks.
+	Err error
 }
 
 // Removal is what CheckLocal found.
 type Removal struct {
-	// Remove says the database may go: it is the latest state of the
-	// replica, page for page, and nothing staged of the replica is after
-	// its end.
+	// Remove says the database may go (design 6.3, the RemoveLocal table):
+	// it is the latest state of the replica, page for page, and every
+	// staged file checks, is of the replica, and is not after its end.
 	Remove bool
 	// Same says the database is the latest state of the replica.
 	Same bool
@@ -47,6 +74,14 @@ type Removal struct {
 	// end: writes of this machine the replica does not hold. Zero when
 	// there are none.
 	Unsent struct{ From, To uint64 }
+	// Foreign names the staged files of another replica, and Unreadable
+	// the staged files that do not check, with why. Unproven names the
+	// staged files of the replica up to its end whose bytes are not shown
+	// to be the replica's, with why, when the database is its latest
+	// state.
+	Foreign, Unreadable, Unproven []string
+	// New is Local.New: files of a new replica no head may name.
+	New []string
 	// End is the end of the head read.
 	End history.Point
 	// Fork, when the database does not go and this disk wrote the
@@ -58,7 +93,8 @@ type Removal struct {
 }
 
 // CheckLocal restores the latest state of the replica and compares it
-// with the local database, page by page (design 6.11). It fails only when
+// with the local database, page by page (design 6.11), and with the files
+// of the staging folder, which the caller listed. It fails only when
 // it cannot read a head: then nothing says what the replica holds. A
 // restore that fails after a head was read says the database is not the
 // replica's (RestoreErr), and the fork comes from that head.
@@ -71,7 +107,7 @@ func CheckLocal(ctx context.Context, cfg Config, local Local) (*Removal, error) 
 		return nil, err
 	}
 	h := m.Head
-	r := &Removal{End: h.End, RestoreErr: err}
+	r := &Removal{End: h.End, RestoreErr: err, New: local.New}
 	if err == nil {
 		defer res.Remove()
 		same, err := samePages(local, res.Name, h.End.State)
@@ -80,20 +116,64 @@ func CheckLocal(ctx context.Context, cfg Config, local Local) (*Removal, error) 
 		}
 		r.Same = same
 	}
-	// Only the staged files of this replica count (design 6.4 step 2).
-	for _, s := range local.Staged {
-		if history.ID(s.Replica) != h.Replica || s.MaxTXID <= h.End.TXID {
-			continue
+	// A staged file of this replica up to its end goes only when the
+	// replica holds its bytes, as at a start: compared with the object the
+	// history names for its TXID (design 6.2, 6.3). Only a database that
+	// is the latest state can go, so only then is it compared.
+	var compared []Staged
+	for _, f := range local.Staged {
+		s := f.Header
+		switch {
+		case f.Err != nil:
+			r.Unreadable = append(r.Unreadable, fmt.Sprintf("%s (%v)", f.Name, f.Err))
+		case history.ID(s.Replica) != h.Replica:
+			r.Foreign = append(r.Foreign, f.Name)
+		case s.MaxTXID > h.End.TXID:
+			from := max(s.MinTXID, h.End.TXID+1)
+			if r.Unsent.From == 0 || from < r.Unsent.From {
+				r.Unsent.From = from
+			}
+			r.Unsent.To = max(r.Unsent.To, s.MaxTXID)
+		case !r.Same:
+		case s.MinTXID != s.MaxTXID:
+			r.Unproven = append(r.Unproven, fmt.Sprintf("%s (more than one TXID, which the replica never names as one object)", f.Name))
+		default:
+			compared = append(compared, f)
 		}
-		from := max(s.MinTXID, h.End.TXID+1)
-		if r.Unsent.From == 0 || from < r.Unsent.From {
-			r.Unsent.From = from
-		}
-		r.Unsent.To = max(r.Unsent.To, s.MaxTXID)
 	}
-	r.Remove = r.Same && r.Unsent.To == 0
+	if len(compared) > 0 {
+		txids := make([]uint64, len(compared))
+		for i, f := range compared {
+			txids[i] = f.Header.MaxTXID
+		}
+		sums, err := local.Named(ctx, m, txids)
+		if err != nil {
+			return nil, err
+		}
+		for i, f := range compared {
+			switch n := sums[i]; {
+			case n.Err != nil:
+				r.Unproven = append(r.Unproven, fmt.Sprintf("%s (could not be compared with the replica: %v)", f.Name, n.Err))
+			case !n.OK || n.Sum != history.Digest(f.SHA256):
+				r.Unproven = append(r.Unproven, fmt.Sprintf("%s (not the bytes the replica holds for TXID %d)", f.Name, f.Header.MaxTXID))
+			}
+		}
+	}
+	verdict, derr := history.Decide(history.RemoveIn{
+		Listed:  true, // the caller fails, touching nothing, when it cannot list stage/ or new/
+		History: err == nil,
+		Equal:   r.Same,
+		Clean:   r.Unsent.To == 0 && len(r.Foreign) == 0 && len(r.Unreadable) == 0 && len(r.Unproven) == 0 && len(r.New) == 0,
+	})
+	if derr != nil {
+		return nil, derr
+	}
+	r.Remove = verdict == history.RemovalDelete
 	if st := local.State; !r.Remove && st != nil && st.Replica == h.Replica && st.Epoch > 0 {
-		f := st.Fork(h)
+		f, err := st.Fork(h)
+		if err != nil {
+			return nil, err
+		}
 		r.Fork = &f
 	}
 	return r, nil
