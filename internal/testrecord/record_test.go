@@ -174,3 +174,27 @@ func TestSendAs(t *testing.T) {
 		t.Errorf("During gives\n%s", got)
 	}
 }
+
+// A stalled heartbeat says what the system counted of the process meanwhile:
+// its CPU, its wait for a CPU and the page faults that read the disk, with
+// "?" for what it does not know, and whether the system ran it.
+func TestStallWhat(t *testing.T) {
+	ms := func(f float64) time.Duration { return time.Duration(f * float64(time.Millisecond)) }
+	for _, c := range []struct {
+		s    stall
+		want string
+	}{
+		{stall{span: ms(860), procs: 4, cpu: ms(1.3), wait: ms(12.2), waitSpan: ms(859.6), pages: 214},
+			"the heartbeat stalled, the system did not run the process: it used under a tenth of the CPU it could (it used 1.3ms of CPU on 4 procs, its threads waited for a CPU 12.2ms in the last 859.6ms, page faults that read the disk 214 in the last 859.6ms)"},
+		{stall{span: ms(53.8), procs: 4, cpu: ms(21.1), wait: ms(64.2), waitSpan: ms(60.7), pages: 0},
+			"the heartbeat stalled, the system did not run the process: its threads waited for a CPU as long as the stall (it used 21.1ms of CPU on 4 procs, its threads waited for a CPU 64.2ms in the last 60.7ms, page faults that read the disk 0 in the last 60.7ms)"},
+		{stall{span: ms(11.6), procs: 4, cpu: ms(8.9), wait: ms(5.5), waitSpan: ms(11.6), pages: 0},
+			"the heartbeat stalled, the process ran (it used 8.9ms of CPU on 4 procs, its threads waited for a CPU 5.5ms in the last 11.6ms, page faults that read the disk 0 in the last 11.6ms)"},
+		{stall{span: ms(20), procs: 2, cpu: -1, wait: -1, waitSpan: ms(20), pages: -1},
+			"the heartbeat stalled, whether the system ran the process is not known (it used ? of CPU on 2 procs, its threads waited for a CPU ?, page faults that read the disk ?)"},
+	} {
+		if got := c.s.what(); got != c.want {
+			t.Errorf("%+v gives\n%s\nwant\n%s", c.s, got, c.want)
+		}
+	}
+}
