@@ -7,6 +7,7 @@ package history
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 
@@ -214,6 +215,56 @@ func TestCheckTail(t *testing.T) {
 	} {
 		if _, err := h.CheckTail(c.objects, c.budget); err == nil || errors.Is(err, ErrTail) {
 			t.Errorf("%s: %v, want an error that is not ErrTail", name, err)
+		}
+	}
+}
+
+// TestPinned: the states a head and its tail pin (design 4.4): the end,
+// the state before and after each run, each mark, and the state after each
+// data object of the tail. Two states at one TXID are an error.
+func TestPinned(t *testing.T) {
+	h := v2()
+	h.Marks = append(h.Marks, Mark{TXID: 3, State: st(3), Snapshot: true})
+	tail := Tail{
+		End:  Point{Seq: 12, TXID: 10, State: st(10), Time: 10_000},
+		Data: Point{Seq: 12, TXID: 10, State: st(10), Time: 10_000},
+		Objects: []TailObject{
+			{Seq: 10, TXID: 9, Post: st(9), Time: 9_000},
+			{Seq: 11, Fence: true, Epoch: 4, TXID: 9, Post: st(9), Time: 9_000},
+			{Seq: 12, TXID: 10, Post: st(10), Time: 10_000},
+		},
+		Missing: 13,
+	}
+	got, err := h.Pinned(tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[uint64]lsr.State{1: st(1), 3: st(3), 5: st(5), 8: st(8), 9: st(9), 10: st(10)}
+	if !maps.Equal(got, want) {
+		t.Errorf("pinned %v, want %v", got, want)
+	}
+	// With an empty tail, the head alone.
+	got, err = h.Pinned(Tail{End: h.End, Data: h.End, Missing: h.End.Seq + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(want, 9)
+	delete(want, 10)
+	if !maps.Equal(got, want) {
+		t.Errorf("pinned by the head %v, want %v", got, want)
+	}
+	for name, change := range map[string]func(*Head, *Tail){
+		"a mark against a run":     func(h *Head, _ *Tail) { h.Marks[1].State = st(99); h.Marks[1].TXID = 5 },
+		"a mark against the end":   func(h *Head, _ *Tail) { h.Marks[1].State = st(99); h.Marks[1].TXID = 8 },
+		"the tail against the end": func(_ *Head, t *Tail) { t.Objects[0].TXID, t.Objects[0].Post = 8, st(99) },
+		"two in the tail":          func(_ *Head, t *Tail) { t.Objects[2].TXID, t.Objects[2].Post = 9, st(99) },
+	} {
+		h, tail := h, tail
+		h.Marks = slices.Clone(h.Marks)
+		tail.Objects = slices.Clone(tail.Objects)
+		change(&h, &tail)
+		if _, err := h.Pinned(tail); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }

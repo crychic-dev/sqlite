@@ -313,41 +313,69 @@ func (m Meta) validate() (map[uint64]lsr.State, error) {
 	return known, nil
 }
 
-// known is the TXIDs whose state the metadata says, and the state. Two
-// different states at one TXID are an error. TXID 0 is left out: the pre of
-// a snapshot is the empty database of its own page size, and snapshots
-// after a full file that changed the page size do not agree on it, while
-// no restore stops at TXID 0.
+// known is the TXIDs whose state the metadata says, and the state: those
+// the head pins, and the state before and after each file. Two different
+// states at one TXID are an error.
 func (m Meta) known() (map[uint64]lsr.State, error) {
-	h := m.Head
-	k := map[uint64]lsr.State{}
-	var err error
-	// what says where the state comes from, for the error only: fmt would
-	// allocate for each TXID.
-	add := func(txid uint64, s lsr.State, what string, args ...any) {
-		if err != nil || txid == 0 {
-			return
-		}
-		if old, ok := k[txid]; ok && old != s {
-			err = invalid("TXID %d in state %v and, by %s, %v", txid, old, fmt.Sprintf(what, args...), s)
-			return
-		}
-		k[txid] = s
+	p := pins{k: map[uint64]lsr.State{}}
+	m.Head.pin(&p)
+	for _, f := range m.Files() {
+		p.add(f.Min-1, f.Pre, "the pre of file %v", f.Key())
+		p.add(f.Max, f.Post, "the post of file %v", f.Key())
 	}
-	add(h.End.TXID, h.End.State, "the end")
+	return p.k, p.err
+}
+
+// Pinned is the states the history of h and its tail t pin, by TXID
+// (design 4.4): the end of h, the state before and after each run, each
+// mark, and the state after each data object of t. Two different states
+// at one TXID are an error. t is the tail CheckTail gave for h.
+func (h Head) Pinned(t Tail) (map[uint64]lsr.State, error) {
+	p := pins{k: map[uint64]lsr.State{}}
+	h.pin(&p)
+	for _, o := range t.Objects {
+		if !o.Fence {
+			p.add(o.TXID, o.Post, "the data object at sequence number %d of the tail", o.Seq)
+		}
+	}
+	return p.k, p.err
+}
+
+// pin adds the states h pins: its end, the state before and after each
+// run, and each mark.
+func (h Head) pin(p *pins) {
+	p.add(h.End.TXID, h.End.State, "the end")
 	for _, r := range h.Runs {
 		if r.Open() {
 			continue
 		}
-		add(r.First()-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
-		add(r.Last(), r.Post, "the post of the run of epoch %d", r.Epoch)
+		p.add(r.First()-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
+		p.add(r.Last(), r.Post, "the post of the run of epoch %d", r.Epoch)
 	}
 	for _, x := range h.Marks {
-		add(x.TXID, x.State, "a mark")
+		p.add(x.TXID, x.State, "a mark")
 	}
-	for _, f := range m.Files() {
-		add(f.Min-1, f.Pre, "the pre of file %v", f.Key())
-		add(f.Max, f.Post, "the post of file %v", f.Key())
+}
+
+// pins is states by TXID, and the error of the first TXID given two
+// different states. TXID 0 is left out: the pre of a snapshot is the empty
+// database of its own page size, and snapshots after a full file that
+// changed the page size do not agree on it, while no restore stops at
+// TXID 0.
+type pins struct {
+	k   map[uint64]lsr.State
+	err error
+}
+
+// add adds s at txid. what says where the state comes from, for the error
+// only: fmt would allocate for each TXID.
+func (p *pins) add(txid uint64, s lsr.State, what string, args ...any) {
+	if p.err != nil || txid == 0 {
+		return
 	}
-	return k, err
+	if old, ok := p.k[txid]; ok && old != s {
+		p.err = invalid("TXID %d in state %v and, by %s, %v", txid, old, fmt.Sprintf(what, args...), s)
+		return
+	}
+	p.k[txid] = s
 }
