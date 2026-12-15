@@ -586,9 +586,14 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
+	// A new epoch appends nothing and has confirmed nothing yet.
+	a, err := c.build(Change{Next: next, Appended: []history.Appended{}, Confirmed: nothingConfirmed})
+	if err != nil {
+		return nil, err
+	}
 	for {
-		// A new epoch appends nothing and has confirmed nothing yet.
-		r, err := c.try(ctx, Change{Next: next, Appended: []history.Appended{}, Confirmed: nothingConfirmed})
+		// While the head is the base, the same bytes go again (R5).
+		r, err := c.send(ctx, a)
 		if err != nil {
 			return nil, err
 		}

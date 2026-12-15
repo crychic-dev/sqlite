@@ -225,10 +225,19 @@ type result struct {
 // try sends one write of ch.Next over the base and finds out what became
 // of it.
 func (c *Committer) try(ctx context.Context, ch Change) (result, error) {
+	a, err := c.build(ch)
+	if err != nil {
+		return result{}, err
+	}
+	return c.send(ctx, a)
+}
+
+// build checks ch.Next against the base and gives the bytes of its write.
+func (c *Committer) build(ch Change) (attempt, error) {
 	next := ch.Next
 	h := &next.Head
 	if h.Epoch != c.epoch {
-		return result{}, fmt.Errorf("%w: a version of epoch %d from the writer of epoch %d", ErrCheck, h.Epoch, c.epoch)
+		return attempt{}, fmt.Errorf("%w: a version of epoch %d from the writer of epoch %d", ErrCheck, h.Epoch, c.epoch)
 	}
 	h.Version = c.base.Head.Version + 1
 	h.Prev = sha256.Sum256(c.baseRaw)
@@ -237,13 +246,22 @@ func (c *Committer) try(ctx context.Context, ch Change) (result, error) {
 	rules := history.Rules{Now: c.cfg.Wall(), L0Keep: l.L0Keep, L1Keep: l.L1Keep, Retention: l.Retention,
 		Confirmed: ch.Confirmed, Dropped: func(k history.Key) bool { return c.dropped[k] }, Appended: ch.Appended}
 	if err := history.CheckNext(c.base, next, rules); err != nil {
-		return result{}, fmt.Errorf("%w: %w", ErrCheck, err)
+		return attempt{}, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
 	raw, err := history.EncodeHead(*h)
 	if err != nil {
-		return result{}, fmt.Errorf("%w: %w", ErrCheck, err)
+		return attempt{}, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
-	c.pending = append(c.pending, attempt{raw: raw, meta: next, intent: ch.Intent})
+	return attempt{raw: raw, meta: next, intent: ch.Intent}, nil
+}
+
+// send sends the write a over the base, one more send of its bytes, and
+// finds out what became of it. The state file records each send, the same
+// bytes sent again too (design 6.6): a send refused with a 4xx takes off
+// its own record only.
+func (c *Committer) send(ctx context.Context, a attempt) (result, error) {
+	raw := a.raw
+	c.pending = append(c.pending, a)
 	if err := c.record(); err != nil {
 		c.pending = c.pending[:len(c.pending)-1]
 		return result{}, err

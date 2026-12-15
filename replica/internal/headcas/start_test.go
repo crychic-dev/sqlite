@@ -807,3 +807,54 @@ func TestStartRefusedTakeoverBaseNotOwn(t *testing.T) {
 	e.mustWrite(a, 4)
 	e.check()
 }
+
+// One record per send (design 6.6): a write of the head that gets no 200
+// and finds the head still its base is sent again with the same bytes,
+// and the state file holds one record for each send. A send refused with
+// a 4xx takes off only its own record, so a first send that lands late is
+// still known by its bytes. Merging the sends of the same bytes into one
+// record, which the 4xx then takes off, makes a writer take its own late
+// write for another writer's.
+func TestStartResendsSameBytes(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	n := 0
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		switch n++; n {
+		case 1:
+			return s3mem.Fault{Action: s3mem.Late}
+		case 2:
+			return s3mem.Fault{Action: s3mem.Fail, Status: 429, Code: "SlowDown"}
+		}
+		return s3mem.Fault{}
+	}))
+	cfg := e.config("a")
+	var sends [][]byte
+	cfg.beforeSend = func(raw []byte) error {
+		sends = append(sends, raw)
+		if len(sends) != 3 {
+			return nil
+		}
+		st, _, err := LoadState(cfg.StateFile)
+		if err != nil {
+			return err
+		}
+		if len(st.Attempts) != 2 || !bytes.Equal(st.Attempts[0], sends[0]) || !bytes.Equal(st.Attempts[1], sends[0]) {
+			t.Errorf("the state file at the third send holds %d records, want the first send's bytes twice", len(st.Attempts))
+		}
+		// The first send lands now.
+		return e.store.Held()[0].Release()
+	}
+	if _, err := e.startWith(cfg, local(1), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, raw := range sends {
+		if !bytes.Equal(raw, sends[0]) {
+			t.Errorf("send %d: other bytes than the first", i+1)
+		}
+	}
+	if len(sends) != 3 || e.head().Epoch != 2 || len(e.store.Versions(testPath+"/head")) != 2 {
+		t.Fatalf("%d sends, epoch %d, %d versions", len(sends), e.head().Epoch, len(e.store.Versions(testPath+"/head")))
+	}
+	e.check()
+}
