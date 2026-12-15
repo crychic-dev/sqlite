@@ -178,15 +178,20 @@ func (f *File) ShmLock(offset, n, flags int) int {
 // open. Only the goroutine that runs the C of the File's connection may
 // call it.
 func (f *File) ReserveWriteLock() bool {
-	s := f.shm
-	if s == nil || s.reserved || s.excl&(1<<walWriteLock) != 0 {
+	if !f.CanReserveWriteLock() || f.ShmLock(walWriteLock, 1, ShmLock|ShmExclusive) != OK {
 		return false
 	}
-	if f.ShmLock(walWriteLock, 1, ShmLock|ShmExclusive) != OK {
-		return false
-	}
-	s.reserved = true
+	f.shm.reserved = true
 	return true
+}
+
+// CanReserveWriteLock says ReserveWriteLock could take the lock, when no
+// other connection holds it: the File has a wal-index, and holds the lock
+// neither reserved nor taken by SQLite. Only the goroutine that runs the C
+// of the File's connection may call it.
+func (f *File) CanReserveWriteLock() bool {
+	s := f.shm
+	return s != nil && !s.reserved && s.excl&(1<<walWriteLock) == 0
 }
 
 // IsDatabase says whether the File is a database: the main one of a

@@ -60,6 +60,11 @@ var PeerHelper = peerHelper
 // peerHooks is run by the helper first, nil for nothing.
 var peerHooks func()
 
+// peerBeforeIO, when peerHooks sets it, is run by a recorded helper before
+// each call on the files of the database (vfs.SetIOWatch), and may hold it
+// up there.
+var peerBeforeIO func(path string, op vfs.Op)
+
 func peerHelper(dsn string) int {
 	ctx := context.Background()
 	if peerHooks != nil {
@@ -137,7 +142,15 @@ type peerRecord struct {
 func startPeerRecord(dsn string) *peerRecord {
 	r := &peerRecord{}
 	name, _, _ := strings.Cut(strings.TrimPrefix(dsn, "file:"), "?")
-	vfs.SetIOWatch(r.IOWatch(filepath.Dir(name)))
+	ended, began := r.IOWatch(filepath.Dir(name))
+	if before := peerBeforeIO; before != nil {
+		record := began
+		began = func(path string, op vfs.Op, start time.Time) {
+			before(path, op)
+			record(path, op, start)
+		}
+	}
+	vfs.SetIOWatch(ended, began)
 	stopBeat := r.StartBeat()
 	stopSend := r.SendAs(os.Stdout, "the other process: ")
 	r.stop = func() {
@@ -153,9 +166,9 @@ func (r *peerRecord) watch(sc *sql.Conn) {
 	w := &connWaits{who: "its connection"}
 	sc.Raw(func(dc any) error {
 		c := dc.(*conn)
-		c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+		c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, reserve func() bool) (bool, bool) {
 			start := time.Now()
-			again, polled := c.busyWait(sleep, late, interrupted)
+			again, polled := c.busyWait(sleep, late, interrupted, reserve)
 			w.note(&r.Record, start, time.Now(), polled)
 			return again, polled
 		}, c.noteLock)
