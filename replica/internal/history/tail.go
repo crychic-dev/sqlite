@@ -182,19 +182,7 @@ func (m Meta) WithTail(t Tail) (Meta, error) {
 		open = &last
 		h.Runs = h.Runs[:len(h.Runs)-1]
 	}
-	objs := make([]Appended, 0, len(t.Objects))
-	cur := h.End
-	for _, o := range t.Objects {
-		if o.Fence {
-			objs = append(objs, Appended{Fence: &Fence{Replica: h.Replica, Epoch: o.Epoch, TXID: o.TXID, State: o.Post}})
-			continue
-		}
-		d := lsr.Header{Full: o.Full, Replica: h.Replica, MinTXID: o.TXID, MaxTXID: o.TXID, Pre: cur.State,
-			Pages: o.Post.Pages, PageSize: o.Post.PageSize, Time: o.Time}
-		objs = append(objs, Appended{Header: d, Post: o.Post})
-		cur = Point{TXID: o.TXID, State: o.Post, Time: o.Time}
-	}
-	h, err := take(h, objs)
+	h, err := take(h, t.Appended(h))
 	if err != nil {
 		return Meta{}, fmt.Errorf("%w: the tail: %w", ErrInvalid, err)
 	}
@@ -216,4 +204,22 @@ func (m Meta) WithTail(t Tail) (Meta, error) {
 		return Meta{}, fmt.Errorf("the metadata with the tail: %w", err)
 	}
 	return v, nil
+}
+
+// Appended is the objects of the tail t of h as a version takes them in
+// (Rules.Appended, take): a data object from the state the tail is in.
+func (t Tail) Appended(h Head) []Appended {
+	objs := make([]Appended, 0, len(t.Objects))
+	cur := h.End
+	for _, o := range t.Objects {
+		if o.Fence {
+			objs = append(objs, Appended{Fence: &Fence{Replica: h.Replica, Epoch: o.Epoch, TXID: o.TXID, State: o.Post}})
+			continue
+		}
+		d := lsr.Header{Full: o.Full, Replica: h.Replica, MinTXID: o.TXID, MaxTXID: o.TXID, Pre: cur.State,
+			Pages: o.Post.Pages, PageSize: o.Post.PageSize, Time: o.Time}
+		objs = append(objs, Appended{Header: d, Post: o.Post})
+		cur = Point{TXID: o.TXID, State: o.Post, Time: o.Time}
+	}
+	return objs
 }
