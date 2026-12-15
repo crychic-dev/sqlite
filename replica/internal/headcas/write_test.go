@@ -797,3 +797,23 @@ func TestForkRestartLosesEpoch(t *testing.T) {
 	}
 	e.check()
 }
+
+// A write confirmed settles every write over its base: the state file
+// says so at once, not at the next write, so that a start after a crash
+// finds no write whose outcome it does not know (design 4.5 and 6.6, item
+// 19).
+func TestAttemptsDroppedAfterLaterConfirm(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.mustWrite(c, 2)
+	s, ok, err := LoadState(e.stateFile("a"))
+	if err != nil || !ok {
+		t.Fatalf("LoadState: %v %v", ok, err)
+	}
+	if len(s.Attempts) != 0 {
+		t.Fatalf("%d writes of unknown outcome in the state file after a confirmed write", len(s.Attempts))
+	}
+	if s.Base == nil || s.Base.Version != c.Base().Head.Version || s.End != 2 {
+		t.Fatalf("the state file: base %+v end %d, want version %d end 2", s.Base, s.End, c.Base().Head.Version)
+	}
+}

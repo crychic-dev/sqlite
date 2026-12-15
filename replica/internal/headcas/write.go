@@ -351,6 +351,12 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 	c.pending, c.previous = nil, nil
 	c.refused = 0
 	c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, a.meta.Head.Epoch
+	// Every write over the old base is settled: none can land over the new
+	// one. The state file says so now, not at the next write, so that a
+	// start after a crash finds no write of unknown outcome (design 4.5).
+	// When it cannot be written, it keeps writes the next start settles
+	// by reading the head (R5): it only ever says more is unknown.
+	_ = c.record()
 	return Confirmed{Meta: a.meta, Intent: a.intent, Removed: removed}
 }
 
