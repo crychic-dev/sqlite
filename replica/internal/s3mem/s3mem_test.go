@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -433,5 +434,46 @@ func TestMultipartSteps(t *testing.T) {
 		" CreateMultipartUpload UploadPart CompleteMultipartUpload"
 	if got := strings.Join(ops, " "); got != want {
 		t.Errorf("requests\n%s\nwant\n%s", got, want)
+	}
+}
+
+// A cache in front: every read of a key gives the object as the first
+// read of it found it, whatever was written since. A conditional read of
+// the old ETag answers unchanged.
+func TestCache(t *testing.T) {
+	ctx := context.Background()
+	s := New()
+	s.SetModes(Modes{Cache: true})
+	e1, _ := s.PutObject(ctx, "k", strings.NewReader("a"), 1, s3.PutOptions{})
+	if b, etag, err := s.GetObject(ctx, "k", 10); string(b) != "a" || etag != e1 || err != nil {
+		t.Fatalf("GetObject: %q %s %v", b, etag, err)
+	}
+	e2, err := s.PutObject(ctx, "k", strings.NewReader("b"), 1, s3.PutOptions{IfMatch: new(e1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, etag, err := s.GetObject(ctx, "k", 10); string(b) != "a" || etag != e1 || err != nil {
+		t.Errorf("GetObject after a write: %q %s %v, want the cached a", b, etag, err)
+	}
+	if _, etag, modified, err := s.GetObjectIfNoneMatch(ctx, "k", e1, 10); modified || etag != e1 || err != nil {
+		t.Errorf("a conditional GET of the old ETag: %s modified %v, %v, want unchanged", etag, modified, err)
+	}
+	if r, err := s.Get(ctx, "k", 0, -1); err != nil {
+		t.Error(err)
+	} else if b, _ := io.ReadAll(r); string(b) != "a" {
+		t.Errorf("Get: %q", b)
+	}
+	if info, err := s.Head(ctx, "k"); err != nil || info.ETag != e1 {
+		t.Errorf("Head: %+v %v", info, err)
+	}
+	// A key not read before is read as it is, then kept.
+	s.PutObject(ctx, "k2", strings.NewReader("c"), 1, s3.PutOptions{})
+	if _, _, modified, err := s.GetObjectIfNoneMatch(ctx, "k2", e2, 10); !modified || err != nil {
+		t.Errorf("a key not read before: modified %v, %v", modified, err)
+	}
+	// Without the cache, the object written last.
+	s.SetModes(Modes{})
+	if b, etag, err := s.GetObject(ctx, "k", 10); string(b) != "b" || etag != e2 || err != nil {
+		t.Errorf("GetObject with no cache: %q %s %v", b, etag, err)
 	}
 }

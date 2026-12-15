@@ -51,6 +51,10 @@ type Modes struct {
 	// IgnoreBodyHash takes the bytes of a PUT or a part whatever SHA-256
 	// the request is signed with (P3 broken).
 	IgnoreBodyHash bool
+	// Cache puts a cache in front of the reads: GET, conditional GET and
+	// HEAD of a key give the object as the first read of it found it,
+	// whatever was written since (P5 broken).
+	Cache bool
 	// RatePerKey answers 429 to a write of a key written less than this
 	// before (R2 takes one write of a key a second).
 	RatePerKey time.Duration
@@ -140,6 +144,8 @@ type Store struct {
 	// not ended, by ID.
 	uploads    map[string]*upload
 	nextUpload int
+	// cached is what the reads of each key give with Modes.Cache.
+	cached map[string]*object
 }
 
 // New is an empty store.
@@ -185,6 +191,26 @@ func (s *Store) Versions(key string) []Version {
 		vs[i].Body = slices.Clone(vs[i].Body)
 	}
 	return vs
+}
+
+// lookup is the object a read of key finds: through the cache with
+// Modes.Cache.
+func (s *Store) lookup(key string) (*object, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.modes.Cache {
+		if o, ok := s.cached[key]; ok {
+			return o, true
+		}
+	}
+	o, ok := s.objects[key]
+	if ok && s.modes.Cache {
+		if s.cached == nil {
+			s.cached = map[string]*object{}
+		}
+		s.cached[key] = o
+	}
+	return o, ok
 }
 
 // Object is the object at key now.
@@ -521,9 +547,7 @@ func (s *Store) GetObject(ctx context.Context, key string, limit int64) ([]byte,
 	if err != nil {
 		return nil, "", err
 	}
-	s.mu.Lock()
-	o, ok := s.objects[key]
-	s.mu.Unlock()
+	o, ok := s.lookup(key)
 	switch {
 	case f.Action == Lose || f.Action == Late:
 		return nil, "", noAnswer("GET", key)
@@ -541,9 +565,7 @@ func (s *Store) Head(ctx context.Context, key string) (s3.Info, error) {
 	if err != nil {
 		return s3.Info{}, err
 	}
-	s.mu.Lock()
-	o, ok := s.objects[key]
-	s.mu.Unlock()
+	o, ok := s.lookup(key)
 	switch {
 	case f.Action == Lose || f.Action == Late:
 		return s3.Info{}, noAnswer("HEAD", key)

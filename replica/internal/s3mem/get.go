@@ -25,9 +25,7 @@ func (s *Store) Get(ctx context.Context, key string, off, n int64) (io.ReadClose
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	o, ok := s.objects[key]
-	s.mu.Unlock()
+	o, ok := s.lookup(key)
 	switch {
 	case f.Action == Lose || f.Action == Late:
 		return nil, noAnswer("GET", key)
@@ -54,9 +52,7 @@ func (s *Store) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limi
 	if err != nil {
 		return nil, "", false, err
 	}
-	s.mu.Lock()
-	o, ok := s.objects[key]
-	s.mu.Unlock()
+	o, ok := s.lookup(key)
 	switch {
 	case f.Action == Lose || f.Action == Late:
 		return nil, "", false, noAnswer("GET", key)
