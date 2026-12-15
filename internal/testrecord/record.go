@@ -39,16 +39,18 @@ type Record struct {
 	received map[call]int
 }
 
-// An ioCall is a call on a file under way.
+// An ioCall is a call on a file under way, as goes before its name in
+// the record (IOWatchAs).
 type ioCall struct {
 	start time.Time
 	path  string
 	op    vfs.Op
+	as    string
 }
 
 // event is c under way until now.
 func (c ioCall) event(now time.Time) event {
-	return event{from: c.start, to: now, what: callName(c.path, c.op), io: diskOp(c.op), under: true}
+	return event{from: c.start, to: now, what: c.as + callName(c.path, c.op), io: diskOp(c.op), under: true}
 }
 
 // A call is an event another process sent, known by when it began and
@@ -380,14 +382,21 @@ func (r *Record) IO(t testing.TB, dir string) {
 // until now once it ran over 5ms, and ended records each that took over
 // 5ms. Besides vfs.SetIOWatch, other code that calls files may take them.
 func (r *Record) IOWatch(dir string) (ended func(path string, op vfs.Op, start time.Time, took time.Duration), began func(path string, op vfs.Op, start time.Time)) {
+	return r.IOWatchAs(dir, "")
+}
+
+// IOWatchAs is IOWatch with as before the name of each call, such as "the
+// replicator's ", for the calls of code other than SQLite: ResetOrDiskDuring
+// and ResetOrDiskCounts take only the calls named without it.
+func (r *Record) IOWatchAs(dir, as string) (ended func(path string, op vfs.Op, start time.Time, took time.Duration), began func(path string, op vfs.Op, start time.Time)) {
 	ended = func(path string, op vfs.Op, start time.Time, took time.Duration) {
 		if !strings.HasPrefix(path, dir) {
 			return
 		}
 		r.mu.Lock()
-		delete(r.running, ioCall{start, path, op})
+		delete(r.running, ioCall{start, path, op, as})
 		r.mu.Unlock()
-		r.addIO(dir, path, op, start, took)
+		r.addIOAs(dir, as, path, op, start, took)
 	}
 	began = func(path string, op vfs.Op, start time.Time) {
 		if !strings.HasPrefix(path, dir) {
@@ -397,7 +406,7 @@ func (r *Record) IOWatch(dir string) (ended func(path string, op vfs.Op, start t
 		if r.running == nil {
 			r.running = map[ioCall]struct{}{}
 		}
-		r.running[ioCall{start, path, op}] = struct{}{}
+		r.running[ioCall{start, path, op, as}] = struct{}{}
 		r.mu.Unlock()
 	}
 	return ended, began
@@ -418,11 +427,16 @@ func diskOp(op vfs.Op) bool {
 
 // addIO records a call of IO.
 func (r *Record) addIO(dir, file string, op vfs.Op, start time.Time, took time.Duration) {
+	r.addIOAs(dir, "", file, op, start, took)
+}
+
+// addIOAs records a call of IOWatchAs.
+func (r *Record) addIOAs(dir, as, file string, op vfs.Op, start time.Time, took time.Duration) {
 	if took <= 5*time.Millisecond || !strings.HasPrefix(file, dir) {
 		return
 	}
 	r.mu.Lock()
-	r.events = append(r.events, event{from: start, to: start.Add(took), what: callName(file, op), io: diskOp(op)})
+	r.events = append(r.events, event{from: start, to: start.Add(took), what: as + callName(file, op), io: diskOp(op)})
 	r.mu.Unlock()
 }
 
@@ -540,14 +554,56 @@ func (r *Record) Receive(line string) bool {
 	return true
 }
 
-// ResetOrSyncDuring is how much of the time from from to to the race
-// detector held the process as it reset its memory (Beat), or a sync over
-// 5ms of one of the files of IO named ran, each moment counted once. names
-// are base names, such as "app.db" and "app.db-wal".
-func (r *Record) ResetOrSyncDuring(from, to time.Time, names ...string) time.Duration {
-	syncs := map[string]bool{}
-	for _, n := range names {
-		syncs[callName(n, vfs.OpSync)] = true
+// ResetOrDiskDuring is how much of the time from from to to the race
+// detector held the process as it reset its memory (Beat), or a read, write
+// or sync over 5ms of one of the files of IO named ran, each moment counted
+// once. names are base names, such as "app.db" and "app.db-wal". The calls
+// of IOWatchAs with a name of their own before are not taken.
+func (r *Record) ResetOrDiskDuring(from, to time.Time, names ...string) time.Duration {
+	calls := diskCalls(names)
+	return r.during(from, to, func(e event) bool { return e.reset || calls[e.what] != "" })
+}
+
+// DiskCounts counts what ResetOrDiskCounts found: the resets of the race
+// detector, and the reads, writes and syncs over 5ms of the files named.
+type DiskCounts struct{ Resets, Reads, Writes, Syncs int }
+
+func (c DiskCounts) String() string {
+	return fmt.Sprintf("%d resets, %d reads, %d writes, %d syncs", c.Resets, c.Reads, c.Writes, c.Syncs)
+}
+
+// ResetOrDiskCounts counts the events ResetOrDiskDuring takes that overlap
+// from to to.
+func (r *Record) ResetOrDiskCounts(from, to time.Time, names ...string) DiskCounts {
+	calls := diskCalls(names)
+	var c DiskCounts
+	for _, e := range r.all(time.Now()) {
+		if !e.to.After(from) || !e.from.Before(to) {
+			continue
+		}
+		if e.reset {
+			c.Resets++
+		}
+		switch calls[e.what] {
+		case "read":
+			c.Reads++
+		case "write":
+			c.Writes++
+		case "sync":
+			c.Syncs++
+		}
 	}
-	return r.during(from, to, func(e event) bool { return e.reset || syncs[e.what] })
+	return c
+}
+
+// diskCalls gives the name of each read, write and sync of the files names
+// (base names) the record has, with the kind of call it is.
+func diskCalls(names []string) map[string]string {
+	calls := map[string]string{}
+	for _, n := range names {
+		for _, op := range []vfs.Op{vfs.OpRead, vfs.OpWrite, vfs.OpSync} {
+			calls[callName(n, op)] = opNames[op]
+		}
+	}
+	return calls
 }

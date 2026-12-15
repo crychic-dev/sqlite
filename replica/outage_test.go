@@ -47,7 +47,7 @@ func dirSize(t *testing.T, dir string) int64 {
 
 // While the store is down under writes, the writes take as long as before
 // (not counting the time the race detector holds every thread, nor the
-// syncs of the database and its WAL over 5ms),
+// reads, writes and syncs of the database and its WAL over 5ms),
 // the WAL and the staging folder stay bounded, requests back off, and once
 // the store is back the replica restores to the database.
 func TestOutage(t *testing.T) {
@@ -80,7 +80,9 @@ func TestOutage(t *testing.T) {
 	}
 	name := filepath.Join(t.TempDir(), "x.db")
 	rec.IO(t, filepath.Dir(name))
-	capture.SetIOWatch(rec.IOWatch(filepath.Dir(name)))
+	// The calls of the capturer on the files are its own, not SQLite's:
+	// they stay in the time of a commit.
+	capture.SetIOWatch(rec.IOWatchAs(filepath.Dir(name), "the capturer's "))
 	t.Cleanup(func() { capture.SetIOWatch(nil, nil) })
 	r := newReplica(t, name, cfg)
 	db := openDB(t, name)
@@ -196,15 +198,48 @@ func TestOutage(t *testing.T) {
 	// does so after a number of synchronizing events of the process, so the
 	// 3s of the outage, three times as long as the 1s before it and with more
 	// commits, get more of them. Without the race detector, there are none.
-	// Nor the syncs over 5ms of the database and its WAL, which a commit or
-	// a checkpoint makes with the store up or down: how long one takes is
-	// the disk's (the slowest commits of a run on linux/arm64 each waited
-	// for one of 11ms to 16ms, and nothing else over 5ms). The staging
-	// writes as much with the store down as up, and its calls over 5ms stay
-	// in the time of a commit, as do the waits for its locks.
+	// Nor the reads, writes and syncs over 5ms that SQLite makes of the
+	// database and its WAL, as a commit or a checkpoint does with the store
+	// up or down: how long one takes is the disk's. A sync waits for the
+	// disk (the slowest commits of a run on linux/arm64 each waited for one
+	// of 11ms to 16ms, and nothing else over 5ms). A read or a write of a
+	// page that is in memory waits for the journal of the file system: on
+	// ext4 under relatime, the read of page 1 as a write transaction begins
+	// updates the access time of the WAL, which its writes keep older than
+	// the time it was changed, and that update waits until the journal
+	// commit that holds the inode has written it, a commit that any fsync on
+	// the file system starts and that lasts as long as that fsync (kernel
+	// stacks on linux/amd64 showed such reads in touch_atime, waiting in
+	// do_get_write_access, for up to 273ms). O_NOATIME only moves the wait to
+	// the write that follows, which updates the time the WAL was changed.
+	// The staging writes as much with the store down as up, and its own
+	// calls over 5ms stay in the time of a commit, as do the waits for its
+	// locks. The record of a commit past the bound still says what was taken
+	// out, and the log says how many of each there were in each phase.
 	base := filepath.Base(name)
 	bare := func(c commit) time.Duration {
-		return c.d - rec.ResetOrSyncDuring(c.start, c.start.Add(c.d), base, base+"-wal")
+		return c.d - rec.ResetOrDiskDuring(c.start, c.start.Add(c.d), base, base+"-wal")
+	}
+	// taken is what bare takes out of the commits of phase p: how many
+	// commits it changes, and the events it takes in the time they ran.
+	taken := func(p int) string {
+		cs := took[p]
+		if len(cs) == 0 {
+			return "nothing"
+		}
+		from, to, n := cs[0].start, cs[0].start, 0
+		for _, c := range cs {
+			if c.start.Before(from) {
+				from = c.start
+			}
+			if end := c.start.Add(c.d); end.After(to) {
+				to = end
+			}
+			if bare(c) < c.d {
+				n++
+			}
+		}
+		return fmt.Sprintf("%d commits, %v", n, rec.ResetOrDiskCounts(from, to, base, base+"-wal"))
 	}
 	whole := func(c commit) time.Duration { return c.d }
 	p99 := func(p int, of func(commit) time.Duration) time.Duration {
@@ -215,18 +250,18 @@ func TestOutage(t *testing.T) {
 		slices.Sort(d)
 		return d[len(d)*99/100]
 	}
-	t.Logf("p99 of a commit: %v up (%d), %v in the first 3s down (%d), %v back (%d); %d requests in those 3s, %d commits down after them until staging stopped; without the resets of the race detector and the syncs of the database over 5ms: %v up, %v down",
-		p99(0, whole), len(took[0]), p99(1, whole), len(took[1]), p99(2, whole), len(took[2]), requests, len(took[3]), p99(0, bare), p99(1, bare))
+	t.Logf("p99 of a commit: %v up (%d), %v in the first 3s down (%d), %v back (%d); %d requests in those 3s, %d commits down after them until staging stopped; without the resets of the race detector and the reads, writes and syncs of the database over 5ms: %v up (taken out of %s), %v down (taken out of %s)",
+		p99(0, whole), len(took[0]), p99(1, whole), len(took[1]), p99(2, whole), len(took[2]), requests, len(took[3]), p99(0, bare), taken(0), p99(1, bare), taken(1))
 	if bound := 3*p99(0, bare) + 5*time.Millisecond; p99(1, bare) > bound {
 		rec.Pauses(began)
 		slow := slices.Clone(took[1])
 		slices.SortFunc(slow, func(a, b commit) int { return cmp.Compare(bare(b), bare(a)) })
 		var b strings.Builder
 		for _, c := range slow[:min(len(slow), 8)] {
-			fmt.Fprintf(&b, "\na commit %s into the outage took %s, %s without resets and syncs, during which:\n%s",
+			fmt.Fprintf(&b, "\na commit %s into the outage took %s, %s without resets and calls of the database, during which:\n%s",
 				testrecord.MS(c.start.Sub(down)), testrecord.MS(c.d), testrecord.MS(bare(c)), rec.During(c.start, c.start.Add(c.d)))
 		}
-		t.Fatalf("p99 of a commit without the resets of the race detector and the syncs of the database over 5ms: %v with the store down, %v up, over %v. The slowest down:%s", p99(1, bare), p99(0, bare), bound, b.String())
+		t.Fatalf("p99 of a commit without the resets of the race detector and the reads, writes and syncs of the database over 5ms: %v with the store down (taken out of %s), %v up (taken out of %s), over %v. The slowest down:%s", p99(1, bare), taken(1), p99(0, bare), taken(0), bound, b.String())
 	}
 	// Back: a Sync uploads what was staged, then the full copy that follows
 	// it, while the uploads in the background still wait to try again.
