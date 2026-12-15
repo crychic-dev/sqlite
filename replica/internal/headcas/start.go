@@ -168,8 +168,8 @@ const retryWait = time.Second
 // its way, and writes the head two. It writes nothing to the bucket when
 // it refuses: ErrOtherWriter, ErrDiverged, ErrHeadMissing, ErrBroken.
 // After the head one it stops with ErrTakenOver when another writer
-// moved the head on. It goes on sending a write that had no answer until
-// ctx is done.
+// moved the head on. A write of the head or the fence with no answer is
+// sent again, at most startTries times in all, and then the start fails.
 func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create) (*Started, error) {
 	if err := cfg.defaults(); err != nil {
 		return nil, err
@@ -504,12 +504,13 @@ func (s *starter) newReplica(ctx context.Context) (*Started, []byte, string, err
 // sendCreate sends the write that makes the head, pending[0], with
 // If-None-Match, until it is known: made by it (a Started when this
 // process made it, the head for step 4 when a process before did), or
-// another head for step 4.
+// another head for step 4. With no answer and no head read, it is sent
+// at most startTries times, and the start fails.
 func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, error) {
 	c := s.c
 	raw := c.pending[0].raw
-	for first := true; ; first = false {
-		if !first {
+	for try := 1; ; try++ {
+		if try > 1 {
 			if err := c.cfg.Sleep(ctx, max(c.Hmin(), retryWait)); err != nil {
 				return nil, nil, "", err
 			}
@@ -540,6 +541,9 @@ func (s *starter) sendCreate(ctx context.Context) (*Started, []byte, string, err
 			// Not made yet, or not known: the same bytes again.
 			if ctx.Err() != nil {
 				return nil, nil, "", fmt.Errorf("%w, and reading the head: %w", err, gerr)
+			}
+			if try == startTries {
+				return nil, nil, "", fmt.Errorf("headcas: the write that makes the head, sent %d times: %w", startTries, err)
 			}
 			continue
 		case bytes.Equal(got, raw):
