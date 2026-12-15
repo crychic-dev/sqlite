@@ -946,6 +946,61 @@ func hexSum(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
+// PutBytes sends the bytes it is given in one PUT, signed with the
+// SHA-256 the caller gives, which it does not compute again: a store
+// that checks it refuses bytes that are not those. It needs the SHA-256,
+// and takes no more than a part. Each try sends the same bytes.
+func TestPutBytes(t *testing.T) {
+	rc := &recorder{}
+	c := rc.client(t)
+	c.retryWait = time.Millisecond
+	ctx := context.Background()
+	b := []byte("0123456789")
+	sum := sha256.Sum256(b)
+	if _, err := c.PutBytes(ctx, "k", b, PutOptions{SHA256: &sum}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rc.take(), []string{"put " + hexSum(b) + " 0123456789"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	// Taken as it is given.
+	other := sha256.Sum256([]byte("other"))
+	if _, err := c.PutBytes(ctx, "k", b, PutOptions{SHA256: &other}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rc.take(), []string{"put " + hexSum([]byte("other")) + " 0123456789"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	// Sent again after a 503, the same bytes.
+	rc.fail = map[string]int{"put": http.StatusServiceUnavailable}
+	if _, err := c.PutBytes(ctx, "k", b, PutOptions{SHA256: &sum}); err == nil {
+		t.Fatal("PutBytes after 503s: no error")
+	}
+	for _, s := range rc.take() {
+		if s != "put "+hexSum(b)+" 0123456789" {
+			t.Errorf("sent again: %q", s)
+		}
+	}
+	rc.fail = nil
+	for _, tc := range []struct {
+		name     string
+		partSize int64
+		opt      PutOptions
+	}{
+		{"no SHA-256", 64 << 20, PutOptions{}},
+		{"multipart", 64 << 20, PutOptions{SHA256: &sum, Multipart: true}},
+		{"larger than a part", 4, PutOptions{SHA256: &sum}},
+	} {
+		c.partSize = tc.partSize
+		if _, err := c.PutBytes(ctx, "k", b, tc.opt); err == nil {
+			t.Errorf("%s: no error", tc.name)
+		}
+		if s := rc.take(); len(s) > 0 {
+			t.Errorf("%s: sent %q", tc.name, s)
+		}
+	}
+}
+
 // With the SHA-256 of the whole object given, a multipart upload hashes
 // each part from the bytes it reads, never from a Summed body, adds them
 // to the SHA-256 of the whole, and aborts before the completion when it

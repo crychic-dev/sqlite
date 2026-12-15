@@ -478,11 +478,28 @@ func TestGetIfNoneMatch(t *testing.T) {
 	}
 }
 
-// A multipart upload whose bytes are not of the SHA-256 of the whole is
-// aborted, and leaves no object.
+// PutBytes signs with the SHA-256 it is given: the store refuses bytes
+// that are not of it, and a multipart upload whose bytes are not of the
+// SHA-256 of the whole is aborted. Neither leaves an object.
 func TestPutBodyHash(t *testing.T) {
 	c, prefix := testStore(t)
 	ctx := context.Background()
+	b := []byte("0123456789")
+	sum := sha256.Sum256(b)
+	if _, err := c.PutBytes(ctx, prefix+"right", b, PutOptions{SHA256: &sum}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := get(t, c, prefix+"right", 0, -1); err != nil || !bytes.Equal(got, b) {
+		t.Fatalf("read back %q, %v", got, err)
+	}
+	wrong := sum
+	wrong[0] ^= 1
+	if _, err := c.PutBytes(ctx, prefix+"wrong", b, PutOptions{SHA256: &wrong}); err == nil {
+		t.Fatal("PutBytes of a wrong SHA-256: taken")
+	}
+	if _, err := get(t, c, prefix+"wrong", 0, -1); !errors.Is(err, ErrNotFound) {
+		t.Errorf("after a wrong SHA-256: %v, want ErrNotFound", err)
+	}
 	big := randomBytes(6 << 20)
 	whole := sha256.Sum256(big)
 	whole[0] ^= 1

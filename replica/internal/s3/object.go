@@ -52,7 +52,8 @@ type PutOptions struct {
 	// ErrBodyChanged before the request that makes the object when they are
 	// not of it: one PUT is not sent, and a multipart upload is aborted
 	// before its completion. The store refuses a part whose bytes changed
-	// between their hash and their send (they are read twice).
+	// between their hash and their send (they are read twice). PutBytes
+	// takes it as the SHA-256 of its bytes, and needs it.
 	SHA256 *[sha256.Size]byte
 }
 
@@ -138,6 +139,40 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, si
 	etag = resp.Header.Get("ETag")
 	done(resp)
 	return etag, nil
+}
+
+// PutBytes writes b, held in memory, as the object at key in one PUT. The
+// request is signed with opt.SHA256, which must be set: the SHA-256 the
+// caller computed of these bytes when it checked them. b is not hashed
+// again, and each try sends b as it is, so the object is the bytes the
+// caller checked even on a store that does not check the SHA-256 of a
+// body. b must not change during the call. One larger than a part is
+// refused: it goes up in parts with PutObject.
+func (c *Client) PutBytes(ctx context.Context, key string, b []byte, opt PutOptions) (etag string, err error) {
+	switch {
+	case opt.SHA256 == nil:
+		return "", fmt.Errorf("s3: PUT %s: PutBytes with no SHA-256", key)
+	case opt.Multipart || int64(len(b)) > c.partSize:
+		return "", fmt.Errorf("s3: PUT %s: PutBytes of %d bytes in parts", key, len(b))
+	}
+	return c.PutObject(ctx, key, summedBytes{bytes.NewReader(b), *opt.SHA256, int64(len(b))}, int64(len(b)), opt.trusted())
+}
+
+// summedBytes is bytes in memory whose SHA-256 the caller gave.
+type summedBytes struct {
+	*bytes.Reader
+	sum  [sha256.Size]byte
+	size int64
+}
+
+func (s summedBytes) SHA256(off, n int64) ([sha256.Size]byte, bool) {
+	return s.sum, off == 0 && n == s.size
+}
+
+// trusted is o without SHA256, which PutBytes signs with as it is given.
+func (o PutOptions) trusted() PutOptions {
+	o.SHA256 = nil
+	return o
 }
 
 // putParts writes the object in parts: at most 10000, of partSize or more.
