@@ -35,9 +35,10 @@ var (
 	// not reach the end with the metadata alone, or the version names no
 	// snapshot.
 	ErrNotRestorable = errors.New("history: the version does not restore")
-	// ErrAppend: level 0 files were added other than at the end of the run
-	// of the epoch, or the files appended do not follow the end.
-	ErrAppend = errors.New("history: level 0 files added out of place")
+	// ErrAppend: log objects taken in other than after the end, onto the
+	// run of the epoch, or by the head one and two of a start, or that do
+	// not follow the history.
+	ErrAppend = errors.New("history: log objects taken in out of place")
 	// ErrNameMerged: a merged file named that is not of this epoch, does
 	// not start at a known state, or does not hold files the version
 	// before names.
@@ -120,8 +121,11 @@ type Rules struct {
 	// so the writer knows every key its epoch dropped, and a key of an
 	// older epoch is never new.
 	Dropped func(Key) bool
-	// Appended is the level 0 files next appends after the end of prev, in
-	// order, as the writer staged them: none when the end does not move.
+	// Appended is the log objects next takes in after the end of prev, one
+	// for each sequence number up to the end of next, in order: the data
+	// objects this epoch counted, the tail (a head one), or what S7 adopted
+	// and the fence of the epoch (a head two). None when the end does not
+	// move.
 	Appended []Appended
 }
 
