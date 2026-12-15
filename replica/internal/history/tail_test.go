@@ -41,6 +41,12 @@ func logFence(seq, epoch, txid uint64) LogObject {
 
 func logMissing(seq uint64) LogObject { return LogObject{Seq: seq, Missing: true} }
 
+// readWhole is o read whole: the SHA-256 of its bytes is its sha256.
+func readWhole(o LogObject) LogObject {
+	o.Read = o.SHA256
+	return o
+}
+
 func TestCheckTail(t *testing.T) {
 	h := tailHead()
 	end := h.End
@@ -92,6 +98,12 @@ func TestCheckTail(t *testing.T) {
 			name:    "only fences",
 			objects: []LogObject{logFence(206, 2, 200), logFence(207, 2, 200), logFence(208, 3, 200), logMissing(209)},
 			budget:  10, end: Point{Seq: 208, TXID: 200, State: st(200), Time: 200_000}, data: end, missing: 209, seqs: []uint64{206, 207, 208},
+		},
+		{
+			// Objects read whole, whose bytes are of their sha256.
+			name:    "read whole",
+			objects: []LogObject{readWhole(logData(206, 201, 201_000)), readWhole(logFence(207, 3, 201)), logMissing(208)},
+			budget:  10, end: at(207, 201, 201_000), data: at(206, 201, 201_000), missing: 208, seqs: []uint64{206, 207},
 		},
 		{
 			// The 404 is the last key the budget reads.
@@ -150,6 +162,8 @@ func TestCheckTail(t *testing.T) {
 	badPost.Data.PageSize = 1000
 	badPre := logData(207, 202, 202_000)
 	badPre.Data.Pre = lsr.State{PageSize: 100}
+	wrongBytes := logData(207, 202, 202_000)
+	wrongBytes.Read = Digest{1}
 	fenceState := logFence(207, 3, 201)
 	fenceState.Fence.State = st(7)
 	broken := []struct {
@@ -164,6 +178,7 @@ func TestCheckTail(t *testing.T) {
 		{"other replica", other, 207},
 		{"two TXIDs", two, 207},
 		{"no sha256", noSum, 207},
+		{"bytes not of their sha256", wrongBytes, 207},
 		{"page size changed, not full", pageSize, 207},
 		{"bad state after", badPost, 207},
 		{"bad state before", badPre, 207},

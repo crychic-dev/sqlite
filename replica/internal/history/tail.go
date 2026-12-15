@@ -51,6 +51,8 @@ type Fence struct {
 // data object (Data, the header of its file, and PostSum, the sum after it
 // from its trailer), a fence, or, with none of them, an object that is not
 // a log object. SHA256 is its metadata sha256, zero when it has none.
+// Read is the SHA-256 of its bytes when the reader read it whole, zero
+// when it read only its ends.
 type LogObject struct {
 	Seq     uint64
 	Missing bool
@@ -58,6 +60,7 @@ type LogObject struct {
 	PostSum lsr.Hash
 	Fence   *Fence
 	SHA256  Digest
+	Read    Digest
 }
 
 // TailObject is an object of a tail. Of a data object: its TXID, the state
@@ -113,6 +116,8 @@ func (h Head) CheckTail(objects []LogObject, budget int) (Tail, error) {
 			return t, nil
 		case o.SHA256 == Digest{}:
 			return bad("no sha256")
+		case o.Read != Digest{} && o.Read != o.SHA256:
+			return bad("sha256 %x, its bytes %x", o.SHA256, o.Read)
 		}
 		cur := t.End
 		switch {
