@@ -493,13 +493,19 @@ func TestCheckAppended(t *testing.T) {
 	cases := map[string]func(fs []Appended){
 		"gap":          func(fs []Appended) { fs[1].Header.MinTXID, fs[1].Header.MaxTXID = 203, 203 },
 		"many TXIDs":   func(fs []Appended) { fs[0].Header.MaxTXID = 202 },
-		"pre":          func(fs []Appended) { fs[1].Header.Pre = st(7) },
+		"pre":          func(fs []Appended) { fs[2].Header.Pre = st(7) },
 		"first pre":    func(fs []Appended) { fs[0].Header.Pre = st(7) },
 		"last post":    func(fs []Appended) { fs[2].Post = st(7) },
 		"last time":    func(fs []Appended) { fs[2].Header.Time++ },
 		"replica":      func(fs []Appended) { fs[0].Header.Replica = ID{1} },
 		"full no mark": func(fs []Appended) { fs[0].Header.Full = true },
 		"mark no full": func(fs []Appended) { fs[1].Header.Full = false },
+	}
+	// A full file holds every page: it applies to any state (I2).
+	anyPre := slices.Clone(good)
+	anyPre[1].Header.Pre = st(7)
+	if err := checkAppended(prev.Head, next.Head, anyPre); err != nil {
+		t.Errorf("a full file from another state: %v", err)
 	}
 	for name, change := range cases {
 		fs := slices.Clone(good)

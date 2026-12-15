@@ -619,51 +619,62 @@ func (m Meta) checkRestorable(plan func() *planner) error {
 	return nil
 }
 
-// Appended is a level 0 file a version appends, as the writer staged it:
-// its header and the state after it.
+// Appended is a log object a version takes in after the end of the one
+// before, as the writer has it: a data object (Header, its header, and
+// Post, the state after it) or a fence (Fence).
 type Appended struct {
 	Header lsr.Header
 	Post   lsr.State
+	Fence  *Fence
 }
 
-// checkAppended checks the level 0 files next appends to prev, which the
-// writer gives in Rules.Appended: one file for each TXID after the end of prev up to the end
-// of next, each of this replica, each from the state the one before left,
-// the first from the end of prev, the last to the end of next at its time,
-// a full mark before each full file and no other, and each mark from the
-// end of prev to the end of next in the state the files give there.
+// checkAppended checks the log objects next takes in after the end of
+// prev, which the writer gives in Rules.Appended, one for each sequence
+// number from the end of prev to the end of next. In a version of the
+// epoch of prev whose run is closed they are data objects this epoch
+// counted (design 9.1 (a)): they follow the history one after the other
+// (take), the end of next is the last of them, a full one has a full mark
+// before it and no other one has, and each mark among them is in the
+// state they give there. None go on an open run (take). A new epoch takes
+// none (checkEpoch).
 func (p *pair) checkAppended() error {
 	return checkAppended(p.prev.Head, p.next.Head, p.rules.Appended)
 }
 
-func checkAppended(prev, next Head, files []Appended) error {
-	if next.End.TXID < prev.End.TXID || uint64(len(files)) != next.End.TXID-prev.End.TXID {
-		return fmt.Errorf("%w: %d files from %d to %d", ErrAppend, len(files), prev.End.TXID, next.End.TXID)
+func checkAppended(prev, next Head, objs []Appended) error {
+	if next.Epoch != prev.Epoch {
+		if len(objs) > 0 {
+			return fmt.Errorf("%w: %d log objects taken by a new epoch", ErrAppend, len(objs))
+		}
+		return nil
+	}
+	for i, o := range objs {
+		if o.Fence != nil {
+			return fmt.Errorf("%w: a fence at sequence number %d in epoch %d, which began", ErrAppend, prev.End.Seq+1+uint64(i), next.Epoch)
+		}
+	}
+	x, err := take(prev, objs)
+	if err != nil {
+		return err
+	}
+	if x.End != next.End {
+		return fmt.Errorf("%w: %d log objects end at %+v, the end is %+v", ErrAppend, len(objs), x.End, next.End)
 	}
 	marks := map[uint64]Mark{}
 	for _, k := range next.Marks {
 		marks[k.TXID] = k
 	}
 	state := prev.End.State
-	for i, f := range files {
-		h := f.Header
-		t := prev.End.TXID + 1 + uint64(i)
+	for _, o := range objs {
+		h := o.Header
+		t := h.MinTXID
 		switch {
-		case h.Replica != next.Replica:
-			return fmt.Errorf("%w: file %d of replica %v", ErrAppend, t, ID(h.Replica))
-		case h.MinTXID != t || h.MaxTXID != t:
-			return fmt.Errorf("%w: file of TXIDs %d to %d, want %d", ErrAppend, h.MinTXID, h.MaxTXID, t)
-		case h.Pre != state:
-			return fmt.Errorf("%w: file %d from %v, the state before is %v", ErrAppend, t, h.Pre, state)
 		case h.Full != marks[t-1].Full:
 			return fmt.Errorf("%w: file %d full %v, with a full mark before it %v", ErrAppend, t, h.Full, marks[t-1].Full)
 		case marks[t-1] != (Mark{}) && marks[t-1].State != state:
 			return fmt.Errorf("%w: the mark at %d in state %v, the files give %v", ErrAppend, t-1, marks[t-1].State, state)
 		}
-		state = f.Post
-	}
-	if n := len(files); n > 0 && (state != next.End.State || files[n-1].Header.Time != next.End.Time) {
-		return fmt.Errorf("%w: the files end in %v at %d, the end is %v at %d", ErrAppend, state, files[n-1].Header.Time, next.End.State, next.End.Time)
+		state = o.Post
 	}
 	return nil
 }
