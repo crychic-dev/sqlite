@@ -750,3 +750,91 @@ func TestAsideDirectoryPowerLoss(t *testing.T) {
 		t.Errorf("after the last move, want syncs of %s and %s: %v", dir, parent, ops)
 	}
 }
+
+// A RemoveLocal that goes on from a note reads the note under the lock of
+// the staging: another RemoveLocal may have ended the move meanwhile, and
+// a program made a new database at the path and committed to it. The
+// note is gone then, and the new database is judged, never moved by the
+// old note (design 5.12, item 50).
+func TestRemoveResumeReadsIntentUnderLock(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (4)")
+	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opened := sqliteName(t, name)
+	stop := errors.New("stopped")
+	movingHook = func(f string) error {
+		if f == opened+"-replica" {
+			return stop
+		}
+		return nil
+	}
+	first, err := removeLocal(context.Background(), name, cfg.store())
+	movingHook = nil
+	if !errors.Is(err, stop) {
+		t.Fatalf("RemoveLocal stopped: %q %v", first, err)
+	}
+	intentHook = func() {
+		intentHook = nil
+		// Another RemoveLocal ends the move, then a program makes a new
+		// database at the path.
+		if again, err := removeLocal(context.Background(), name, cfg.store()); err != nil || again != first {
+			t.Errorf("the other RemoveLocal: %q %v", again, err)
+		}
+		outside(t, name, "CREATE TABLE n(x)", "INSERT INTO n VALUES (7)")
+	}
+	defer func() { intentHook = nil }()
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.MovedTo == first || rm.Why == nil {
+		t.Fatalf("RemoveLocal: %+v %v, want the new database judged and moved into a folder of its own", rm, err)
+	}
+	if got := dump(t, filepath.Join(rm.MovedTo, filepath.Base(opened))); !strings.Contains(got, "n 37") {
+		t.Fatalf("moved aside:\n%s", got)
+	}
+	if got := dump(t, filepath.Join(first, filepath.Base(opened))); !strings.Contains(got, "t 34") {
+		t.Fatalf("the first move:\n%s", got)
+	}
+}
+
+// While a RemoveLocal that goes on from its note opens the database, its
+// allowance is for its own connection: another connection of the process
+// that opens the database then is refused, so nothing it commits goes
+// away with the database (design 5.12, item 50).
+func TestRemoveResumeAllowOpenConcurrent(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (4)")
+	opened := sqliteName(t, name)
+	stop := errors.New("stopped")
+	movingHook = func(f string) error {
+		if f == opened {
+			return stop
+		}
+		return nil
+	}
+	_, err := removeLocal(context.Background(), name, cfg.store())
+	movingHook = nil
+	if !errors.Is(err, stop) {
+		t.Fatalf("RemoveLocal stopped: %v", err)
+	}
+	var otherErr error
+	allowHook = func() {
+		allowHook = nil
+		db, err := sql.Open("sqlite", name)
+		if err != nil {
+			otherErr = err
+			return
+		}
+		defer db.Close()
+		_, otherErr = db.Exec("INSERT INTO t VALUES (5)")
+	}
+	defer func() { allowHook = nil }()
+	if _, err := removeLocal(context.Background(), name, cfg.store()); err != nil {
+		t.Fatal(err)
+	}
+	if otherErr == nil || !strings.Contains(otherErr.Error(), "RemoveLocal") {
+		t.Fatalf("a commit of another connection while RemoveLocal opened the database: %v", otherErr)
+	}
+}

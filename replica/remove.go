@@ -94,12 +94,13 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	if name, err = resolvedName(name); err != nil {
 		return Removal{}, err
 	}
-	dir, moving, err := readIntent(name)
-	if err != nil {
+	if _, moving, err := readIntent(name); err != nil {
 		return Removal{}, err
-	}
-	if !moving && len(localFiles(name)) == 0 {
+	} else if !moving && len(localFiles(name)) == 0 {
 		return Removal{}, nil
+	}
+	if intentHook != nil {
+		intentHook()
 	}
 	// No process replicates the database or opens it until the end.
 	lk, err := capture.TryLockStaging(name)
@@ -108,12 +109,28 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	} else if err != nil {
 		return Removal{}, err
 	}
+	// The note is read under the lock: another RemoveLocal may have ended
+	// the move since the look above, and a program made a new database at
+	// the path. That one is judged, never moved by the note of the move
+	// before.
+	dir, moving, err := readIntent(name)
+	if err != nil {
+		lk.Unlock()
+		return Removal{}, err
+	}
+	if !moving && !hasLocal(name) {
+		lk.Unlock()
+		return Removal{}, nil
+	}
 	var db *csqlite.Conn
 	if _, err := os.Lstat(name); err == nil {
 		// The note of a move that stopped keeps every other open out.
-		allow := replhook.AllowOpen(name)
-		db, err = lockDB(name)
-		allow()
+		allow, done := replhook.AllowOpen(name)
+		if allowHook != nil {
+			allowHook()
+		}
+		db, err = lockDB(name, allow)
+		done()
 		if err != nil {
 			lk.Unlock()
 			return Removal{}, err
@@ -263,12 +280,24 @@ func localFiles(name string) []string {
 	return there
 }
 
+// hasLocal says files of the database name are there, but for a staging
+// folder that holds only the locks RemoveLocal itself takes.
+func hasLocal(name string) bool {
+	for _, f := range localFiles(name) {
+		if f != name+"-replica" || !onlyLocks(f) {
+			return true
+		}
+	}
+	return false
+}
+
 // lockDB opens the database name and holds its exclusive lock until the
 // connection closes, so that no connection of any process reads or writes
 // it meanwhile. It fails while a connection has the database open: in WAL
-// mode an idle connection holds a shared lock.
-func lockDB(name string) (*csqlite.Conn, error) {
-	c, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+// mode an idle connection holds a shared lock. allow, of AllowOpen, lets
+// this connection alone open it while the note of RemoveLocal is there.
+func lockDB(name string, allow any) (*csqlite.Conn, error) {
+	c, err := csqlite.OpenAllowed(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "", allow)
 	if err != nil {
 		return nil, err
 	}
@@ -415,6 +444,10 @@ var (
 	movingHook    func(string) error
 	// noDBHook runs once RemoveLocal found no database file.
 	noDBHook func()
+	// intentHook runs before RemoveLocal takes the lock of the staging,
+	// and allowHook once it let itself open the database, before it opens
+	// it.
+	intentHook, allowHook func()
 )
 
 // intentName is the file that holds the folder a move aside of the

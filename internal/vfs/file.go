@@ -76,6 +76,8 @@ type File struct {
 	// refused is why LockGuard refused its last lock, until Refused takes it.
 	guarded bool
 	refused error
+	// allow is OpenOptions.Allow, for LockGuard.
+	allow any
 	// onWriteLock runs once the File took WAL_WRITE_LOCK (SetOnWriteLock).
 	onWriteLock func() error
 	// onRestart runs before the File asks to start the WAL over
@@ -100,7 +102,7 @@ func OpenWith(name string, flags int, o OpenOptions) (f *File, outFlags int, rc 
 	// A new journal or WAL: its directory entry is synced on the first Sync.
 	isNewJrnl := isCreate && (eType == OpenSuperJournal || eType == OpenMainJournal || eType == OpenWAL)
 
-	f = &File{fd: -1, path: name, noLock: eType != OpenMainDB, roShm: o.ReadOnlyShm}
+	f = &File{fd: -1, path: name, noLock: eType != OpenMainDB, roShm: o.ReadOnlyShm, allow: o.Allow}
 
 	fileName := name
 	if name == "" {

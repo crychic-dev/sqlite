@@ -107,6 +107,9 @@ type stack struct {
 	// of the connection, until the error of that open is made (errOf). Only
 	// the goroutine that runs the C touches it.
 	refused error
+	// allow is what the files of the connection are opened with for
+	// vfs.OpenGuard and vfs.LockGuard (OpenAllowed), nil for none.
+	allow any
 	// auth is the authorizer of the program (Conn.SetAuthorizer). authErr
 	// is the error or panic of its last denial in the call that runs, nil
 	// when that denial was a plain DENY, and authFunc says the denial was
@@ -164,6 +167,15 @@ func openRefused(sp uintptr, err error) {
 	if v, ok := stacks.Load(stackBase(sp)); ok {
 		v.(*stack).refused = err
 	}
+}
+
+// allowOf is what the files of the connection on the stack of sp are
+// opened with for the guards of package vfs (OpenAllowed).
+func allowOf(sp uintptr) any {
+	if v, ok := stacks.Load(stackBase(sp)); ok {
+		return v.(*stack).allow
+	}
+	return nil
 }
 
 // fileClosed notes that SQLite closed the file of handle h.

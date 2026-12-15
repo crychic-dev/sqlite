@@ -445,9 +445,14 @@ func TestOpenWhileRemoving(t *testing.T) {
 	if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a database was made at the path: %v", err)
 	}
-	allow := replhook.AllowOpen(name)
-	c, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
-	allow()
+	allow, done := replhook.AllowOpen(name)
+	// Only the connection given the ticket passes.
+	if c, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, ""); err == nil {
+		c.Close()
+		t.Fatal("a connection with no ticket opened while AllowOpen let one in")
+	}
+	c, err := csqlite.OpenAllowed(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "", allow)
+	done()
 	if err != nil {
 		t.Fatalf("AllowOpen: %v", err)
 	}
