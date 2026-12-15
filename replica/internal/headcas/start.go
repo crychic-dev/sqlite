@@ -81,10 +81,11 @@ type Local struct {
 	// a staged file or a kept one, has the bytes of SHA-256 sum. Nil holds
 	// none.
 	Held func(replica history.ID, sum history.Digest) bool
-	// TakeOver, when not nil, runs once table two gave a takeover at S4,
-	// before the head one is written: the staged files that are not of the
-	// database the disk takes go aside first (design 5.3, S6). Its error
-	// stops the start.
+	// TakeOver, when not nil, runs once table two gave a takeover, after
+	// the Decide of it: at S4 before the head one, and at S7, when adopted
+	// data made the start a takeover or moved its end, before the head
+	// two. The staged files that are not of the database the disk takes go
+	// aside first (design 5.3, S6). Its error stops the start.
 	TakeOver func(ctx context.Context) error
 }
 
@@ -801,6 +802,15 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		}
 		if mode, err = s.local.Decide(ctx, two, tookOver); err != nil {
 			return nil, err
+		}
+		// A takeover moves the staging its decision sends aside before
+		// the head two, as before the head one at S4: a crash after the
+		// head two leaves no staging of the database before under a head
+		// of this disk.
+		if tookOver && s.local.TakeOver != nil {
+			if err := s.local.TakeOver(ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 

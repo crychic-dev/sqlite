@@ -276,3 +276,27 @@ func TestStartImageBaseNotOwn(t *testing.T) {
 	e.mustWrite(a, 4)
 	e.check()
 }
+
+// A restart that becomes a takeover at S7, as it adopts data this disk
+// does not hold, moves the staging aside before its head two, as a
+// takeover found at S4 does before its head one (design 5.3, S6).
+func TestStartAdoptTakeOverMovesFirst(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	id := e.head().Replica
+	inWay(e, 1, dataFile(t, id, 2, st(1), st(2), 2000), nil)
+	l := local(0)
+	var moves []bool // each call: the head was still a head one
+	l.TakeOver = func(context.Context) error {
+		vs := e.store.Versions(testPath + "/head")
+		moves = append(moves, isHeadOne(vs[len(vs)-1].Body))
+		return nil
+	}
+	s, err := e.start("a", l, Options{AlwaysTakeOver: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.TookOver || len(moves) != 1 || !moves[0] {
+		t.Fatalf("took over %v, moves aside %v", s.TookOver, moves)
+	}
+}

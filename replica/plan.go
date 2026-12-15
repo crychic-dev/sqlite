@@ -129,7 +129,8 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 			return 0, fmt.Errorf("replica: the start of %s found %v", r.name, v.next)
 		},
 		// A takeover moves the staged files the verdict sends aside before
-		// its head one: wherever it is killed after, the next start does
+		// its head one, or before its head two when it became one at S7:
+		// wherever it is killed after, the next start does
 		// not find them, and they are not moved back when it stops. A
 		// Decide after it (a takeover that starts over) sees the files
 		// left.
