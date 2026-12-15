@@ -1345,3 +1345,54 @@ func TestMergedBoundedL2Fails(t *testing.T) {
 		})
 	}
 }
+
+// A snapshot is taken of the last staged TXID as the files before it wait
+// for their upload. One of those is found damaged: the full copy in its
+// place takes its TXID, and the TXIDs after it are given out again, to
+// other states. The snapshot of the numbering before is never named for
+// the TXID it had.
+func TestSnapshotAfterRenumber(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Retention = time.Hour
+	ctx := context.Background()
+	m := newMaintained(t, cfg)
+	for i := range 11 {
+		m.commit(i, 5*time.Minute)
+	}
+	m.clock.Add(4*time.Minute + 30*time.Second)
+	m.commit(11, 10*time.Second)
+	m.commit(12, 10*time.Second)
+	var txids []uint64
+	for _, q := range []string{"INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)"} {
+		run(t, m.r.db, q)
+		if err := m.r.c.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		txids = append(txids, m.r.c.Durable())
+	}
+	b, err := os.ReadFile(stagedName(m.name, txids[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 0x10
+	if err := os.WriteFile(stagedName(m.name, txids[0]), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.clock.Add(40 * time.Second)
+	m.maintain()
+	m.commit(13, time.Second)
+	m.commit(14, 2*time.Minute)
+	if s := m.r.Status(); s.FullCopies != 1 {
+		t.Fatalf("%d full copies, want the one in place of the damaged file", s.FullCopies)
+	}
+	v := meta(t, m.cfg)
+	for _, f := range v.Manifest.Files {
+		if f.Level != history.Snapshot {
+			continue
+		}
+		if s, ok := v.StateAt(f.Max); !ok || s != f.Post {
+			t.Fatalf("the snapshot of TXID %d is not of the state the replica has there", f.Max)
+		}
+	}
+	sameAs(t, m.cfg, m.name)
+}
