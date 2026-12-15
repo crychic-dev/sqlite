@@ -274,14 +274,12 @@ func (p *pair) checkFloor() error {
 	return nil
 }
 
-// checkEpoch: a new epoch only begins. Its head one (design 5.3 S6), whose
-// last run is open, takes in the tail after the end (Rules.Appended, take),
-// takes away the open run of a start before that stopped, opens its own run
-// and changes nothing else: the floor, the manifest and the marks but the
-// full marks of the tail stay. A new epoch with no open run is the one
-// write of a start of today, with no fence: it keeps the end and the
-// manifest, takes away the empty run of the epoch before, opens an empty
-// run after the end, and adds or extends a start mark at the end.
+// checkEpoch: a new epoch only begins, with its head one (design 5.3 S6),
+// whose last run is open: it takes in the tail after the end
+// (Rules.Appended, take), takes away the open run of a start before that
+// stopped, opens its own run and changes nothing else: the floor, the
+// manifest and the marks but the full marks of the tail stay. An epoch
+// begins with no other write.
 func (p *pair) checkEpoch() error {
 	a, b := p.prev.Head, p.next.Head
 	if b.Epoch == a.Epoch {
@@ -293,42 +291,27 @@ func (p *pair) checkEpoch() error {
 	if !sameRef(a.Manifest, b.Manifest) || !slices.Equal(p.prev.Files(), p.next.Files()) {
 		return bad("changes the manifest")
 	}
-	if b.Runs[len(b.Runs)-1].Open() {
-		x := a
-		if x.Runs[len(x.Runs)-1].Open() {
-			x.Runs = x.Runs[:len(x.Runs)-1]
-		}
-		x, err := take(x, p.rules.Appended)
-		if err != nil {
-			return err
-		}
-		x.Runs = append(x.Runs, Run{Epoch: b.Epoch})
-		switch {
-		case b.End != x.End:
-			return bad(fmt.Sprintf("ends at %+v, the tail at %+v", b.End, x.End))
-		case b.Floor != a.Floor:
-			return bad("moves the floor")
-		case !slices.Equal(b.Runs, x.Runs):
-			return bad(fmt.Sprintf("has the runs %+v, the tail gives %+v", b.Runs, x.Runs))
-		case !slices.Equal(b.Marks, x.Marks):
-			return bad(fmt.Sprintf("has the marks %+v, the tail gives %+v", b.Marks, x.Marks))
-		}
-		return nil
+	if !b.Runs[len(b.Runs)-1].Open() {
+		return bad("does not open its run: an epoch begins with its head one")
 	}
-	if b.End != a.End {
-		return bad("moves the end")
+	x := a
+	if x.Runs[len(x.Runs)-1].Open() {
+		x.Runs = x.Runs[:len(x.Runs)-1]
 	}
-	runs := slices.DeleteFunc(slices.Clone(a.Runs), Run.Empty)
-	runs = append(runs, NewRun(b.Epoch, a.End))
-	if !slices.Equal(runs, b.Runs) {
-		return bad("changes the runs")
-	}
-	marks, err := AddMark(a.Marks, Mark{TXID: a.End.TXID, State: a.End.State, Start: Span{From: a.Epoch, To: b.Epoch}})
+	x, err := take(x, p.rules.Appended)
 	if err != nil {
-		return bad(err.Error())
+		return err
 	}
-	if !slices.Equal(marks, b.Marks) {
-		return bad("does not add the start mark at the end and nothing else")
+	x.Runs = append(x.Runs, Run{Epoch: b.Epoch})
+	switch {
+	case b.End != x.End:
+		return bad(fmt.Sprintf("ends at %+v, the tail at %+v", b.End, x.End))
+	case b.Floor != a.Floor:
+		return bad("moves the floor")
+	case !slices.Equal(b.Runs, x.Runs):
+		return bad(fmt.Sprintf("has the runs %+v, the tail gives %+v", b.Runs, x.Runs))
+	case !slices.Equal(b.Marks, x.Marks):
+		return bad(fmt.Sprintf("has the marks %+v, the tail gives %+v", b.Marks, x.Marks))
 	}
 	return nil
 }
@@ -680,7 +663,7 @@ type Appended struct {
 // (take), the end of next is the last of them, a full one has a full mark
 // before it and no other one has, and each mark among them is in the
 // state they give there. None go on an open run (take). The head one of a
-// new epoch takes in the tail (checkEpoch), a new epoch of today none.
+// new epoch takes in the tail (checkEpoch).
 func (p *pair) checkAppended() error {
 	a, b := p.prev.Head, p.next.Head
 	if a.Epoch == b.Epoch && a.Runs[len(a.Runs)-1].Open() {
@@ -693,10 +676,7 @@ func (p *pair) checkAppended() error {
 
 func checkAppended(prev, next Head, objs []Appended) error {
 	if next.Epoch != prev.Epoch {
-		if len(objs) > 0 && !next.Runs[len(next.Runs)-1].Open() {
-			return fmt.Errorf("%w: %d log objects taken by a new epoch", ErrAppend, len(objs))
-		}
-		return nil
+		return nil // checkEpoch
 	}
 	for i, o := range objs {
 		if o.Fence != nil {

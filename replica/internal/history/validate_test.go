@@ -318,7 +318,10 @@ func TestValidateRunsSeq(t *testing.T) {
 			h.Runs[2] = Run{Epoch: 4, FLo: 10, FHi: 10, Lo: 11, Hi: 10, TXID: 9, Pre: st(8), Post: st(9)}
 			h.End.Seq, h.End.State = 10, st(9)
 		},
-		"an epoch again":           func(h *Head) { h.Runs[1].Epoch = 1 },
+		"an epoch again": func(h *Head) { h.Runs[1].Epoch = 1 },
+		"a run with no fence after another": func(h *Head) {
+			h.Runs[1].FLo, h.Runs[1].FHi, h.Runs[1].Lo, h.Runs[1].Hi, h.End.Seq = 5, 4, 5, 7, 7
+		},
 		"the end in another state": func(h *Head) { h.End.State = st(9) },
 	}
 	for name, change := range bad {

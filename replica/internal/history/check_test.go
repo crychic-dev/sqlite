@@ -165,22 +165,15 @@ func TestCheckNextGood(t *testing.T) {
 			f.Full = true
 			addFiles(m, f)
 		}, nil},
-		{"new epoch", epochs, func(m *Meta) {
+		{"head one", epochs, func(m *Meta) {
 			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
+			m.Head.Runs = append(m.Head.Runs, Run{Epoch: 4})
+		}, nil},
+		{"head two", headOneOfEpochs, func(m *Meta) {
+			m.Head.Runs[3] = begun(4, m.Head.End)
+			m.Head.End.Seq++
 			addMark(t, m, Mark{TXID: 140, State: st(140), Start: Span{From: 3, To: 4}})
-		}, nil},
-		{"new epoch after an empty one", func() Meta {
-			m := epochs()
-			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
-			m.Head.Marks = append(m.Head.Marks, Mark{TXID: 140, State: st(140), Start: Span{From: 3, To: 4}})
-			return m
-		}, func(m *Meta) {
-			m.Head.Epoch = 5
-			m.Head.Runs[3] = NewRun(5, m.Head.End)
-			m.Head.Marks[len(m.Head.Marks)-1].Start = Span{From: 3, To: 5}
-		}, nil},
+		}, func(r *Rules) { r.Appended = []Appended{fence(4, 140)} }},
 	}
 	for _, c := range cases {
 		prev := sealed(c.prev())
@@ -220,8 +213,7 @@ func TestCheckNextRefuses(t *testing.T) {
 		}, func(m *Meta) { m.Head.Epoch, m.Head.Runs[0].Epoch = 1, 1 }, nil, ErrNotNext},
 		{"epoch skips", example, func(m *Meta) {
 			m.Head.Epoch = 3
-			m.Head.Runs = append(m.Head.Runs, txRun(3, 201, 200, st(200), st(200)))
-			addMark(t, m, Mark{TXID: 200, State: st(200), Start: Span{From: 1, To: 3}})
+			m.Head.Runs = append(m.Head.Runs, Run{Epoch: 3})
 		}, nil, ErrNotNext},
 		{"not valid", example, func(m *Meta) { m.Head.Runs[0] = m.Head.Runs[0].To(199, st(199)) }, nil, ErrInvalid},
 
@@ -279,22 +271,26 @@ func TestCheckNextRefuses(t *testing.T) {
 		}, nil, ErrMarkAdded},
 
 		// A new epoch.
-		{"new epoch moves the end", epochs, func(m *Meta) {
+		{"head one moves the end", epochs, func(m *Meta) {
 			appendTo(m, 141)
 			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
-			addMark(t, m, Mark{TXID: 141, State: st(141), Start: Span{From: 3, To: 4}})
-		}, nil, ErrEpochChange},
-		{"new epoch with no start mark", epochs, func(m *Meta) {
+			m.Head.Runs = append(m.Head.Runs, Run{Epoch: 4})
+		}, func(r *Rules) { r.Appended = []Appended{} }, ErrEpochChange},
+		{"head one with maintenance", epochs, func(m *Meta) {
 			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
-		}, nil, ErrEpochChange},
-		{"new epoch with maintenance", epochs, func(m *Meta) {
-			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
-			addMark(t, m, Mark{TXID: 140, State: st(140), Start: Span{From: 3, To: 4}})
+			m.Head.Runs = append(m.Head.Runs, Run{Epoch: 4})
 			m.Head.Runs[0] = m.Head.Runs[0].From(31, st(30))
 		}, nil, ErrEpochChange},
+		{"head two with no start mark", headOneOfEpochs, func(m *Meta) {
+			m.Head.Runs[3] = begun(4, m.Head.End)
+			m.Head.End.Seq++
+		}, func(r *Rules) { r.Appended = []Appended{fence(4, 140)} }, ErrEpochChange},
+		{"one write with no open run", epochs, func(m *Meta) {
+			m.Head.Epoch = 4
+			m.Head.Runs = append(m.Head.Runs, begun(4, m.Head.End))
+			m.Head.End.Seq++
+			addMark(t, m, Mark{TXID: 140, State: st(140), Start: Span{From: 3, To: 4}})
+		}, func(r *Rules) { r.Appended = []Appended{fence(4, 140)} }, ErrEpochChange},
 
 		// Taking away from runs.
 		{"lo goes back", func() Meta {
@@ -681,4 +677,12 @@ func TestCheckNextMergedPost(t *testing.T) {
 	if err := CheckNext(prev, good, r); err != nil {
 		t.Errorf("a post the writer confirmed: %v", err)
 	}
+}
+
+// headOneOfEpochs is epochs after the head one of epoch 4: its run open.
+func headOneOfEpochs() Meta {
+	m := epochs()
+	m.Head.Epoch = 4
+	m.Head.Runs = append(m.Head.Runs, Run{Epoch: 4})
+	return m
 }

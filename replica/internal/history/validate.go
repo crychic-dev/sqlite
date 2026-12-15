@@ -136,6 +136,11 @@ func (h Head) validRuns() error {
 			return invalid("empty run of epoch %d from %v to %v", r.Epoch, r.Pre, r.Post)
 		case i < len(closed)-1 && r.Empty():
 			return invalid("empty run of past epoch %d", r.Epoch)
+		case i > 0 && r.FHi < r.FLo:
+			// An epoch begins with its fence. Only the first run may
+			// have none: epoch 1 of a new replica, or a run the floor
+			// passed the fences of.
+			return invalid("run of epoch %d with no fence after the run of epoch %d", r.Epoch, closed[i-1].Epoch)
 		}
 		if i > 0 {
 			p := closed[i-1]

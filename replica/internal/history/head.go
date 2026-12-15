@@ -112,9 +112,9 @@ func (r Run) Last() uint64 { return r.TXID + r.Hi - r.Lo }
 // Has says the run names the data object of txid.
 func (r Run) Has(txid uint64) bool { return !r.Open() && r.First() <= txid && txid <= r.Last() }
 
-// NewRun is the empty run of epoch after end, with no fence, as an epoch
-// begins today, and the run of the first version (epoch 1 after the
-// snapshot of TXID 1, from sequence number 1).
+// NewRun is the empty run of epoch after end, with no fence: the run of
+// the first version (epoch 1 after the snapshot of TXID 1, from sequence
+// number 1). Every later epoch begins with its fence (HeadTwo).
 func NewRun(epoch uint64, end Point) Run {
 	s := end.Seq + 1
 	return Run{Epoch: epoch, FLo: s, FHi: s - 1, Lo: s, Hi: s - 1, TXID: end.TXID + 1, Pre: end.State, Post: end.State}

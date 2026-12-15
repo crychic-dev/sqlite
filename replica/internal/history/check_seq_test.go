@@ -178,17 +178,31 @@ func TestCheckNextOpenEpochAdoptsTail(t *testing.T) {
 	if err := checkTake(t, prev, good, objs[:1]); err == nil {
 		t.Errorf("a tail object left out: no error")
 	}
-	// The one write of a start of today takes no tail.
-	today := nextOf(t, sealed(example()))
-	today.Head.Epoch = 2
-	today.Head.Runs = append(today.Head.Runs, NewRun(2, today.Head.End))
-	addMark(t, &today, Mark{TXID: 200, State: st(200), Start: Span{From: 1, To: 2}})
-	if err := checkTake(t, example(), today, []Appended{}); err != nil {
-		t.Errorf("a start of today: %v", err)
+	// The one write of a start before fences, a new epoch with no open run
+	// and no fence, is refused: after a run by Validate, and over a first
+	// version, whose empty run it takes away, by the rules of an epoch.
+	for name, prev := range map[string]Meta{"after a run": example(), "over the first version": firstVersion()} {
+		today := nextOf(t, sealed(prev))
+		h := &today.Head
+		h.Epoch = 2
+		h.Runs = append(slices.DeleteFunc(h.Runs, Run.Empty), NewRun(2, h.End))
+		addMark(t, &today, Mark{TXID: h.End.TXID, State: h.End.State, Start: Span{From: 1, To: 2}})
+		if err := checkTake(t, prev, today, []Appended{}); err == nil {
+			t.Errorf("a start of today %s: no error", name)
+		}
 	}
-	if err := checkTake(t, example(), today, []Appended{l0(201, false)}); !errors.Is(err, ErrAppend) {
-		t.Errorf("a start of today with a tail: %v", err)
-	}
+}
+
+// firstVersion is the first version of a replica of the made up states:
+// the snapshot of TXID 1, and the empty run of epoch 1 after it.
+func firstVersion() Meta {
+	m := example()
+	m.Head.Version, m.Head.Prev = 1, Digest{}
+	m.Manifest.Files = m.Manifest.Files[:1]
+	m.Head.Runs = []Run{NewRun(1, Point{TXID: 1, State: st(1)})}
+	m.Head.End = Point{TXID: 1, State: st(1), Time: 1000}
+	seal(&m)
+	return m
 }
 
 // TestCheckNextOpenEpochAdoptsFull: a full data object of the tail gets a
