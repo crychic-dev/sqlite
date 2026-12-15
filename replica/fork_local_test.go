@@ -124,16 +124,20 @@ func TestForkAfterFullCopyCrash(t *testing.T) {
 // replica holds, not the full copy.
 func TestForkDuringUncountedAccept(t *testing.T) {
 	cfg := testConfig(t)
+	// Every start of this disk goes through the counter: with a store of
+	// S3 it is a proxy, whose endpoint is another URL, which the disk would
+	// not take for the replica it wrote.
+	cfgA, cnt := countingStore(t, cfg)
 	name := filepath.Join(t.TempDir(), "app.db")
 	setUp(t, name)
-	r := newReplica(t, name, cfg)
+	r := newReplica(t, name, cfgA)
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
 	putBack := saveDB(t, name)
-	r = newReplica(t, name, cfg)
+	r = newReplica(t, name, cfgA)
 	run(t, r.db, "INSERT INTO t VALUES (2)")
 	syncNow(t, r)
 	end := r.Status().Uploaded
@@ -141,7 +145,6 @@ func TestForkDuringUncountedAccept(t *testing.T) {
 		t.Fatal(err)
 	}
 	putBack()
-	cfgA, cnt := countingStore(t, cfg)
 	release := make(chan struct{})
 	cnt.put.Store(new(func(key string) {
 		// The full copy is not uploaded until the other machine took over.
