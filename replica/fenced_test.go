@@ -8,10 +8,16 @@ package replica
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/liustack/sqlite"
 
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -144,4 +150,169 @@ func TestStartErrorBeforeHead(t *testing.T) {
 	if f := fencedOf(t, err); f != HeadNotWritten {
 		t.Fatalf("Fenced %v, want %v", f, HeadNotWritten)
 	}
+}
+
+// diskFiles is each file under dir, by its path in dir, with the SHA-256
+// of what it holds.
+func diskFiles(t *testing.T, dir string) map[string][32]byte {
+	t.Helper()
+	files := map[string][32]byte{}
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		files[rel] = sha256.Sum256(b)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// A Start that stops leaves the disk as it found it but for the files that
+// coordinate the processes and say what the disk knows of the replica (the
+// lock, the start and the state of the staging, head.json), and the store
+// with no object it did not have (design 6.10). The database, its WAL and
+// the staged files are as they were.
+func TestFailedStartLeavesOnlyLock(t *testing.T) {
+	ctx := context.Background()
+	coordination := func(rel string) bool {
+		dir, file := filepath.Split(rel)
+		if strings.HasSuffix(rel, "-shm") && dir == "" {
+			return true // SQLite's index of the WAL, rebuilt by any reader
+		}
+		return filepath.Base(filepath.Clean(dir)) == "app.db-replica" &&
+			slices.Contains([]string{"lock", "start", "state", "state.tmp", "ready", "head.json", "head.json.tmp"}, file)
+	}
+	check := func(t *testing.T, cfg config, name string, start func() error, want func(error) bool) {
+		t.Helper()
+		dir := filepath.Dir(name)
+		before, store := diskFiles(t, dir), keys(t, cfg)
+		err := start()
+		if !want(err) {
+			t.Fatalf("Start: %v", err)
+		}
+		after := diskFiles(t, dir)
+		for rel, sum := range after {
+			if was, ok := before[rel]; (!ok || was != sum) && !coordination(rel) {
+				st, _ := os.Stat(filepath.Join(dir, rel))
+				t.Errorf("the failed Start wrote %s (%d bytes now, there before %v)", rel, st.Size(), ok)
+			}
+		}
+		for rel := range before {
+			if _, ok := after[rel]; !ok && !coordination(rel) {
+				t.Errorf("the failed Start removed %s", rel)
+			}
+		}
+		if now := keys(t, cfg); !slices.Equal(now, store) {
+			t.Errorf("the failed Start changed the store: %v, before %v", now, store)
+		}
+	}
+	// The replica of machine a, which machine b, with a database of its
+	// own, is refused.
+	replicaOfA := func(t *testing.T, cfg config) {
+		t.Helper()
+		name := filepath.Join(t.TempDir(), "app.db")
+		a := newReplica(t, name, cfg)
+		run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+		syncNow(t, a)
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	diskOfB := func(t *testing.T) (string, *sql.DB) {
+		t.Helper()
+		name := filepath.Join(t.TempDir(), "app.db")
+		setUp(t, name, "INSERT INTO t VALUES (2)")
+		db := openDB(t, name)
+		run(t, db, "SELECT count(*) FROM t")
+		return name, db
+	}
+
+	t.Run("other writer", func(t *testing.T) {
+		cfg := testConfig(t)
+		replicaOfA(t, cfg)
+		name, db := diskOfB(t)
+		check(t, cfg, name, func() error {
+			_, err := start(ctx, db, cfg.store(), cfg.options())
+			return err
+		}, func(err error) bool { return errors.Is(err, ErrOtherWriter) })
+	})
+	t.Run("diverged", func(t *testing.T) {
+		cfg := testConfig(t)
+		replicaOfA(t, cfg)
+		name, db := diskOfB(t)
+		cfg = cfg.with(takeOver(t, cfg))
+		check(t, cfg, name, func() error {
+			_, err := start(ctx, db, cfg.store(), cfg.options())
+			return err
+		}, func(err error) bool { return errors.Is(err, ErrDiverged) })
+	})
+	// b wrote a replica of its own at another path before: its staging
+	// folder holds files of it.
+	stagedOfB := func(t *testing.T, cfg config) (string, *sql.DB) {
+		t.Helper()
+		name := filepath.Join(t.TempDir(), "app.db")
+		setUp(t, name)
+		b := newReplica(t, name, moved(t, cfg, "b"))
+		run(t, b.db, "INSERT INTO t VALUES (2)")
+		syncNow(t, b)
+		run(t, b.db, "INSERT INTO t VALUES (3)")
+		if err := b.c.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db := openDB(t, name)
+		run(t, db, "SELECT count(*) FROM t")
+		return name, db
+	}
+	t.Run("other writer, staged before", func(t *testing.T) {
+		cfg := testConfig(t)
+		replicaOfA(t, cfg)
+		name, db := stagedOfB(t, cfg)
+		check(t, cfg, name, func() error {
+			_, err := start(ctx, db, cfg.store(), cfg.options())
+			return err
+		}, func(err error) bool { return errors.Is(err, ErrOtherWriter) })
+	})
+	t.Run("diverged, staged before", func(t *testing.T) {
+		cfg := testConfig(t)
+		replicaOfA(t, cfg)
+		name, db := stagedOfB(t, cfg)
+		cfg = cfg.with(takeOver(t, cfg))
+		check(t, cfg, name, func() error {
+			_, err := start(ctx, db, cfg.store(), cfg.options())
+			return err
+		}, func(err error) bool { return errors.Is(err, ErrDiverged) })
+	})
+	t.Run("page size", func(t *testing.T) {
+		cfg := testConfig(t)
+		big := cfg
+		big.DSN = "_pragma=page_size(8192)"
+		replicaOfA(t, big)
+		name := filepath.Join(t.TempDir(), "app.db")
+		db, err := sqlite.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		// The program read it: SQLite made its WAL, empty.
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		cfg = cfg.with(AlwaysTakeOver())
+		check(t, cfg, name, func() error {
+			_, err := start(ctx, db, cfg.store(), cfg.options())
+			return err
+		}, func(err error) bool { return err != nil && strings.Contains(err.Error(), "page_size(8192)") })
+	})
 }
