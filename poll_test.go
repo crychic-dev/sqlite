@@ -126,6 +126,38 @@ func recordPoll(t *testing.T, p *poller, path string) *pollRecord {
 	return r
 }
 
+// insertFires has peer run insert, and fails the test, named what, unless
+// the signal, whose ch the test took before, fires within 300ms of its end:
+// after watch, when not nil, the test starts watching then. The poller sees
+// the commit at its first read after it (TestPollFirstReadAfterCommit), and
+// that read reads the file. While other programs write the disk hard, the
+// system can hold one read of the file hundreds of milliseconds. So the
+// 300ms may pass by the time reads of the files of this process that took
+// over 5ms ran in it, and a signal later than that, or none in 5s, fails
+// the test with what happened since began.
+func (r *pollRecord) insertFires(t *testing.T, peer *peer, what, insert string, ch <-chan struct{}, began time.Time, watch func()) {
+	t.Helper()
+	start := time.Now()
+	out := peer.do(insert)
+	done := time.Now()
+	r.Add(start, done, "%s", what)
+	if out != "" {
+		t.Fatalf("%s: %s", what, out)
+	}
+	if watch != nil {
+		watch()
+	}
+	if !fired(ch, 5*time.Second) {
+		r.Pauses(began)
+		t.Fatalf("%s: no signal within 5s. What happened from 300ms before it:\n%s", what, r.During(start.Add(-300*time.Millisecond), time.Now()))
+	}
+	took := time.Since(done)
+	if io := r.IODuring(done, done.Add(took)); took-io > 300*time.Millisecond {
+		r.Pauses(began)
+		t.Fatalf("%s: the signal fired %v after it. Reads of the files of this process over 5ms ran for %v of that time. What happened from 300ms before it:\n%s", what, took, io, r.During(start.Add(-300*time.Millisecond), done.Add(took)))
+	}
+}
+
 // last is the number the last read that did not fail read.
 func (r *pollRecord) last(t *testing.T) int64 {
 	t.Helper()
@@ -189,14 +221,8 @@ var pollModes = []struct{ name, dsn string }{
 // While someone watches the signal of a file, a commit of another process
 // fires it within 300ms: the driver's, and the sqlite3 shell's. What it
 // committed can be read once it fired. No read that finds nothing new
-// fires it.
-//
-// The poller fires at its first read after the commit
-// (TestPollFirstReadAfterCommit), and that read reads the file. While other
-// programs write the disk hard, the system can hold one read of the file
-// hundreds of milliseconds. So the 300ms may pass by the time reads of the
-// files of this process that took over 5ms ran in it (record), and a
-// signal later than that fails the test with what happened.
+// fires it. The 300ms may pass by the time slow reads of the files took
+// (insertFires).
 func TestPollOtherProcess(t *testing.T) {
 	for _, m := range pollModes {
 		for _, kind := range peerKinds() {
@@ -220,22 +246,7 @@ func TestPollOtherProcess(t *testing.T) {
 					if fired(ch, 3*pollEvery) {
 						t.Fatal("fired with no commit")
 					}
-					start := time.Now()
-					out := peer.do(fmt.Sprintf(`INSERT INTO t VALUES (%d)`, i))
-					done := time.Now()
-					rec.Add(start, done, "INSERT %d of the other process", i)
-					if out != "" {
-						t.Fatalf("insert %d of the other process: %s", i, out)
-					}
-					if !fired(ch, 5*time.Second) {
-						rec.Pauses(began)
-						t.Fatalf("insert %d of the other process: no signal within 5s. What happened from 300ms before it:\n%s", i, rec.During(start.Add(-300*time.Millisecond), time.Now()))
-					}
-					took := time.Since(done)
-					if io := rec.IODuring(done, done.Add(took)); took-io > 300*time.Millisecond {
-						rec.Pauses(began)
-						t.Fatalf("insert %d of the other process: the signal fired %v after it. Reads of the files of this process over 5ms ran for %v of that time. What happened from 300ms before it:\n%s", i, took, io, rec.During(start.Add(-300*time.Millisecond), done.Add(took)))
-					}
+					rec.insertFires(t, peer, fmt.Sprintf("insert %d of the other process", i), fmt.Sprintf(`INSERT INTO t VALUES (%d)`, i), ch, began, nil)
 					if n := mCount(t, db, `SELECT count(*) FROM t`); n != i+1 {
 						t.Fatalf("%d rows once the signal fired, want %d", n, i+1)
 					}
@@ -323,7 +334,8 @@ func TestPollNoReadsUnwatched(t *testing.T) {
 
 // A commit made while no one watched fires the signal once someone does:
 // while the poller stood still with its connection open, and before it had
-// one.
+// one. The 300ms may pass by the time slow reads of the files took
+// (insertFires).
 func TestPollMissesNothing(t *testing.T) {
 	for _, m := range pollModes {
 		t.Run(m.name+", stood still", func(t *testing.T) {
@@ -345,26 +357,22 @@ func TestPollMissesNothing(t *testing.T) {
 			}
 			done()
 			waitStopped(t, p)
+			rec := recordPoll(t, p, path)
+			began := time.Now()
 			peer := startPeer(t, "driver", path)
 			_, ch = s.Wait()
-			peer.do(`INSERT INTO t VALUES (1)`)
-			t.Cleanup(s.Watch())
-			if !fired(ch, 300*time.Millisecond) {
-				t.Fatal("a commit while no one watched: no signal once someone does")
-			}
+			rec.insertFires(t, peer, "a commit while no one watched, then someone does", `INSERT INTO t VALUES (1)`, ch, began, func() { t.Cleanup(s.Watch()) })
 		})
 		t.Run(m.name+", first read", func(t *testing.T) {
 			path := mPath(t)
 			db := mOpen(t, path+m.dsn)
 			mExec(t, db, `CREATE TABLE t (x)`)
 			s := signalOf(t, db)
+			rec := recordPoll(t, pollerOf(t, path), path)
+			began := time.Now()
 			peer := startPeer(t, "driver", path)
 			_, ch := s.Wait()
-			peer.do(`INSERT INTO t VALUES (1)`)
-			t.Cleanup(s.Watch())
-			if !fired(ch, 300*time.Millisecond) {
-				t.Fatal("a commit before the poller opened its connection: no signal once someone watches")
-			}
+			rec.insertFires(t, peer, "a commit before the poller opened its connection, then someone watches", `INSERT INTO t VALUES (1)`, ch, began, func() { t.Cleanup(s.Watch()) })
 		})
 	}
 }
