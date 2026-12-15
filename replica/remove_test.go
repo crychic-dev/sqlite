@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -648,5 +649,38 @@ func TestRemoveLocalStagingUnreadable(t *testing.T) {
 	os.Chmod(staged, 0o644)
 	if rm, err := RemoveLocal(context.Background(), name, cfg.store()); err != nil || rm.Why != nil {
 		t.Fatalf("RemoveLocal once the file reads: %+v %v", rm, err)
+	}
+}
+
+// A file of the replica folder that the driver does not write, such as a
+// note a person left there, is never deleted: RemoveLocal deletes the
+// files it knows, then moves what is left aside (design 6.3, item 20).
+func TestRemoveLocalKeepsUnknownFiles(t *testing.T) {
+	cfg := testConfig(t)
+	name, _ := removable(t, cfg)
+	note := filepath.Join(name+"-replica", "notes.txt")
+	if err := os.WriteFile(note, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" {
+		t.Fatalf("RemoveLocal: %+v %v, want the note moved aside", rm, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(rm.MovedTo, filepath.Base(name)+"-replica", "notes.txt")); err != nil || string(b) != "keep me" {
+		t.Fatalf("the note: %q %v", b, err)
+	}
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left at the path: %v", left)
+	}
+	// Only what the driver does not write went aside.
+	var moved []string
+	filepath.WalkDir(rm.MovedTo, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			moved = append(moved, strings.TrimPrefix(p, rm.MovedTo))
+		}
+		return nil
+	})
+	if len(moved) != 1 {
+		t.Fatalf("moved aside: %v", moved)
 	}
 }
