@@ -21,6 +21,7 @@ import (
 	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
+	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/restore"
 )
 
@@ -214,9 +215,12 @@ func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Con
 	if err != nil {
 		return Removal{Why: err}, nil, nil
 	}
-	local := restore.Local{DB: db}
+	named := storeNamedSum(client, path)
+	local := restore.Local{DB: db, Named: func(ctx context.Context, m history.Meta, txids []uint64) ([]restore.Named, error) {
+		return namedSums(ctx, m, named, txids)
+	}}
 	for _, e := range entries {
-		local.Staged = append(local.Staged, restore.Staged{Name: e.Name, Header: e.File.Header, Err: e.Err})
+		local.Staged = append(local.Staged, restore.Staged{Name: e.Name, Header: e.File.Header, SHA256: e.SHA256, Err: e.Err})
 		judged = append(judged, e.Name)
 	}
 	if st, ok, err := headcas.LoadState(headState(name)); err != nil {
@@ -249,6 +253,8 @@ func compareLocal(ctx context.Context, name string, store Store, db *csqlite.Con
 		rm.Why = fmt.Errorf("replica: this machine staged TXIDs %d to %d, which the replica does not hold", c.Unsent.From, c.Unsent.To)
 	case len(c.Foreign) > 0:
 		rm.Why = fmt.Errorf("replica: the staging folder holds files of another replica: %s", strings.Join(c.Foreign, ", "))
+	case len(c.Unproven) > 0:
+		rm.Why = fmt.Errorf("replica: staged files are not shown to be what the replica holds: %s", strings.Join(c.Unproven, ", "))
 	default:
 		rm.Why = fmt.Errorf("replica: staged files do not read: %s", strings.Join(c.Unreadable, ", "))
 	}

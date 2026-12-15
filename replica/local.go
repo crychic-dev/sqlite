@@ -14,6 +14,7 @@ import (
 
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/restore"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -98,24 +99,28 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 			compared = append(compared, i)
 		}
 	}
-	sums, err := namedSums(ctx, m, named, l.Entries, compared)
+	txids := make([]uint64, len(compared))
+	for j, i := range compared {
+		txids[j] = l.Entries[i].File.TXID()
+	}
+	sums, err := namedSums(ctx, m, named, txids)
 	if err != nil {
 		return v, err
 	}
 	for j, i := range compared {
 		e := &l.Entries[i]
 		r := sums[j]
-		if r.err != nil {
+		if r.Err != nil {
 			// A file before T only decides whether it is removed: it
 			// stays as it is. The file of T decides where the database
 			// is: the start fails, as on a failed read of the head.
 			if e.File.TXID() == end.TXID {
-				return v, r.err
+				return v, r.Err
 			}
 			unproven[e.Name] = true
 			continue
 		}
-		if r.ok && r.sum == history.Digest(e.SHA256) {
+		if r.OK && r.Sum == history.Digest(e.SHA256) {
 			matches[e.Name] = true
 			if e.File.TXID() == end.TXID && e.File.Post == end.State && (atEnd == nil || atEnd.Kept) {
 				atEnd = e
@@ -214,30 +219,24 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 	return v, nil
 }
 
-// namedResult is what namedSum gave for one staged file.
-type namedResult struct {
-	sum history.Digest
-	ok  bool
-	err error
-}
-
 // namedParallel is the most requests namedSums sends at once.
 const namedParallel = 8
 
-// namedSums is named for each of the entries at idx, namedParallel at a
-// time, in the order of idx. Only an error of ctx fails it: the error of
-// one file is its result.
-func namedSums(ctx context.Context, m history.Meta, named namedSum, entries []capture.Entry, idx []int) ([]namedResult, error) {
-	out := make([]namedResult, len(idx))
+// namedSums is named for each of txids, namedParallel at a time, in their
+// order: the proof of the staged files a start (decideStart) and
+// RemoveLocal (restore.CheckLocal) compare. Only an error of ctx fails
+// it: the error of one TXID is its result.
+func namedSums(ctx context.Context, m history.Meta, named namedSum, txids []uint64) ([]restore.Named, error) {
+	out := make([]restore.Named, len(txids))
 	sem := make(chan struct{}, namedParallel)
 	var wg sync.WaitGroup
-	for j, i := range idx {
+	for j, txid := range txids {
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer func() { <-sem; wg.Done() }()
 			r := &out[j]
-			r.sum, r.ok, r.err = named(ctx, m, entries[i].File.TXID())
+			r.Sum, r.OK, r.Err = named(ctx, m, txid)
 		}()
 	}
 	wg.Wait()
@@ -246,6 +245,18 @@ func namedSums(ctx context.Context, m history.Meta, named namedSum, entries []ca
 
 // namedSum is the namedSum of the store of r.
 func (r *replicator) namedSum(ctx context.Context, m history.Meta, txid uint64) (history.Digest, bool, error) {
+	return storeNamedSum(r.client, r.path)(ctx, m, txid)
+}
+
+// storeNamedSum is the namedSum of the replica at path in the store of
+// client.
+func storeNamedSum(client storeAPI, path string) namedSum {
+	return func(ctx context.Context, m history.Meta, txid uint64) (history.Digest, bool, error) {
+		return namedSumOf(ctx, client, path, m, txid)
+	}
+}
+
+func namedSumOf(ctx context.Context, client storeAPI, path string, m history.Meta, txid uint64) (history.Digest, bool, error) {
 	if txid == 1 {
 		for _, f := range m.Manifest.Files {
 			if f.Level == history.Snapshot && f.Min == 1 && f.Max == 1 {
@@ -258,8 +269,8 @@ func (r *replicator) namedSum(ctx context.Context, m history.Meta, txid uint64) 
 		if run.Lo > txid || txid > run.Hi {
 			continue
 		}
-		layout := history.Layout{Path: r.path, Replica: m.Head.Replica}
-		info, err := r.client.Head(ctx, layout.L0(run.Epoch, txid))
+		layout := history.Layout{Path: path, Replica: m.Head.Replica}
+		info, err := client.Head(ctx, layout.L0(run.Epoch, txid))
 		if errors.Is(err, s3.ErrNotFound) {
 			return history.Digest{}, false, nil
 		} else if err != nil {

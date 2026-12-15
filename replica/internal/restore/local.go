@@ -34,14 +34,27 @@ type Local struct {
 	// State is the state file of the staging folder, nil when there is
 	// none.
 	State *headcas.State
+	// Named gives, for the version m of the head, the SHA-256 of the
+	// object the history of m names for each TXID of txids, as Start
+	// compares its staged files with them.
+	Named func(ctx context.Context, m history.Meta, txids []uint64) ([]Named, error)
+}
+
+// Named is the SHA-256 of the object the history names for a TXID: OK
+// false when it names none, Err when the store did not tell.
+type Named struct {
+	Sum history.Digest
+	OK  bool
+	Err error
 }
 
 // A Staged is a file of the staging folder.
 type Staged struct {
 	Name string
-	// Header is its header, when Err is nil: the file read whole and
-	// checked.
+	// Header is its header, and SHA256 the SHA-256 of its bytes, when Err
+	// is nil: the file read whole and checked.
 	Header lsr.Header
+	SHA256 [32]byte
 	// Err says why the file is not a staged file that checks.
 	Err error
 }
@@ -59,8 +72,11 @@ type Removal struct {
 	// there are none.
 	Unsent struct{ From, To uint64 }
 	// Foreign names the staged files of another replica, and Unreadable
-	// the staged files that do not check, with why.
-	Foreign, Unreadable []string
+	// the staged files that do not check, with why. Unproven names the
+	// staged files of the replica up to its end whose bytes are not shown
+	// to be the replica's, with why, when the database is its latest
+	// state.
+	Foreign, Unreadable, Unproven []string
 	// End is the end of the head read.
 	End history.Point
 	// Fork, when the database does not go and this disk wrote the
@@ -95,9 +111,11 @@ func CheckLocal(ctx context.Context, cfg Config, local Local) (*Removal, error) 
 		}
 		r.Same = same
 	}
-	// A staged file of this replica up to its end is in the replica. Its
-	// content is not compared: a database that is the latest state makes
-	// it of no use (design 6.3).
+	// A staged file of this replica up to its end goes only when the
+	// replica holds its bytes, as at a start: compared with the object the
+	// history names for its TXID (design 6.2, 6.3). Only a database that
+	// is the latest state can go, so only then is it compared.
+	var compared []Staged
 	for _, f := range local.Staged {
 		s := f.Header
 		switch {
@@ -111,13 +129,36 @@ func CheckLocal(ctx context.Context, cfg Config, local Local) (*Removal, error) 
 				r.Unsent.From = from
 			}
 			r.Unsent.To = max(r.Unsent.To, s.MaxTXID)
+		case !r.Same:
+		case s.MinTXID != s.MaxTXID:
+			r.Unproven = append(r.Unproven, fmt.Sprintf("%s (more than one TXID, which the replica never names as one object)", f.Name))
+		default:
+			compared = append(compared, f)
+		}
+	}
+	if len(compared) > 0 {
+		txids := make([]uint64, len(compared))
+		for i, f := range compared {
+			txids[i] = f.Header.MaxTXID
+		}
+		sums, err := local.Named(ctx, m, txids)
+		if err != nil {
+			return nil, err
+		}
+		for i, f := range compared {
+			switch n := sums[i]; {
+			case n.Err != nil:
+				r.Unproven = append(r.Unproven, fmt.Sprintf("%s (could not be compared with the replica: %v)", f.Name, n.Err))
+			case !n.OK || n.Sum != history.Digest(f.SHA256):
+				r.Unproven = append(r.Unproven, fmt.Sprintf("%s (not the bytes the replica holds for TXID %d)", f.Name, f.Header.MaxTXID))
+			}
 		}
 	}
 	verdict, derr := history.Decide(history.RemoveIn{
 		Listed:  true,
 		History: err == nil,
 		Equal:   r.Same,
-		Clean:   r.Unsent.To == 0 && len(r.Foreign) == 0 && len(r.Unreadable) == 0,
+		Clean:   r.Unsent.To == 0 && len(r.Foreign) == 0 && len(r.Unreadable) == 0 && len(r.Unproven) == 0,
 	})
 	if derr != nil {
 		return nil, derr

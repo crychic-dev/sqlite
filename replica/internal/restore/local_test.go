@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/liustack/sqlite/replica/internal/headcas"
+	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/testreplica"
 )
@@ -30,7 +31,19 @@ func (d dbPages) ReadPage(pgno uint32, buf []byte) error {
 }
 
 func local(d testreplica.DB, st *headcas.State, staged ...lsr.Header) Local {
-	return Local{DB: dbPages{d}, PageSize: d.PageSize, State: st, Staged: stagedOf(staged...)}
+	return Local{DB: dbPages{d}, PageSize: d.PageSize, State: st, Staged: stagedOf(staged...), Named: namedAll(Named{OK: true})}
+}
+
+// namedAll gives n for every TXID, as a store whose objects are those of
+// the staged files (whose SHA-256 the tests leave zero) for OK.
+func namedAll(n Named) func(context.Context, history.Meta, []uint64) ([]Named, error) {
+	return func(_ context.Context, _ history.Meta, txids []uint64) ([]Named, error) {
+		out := make([]Named, len(txids))
+		for i := range out {
+			out[i] = n
+		}
+		return out, nil
+	}
 }
 
 func stagedOf(hs ...lsr.Header) []Staged {
@@ -129,11 +142,34 @@ func TestCheckLocal(t *testing.T) {
 	})
 	t.Run("staged up to the end", func(t *testing.T) {
 		e := build(t)
-		r := check(e, local(e.b.DB(5), mine(e), lsr.Header{Replica: e.b.Replica(), MinTXID: 4, MaxTXID: 5}))
-		if !r.Remove || r.Fork != nil {
+		r := check(e, local(e.b.DB(5), mine(e), lsr.Header{Replica: e.b.Replica(), MinTXID: 4, MaxTXID: 4}, lsr.Header{Replica: e.b.Replica(), MinTXID: 5, MaxTXID: 5}))
+		if !r.Remove || r.Fork != nil || len(r.Unproven) != 0 {
 			t.Errorf("%+v", r)
 		}
 	})
+	// A staged file up to the end goes only when the replica holds its
+	// bytes, as at a start.
+	for _, c := range []struct {
+		name  string
+		named Named
+		h     lsr.Header
+	}{
+		{"staged up to the end of another branch", Named{OK: true, Sum: history.Digest{1}}, lsr.Header{MinTXID: 5, MaxTXID: 5}},
+		{"staged up to the end the replica names nothing for", Named{}, lsr.Header{MinTXID: 5, MaxTXID: 5}},
+		{"staged up to the end, the store not telling", Named{Err: errors.New("503")}, lsr.Header{MinTXID: 5, MaxTXID: 5}},
+		{"staged up to the end, of two TXIDs", Named{OK: true}, lsr.Header{MinTXID: 4, MaxTXID: 5}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := build(t)
+			c.h.Replica = e.b.Replica()
+			l := local(e.b.DB(5), mine(e), c.h)
+			l.Named = namedAll(c.named)
+			r := check(e, l)
+			if r.Remove || !r.Same || len(r.Unproven) != 1 || r.Fork == nil {
+				t.Errorf("%+v", r)
+			}
+		})
+	}
 	t.Run("no database", func(t *testing.T) {
 		e := build(t)
 		r := check(e, Local{State: mine(e), Staged: stagedOf(lsr.Header{Replica: e.b.Replica(), MinTXID: 6, MaxTXID: 6})})

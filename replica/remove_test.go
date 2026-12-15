@@ -838,3 +838,31 @@ func TestRemoveResumeAllowOpenConcurrent(t *testing.T) {
 		t.Fatalf("a commit of another connection while RemoveLocal opened the database: %v", otherErr)
 	}
 }
+
+// A staged file of this replica up to its end whose bytes are not the
+// ones the replica holds for its TXID, such as one of a branch the
+// replica never took, is not proven by its name: RemoveLocal moves
+// everything aside, the file with it, as Start would (design 6.3).
+func TestRemoveLocalKeepsOtherBranchStaged(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	foreign := capture.KeptName(stagedName(name, end))
+	branch(t, stagedName(name, end), foreign)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.Why == nil {
+		t.Fatalf("RemoveLocal: %+v %v, want the files moved aside", rm, err)
+	}
+	if _, err := os.Stat(filepath.Join(rm.MovedTo, filepath.Base(name)+"-replica", "stage", filepath.Base(foreign))); err != nil {
+		t.Fatalf("the staged file of another branch: %v", err)
+	}
+}
