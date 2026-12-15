@@ -154,3 +154,62 @@ func TestIDText(t *testing.T) {
 		}
 	}
 }
+
+// TestLogKeys: the log of a replica is <path>/<replica>/log/<seq>, one key
+// for each sequence number from 1, shared by every epoch. Only the keys
+// Log gives parse as log keys.
+func TestLogKeys(t *testing.T) {
+	logs := "db/app/" + rid + "/log/"
+	if got := testLayout.Logs(); got != logs {
+		t.Fatalf("Logs %s, want %s", got, logs)
+	}
+	for _, c := range []struct {
+		seq  uint64
+		want string
+	}{
+		{1, logs + "0000000000000001"},
+		{0x1234, logs + "0000000000001234"},
+		{1<<64 - 1, logs + "ffffffffffffffff"},
+	} {
+		key := testLayout.Log(c.seq)
+		if key != c.want {
+			t.Errorf("Log(%d) %s, want %s", c.seq, key, c.want)
+		}
+		k, err := testLayout.Parse(key)
+		if err != nil || k != (Key{Kind: KeyLog, Seq: c.seq}) {
+			t.Errorf("%s: got %+v, %v", key, k, err)
+		}
+		if back := testLayout.Key(k); back != key {
+			t.Errorf("%s: built again as %s", key, back)
+		}
+	}
+	if s := (Key{Kind: KeyLog, Seq: 0x20}).String(); s != "log/32" {
+		t.Errorf("String %q", s)
+	}
+	other := "00000000000000000000000000000001"
+	for _, key := range []string{
+		logs + "0000000000000000", // sequence numbers start at 1
+		logs + "000000000000001",  // 15 digits
+		logs + "00000000000000001",
+		logs + "000000000000000A", // upper case
+		logs + "000000000000000g",
+		logs + "0000000000000001.lsr",
+		logs + "0000000000000001/",
+		logs + "0000000000000001/x",
+		logs,
+		"db/app/" + rid + "/log",
+		"db/app/" + other + "/log/0000000000000001", // another replica
+		"db/apps/" + rid + "/log/0000000000000001",
+		"db/app/" + rid + "/logs/0000000000000001",
+		"db/app/" + rid + "/e/log/0000000000000001",
+	} {
+		if got, err := testLayout.Parse(key); !errors.Is(err, ErrKey) {
+			t.Errorf("%q: got %+v, %v, want ErrKey", key, got, err)
+		}
+	}
+	// The log is not under the epochs, so the sweep of the epochs, which
+	// lists Epochs, never meets a log key.
+	if strings.HasPrefix(testLayout.Log(1), testLayout.Epochs()) {
+		t.Errorf("log key %s under %s", testLayout.Log(1), testLayout.Epochs())
+	}
+}

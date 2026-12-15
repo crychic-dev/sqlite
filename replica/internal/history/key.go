@@ -18,10 +18,13 @@ import (
 //	<path>/<replica>/e/<epoch>/0/<TXID>.lsr                  a level 0 file
 //	<path>/<replica>/e/<epoch>/<level>/<min>-<max>.<n>.lsr   a merged file (level 1, 2) or a snapshot (9)
 //	<path>/<replica>/e/<epoch>/m/<n>.json                    a manifest
+//	<path>/<replica>/log/<seq>                               a log object (data or fence), of every epoch
 //	<path>/probe/<lineage>.<random>/<step>                   an object of the probe of the store
 //
 // Numbers are 16 lower case hex digits, IDs 32. n counts the objects a
-// process makes.
+// process makes. seq is the sequence number of a log object, from 1: one
+// object a number, made with If-None-Match, so that the first writer to
+// make it owns it.
 
 // ErrKey is the error of a key that is not, in full, a key of this replica.
 // Only keys that parse are ever deleted.
@@ -63,6 +66,7 @@ const (
 	KeyL0       KeyKind = iota + 1 // a level 0 file
 	KeyFile                        // a merged file or a snapshot
 	KeyManifest                    // a manifest
+	KeyLog                         // a log object
 )
 
 // Key is what a key of a replica says.
@@ -73,6 +77,7 @@ type Key struct {
 	Min   uint64 // the TXIDs of a file, both the TXID of a level 0 file
 	Max   uint64
 	N     uint64 // of a file of level 1 and up, or of a manifest
+	Seq   uint64 // of a log object, the only field of its key
 }
 
 func hex16(v uint64) string { return fmt.Sprintf("%016x", v) }
@@ -84,6 +89,12 @@ func (l Layout) Head() string { return l.Path + "/head" }
 func (l Layout) Epochs() string { return l.Path + "/" + l.Replica.String() + "/e/" }
 
 func (l Layout) epoch(e uint64) string { return l.Epochs() + hex16(e) + "/" }
+
+// Logs is the prefix of every log object of the replica.
+func (l Layout) Logs() string { return l.Path + "/" + l.Replica.String() + "/log/" }
+
+// Log is the key of the log object of sequence number seq.
+func (l Layout) Log(seq uint64) string { return l.Logs() + hex16(seq) }
 
 // L0 is the key of the level 0 file of TXID txid of epoch e.
 func (l Layout) L0(e, txid uint64) string { return l.epoch(e) + "0/" + hex16(txid) + ".lsr" }
@@ -105,17 +116,27 @@ func (l Layout) Key(k Key) string {
 		return l.File(k.Epoch, k.Level, k.Min, k.Max, k.N)
 	case KeyManifest:
 		return l.Manifest(k.Epoch, k.N)
+	case KeyLog:
+		return l.Log(k.Seq)
 	}
 	panic(fmt.Sprintf("history: key of kind %d", k.Kind))
 }
 
-// Parse reads a key of a data file or a manifest of this replica. A key
-// that does not parse in full, or is of another replica, is ErrKey.
+// Parse reads a key of a data file, a manifest or a log object of this
+// replica. A key that does not parse in full, or is of another replica, is
+// ErrKey.
 func (l Layout) Parse(key string) (Key, error) {
 	bad := func(why string) (Key, error) { return Key{}, fmt.Errorf("%w: %q: %s", ErrKey, key, why) }
+	if v, ok := strings.CutPrefix(key, l.Logs()); ok {
+		seq, ok := parseHex16(v)
+		if !ok || seq == 0 {
+			return bad("log name")
+		}
+		return Key{Kind: KeyLog, Seq: seq}, nil
+	}
 	rest, ok := strings.CutPrefix(key, l.Epochs())
 	if !ok {
-		return bad("not under " + l.Epochs())
+		return bad("not under " + l.Epochs() + " or " + l.Logs())
 	}
 	parts := strings.Split(rest, "/")
 	if len(parts) != 3 {
@@ -197,9 +218,11 @@ func ParseProbe(path string, lineage ID, key string) (random ID, step string, er
 	return ID{}, "", fmt.Errorf("%w: %q: probe step", ErrKey, key)
 }
 
-// String is k for messages: epoch/level/min-max.n.
+// String is k for messages: epoch/level/min-max.n, log/seq.
 func (k Key) String() string {
 	switch k.Kind {
+	case KeyLog:
+		return fmt.Sprintf("log/%d", k.Seq)
 	case KeyL0:
 		return fmt.Sprintf("e%d/0/%d", k.Epoch, k.Min)
 	case KeyManifest:
