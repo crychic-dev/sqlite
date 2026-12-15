@@ -9,6 +9,7 @@ package csqlite
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -236,5 +237,43 @@ func TestBusyReservesTheWriteLock(t *testing.T) {
 	a.st.stepped()
 	if err := b.Exec(`INSERT INTO t VALUES (3)`); err != nil {
 		t.Fatalf("b after the step ended: %v", err)
+	}
+}
+
+// The busy wait gets no reserve where it could never take the lock: in a
+// rollback journal, which has no wal-index, with a database attached
+// (reserveWrite), and while SQLite holds the write lock already. The wait
+// then looks again as soon as before, where with a reserve it would try
+// for the lock for all of SQLite's sleep, up to 100 ms.
+func TestBusyReservesNothingWhereItCannot(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name  string
+		setup []string
+	}{
+		{"rollback journal", []string{`PRAGMA journal_mode=DELETE`, `CREATE TABLE t(x)`}},
+		{"attached", []string{`PRAGMA journal_mode=WAL`, `CREATE TABLE t(x)`,
+			`ATTACH '` + filepath.Join(dir, "other.db") + `' AS o`, `PRAGMA o.journal_mode=WAL`, `CREATE TABLE o.u(x)`}},
+		{"write lock held", []string{`PRAGMA journal_mode=WAL`, `CREATE TABLE t(x)`, `BEGIN IMMEDIATE`, `INSERT INTO t VALUES (1)`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := open(t, filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "-")+".db"))
+			for _, q := range tc.setup {
+				if err := a.Exec(q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			could := false
+			a.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, reserve func() bool) (bool, bool) {
+				could = reserve != nil
+				return true, true
+			}, nil)
+			a.st.writesMain = true
+			host_busy(a.sp, 5000, 0)
+			a.st.stepped()
+			if could {
+				t.Error("the busy wait got a reserve that could never take the lock")
+			}
+		})
 	}
 }

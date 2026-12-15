@@ -217,14 +217,23 @@ func TestBusyWaitReserves(t *testing.T) {
 	if again, _ := c.busyWait(time.Hour, false, nil, try); again {
 		t.Error("a done context did not end the wait")
 	}
-	// A writer of the process keeps this one out.
-	l := &writeLock{held: true}
-	other, waiter := &conn{wl: l}, &conn{wl: l}
-	other.noteLock(1, 1)
+	// A writer that commits in a rollback journal and waits for a reader
+	// of its own process is woken as the reader lets go, and does not try.
+	// With no reader of the process left it is another process that keeps
+	// it out, and it tries.
+	l := &writeLock{held: true, freed: make(chan struct{}, 1)}
+	writer, reader := &conn{wl: l, writing: true}, &conn{wl: l}
+	writer.noteLock(1, 1)
+	reader.noteLock(1, 0)
 	tries, after = 0, 0
-	waiter.busyWait(time.Millisecond, false, nil, try)
+	writer.busyWait(time.Millisecond, false, nil, try)
 	if tries != 0 {
-		t.Error("a wait for a writer of the process tried for the lock")
+		t.Error("a writer that waited for a reader of its process tried for the lock")
+	}
+	reader.noteLock(-1, 0)
+	writer.busyWait(time.Millisecond, false, nil, try)
+	if tries != 1 {
+		t.Errorf("a writer kept out by another process tried %d times, want 1", tries)
 	}
 }
 
