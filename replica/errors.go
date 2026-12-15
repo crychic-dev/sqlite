@@ -38,12 +38,14 @@ var (
 	// ErrNoConditionalWrites), and of Sync. Reads go on. Only a new
 	// process ends it. The error is a *StoppedError, under which is why.
 	ErrStopped = errors.New("replica: writes to this database are stopped in this process")
-	// ErrDiverged is under the error of Start when the database is not
-	// where the replica ends, nor goes on from there: another program
-	// wrote to it while it was not replicated, it was replaced, or it is
-	// an old copy. Start wrote nothing to the store. The error is a
-	// *DivergedError, with the token that puts the database after the
-	// replica (AcceptLocal).
+	// ErrDiverged is under the error of Start when a machine takes the
+	// replica over with a database that is not where the replica ends, nor
+	// goes on from there, as an old disk image, or when another program
+	// wrote to an empty database while Start restored the replica into it.
+	// Start wrote nothing to the store. The error is a *DivergedError, with
+	// the token that puts the database after the replica (AcceptLocal). On
+	// the machine that writes the replica, such a database goes after the
+	// end as a full copy instead.
 	ErrDiverged = errors.New("replica: the database and the replica went apart")
 	// ErrNoConditionalWrites is under the error of Start, and of a
 	// replicator that stops, on a store that does not keep conditional

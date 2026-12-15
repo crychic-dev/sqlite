@@ -127,9 +127,9 @@ func restoreErr(err error) error {
 // every check passed. It never writes over a file, and leaves nothing
 // beside it.
 //
-// A copy of an earlier state is not the replica's state: Start on it
-// fails with ErrDiverged, and AcceptLocal would put it after the latest
-// state as a new one. To bring data back from it, write it to the
+// A copy of an earlier state is not the replica's state: Start that takes
+// the replica over with it fails with ErrDiverged, and AcceptLocal would
+// put it after the latest state as a new one. To bring data back from it, write it to the
 // database as new writes.
 func RestoreFile(ctx context.Context, name string, store Store, opts ...RestoreOption) (Point, error) {
 	o, err := restoreOpts(opts)

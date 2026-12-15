@@ -255,6 +255,7 @@ type replicator struct {
 	com        *headcas.Committer
 	restored   *restore.Result // the replica restored beside the database, to copy into it
 	dropFill   bool            // the mark of a copy into the database is done with once start succeeds
+	verdict    startVerdict    // what the start does with the database and its staging folder
 	newReplica *headcas.NewReplica
 
 	closeOnce sync.Once
@@ -374,9 +375,12 @@ func (n *node) holder() *replicator {
 // It then checks the database against the end of the replica: an empty
 // database (no page but the first, nothing in sqlite_schema, and no change
 // of its schema ever made) gets the latest state of the replica, checked
-// as RestoreFile checks it. A database that holds data goes on when it is
-// where the replica ends or goes on from there, and fails with
-// ErrDiverged otherwise (AcceptLocal takes it as it is). Before it writes
+// as RestoreFile checks it. A database that holds data goes on when its
+// staged files and the WAL prove it is where the replica ends or goes on
+// from there, and goes after the end as a full copy otherwise. Staged
+// files it neither uploads nor finds in the replica are moved aside, never
+// removed (EventMovedAside). On a takeover, a database that does not go on
+// from the end fails with ErrDiverged (AcceptLocal takes it as it is). Before it writes
 // to the store, it checks that the store keeps conditional writes, and
 // fails with ErrNoConditionalWrites when not.
 //
@@ -588,6 +592,7 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 		Start: func(l capture.Local) (capture.Plan, error) {
 			return r.plan(ctx, l)
 		},
+		OnMoved: r.movedAside,
 	})
 	if r.restored != nil {
 		r.restored.Remove()
@@ -1057,6 +1062,15 @@ func (r *replicator) fullCopy(p Point, why error, cut *capture.CutError) {
 		}
 	})
 	r.emit(Event{Kind: EventFullCopy, Point: p, Err: why})
+}
+
+// movedAside tells of files of the staging folder moved aside.
+func (r *replicator) movedAside(m capture.Moved) {
+	e := Event{Kind: EventMovedAside, Dir: m.Dir}
+	for _, f := range m.Files {
+		e.Moved = append(e.Moved, MovedFile{Name: f.Name, Why: f.Why})
+	}
+	r.emit(e)
 }
 
 // emit gives e to OnEvent, if set, which gets it in a goroutine of its own

@@ -799,7 +799,7 @@ func TestStartPlans(t *testing.T) {
 	opt := testOptions(t)
 	opt.Start = func(l Local) (Plan, error) {
 		seen = l
-		return Plan{How: GoOn}, nil
+		return Plan{How: GoOn, From: l.Staged[len(l.Staged)-1].Name}, nil
 	}
 	c = open(t, name, opt)
 	if len(seen.Staged) != 4 || !seen.GoesOn || seen.Empty || seen.State != state {
@@ -833,8 +833,8 @@ func TestStartPlans(t *testing.T) {
 	}
 
 	// A full copy after it.
-	opt.Start = func(Local) (Plan, error) {
-		return Plan{How: Full, Replica: replica, At: Point{TXID: 10, State: other}}, nil
+	opt.Start = func(l Local) (Plan, error) {
+		return Plan{How: Full, Replica: replica, At: Point{TXID: 10, State: other}, Drop: names(l)}, nil
 	}
 	c = open(t, name, opt)
 	files, err := stagedFiles(c.Dir())
@@ -853,8 +853,8 @@ func TestStartPlans(t *testing.T) {
 	}
 
 	// At the state the database is in: a file of no page says where.
-	opt.Start = func(Local) (Plan, error) {
-		return Plan{How: At, Replica: replica, At: Point{TXID: 20, State: state}}, nil
+	opt.Start = func(l Local) (Plan, error) {
+		return Plan{How: At, Replica: replica, At: Point{TXID: 20, State: state}, Drop: names(l)}, nil
 	}
 	c = open(t, name, opt)
 	if files, err = stagedFiles(c.Dir()); err != nil {
@@ -2141,7 +2141,7 @@ func TestStagingStoppedMarksLost(t *testing.T) {
 	opt = testOptions(t)
 	opt.Start = func(l Local) (Plan, error) {
 		seen = l
-		return Plan{How: GoOn}, nil
+		return Plan{How: GoOn, From: l.Staged[len(l.Staged)-1].Name}, nil
 	}
 	c = open(t, name, opt)
 	if !seen.Lost {
@@ -2229,7 +2229,9 @@ func TestTimesNeverGoBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	// One whose replica ends later than this clock says.
-	opt.Start = func(Local) (Plan, error) { return Plan{How: GoOn, Since: t0.Add(time.Minute).UnixMilli()}, nil }
+	opt.Start = func(l Local) (Plan, error) {
+		return Plan{How: GoOn, From: l.Staged[len(l.Staged)-1].Name, Since: t0.Add(time.Minute).UnixMilli()}, nil
+	}
 	c = open(t, name, opt)
 	db = openApp(t, name)
 	run(t, db, "CREATE TABLE v(x)")
@@ -2371,7 +2373,18 @@ func TestKeptDamagedStart(t *testing.T) {
 	if c.TXID() != txid {
 		t.Fatalf("TXID %d after the start, was %d", c.TXID(), txid)
 	}
-	if _, err := os.Stat(kept); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the kept file is still there after the start: %v", err)
+	// The start of a capturer alone decides nothing of the kept file: the
+	// replicator does (a damaged one goes aside).
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("the kept file after the start: %v", err)
 	}
+}
+
+// names are the base names of the files of the staging folder l found.
+func names(l Local) []string {
+	var n []string
+	for _, e := range l.Entries {
+		n = append(n, e.Name)
+	}
+	return n
 }

@@ -348,9 +348,9 @@ func TestAlwaysTakeOver(t *testing.T) {
 	}
 }
 
-// A database replaced while replication was off is refused with
-// ErrDiverged, which says where each is. Its token puts the database after
-// the replica, whose states before stay.
+// A database replaced while replication was off is the truth: it follows
+// the replica as a full copy after its end, with EventFullCopy saying why,
+// and the states of the replica before stay.
 func TestDiverged(t *testing.T) {
 	cfg := testConfig(t)
 	dir := t.TempDir()
@@ -372,23 +372,17 @@ func TestDiverged(t *testing.T) {
 	if err := os.Rename(other, name); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New(context.Background(), name, cfg)
-	var dv *DivergedError
-	if !errors.As(err, &dv) || dv.Token == "" || dv.End.TXID != end {
-		t.Fatalf("Start of another database: %v, want ErrDiverged with a token", err)
+	var got events
+	r = newReplica(t, name, cfg.with(OnEvent(got.add)))
+	if full := got.wait(t, EventFullCopy); full.Err == nil || full.Point.TXID != end+1 {
+		t.Fatalf("the event of the full copy: %+v, want one at TXID %d with why", full, end+1)
 	}
-	for _, want := range []string{fmt.Sprint(end), realPath(t, name), "replica.AcceptLocal", "replica.RemoveLocal", cfg.URL} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the error does not say %s: %v", want, err)
-		}
-	}
-	r = newReplica(t, name, cfg.with(AcceptLocal(dv.Token)))
 	syncNow(t, r)
 	if txid := sameAs(t, cfg, name); txid != end+1 {
 		t.Fatalf("the replica ends at TXID %d, want %d", txid, end+1)
 	}
 	if out, _ := restoreTo(t, cfg, restoreAt{TXID: end}); dump(t, out) != want {
-		t.Fatal("the end before AcceptLocal does not restore")
+		t.Fatal("the end before the full copy does not restore")
 	}
 	// The TXIDs go on with no gap.
 	run(t, openDB(t, name), "INSERT INTO t VALUES ('c')")

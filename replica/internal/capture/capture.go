@@ -131,6 +131,9 @@ type Options struct {
 	// taken by the caller, which Open uses instead of taking it: the
 	// capturer lets it go as it would its own, also when Open fails.
 	Locked *StagingLock
+	// OnMoved, if set, gets each move of files of the staging folder into a
+	// folder aside, once it is durable. It is called as OnError is.
+	OnMoved func(Moved)
 	// Now is the clock of the times written in the staged files: when each
 	// was staged. A snapshot has the time of its last TXID. Nil is the
 	// machine's.
@@ -150,8 +153,12 @@ type Point struct {
 // Local is what Open finds once it attached and pinned the database, for
 // Options.Start.
 type Local struct {
-	// Staged are the staged files in TXID order (their headers and
-	// trailers), of any replica.
+	// Entries are the files of the staging folder, each read whole, in
+	// TXID order: staged and kept files of any replica, and those whose name
+	// or bytes do not read as one (Entry.Err).
+	Entries []Entry
+	// Staged are the staged files of Entries that check, kept files left
+	// out, in TXID order, of any replica.
 	Staged []StagedFile
 	// Empty says the database is new: a page or none, nothing in
 	// sqlite_schema and a schema cookie of 0 (no change of the schema ever
@@ -169,10 +176,10 @@ type Local struct {
 	// and the WAL did not lose frames staged (walCut): the next
 	// stage is a full copy, which goes on from it all the same.
 	GoesOn, Lost bool
-	// Fill is the mark of a copy into the database (WriteFill), nil for
-	// none, and FillReached says the database is its state but for page 1.
-	Fill        *FillMark
-	FillReached bool
+	// GoesOnFrom says whether the database, as it is pinned, goes on from
+	// the staged file f: its file and the frames of the WAL up to where f
+	// stopped are the state f leaves (Plan.From).
+	GoesOnFrom func(f StagedFile) (bool, error)
 	// Snapshot drops every staged file and stages the database, as it is
 	// pinned, as TXID 1 of replica: a full file from the empty database.
 	// Plan.FromSnapshot goes on from it.
@@ -183,18 +190,17 @@ type Local struct {
 type How int
 
 const (
-	// GoOn goes on from the last staged file, of Plan.Replica: it stages
-	// the frames of the WAL after it, or a full copy after it when the WAL
-	// was lost (Local.Lost). The staged files of other replicas go.
+	// GoOn goes on from the staged file Plan.From, of Plan.Replica, which
+	// the database goes on from (Local.GoesOnFrom): it stages the frames of
+	// the WAL after it.
 	GoOn How = iota + 1
 	// At goes on from Plan.At, where the database is (or is but for page
 	// 1, with Plan.Page1, as after a Fill), else Open fails with ErrNotAt.
-	// Every staged file goes, and a file of no page, or of page 1, is
-	// staged as At.TXID+1, which says where in the WAL staging goes on.
+	// A file of no page, or of page 1, is staged as At.TXID+1, which says
+	// where in the WAL staging goes on.
 	At
-	// Full stages the database as a full file after Plan.At: a local
-	// database accepted after the end of the replica. Every staged file
-	// goes.
+	// Full stages the database as a full file after Plan.At: a database
+	// that nothing proves goes on from the end of the replica.
 	Full
 	// Fill copies the database Plan.Fill, in rollback journal mode, into
 	// the database (SQLite's backup, one transaction), under the driver's
@@ -203,7 +209,7 @@ const (
 	// Plan.At, whose page 1 is Plan.Page1. Before the copy, Open writes a
 	// mark with that state and Page1 (WriteFill), which the caller drops
 	// once Open returned: after a crash, the next Open finds it
-	// (Local.Fill). It then goes on as At does. Every staged file goes.
+	// (it then stages a full copy). It then goes on as At does.
 	Fill
 	// FromSnapshot goes on from the snapshot Local.Snapshot staged.
 	FromSnapshot
@@ -226,6 +232,14 @@ type Plan struct {
 	// file staged from now on has an earlier time, also when this
 	// machine's clock is behind the one that staged the end.
 	Since int64
+	// From is the staged file GoOn goes on from, by its path.
+	From string
+	// Aside are the files of the staging folder Open moves into a folder
+	// aside before it goes on, Drop those it removes, by base name. Nothing
+	// else in the folder is moved or removed. Aside are never uploaded nor
+	// removed: Options.OnMoved gets where they went.
+	Aside []Aside
+	Drop  []string
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
@@ -412,6 +426,8 @@ type Capturer struct {
 	state   lsr.State  // of the database it leaves
 	sums    []lsr.Hash // the hash of each page there, of pgno-1, 0 for the lock page
 	hasher  *lsr.Hasher
+	// entries are the files of the staging folder as Open found them.
+	entries []Entry
 	// resuming is what Open found of the last staged file, for GoOn.
 	resuming *resumption
 	// pinned1 is the database as the start read it pinned.
@@ -606,15 +622,19 @@ func (c *Capturer) open(ctx context.Context) error {
 }
 
 // local is what the start found, for Options.Start, read in the read
-// transaction the start pinned.
+// transaction the start pinned. It reads every file of the staging folder
+// whole, and changes none: what happens to each is the start's to decide.
 func (c *Capturer) local() (Local, error) {
 	l := Local{PageSize: c.pageSize}
-	if err := dropKept(c.dir); err != nil {
+	var err error
+	if l.Entries, err = entries(c.dir); err != nil {
 		return l, err
 	}
-	var err error
-	if l.Staged, err = stagedFiles(c.dir); err != nil {
-		return l, err
+	c.entries = l.Entries
+	for _, e := range l.Entries {
+		if e.Err == nil && !e.Kept {
+			l.Staged = append(l.Staged, e.File)
+		}
 	}
 	if l.Empty, err = c.empty(); err != nil {
 		return l, err
@@ -625,6 +645,7 @@ func (c *Capturer) local() (Local, error) {
 	}
 	l.State = all.state
 	c.pinned1 = all
+	l.GoesOnFrom = c.goesOnFrom
 	mark, marked, err := readFullMark(c.path)
 	if err != nil {
 		return l, err
@@ -640,35 +661,42 @@ func (c *Capturer) local() (Local, error) {
 		}
 		l.Lost, other = same, !same
 	}
-	last, ok, err := lastStaged(c.dir)
-	switch {
-	case err != nil:
-		return l, err
-	case ok && l.Lost:
-		// The mark says the WAL was lost after the last staged file, not
-		// that the database holds what that file staged: with
-		// synchronous=NORMAL a power loss takes the frames written since
-		// the WAL was last synced, staged or not, and so does the cut after
-		// a failed sync.
-		cut, err := c.walCut(mark.at)
-		if err != nil {
-			return l, err
+	if n := len(l.Staged); n > 0 {
+		last := l.Staged[n-1]
+		switch {
+		case l.Lost:
+			// The mark says the WAL was lost after the last staged file,
+			// not that the database holds what that file staged: with
+			// synchronous=NORMAL a power loss takes the frames written since
+			// the WAL was last synced, staged or not, and so does the cut
+			// after a failed sync.
+			cut, err := c.walCut(mark.at)
+			if err != nil {
+				return l, err
+			}
+			l.Lost = !cut
+		case !other:
+			if l.GoesOn, err = c.goesOnFrom(last); err != nil {
+				return l, err
+			}
 		}
-		l.Lost = !cut
-	case ok && !other:
-		if c.resuming, err = c.prepareResume(last, all); err != nil {
-			return l, err
-		}
-		l.GoesOn = c.resuming != nil
-	}
-	if m, ok, err := ReadFill(c.path); err != nil {
-		return l, err
-	} else if ok {
-		l.Fill = &m
-		_, l.FillReached = all.butPage1(c, m.State, m.Page1)
 	}
 	l.Snapshot = c.snapshotFirst
 	return l, nil
+}
+
+// goesOnFrom is Local.GoesOnFrom. What it found of the last file it said
+// yes to is kept for GoOn.
+func (c *Capturer) goesOnFrom(f StagedFile) (bool, error) {
+	if r := c.resuming; r != nil && r.last.Name == f.Name {
+		return true, nil
+	}
+	r, err := c.prepareResume(f, c.pinned1)
+	if err != nil || r == nil {
+		return false, err
+	}
+	c.resuming = r
+	return true, nil
 }
 
 // snapshotFirst is Local.Snapshot.
@@ -982,6 +1010,9 @@ func (c *Capturer) release(hold bool) {
 
 // start goes on as p says.
 func (c *Capturer) start(ctx context.Context, p Plan) error {
+	if err := c.settle(p); err != nil {
+		return err
+	}
 	// Before anything is staged, for the limit.
 	if err := c.countPending(p.Uploaded); err != nil {
 		return err
@@ -993,7 +1024,6 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	c.fullMarked = marked
 	c.replica = p.Replica
 	c.since = p.Since
-	all := func(StagedFile) bool { return true }
 	switch p.How {
 	case FromSnapshot:
 		if c.txid != 1 {
@@ -1003,18 +1033,12 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	case GoOn:
 		return c.goOnFrom(p)
 	case Full:
-		if err := dropStaged(c.dir, all); err != nil {
-			return err
-		}
 		if err := c.dropFullMark(); err != nil {
 			return err
 		}
 		c.txid, c.state, c.time = p.At.TXID, p.At.State, p.At.Time
 		return c.fullCopy(p.Why)
 	case At, Fill:
-		if err := dropStaged(c.dir, all); err != nil {
-			return err
-		}
 		if err := c.dropFullMark(); err != nil {
 			return err
 		}
@@ -1037,17 +1061,48 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	return fmt.Errorf("capture: a plan of how %d", p.How)
 }
 
-// goOnFrom goes on from the last staged file, of p.Replica (GoOn).
-func (c *Capturer) goOnFrom(p Plan) error {
-	if err := dropStaged(c.dir, func(f StagedFile) bool { return f.Header.Replica != p.Replica }); err != nil {
-		return err
-	}
-	last, ok, err := lastStaged(c.dir)
+// settle does to the files of the staging folder what p says, before
+// anything is staged: the temporary files of writes that did not finish go,
+// p.Aside go into a folder aside, p.Drop are removed, and the folder is
+// synced. A move is told (Options.OnMoved) once durable, whatever fails
+// after it.
+func (c *Capturer) settle(p Plan) error {
+	list, err := os.ReadDir(c.dir)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return errors.New("capture: no staged file of the replica to go on from")
+	for _, e := range list {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			if err := remove(filepath.Join(c.dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	m, err := moveAside(c.path, c.dir, "start", p.Aside, c.opt.Now())
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
+	}
+	if err != nil {
+		return err
+	}
+	for _, name := range p.Drop {
+		if err := remove(filepath.Join(c.dir, name)); err != nil {
+			return err
+		}
+	}
+	return syncDir(c.dir)
+}
+
+// goOnFrom goes on from the staged file p.From, of p.Replica (GoOn).
+func (c *Capturer) goOnFrom(p Plan) error {
+	var last StagedFile
+	for _, e := range c.entries {
+		if e.Err == nil && e.File.Name == p.From {
+			last = e.File
+		}
+	}
+	if last.Name == "" {
+		return fmt.Errorf("capture: no staged file %s to go on from", p.From)
 	}
 	c.txid, c.state, c.time = last.TXID(), last.Post, last.Header.Time
 	switch {
@@ -1067,8 +1122,8 @@ func (c *Capturer) goOnFrom(p Plan) error {
 			return fmt.Errorf("%w: the database file is not the one the mark of a full copy was written for", ErrNotAt)
 		}
 		return c.fullCopy(fmt.Errorf("the WAL was lost before the process ended: %s", m.why))
-	case c.resuming == nil || c.resuming.last.Name != last.Name:
-		return fmt.Errorf("%w: the database is not where the staged file %s ends", ErrNotAt, last.Name)
+	case c.resuming == nil || c.resuming.last.Name != p.From:
+		return fmt.Errorf("%w: the database does not go on from the staged file %s", ErrNotAt, p.From)
 	}
 	return c.resume(c.resuming)
 }
@@ -3073,9 +3128,10 @@ func (c *Capturer) checkpointMode(mode int) (log, ckpt int, err error) {
 }
 
 // standalone is the Start of a capturer with none, of no replica: it goes
-// on from the staged files when the database goes on from them, from a
-// full copy after them when it does not, and from a snapshot when none is
-// staged.
+// on from the last staged file when the database goes on from it, or a mark
+// says the WAL was lost after it, from a full copy after it when it does
+// not, with every file of the folder moved aside, and from a snapshot when
+// none is staged.
 func standalone(l Local) (Plan, error) {
 	if len(l.Staged) == 0 {
 		_, err := l.Snapshot([16]byte{})
@@ -3084,10 +3140,13 @@ func standalone(l Local) (Plan, error) {
 	last := l.Staged[len(l.Staged)-1]
 	p := Plan{Replica: last.Header.Replica}
 	if l.GoesOn || l.Lost {
-		p.How = GoOn
-	} else {
-		p.How, p.At = Full, Point{TXID: last.TXID(), State: last.Post}
-		p.Why = errors.New("the database is not where the staged files end")
+		p.How, p.From = GoOn, last.Name
+		return p, nil
+	}
+	p.How, p.At = Full, Point{TXID: last.TXID(), State: last.Post}
+	p.Why = errors.New("the database is not where the staged files end")
+	for _, e := range l.Entries {
+		p.Aside = append(p.Aside, Aside{Name: e.Name, Why: "standalone"})
 	}
 	return p, nil
 }

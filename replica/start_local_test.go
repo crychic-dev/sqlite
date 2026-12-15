@@ -1,0 +1,598 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package replica
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/lsr"
+)
+
+// The tests of what a start does with the database and its staging folder
+// (design 6.1, 6.2): it goes on from the end of the replica where the staged
+// files and the database prove it, stages a full copy where nothing does,
+// and never removes a staged file the replica does not hold: those go
+// aside.
+
+// stageDir is the staging folder of the database name.
+func stageDir(name string) string { return capture.StageDir(name) }
+
+// stagedName is the path of the staged file of txid of the database name.
+func stagedName(name string, txid uint64) string {
+	return filepath.Join(stageDir(name), capture.FileName(txid, txid))
+}
+
+// asideFiles are the files in the folders aside of the database name, by
+// base name.
+func asideFiles(t *testing.T, name string) []string {
+	t.Helper()
+	var files []string
+	dirs, err := os.ReadDir(filepath.Join(name+"-replica", "aside"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range dirs {
+		list, err := os.ReadDir(filepath.Join(filepath.Join(name+"-replica", "aside"), d.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range list {
+			files = append(files, f.Name())
+		}
+	}
+	slices.Sort(files)
+	return files
+}
+
+// branch writes the staged file to: src with the bytes of its first page
+// changed, and the same header and states: a file of another branch whose
+// ends are the ones of src.
+func branch(t *testing.T, src, to string) {
+	t.Helper()
+	b, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := lsr.NewDecoder(bytes.NewReader(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := d.Header()
+	var out bytes.Buffer
+	enc, err := lsr.NewEncoder(&out, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := true
+	for {
+		p, err := d.Next()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		data := bytes.Clone(p.Data)
+		if first && !h.Full {
+			data[len(data)-1] ^= 0xff
+			first = false
+		}
+		if err := enc.WritePage(p.Pgno, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := d.Summary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Finish(s.Post.Sum); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(out.Bytes(), b) {
+		t.Fatal("the branch is the same file")
+	}
+	if err := os.WriteFile(to, out.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// saveDB keeps the files of the database name, closed, and gives what
+// puts them back, as a power loss that keeps none of what came after, or a
+// copy put back, would.
+func saveDB(t *testing.T, name string) func() {
+	t.Helper()
+	saved := map[string][]byte{}
+	for _, suffix := range []string{"", "-wal"} {
+		b, err := os.ReadFile(name + suffix)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		saved[suffix] = b
+	}
+	return func() {
+		t.Helper()
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if err := os.Remove(name + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if b, ok := saved[suffix]; ok {
+				if err := os.WriteFile(name+suffix, b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
+// failClose closes r with the store down, so that what was staged stays
+// staged and not uploaded. The test takes the store down before the writes
+// that must stay staged, else the uploader may send them first.
+func failClose(t *testing.T, cnt *counter, r *testReplica) {
+	t.Helper()
+	was := closeTime
+	closeTime = time.Second
+	defer func() { closeTime = was }()
+	cnt.down.Store(1)
+	defer cnt.down.Store(0)
+	if err := r.Close(); err == nil {
+		t.Fatal("Close uploaded what it staged")
+	}
+}
+
+// A database put back at the end of the replica, as a power loss under
+// synchronous=NORMAL that stops exactly there leaves it, finds a staged
+// file after the end that was never uploaded: the start goes on from the
+// end, and the file goes aside, never removed (design 9.3 step 0, item 1).
+func TestRestartAtEndKeepsUnuploaded(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	end := head(t, cfg).End.TXID
+	putBack := saveDB(t, name)
+	r = newReplica(t, name, cfg)
+	cnt.down.Store(1) // what follows stays staged
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	failClose(t, cnt, r)
+	if _, err := os.Stat(stagedName(name, end+1)); err != nil {
+		t.Fatalf("the staged file after the end: %v", err)
+	}
+	putBack()
+
+	var got events
+	r = newReplica(t, name, cfg.with(OnEvent(got.add)))
+	if files := asideFiles(t, name); !slices.Contains(files, capture.FileName(end+1, end+1)) {
+		t.Fatalf("aside %v, want the file of TXID %d", files, end+1)
+	}
+	if e := got.wait(t, EventMovedAside); e.Dir == "" || len(e.Moved) != 1 ||
+		e.Moved[0].Name != capture.FileName(end+1, end+1) || e.Moved[0].Why == "" {
+		t.Fatalf("the event of the move: %+v", e)
+	}
+	if r.c.FullCopies() != 0 {
+		t.Errorf("%d full copies", r.c.FullCopies())
+	}
+	run(t, r.db, "INSERT INTO t VALUES (3)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
+}
+
+// A staged file of the replica from before the end whose bytes are not
+// those the replica holds, of another branch, is not removed once the
+// start goes on: it goes aside (item 3).
+func TestGoOnKeepsUnprovenOlder(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	older := r.Status().Uploaded
+	saved := filepath.Join(t.TempDir(), "older.lsr")
+	if b, err := os.ReadFile(stagedName(name, older)); err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(saved, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Only the file of the end stays staged, the start of the chain: a
+	// file of another branch at the TXID before beside it.
+	other := stagedName(name, older)
+	if _, err := os.Stat(other); err == nil {
+		t.Fatalf("the file of TXID %d is still staged", older)
+	}
+	branch(t, saved, other)
+	r = newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (3)")
+	syncNow(t, r)
+	run(t, r.db, "INSERT INTO t VALUES (4)")
+	syncNow(t, r)
+	if got := asideFiles(t, name); !slices.Contains(got, filepath.Base(other)) {
+		t.Fatalf("aside %v, want %s", got, filepath.Base(other))
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
+}
+
+// A start that fills an empty database removes no staged file of TXIDs up
+// to the end that the replica does not hold, and uploads none after it:
+// they are not of the database restored (item 4).
+func TestFillKeepsUnprovenStaged(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	cnt.down.Store(1) // what follows stays staged
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	failClose(t, cnt, r)
+	// A file of another branch at the end, and the file after the end
+	// never uploaded.
+	if err := os.Rename(stagedName(name, end), stagedName(name, end)+".x"); err != nil {
+		t.Fatal(err)
+	}
+	branch(t, stagedName(name, end)+".x", stagedName(name, end))
+	os.Remove(stagedName(name, end) + ".x")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		os.Remove(name + suffix)
+	}
+	before := head(t, cfg).End.TXID
+	r = newReplica(t, name, cfg)
+	if r.Status().Restores != 1 {
+		t.Fatalf("%d restores", r.Status().Restores)
+	}
+	if h := head(t, cfg); h.End.TXID != before {
+		t.Errorf("the fill uploaded staged files: the end went from %d to %d", before, h.End.TXID)
+	}
+	got := asideFiles(t, name)
+	for _, txid := range []uint64{end, end + 1} {
+		if !slices.Contains(got, capture.FileName(txid, txid)) {
+			t.Errorf("aside %v, want the file of TXID %d", got, txid)
+		}
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Files of another replica, of another branch, damaged or not readable,
+// in the staging folder, do not stop a start: they go aside, none is
+// uploaded and none removed (design 6.10 TestStageNotThisDB).
+func TestStageNotThisDB(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(stageDir(name), capture.FileName(end+5, end+5))
+	b, err := os.ReadFile(stagedName(name, end))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another replica: the header names another (the file fails its
+	// checks too, and goes aside all the same).
+	b[20] ^= 1
+	if err := os.WriteFile(foreign, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(stageDir(name), "notes.txt")
+	if err := os.WriteFile(unreadable, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cut := filepath.Join(stageDir(name), capture.FileName(end+7, end+7))
+	if err := os.WriteFile(cut, b[:100], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = newReplica(t, name, cfg)
+	got := asideFiles(t, name)
+	for _, f := range []string{foreign, unreadable, cut} {
+		if !slices.Contains(got, filepath.Base(f)) {
+			t.Errorf("aside %v, want %s", got, filepath.Base(f))
+		}
+	}
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
+}
+
+// The last staged file damaged stops no start: it goes aside. The
+// database goes on from the file of T when the WAL proves it, and with no
+// file at T nothing proves it goes on from the end: it follows as a full
+// copy (item 16).
+func TestStartCorruptLastStagedFullCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		noT   bool
+		fulls int
+	}{
+		{"goes on from T", false, 0},
+		{"no file at T", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, cnt := countingStore(t, testConfig(t))
+			name := filepath.Join(t.TempDir(), "app.db")
+			setUp(t, name)
+			r := newReplica(t, name, cfg)
+			run(t, r.db, "INSERT INTO t VALUES (1)")
+			syncNow(t, r)
+			end := r.Status().Uploaded
+			cnt.down.Store(1) // what follows stays staged
+			run(t, r.db, "INSERT INTO t VALUES (2)")
+			failClose(t, cnt, r)
+			f := stagedName(name, end+1)
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b[len(b)/2] ^= 0xff
+			if err := os.WriteFile(f, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.noT {
+				if err := os.Remove(stagedName(name, end)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r = newReplica(t, name, cfg)
+			if r.c.FullCopies() != tc.fulls {
+				t.Errorf("%d full copies, want %d", r.c.FullCopies(), tc.fulls)
+			}
+			if got := asideFiles(t, name); !slices.Contains(got, filepath.Base(f)) {
+				t.Errorf("aside %v, want %s", got, filepath.Base(f))
+			}
+			syncNow(t, r)
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			sameAs(t, cfg, name)
+		})
+	}
+}
+
+// A staged file in the middle of the chain whose ends read right and whose
+// pages do not is found at the start, not at its upload: the chain ends
+// before it, and nothing after it is uploaded. It goes aside with the files
+// after it, and the database, which nothing proves goes on from the end,
+// follows it as a full copy (item 23).
+func TestUncheckedMiddleCannotBridgeBranches(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	cnt.down.Store(1) // what follows stays staged
+	for range 3 {
+		run(t, r.db, "INSERT INTO t VALUES (randomblob(3000))")
+		if err := r.c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failClose(t, cnt, r)
+	mid := stagedName(name, end+2)
+	b, err := os.ReadFile(mid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[lsr.HeaderSize+40] ^= 0xff
+	if err := os.WriteFile(mid, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got events
+	r = newReplica(t, name, cfg.with(OnEvent(got.add)))
+	files := asideFiles(t, name)
+	for _, txid := range []uint64{end + 2, end + 3} {
+		if !slices.Contains(files, capture.FileName(txid, txid)) {
+			t.Errorf("aside %v, want the file of TXID %d", files, txid)
+		}
+	}
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got.mu.Lock()
+	defer got.mu.Unlock()
+	for _, e := range got.all {
+		if e.Kind == EventFullCopy && strings.Contains(e.Err.Error(), "damaged") {
+			t.Errorf("a damaged file found at its upload: %v", e.Err)
+		}
+	}
+	if h := head(t, cfg); h.End.TXID != end+1 {
+		t.Errorf("the end is TXID %d, want the full copy at %d", h.End.TXID, end+1)
+	}
+	sameAs(t, cfg, name)
+}
+
+// A kept file whose name says it was uploaded and whose bytes are not
+// those the replica holds goes aside, never removed: the name proves
+// nothing (TestKeptNameDoesNotProveForeignBranch). One whose bytes are
+// the replica's is removed (TestStartDeletesMatchingKept).
+func TestKeptNameDoesNotProveForeignBranch(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	foreign := capture.KeptName(stagedName(name, end))
+	branch(t, stagedName(name, end), foreign)
+	r = newReplica(t, name, cfg)
+	if got := asideFiles(t, name); !slices.Contains(got, filepath.Base(foreign)) {
+		t.Fatalf("aside %v, want %s", got, filepath.Base(foreign))
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStartDeletesMatchingKept(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(stagedName(name, end))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := capture.KeptName(stagedName(name, end))
+	if err := os.WriteFile(kept, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = newReplica(t, name, cfg)
+	if _, err := os.Stat(kept); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the kept file the replica holds: %v", err)
+	}
+	if got := asideFiles(t, name); len(got) != 0 {
+		t.Errorf("aside %v", got)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A copy of an earlier state put back in place of the database, not by
+// Restore, does not stop the start: the database goes after the end as a
+// full copy, which says why, and the latest state of the replica is that
+// copy (design 6.10 TestOldCopyPutBack).
+func TestOldCopyPutBack(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	putBack := saveDB(t, name)
+	r = newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	end := head(t, cfg).End.TXID
+	putBack()
+	var full []Event
+	r = newReplica(t, name, cfg.with(OnEvent(func(e Event) {
+		if e.Kind == EventFullCopy {
+			full = append(full, e)
+		}
+	})))
+	syncNow(t, r)
+	if got := r.Status().Uploaded; got != end+1 {
+		t.Errorf("uploaded to TXID %d, want the full copy at %d", got, end+1)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(full) != 1 || full[0].Err == nil || !strings.Contains(full[0].Err.Error(), "does not go on") {
+		t.Errorf("full copies told: %v", full)
+	}
+	sameAs(t, cfg, name)
+}
+
+// A staging folder removed while the database had commits not uploaded
+// does not stop the start: the database goes after the end as a full copy
+// (design 6.10 TestStagingLost).
+func TestStagingLost(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	cnt.down.Store(1) // what follows stays staged
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	failClose(t, cnt, r)
+	if err := os.RemoveAll(stageDir(name)); err != nil {
+		t.Fatal(err)
+	}
+	r = newReplica(t, name, cfg)
+	if r.c.FullCopies() != 1 {
+		t.Errorf("%d full copies", r.c.FullCopies())
+	}
+	syncNow(t, r)
+	if got := r.Status().Uploaded; got != end+1 {
+		t.Errorf("uploaded to TXID %d, want the full copy at %d", got, end+1)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
+}
+
+// A new replica, restarted before the program first changed its schema,
+// has an empty database at the end of the replica: the start goes on from
+// it, and restores nothing (design 6.10 TestEmptyAtTNoOption).
+func TestEmptyAtTNoOption(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	r := newReplica(t, name, cfg)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r = newReplica(t, name, cfg)
+	if n := r.Status().Restores; n != 0 {
+		t.Errorf("%d restores of an empty database at the end", n)
+	}
+	run(t, r.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
+}

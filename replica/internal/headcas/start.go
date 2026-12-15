@@ -38,21 +38,13 @@ type Options struct {
 type Local struct {
 	// Empty says the database holds nothing.
 	Empty bool
-	// State, TXID and Time are where the local history ends, for
-	// DivergedError and its token.
-	State lsr.State
-	TXID  uint64
-	Time  int64
-	// Reaches says whether the local history gets to end of replica: it
-	// has end.TXID in end.State, or the database is in end.State. For an
-	// empty database: the staged files of replica after end follow it, or
-	// there are none. The staged files of another replica never reach it.
-	Reaches func(replica history.ID, end history.Point) bool
-	// Check, when not nil, is called with the head once the database
-	// reaches its end (or a token accepts it), before anything is written
-	// to the bucket: its error stops Start, such as an empty database of
-	// another page size than the replica, which a fill cannot change.
-	Check func(h history.Head) error
+	// Decide says how the database goes on from the version m of the head
+	// (history.Decide, table three), before anything is written to the
+	// bucket: Resume, Fill or FullCopy. takeOver says this disk takes the
+	// replica over: no staged file goes on across it. Its error stops
+	// Start, such as an empty database of another page size than the
+	// replica, which a fill cannot change.
+	Decide func(ctx context.Context, m history.Meta, takeOver bool) (Mode, error)
 }
 
 // Mode is what Start found to do after the head.
@@ -62,13 +54,13 @@ const (
 	// Created: a new replica, whose first version names the snapshot
 	// Create uploaded. Nothing else to upload.
 	Created Mode = iota + 1
-	// Resume: the database reaches the end. Upload what it has after it.
+	// Resume: the database goes on from the end. Upload what it has after it.
 	Resume
 	// Fill: the database is empty. Restore the end into it.
 	Fill
-	// Accept: the database does not reach the end, and a token accepts it
-	// as it is: it goes after the end as a full file.
-	Accept
+	// FullCopy: nothing proves the database goes on from the end: it goes
+	// after the end as a full file.
+	FullCopy
 )
 
 func (m Mode) String() string {
@@ -79,8 +71,8 @@ func (m Mode) String() string {
 		return "resume"
 	case Fill:
 		return "fill"
-	case Accept:
-		return "accept"
+	case FullCopy:
+		return "full copy"
 	}
 	return fmt.Sprintf("Mode(%d)", int(m))
 }
@@ -417,15 +409,24 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	sum := history.Digest(sha256.Sum256(raw))
 	atBase := st.Base != nil && st.Base.SHA256 == sum
 	restart := atBase || slices.ContainsFunc(st.Attempts, func(b []byte) bool { return bytes.Equal(b, raw) })
-	tookOver := false
-	if !restart {
-		switch {
-		case s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h):
-		case s.opt.AlwaysTakeOver && s.local.Empty:
-		default:
-			return nil, c.otherWriter(h)
-		}
-		tookOver = true
+	// Table two: a head this disk wrote goes on (with a head written in
+	// every round, the tail after it is empty), another only with a token
+	// or AlwaysTakeOver on an empty database.
+	seen := history.HeadOther
+	if restart {
+		seen = history.HeadOwn
+	}
+	may, err := history.Decide(history.Eligible{Head: seen, Tail: true,
+		RestoreIfEmpty: s.opt.AlwaysTakeOver && s.local.Empty,
+		TakeOver:       s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h)})
+	if err != nil {
+		return nil, err
+	}
+	tookOver := may == history.GoOnTakeOver
+	if may == history.StopOther {
+		return nil, c.otherWriter(h)
+	} else if may != history.GoOnRestart && !tookOver {
+		return nil, fmt.Errorf("headcas: table two says %v to a head that is there", may)
 	}
 	l := history.Layout{Path: c.cfg.Path, Replica: h.Replica}
 	m, err := c.readManifest(ctx, l, h)
@@ -433,24 +434,9 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		return nil, fmt.Errorf("headcas: the manifest of the head: %w", err)
 	}
 
-	mode := Resume
-	if s.local.Empty {
-		mode = Fill
-	}
-	if !s.local.Reaches(h.Replica, h.End) {
-		if s.opt.AcceptLocal == "" || s.opt.AcceptLocal != AcceptToken(h, s.local.State) {
-			e := &DivergedError{Local: s.local.TXID, LocalTime: s.local.Time, LocalState: s.local.State, End: h.End}
-			if !s.local.Empty {
-				e.Token = AcceptToken(h, s.local.State)
-			}
-			return nil, e
-		}
-		mode = Accept
-	}
-	if s.local.Check != nil {
-		if err := s.local.Check(h); err != nil {
-			return nil, err
-		}
+	mode, err := s.local.Decide(ctx, m, tookOver)
+	if err != nil {
+		return nil, err
 	}
 
 	if !s.probed {

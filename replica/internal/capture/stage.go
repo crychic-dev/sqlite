@@ -67,48 +67,6 @@ type StagedFile struct {
 func (f StagedFile) Min() uint64  { return f.Header.MinTXID }
 func (f StagedFile) TXID() uint64 { return f.Header.MaxTXID }
 
-// lastStaged is the staged file with the highest TXID, read whole so that
-// it is checked, ok false when there is none. Files left from a write that
-// did not finish are removed.
-func lastStaged(dir string) (f StagedFile, ok bool, err error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return f, false, err
-	}
-	var last string
-	var min, max uint64
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasSuffix(name, ".tmp") {
-			if err := remove(filepath.Join(dir, name)); err != nil {
-				return f, false, err
-			}
-			continue
-		}
-		mn, mx, ok := parseName(name)
-		if ok && mx > max {
-			min, max, last = mn, mx, name
-		}
-	}
-	if last == "" {
-		return f, false, nil
-	}
-	name := filepath.Join(dir, last)
-	file, err := os.Open(name)
-	if err != nil {
-		return f, false, err
-	}
-	defer file.Close()
-	h, s, err := lsr.Verify(bufio.NewReaderSize(file, 1<<20))
-	if err != nil {
-		return f, false, fmt.Errorf("the staged file %s: %w", last, err)
-	}
-	if h.MinTXID != min || h.MaxTXID != max {
-		return f, false, fmt.Errorf("the staged file %s holds TXIDs %d to %d", last, h.MinTXID, h.MaxTXID)
-	}
-	return StagedFile{Header: h, Post: s.Post, Size: s.Size, Name: name}, true, nil
-}
-
 // stageFile writes the file of header h into dir: pages calls put for each
 // page in order and returns the sum of the database after it. The file is
 // written to a temporary name, synced, given the time of h, renamed and its
@@ -756,26 +714,4 @@ func readHeader(name string) (lsr.Header, error) {
 		return lsr.Header{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
 	return h, nil
-}
-
-// dropKept removes the files of dir kept for a merge (KeptName): a start
-// needs none of them. It also leaves one name of a staged file that a
-// crash left with two (keepFS). It goes by the name alone: a file put at a
-// kept name by hand while no process replicated, such as the last copy of
-// another branch, goes too. Removing only files whose content the replica
-// holds needs the SHA-256 of each level 0 file in the history, which the
-// head does not hold yet: it comes with the protocol of sequential keys.
-func dropKept(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), keptSuffix) {
-			if err := remove(filepath.Join(dir, e.Name())); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }

@@ -137,17 +137,23 @@ func (e *env) create(ctx context.Context, l history.Layout) (history.Meta, error
 // from the TXIDs of the replica, or empty.
 func local(end uint64) Local {
 	if end == 0 {
-		return Local{Empty: true, State: lsr.Empty(4096), Reaches: func(_ history.ID, p history.Point) bool { return true }}
+		return Local{Empty: true, Decide: func(context.Context, history.Meta, bool) (Mode, error) { return Fill, nil }}
 	}
-	return Local{State: st(end), TXID: end, Time: int64(end) * 1000, Reaches: func(_ history.ID, p history.Point) bool {
-		return p.TXID <= end && p.State == st(p.TXID)
+	return Local{Decide: func(_ context.Context, m history.Meta, _ bool) (Mode, error) {
+		if p := m.Head.End; p.TXID <= end && p.State == st(p.TXID) {
+			return Resume, nil
+		}
+		return FullCopy, nil
 	}}
 }
 
 // diverged is a database that went its own way after TXID at.
 func diverged(at, end uint64) Local {
-	return Local{State: elsewhere(end), TXID: end, Time: int64(end) * 1000, Reaches: func(_ history.ID, p history.Point) bool {
-		return p.TXID <= at && p.State == st(p.TXID)
+	return Local{Decide: func(_ context.Context, m history.Meta, _ bool) (Mode, error) {
+		if p := m.Head.End; p.TXID <= at && p.State == st(p.TXID) {
+			return Resume, nil
+		}
+		return FullCopy, nil
 	}}
 }
 

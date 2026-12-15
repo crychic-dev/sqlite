@@ -38,6 +38,16 @@ type Event struct {
 	OldReplica string
 	OldEnd     uint64
 	Replica    string
+	// For EventMovedAside: the folder the files went into, and each file.
+	Dir   string
+	Moved []MovedFile
+}
+
+// A MovedFile is a file of the staging folder moved aside: its name, which
+// it keeps, and why it was neither uploaded nor removed.
+type MovedFile struct {
+	Name string
+	Why  string
 }
 
 // LogValue gives the event to log/slog as a group: kind and path, txid
@@ -49,6 +59,9 @@ func (e Event) LogValue() slog.Value {
 	}
 	if e.Err != nil {
 		attrs = append(attrs, slog.String("err", e.Err.Error()))
+	}
+	if e.Kind == EventMovedAside {
+		attrs = append(attrs, slog.String("dir", e.Dir), slog.Int("files", len(e.Moved)))
 	}
 	if e.Kind == EventNewReplica {
 		attrs = append(attrs, slog.String("old_url", e.OldURL), slog.String("old_replica", e.OldReplica),
@@ -71,10 +84,11 @@ const (
 	EventNewReplica                      // this machine, which wrote another replica, made a new one at an empty path: OldURL, OldReplica, OldEnd and Replica say which
 	EventTookOver                        // this process took over from another of this machine
 	EventTakeoverFailed                  // this process could not take over from another of this machine, and tries again: the first failure, then once a minute at most
+	EventMovedAside                      // Start moved files of the staging folder that the replica does not hold into a folder of their own, where they stay: Dir and Moved say where and why
 )
 
 var eventNames = [...]string{"restored", "full-copy", "upload-failed", "uploads-resumed", "staging-full", "taken-over",
-	"stopped", "new-replica", "took-over", "takeover-failed"}
+	"stopped", "new-replica", "took-over", "takeover-failed", "moved-aside"}
 
 func (k EventKind) String() string {
 	if k >= 0 && int(k) < len(eventNames) {

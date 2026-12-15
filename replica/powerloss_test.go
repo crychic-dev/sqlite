@@ -744,15 +744,10 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 		mu.Unlock()
 	}
 	cfg.DSN = tc.pragmas
-	r, err := New(ctx, name, cfg)
 	// With synchronous=NORMAL the database can lose commits the staged
-	// files hold: it is behind them then, which Start cannot tell from a
-	// database another program wrote, and a person puts it after the
-	// replica with the token.
-	var de *DivergedError
-	if !tc.durable && errors.As(err, &de) && de.Token != "" {
-		r, err = New(ctx, name, cfg.with(AcceptLocal(de.Token)))
-	}
+	// files hold: it is the truth then, and follows the replica as a full
+	// copy after its end.
+	r, err := New(ctx, name, cfg)
 	if err != nil {
 		return 0, fmt.Errorf("Start: %w", err)
 	}
@@ -833,10 +828,10 @@ func plHeadFile(t *testing.T, path string, b []byte, url string) error {
 
 // A power loss with synchronous=NORMAL once staging stopped at the limit:
 // the database can lose commits the replica holds, the WAL not synced
-// since. Start must then refuse it (ErrDiverged), as it does without the
-// stop, and write nothing: a full copy after the staged files would make
-// the end of the replica an older state. With nothing lost, Start goes on
-// with a full copy, and the replica holds every commit.
+// since. The database is the truth: Start puts it after the end of the
+// replica as a full copy, as it does without the stop (the loss is the one
+// synchronous=NORMAL allows). With nothing lost, Start goes on with a full
+// copy, and the replica holds every commit.
 func TestPowerLossStagingStopped(t *testing.T) {
 	for _, lost := range []bool{true, false} {
 		t.Run(map[bool]string{true: "lost", false: "kept"}[lost], func(t *testing.T) {
@@ -928,23 +923,24 @@ func TestPowerLossStagingStopped(t *testing.T) {
 			}
 
 			r, err = startReplica(ctx, name, cfg)
-			if lost {
-				if err == nil {
-					r.Close()
-				}
-				if !errors.Is(err, ErrDiverged) {
-					t.Fatalf("Start on a database that lost commits of the replica: %v, want ErrDiverged", err)
-				}
-				if after := head(t, cfg); after.Version != before.Version || after.End != before.End {
-					t.Fatalf("the head went from version %d at TXID %d to version %d at TXID %d",
-						before.Version, before.End.TXID, after.Version, after.End.TXID)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("Start: %v", err)
 			}
 			defer r.Close()
+			if lost {
+				// The database lost commits the replica holds: it is the
+				// truth, and follows the replica as a full copy after the
+				// end.
+				if r.c.FullCopies() != 1 {
+					t.Fatalf("%d full copies, want 1", r.c.FullCopies())
+				}
+				syncNow(t, r)
+				if after := head(t, cfg); after.End.TXID != before.End.TXID+1 {
+					t.Fatalf("the head went from TXID %d to %d, want the full copy right after", before.End.TXID, after.End.TXID)
+				}
+				sameAs(t, cfg, name)
+				return
+			}
 			run(t, r.db, "INSERT INTO t VALUES (3)")
 			syncNow(t, r)
 			out, _ := rebuild(t, cfg)
