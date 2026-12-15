@@ -198,3 +198,163 @@ func TestCheckNextOpenEpochAdoptsFull(t *testing.T) {
 		t.Errorf("a full mark at a data object that is not full: no error")
 	}
 }
+
+// headTwo is the head two of the start of prev's epoch, whose head one
+// prev is: the objects S7 adopted and its own fence, objs, taken in, its run
+// closed, and a start mark at the end with From.
+func headTwo(t *testing.T, prev Meta, objs []Appended, from uint64) Meta {
+	t.Helper()
+	n := nextOf(t, sealed(prev))
+	h := n.Head
+	h.Runs = h.Runs[:len(h.Runs)-1]
+	h, err := take(h, objs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Head = h
+	addMark(t, &n, Mark{TXID: h.End.TXID, State: h.End.State, Start: Span{From: from, To: h.Epoch}})
+	return n
+}
+
+// TestCheckNextAdoptTail: the head two of an epoch takes in what S7
+// adopted and its own fence, which closes its run, and adds or extends a
+// start mark at the TXID its fence follows, from the epoch of the run
+// before its own or from the To of a start mark already there.
+func TestCheckNextAdoptTail(t *testing.T) {
+	cases := map[string]struct {
+		prev func() Meta
+		objs []Appended
+		from uint64
+	}{
+		"its fence only": {prev: func() Meta { return opened(t) }, objs: []Appended{fence(2, 200)}, from: 1},
+		"a late data object of the writer before": {prev: func() Meta { return opened(t) },
+			objs: []Appended{l0(201, false), fence(2, 201)}, from: 1},
+		"a late full data object": {prev: func() Meta { return opened(t) },
+			objs: []Appended{l0(201, true), fence(2, 201)}, from: 1},
+		"the fence of an older start that stopped": {prev: func() Meta {
+			return headOne(t, example(), 3, nil)
+		}, objs: []Appended{fence(2, 200), fence(3, 200)}, from: 1},
+	}
+	for name, c := range cases {
+		prev := c.prev()
+		next := headTwo(t, prev, c.objs, c.from)
+		if err := checkTake(t, prev, next, c.objs); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A start that wrote nothing after its head two: the next one extends
+	// the start mark already at the end.
+	first := headTwo(t, opened(t), []Appended{fence(2, 200)}, 1)
+	again := headOne(t, first, 3, nil)
+	second := headTwo(t, again, []Appended{fence(3, 200)}, 2)
+	if err := checkTake(t, again, second, []Appended{fence(3, 200)}); err != nil {
+		t.Fatalf("a start after a start that wrote nothing: %v", err)
+	}
+	if k := second.Head.Marks[len(second.Head.Marks)-1]; k.Start != (Span{From: 1, To: 3}) {
+		t.Errorf("the start mark is %+v", k)
+	}
+	// Its own fence twice.
+	twice := []Appended{fence(2, 200), fence(2, 200)}
+	if err := checkTake(t, opened(t), headTwo(t, opened(t), twice, 1), twice); !errors.Is(err, ErrAppend) {
+		t.Errorf("its own fence twice: %v", err)
+	}
+
+	prev := opened(t)
+	objs := []Appended{l0(201, false), fence(2, 201)}
+	good := headTwo(t, prev, objs, 1)
+	for name, c := range map[string]struct {
+		objs []Appended
+		next func(m *Meta)
+	}{
+		"no fence of its own":                 {objs: []Appended{l0(201, false)}},
+		"the fence of a later epoch":          {objs: []Appended{l0(201, false), fence(3, 201)}},
+		"a fence of its epoch before its own": {objs: []Appended{fence(2, 200), l0(201, false), fence(2, 201)}},
+		"data after its fence":                {objs: []Appended{fence(2, 200), l0(201, false)}},
+		"no start mark": {objs: objs, next: func(m *Meta) {
+			m.Head.Marks = m.Head.Marks[:len(m.Head.Marks)-1]
+		}},
+		"the start mark from the epoch of the head before": {objs: objs, next: func(m *Meta) {
+			m.Head.Marks[len(m.Head.Marks)-1].Start.From = 2
+		}},
+		"the run left open": {objs: objs, next: func(m *Meta) { m.Head.Runs = append(m.Head.Runs, Run{Epoch: 2}) }},
+		"a file named":      {objs: objs, next: func(m *Meta) { addFiles(m, file(2, L1, 121, 180, 7)) }},
+		"a new manifest":    {objs: objs, next: func(m *Meta) { rename(m) }},
+	} {
+		n := good.clone()
+		if c.next != nil {
+			c.next(&n)
+		}
+		if err := checkTake(t, prev, n, c.objs); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+// TestCheckNextFoldEmptyRuns: starts that stop after their fence, again
+// and again, leave one run of fences: each head one takes in the fence of
+// the start before into it, and the head two that comes at last folds its
+// own fence into it too.
+func TestCheckNextFoldEmptyRuns(t *testing.T) {
+	m := opened(t)
+	for epoch := uint64(3); epoch <= 6; epoch++ {
+		objs := []Appended{fence(epoch-1, 200)}
+		next := headOne(t, m, epoch, objs)
+		if err := checkTake(t, m, next, objs); err != nil {
+			t.Fatalf("epoch %d: %v", epoch, err)
+		}
+		if len(next.Head.Runs) != 3 {
+			t.Fatalf("epoch %d: runs %+v", epoch, next.Head.Runs)
+		}
+		m = next
+	}
+	objs := []Appended{fence(6, 200)}
+	two := headTwo(t, m, objs, 1)
+	if err := checkTake(t, m, two, objs); err != nil {
+		t.Fatal(err)
+	}
+	want := Run{Epoch: 6, FLo: 200, FHi: 204, Lo: 205, Hi: 204, TXID: 201, Pre: st(200), Post: st(200)}
+	if len(two.Head.Runs) != 2 || two.Head.Runs[1] != want || two.Head.End.Seq != 204 {
+		t.Errorf("runs %+v, end %+v", two.Head.Runs, two.Head.End)
+	}
+	// Two runs of fences side by side are one run that was not folded.
+	split := two.clone()
+	split.Head.Runs[1] = Run{Epoch: 5, FLo: 200, FHi: 203, Lo: 204, Hi: 203, TXID: 201, Pre: st(200), Post: st(200)}
+	split.Head.Runs = append(split.Head.Runs, Run{Epoch: 6, FLo: 204, FHi: 204, Lo: 205, Hi: 204, TXID: 201, Pre: st(200), Post: st(200)})
+	if err := checkTake(t, m, split, objs); err == nil {
+		t.Errorf("runs of fences not folded: no error")
+	}
+}
+
+// TestCheckNextFullMarkOnlyNamed: a full mark comes with the full data
+// object a version takes in, at the TXID before it, and with no object the
+// version does not take in.
+func TestCheckNextFullMarkOnlyNamed(t *testing.T) {
+	ahead := func(m *Meta) { addMark(t, m, Mark{TXID: m.Head.End.TXID, State: m.Head.End.State, Full: true}) }
+	// The end pushed over data: a full mark for the next object, not yet in.
+	prev := example()
+	next := nextOf(t, prev)
+	appendTo(&next, 203)
+	objs := []Appended{l0(201, false), l0(202, false), l0(203, false)}
+	ahead(&next)
+	if err := checkTake(t, prev, next, objs); err == nil {
+		t.Errorf("push end, a full mark ahead: no error")
+	}
+	// A head one.
+	one := headOne(t, example(), 2, objs)
+	ahead(&one)
+	if err := checkTake(t, example(), one, objs); err == nil {
+		t.Errorf("head one, a full mark ahead: no error")
+	}
+	// A head two.
+	adopted := []Appended{l0(201, false), fence(2, 201)}
+	two := headTwo(t, opened(t), adopted, 1)
+	ahead(&two)
+	if err := checkTake(t, opened(t), two, adopted); err == nil {
+		t.Errorf("head two, a full mark ahead: no error")
+	}
+	two = headTwo(t, opened(t), []Appended{l0(201, true), fence(2, 201)}, 1)
+	two.Head.Marks = slices.DeleteFunc(two.Head.Marks, func(k Mark) bool { return k.Full })
+	if err := checkTake(t, opened(t), two, []Appended{l0(201, true), fence(2, 201)}); err == nil {
+		t.Errorf("head two, a full object with no mark: no error")
+	}
+}

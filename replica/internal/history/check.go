@@ -330,8 +330,8 @@ func sameRef(a, b *ManifestRef) bool {
 // empty or before the oldest snapshot.
 func (p *pair) checkRuns() error {
 	a, b := p.prev.Head, p.next.Head
-	if b.Epoch != a.Epoch {
-		return nil // checkEpoch
+	if b.Epoch != a.Epoch || a.Runs[len(a.Runs)-1].Open() {
+		return nil // checkEpoch, checkHeadTwo
 	}
 	before := map[uint64]Run{}
 	for _, r := range a.Runs {
@@ -376,9 +376,9 @@ func (p *pair) state(t uint64) lsr.State {
 
 // checkMarks: a mark goes only before the oldest snapshot, a kept mark
 // keeps its kinds (a start may grow its To), a full mark comes only with
-// the files appended, a start mark only with a new epoch (checkEpoch). The
-// snapshot kind follows the snapshots, which checkFiles and
-// checkRemovedFiles check.
+// the files appended, a start mark only with a new epoch (checkEpoch) or a
+// head two (checkHeadTwo). The snapshot kind follows the snapshots, which
+// checkFiles and checkRemovedFiles check.
 func (p *pair) checkMarks() error {
 	a, b := p.prev.Head, p.next.Head
 	after := map[uint64]Mark{}
@@ -404,7 +404,7 @@ func (p *pair) checkMarks() error {
 		if k.Full && !old.Full && (k.TXID < a.End.TXID || k.TXID >= b.End.TXID) {
 			return fmt.Errorf("%w: a full mark at %d, the files appended are %d to %d", ErrMarkAdded, k.TXID, a.End.TXID+1, b.End.TXID)
 		}
-		if k.Start != old.Start && b.Epoch == a.Epoch {
+		if k.Start != old.Start && b.Epoch == a.Epoch && !a.Runs[len(a.Runs)-1].Open() {
 			return fmt.Errorf("%w: start %v at %d in the same epoch %d", ErrMarkAdded, k.Start, k.TXID, b.Epoch)
 		}
 	}
@@ -666,7 +666,13 @@ type Appended struct {
 // state they give there. None go on an open run (take). The head one of a
 // new epoch takes in the tail (checkEpoch), a new epoch of today none.
 func (p *pair) checkAppended() error {
-	return checkAppended(p.prev.Head, p.next.Head, p.rules.Appended)
+	a, b := p.prev.Head, p.next.Head
+	if a.Epoch == b.Epoch && a.Runs[len(a.Runs)-1].Open() {
+		return checkHeadTwo(a, b, p.rules.Appended, func() bool {
+			return sameRef(a.Manifest, b.Manifest) && slices.Equal(p.prev.Files(), p.next.Files())
+		})
+	}
+	return checkAppended(a, b, p.rules.Appended)
 }
 
 func checkAppended(prev, next Head, objs []Appended) error {
@@ -743,6 +749,61 @@ func (m Meta) checkStranded(plan func() *planner) error {
 		if !in(r.First()-1, first-1) {
 			return fmt.Errorf("%w: the level 0 file of TXID %d of epoch %d, which no restore reaches", ErrStranded, first, r.Epoch)
 		}
+	}
+	return nil
+}
+
+// checkHeadTwo checks the head two of a start (design 5.3 S9), over its head
+// one, prev, whose last run is open. It takes in what S7 adopted and its
+// own fence, the last object, which no other fence of its epoch or later
+// comes before (take): its run closes on its fence, folded with runs of
+// fences alone before it. It adds or extends a start mark at the TXID its
+// fence follows: From is the To of a start mark already there, or else the
+// epoch of the run before its own. Nothing else changes: the floor, the
+// manifest, the marks but those of the objects.
+func checkHeadTwo(prev, next Head, objs []Appended, files func() bool) error {
+	e := next.Epoch
+	bad := func(format string, args ...any) error {
+		return fmt.Errorf("%w: the head two of epoch %d %s", ErrEpochChange, e, fmt.Sprintf(format, args...))
+	}
+	n := len(objs)
+	if n == 0 || objs[n-1].Fence == nil || objs[n-1].Fence.Epoch != e {
+		return fmt.Errorf("%w: the head two of epoch %d does not end with a fence of its epoch", ErrAppend, e)
+	}
+	for i, o := range objs[:n-1] {
+		if o.Fence != nil && o.Fence.Epoch >= e {
+			return fmt.Errorf("%w: the head two of epoch %d takes in a fence of epoch %d at sequence number %d", ErrAppend, e, o.Fence.Epoch, prev.End.Seq+1+uint64(i))
+		}
+	}
+	x := prev
+	x.Runs = x.Runs[:len(x.Runs)-1]
+	x, err := take(x, objs)
+	if err != nil {
+		return err
+	}
+	from := uint64(0)
+	if i := slices.IndexFunc(x.Marks, func(k Mark) bool { return k.TXID == x.End.TXID && k.Start != (Span{}) }); i >= 0 {
+		from = x.Marks[i].Start.To
+	} else if len(x.Runs) >= 2 {
+		from = x.Runs[len(x.Runs)-2].Epoch
+	} else {
+		return bad("has no run before its own")
+	}
+	marks, err := AddMark(x.Marks, Mark{TXID: x.End.TXID, State: x.End.State, Start: Span{From: from, To: e}})
+	if err != nil {
+		return bad("%v", err)
+	}
+	switch {
+	case !files():
+		return bad("changes the manifest")
+	case next.End != x.End:
+		return bad("ends at %+v, its fence at %+v", next.End, x.End)
+	case next.Floor != prev.Floor:
+		return bad("moves the floor")
+	case !slices.Equal(next.Runs, x.Runs):
+		return bad("has the runs %+v, its objects give %+v", next.Runs, x.Runs)
+	case !slices.Equal(next.Marks, marks):
+		return bad("has the marks %+v, its objects and the start give %+v", next.Marks, marks)
 	}
 	return nil
 }
