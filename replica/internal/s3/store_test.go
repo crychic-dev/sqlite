@@ -449,3 +449,30 @@ func TestPutIfMatch(t *testing.T) {
 		t.Errorf("after the refused Put: %q %s %v, want v2 %s", b, etag, err, e2)
 	}
 }
+
+// A GET with If-None-Match of the ETag the object has is a 304, and of an
+// older ETag the object written since.
+func TestGetIfNoneMatch(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	key := prefix + "head"
+	e1, err := c.PutObject(ctx, key, strings.NewReader("v1"), 2, PutOptions{IfNoneMatch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, etag, modified, err := c.GetObjectIfNoneMatch(ctx, key, e1, 100)
+	if err != nil || modified || b != nil || etag != e1 {
+		t.Fatalf("the ETag it has: %q %s modified %v, %v", b, etag, modified, err)
+	}
+	e2, err := c.PutObject(ctx, key, strings.NewReader("v2"), 2, PutOptions{IfMatch: new(e1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, etag, modified, err = c.GetObjectIfNoneMatch(ctx, key, e1, 100)
+	if err != nil || !modified || string(b) != "v2" || etag != e2 {
+		t.Fatalf("an older ETag: %q %s modified %v, %v, want v2 %s", b, etag, modified, err, e2)
+	}
+	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, prefix+"none", e1, 100); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a key with no object: %v, want ErrNotFound", err)
+	}
+}

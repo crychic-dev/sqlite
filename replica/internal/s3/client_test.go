@@ -839,3 +839,48 @@ func TestSummedBody(t *testing.T) {
 		})
 	}
 }
+
+// GetObjectIfNoneMatch sends the ETag it is given as If-None-Match: a 304
+// says the object is unchanged, with no body, and a 200 gives the object
+// and its ETag. An empty ETag is refused and nothing is sent, and a 304
+// that names another ETag is an error.
+func TestGetObjectIfNoneMatch(t *testing.T) {
+	var sent atomic.Int32
+	etag304 := `"e1"`
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		sent.Add(1)
+		if r.Method != http.MethodGet || r.Header.Get("Range") != "" {
+			t.Errorf("%s with Range %q", r.Method, r.Header.Get("Range"))
+		}
+		if !strings.Contains(r.Header.Get("Authorization"), "if-none-match") {
+			t.Errorf("If-None-Match not signed: %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("If-None-Match") == `"e1"` {
+			w.Header().Set("ETag", etag304)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"e2"`)
+		io.WriteString(w, "0123456789")
+	})
+	ctx := context.Background()
+	b, etag, modified, err := c.GetObjectIfNoneMatch(ctx, "k", `"e1"`, 10)
+	if err != nil || modified || b != nil || etag != `"e1"` {
+		t.Errorf("unchanged: %q %s modified %v, %v", b, etag, modified, err)
+	}
+	b, etag, modified, err = c.GetObjectIfNoneMatch(ctx, "k", `"e0"`, 10)
+	if err != nil || !modified || string(b) != "0123456789" || etag != `"e2"` {
+		t.Errorf("changed: %q %s modified %v, %v", b, etag, modified, err)
+	}
+	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, "k", `"e0"`, 9); err == nil {
+		t.Error("an object past its limit: no error")
+	}
+	etag304 = `"e9"`
+	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, "k", `"e1"`, 10); err == nil {
+		t.Error("a 304 of another ETag: no error")
+	}
+	n := sent.Load()
+	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, "k", "", 10); err == nil || sent.Load() != n {
+		t.Errorf("an empty ETag: %v, %d requests sent", err, sent.Load()-n)
+	}
+}

@@ -4,9 +4,9 @@
 // root of this repository.
 
 // Package s3 is the small client of the S3 protocol the replicator uses:
-// PUT, multipart upload, ranged GET, ListObjectsV2 and DELETE, signed with
-// SigV4, against AWS S3 and the stores that speak its protocol (Cloudflare
-// R2, MinIO and the like).
+// PUT, multipart upload, ranged and conditional GET, ListObjectsV2 and
+// DELETE, signed with SigV4, against AWS S3 and the stores that speak its
+// protocol (Cloudflare R2, MinIO and the like).
 //
 // Every body is signed by its SHA-256, which the store checks, and no
 // request asks for the checksums newer AWS SDKs add, which other stores do
@@ -218,6 +218,9 @@ type request struct {
 	hash      string
 	// once sends it one time, never again after an error.
 	once bool
+	// notModified takes a 304 as an answer, not an error: of a GET with
+	// If-None-Match.
+	notModified bool
 }
 
 // do sends r and gives the answer when it is a success. The caller closes
@@ -324,7 +327,7 @@ func (c *Client) send(ctx context.Context, r request) (resp *http.Response, reus
 	}
 	p.moved()
 	resp.Body = &watched{ReadCloser: resp.Body, p: p, answer: true}
-	if resp.StatusCode/100 != 2 {
+	if resp.StatusCode/100 != 2 && !(r.notModified && resp.StatusCode == http.StatusNotModified) {
 		defer resp.Body.Close()
 		e := c.errorOf(resp, r.op, r.key, nil)
 		if cause := context.Cause(p.ctx); errors.Is(cause, errStalled) {

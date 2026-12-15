@@ -268,6 +268,42 @@ func (c *Client) GetObject(ctx context.Context, key string, limit int64) (body [
 	return body, resp.Header.Get("ETag"), nil
 }
 
+// GetObjectIfNoneMatch reads the whole object at key unless its ETag is
+// etag (If-None-Match). An answer of 304 says it is: modified is false,
+// with no body and the ETag given. Otherwise it is GetObject. A store
+// that ignores the condition answers 200 with the same ETag: the caller
+// compares the ETags too. An empty etag is refused, and nothing is sent.
+func (c *Client) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) (body []byte, newETag string, modified bool, err error) {
+	if err := checkKey(key); err != nil {
+		return nil, "", false, err
+	}
+	if etag == "" {
+		return nil, "", false, fmt.Errorf("s3: GET %s: If-None-Match with no ETag", key)
+	}
+	h := http.Header{}
+	h.Set("If-None-Match", etag)
+	resp, err := c.do(ctx, request{op: "GET", method: http.MethodGet, key: key, header: h, notModified: true})
+	if err != nil {
+		return nil, "", false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		// The ETag a 304 carries, when it carries one, is the object's.
+		if got := resp.Header.Get("ETag"); got != "" && got != etag {
+			return nil, "", false, fmt.Errorf("s3: GET %s: 304 to If-None-Match %s names the ETag %s", key, etag, scrub(resp.Request, got))
+		}
+		return nil, etag, false, nil
+	}
+	body, err = io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, "", false, fmt.Errorf("s3: GET %s: %w: %w", key, ErrNoAnswer, err)
+	}
+	if int64(len(body)) > limit {
+		return nil, "", false, fmt.Errorf("s3: GET %s: larger than %d bytes", key, limit)
+	}
+	return body, resp.Header.Get("ETag"), true, nil
+}
+
 // contentRange reads "bytes <start>-<end>/<total>".
 func contentRange(s string) (start, end, total int64, ok bool) {
 	r, ok := strings.CutPrefix(s, "bytes ")
