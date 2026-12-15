@@ -16,9 +16,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite"
 
+	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 )
@@ -362,6 +364,46 @@ func TestFencedRetryAfterTakeover(t *testing.T) {
 	cnt.get.Store(nil)
 	cnt.down.Store(0)
 	// It is so: a stops at its next write.
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Sync of a after b took over: %v, want ErrTakenOver", err)
+	}
+}
+
+// A Start that waited for another process of the machine to let the lock
+// of the staging go, and then took the replica over and failed after its
+// write of the head landed, says it wrote the head.
+func TestFencedAfterFollow(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	a := newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg)
+	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, a)
+
+	cfgB, cnt := countingStore(t, cfg)
+	cfgB = cfgB.with(takeOver(t, cfg))
+	name := filepath.Join(t.TempDir(), "x.db")
+	// Another process holds the lock of the staging as b starts.
+	lk, err := capture.TryLockStaging(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(300*time.Millisecond, lk.Unlock)
+	down := func(key string) {
+		if strings.HasSuffix(key, "/head") {
+			cnt.down.Store(1)
+		}
+	}
+	cnt.put.Store(&down)
+	_, err = New(ctx, name, cfgB)
+	cnt.put.Store(nil)
+	cnt.down.Store(0)
+	if err == nil {
+		t.Fatal("Start of b with the store down after the head: no error")
+	}
+	if f := fencedOf(t, err); f != HeadWritten {
+		t.Fatalf("Start of b: Fenced %v, want %v (%v)", f, HeadWritten, err)
+	}
 	run(t, a.db, "INSERT INTO t VALUES (2)")
 	if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
 		t.Fatalf("Sync of a after b took over: %v, want ErrTakenOver", err)

@@ -553,8 +553,7 @@ func (n *node) begin(ctx context.Context) error {
 	lk, err := capture.TryLockStaging(n.name)
 	switch {
 	case err == nil:
-		r := n.newReplicator()
-		r.outcome = n.outcome
+		r := n.starting()
 		if err := r.open(ctx, lk); err != nil {
 			return err
 		}
@@ -593,6 +592,14 @@ func (n *node) newReplicator() *replicator {
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
 	}
+	return r
+}
+
+// starting is a replicator for n that the Start of n opens: what its
+// start does to the head goes to the error of that Start.
+func (n *node) starting() *replicator {
+	r := n.newReplicator()
+	r.outcome = n.outcome
 	return r
 }
 
@@ -723,7 +730,7 @@ func (n *node) follow(ctx context.Context) error {
 		if err == nil {
 			// Following until the file is attached: no checkpoint of this
 			// process comes in between.
-			r := n.newReplicator()
+			r := n.starting()
 			err := r.open(ctx, lk)
 			unfollow()
 			if err != nil {
