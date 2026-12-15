@@ -693,16 +693,6 @@ func ReadStaged(path string, txid uint64) (StagedFile, error) {
 	return readStaged(filepath.Join(StageDir(path), FileName(txid, txid)))
 }
 
-// Staged are the staged files of the database path, in TXID order (their
-// headers and trailers, not checked), none when it has no staging folder.
-func Staged(path string) ([]StagedFile, error) {
-	files, err := stagedFiles(StageDir(path))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	return files, err
-}
-
 // StagedEntries reads every file of the staging folder of the database
 // path whole, as a start does (entries). A folder that is not there is an
 // empty one.
