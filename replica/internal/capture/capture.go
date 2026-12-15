@@ -699,9 +699,32 @@ func (c *Capturer) goesOnFrom(f StagedFile) (bool, error) {
 	return true, nil
 }
 
-// snapshotFirst is Local.Snapshot.
+// snapshotFirst is Local.Snapshot. The files of the staging folder are
+// not of the new replica: they go aside, never removed (design 5.9), but
+// the temporary files of writes that did not finish.
 func (c *Capturer) snapshotFirst(replica [16]byte) (StagedFile, error) {
-	if err := dropStaged(c.dir, func(StagedFile) bool { return true }); err != nil {
+	list, err := os.ReadDir(c.dir)
+	if err != nil {
+		return StagedFile{}, err
+	}
+	var aside []Aside
+	for _, e := range list {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			if err := remove(filepath.Join(c.dir, e.Name())); err != nil {
+				return StagedFile{}, err
+			}
+			continue
+		}
+		aside = append(aside, Aside{Name: e.Name(), Why: "staged before a new replica"})
+	}
+	m, err := moveAside(c.path, c.dir, "new", aside, c.opt.Now())
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
+	}
+	if err != nil {
+		return StagedFile{}, err
+	}
+	if err := syncDir(c.dir); err != nil {
 		return StagedFile{}, err
 	}
 	if err := c.dropFullMark(); err != nil {

@@ -4,6 +4,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 
 ## Unreleased
 
+- **A new replica, as at a new path, no longer deletes the files staged before it.** Writes staged and never uploaded to the old replica were deleted as `Start` made the new one. They now go into `app.db-replica/aside/`, told by `EventMovedAside`.
 - **`RemoveLocal` no longer deletes a staged file it cannot vouch for.** It read only the header of each staged file, and deleted a damaged one, or one of another replica such as a copy from another machine, with the database. It now reads each staged file whole and moves everything aside when one is damaged or of another replica, and fails, touching nothing, when one cannot be opened.
 - **`RemoveLocal` no longer deletes files of `app.db-replica` that the driver does not write.** It deleted the whole folder, `aside/` and files you put there too. It now deletes only the files the driver writes and moves the rest into `app.db.removed-<time>`, which `MovedTo` names.
 - **A staged file found damaged before its upload no longer takes the files staged after it with it.** The full copy that takes its place was written over its name and the files after it were deleted, a full copy that restores alone among them too. They now go into `app.db-replica/aside/`, told by `EventMovedAside`, and staging never writes over a file at the name of a staged file: it fails and says so.

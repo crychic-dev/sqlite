@@ -681,3 +681,36 @@ func TestRestartAfterIdleKeepsChainOrigin(t *testing.T) {
 		})
 	}
 }
+
+// A new replica, at a new path, finds staged files of the replica before
+// that were never uploaded: they go aside, never removed (design 9.3 step
+// 0, item 5).
+func TestCreateKeepsForeignStaged(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	cnt.down.Store(1) // what follows stays staged
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	failClose(t, cnt, r)
+	if _, err := os.Stat(stagedName(name, end+1)); err != nil {
+		t.Fatalf("the staged file after the end: %v", err)
+	}
+
+	to := moved(t, cfg, "new")
+	var got events
+	r = newReplica(t, name, to.with(OnEvent(got.add)))
+	if files := asideFiles(t, name); !slices.Contains(files, capture.FileName(end+1, end+1)) {
+		t.Fatalf("aside %v, want the file of TXID %d", files, end+1)
+	}
+	if e := got.wait(t, EventMovedAside); e.Dir == "" || !slices.ContainsFunc(e.Moved, func(m MovedFile) bool { return m.Name == capture.FileName(end+1, end+1) }) {
+		t.Fatalf("event %+v", e)
+	}
+	syncNow(t, r)
+	if txid := sameAs(t, to, name); txid != 1 {
+		t.Fatalf("the new replica ends at TXID %d, want 1", txid)
+	}
+}

@@ -203,33 +203,6 @@ func readStaged(name string) (StagedFile, error) {
 	return StagedFile{Header: h, Post: post, Size: st.Size(), Name: name}, nil
 }
 
-// dropStaged removes the staged files of dir whose file drop says, and the
-// temporary ones.
-func dropStaged(dir string, drop func(StagedFile) bool) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if _, _, ok := parseName(name); ok {
-			f, err := readStaged(filepath.Join(dir, name))
-			if err != nil {
-				return err
-			}
-			if !drop(f) {
-				continue
-			}
-		} else if !strings.HasSuffix(name, ".tmp") {
-			continue
-		}
-		if err := remove(filepath.Join(dir, name)); err != nil {
-			return err
-		}
-	}
-	return syncDir(dir)
-}
-
 // syncUp syncs the staging folder of path and each folder above it, up to
 // the folder of path, so that the folders made for staging stay.
 func syncUp(path string) error {
