@@ -588,7 +588,22 @@ type KeepIn struct {
 	// Ours: a staged file of this replica, parseable (else: not readable, of
 	// another replica).
 	Ours bool
+	// Why is what the maintenance runs for.
+	Why KeepWhy
+	// After, for KeepOnDamage: the file may hold a TXID after the last one
+	// the replica goes on from, that before the damaged file: it begins
+	// after it, or it cannot be read.
+	After bool
 }
+
+// KeepWhy is what a maintenance of the staging folder runs for.
+type KeepWhy uint8
+
+const (
+	KeepAfterHead    KeepWhy = iota // a version of the head was confirmed (Done)
+	KeepOnDamage                    // a staged file was found damaged before its upload (Damaged)
+	KeepOnNewReplica                // the head of a new replica was confirmed, its first file waits in new/
+)
 
 // Keep is the verdict of maintenance for one file.
 type Keep uint8
@@ -598,29 +613,45 @@ const (
 	KeepStay        // leave it as it is
 	KeepRename      // give it its kept name
 	KeepRemove      // remove it
+	KeepAside       // move it into a folder aside, never removed
 )
 
-func (k Keep) String() string { return [...]string{"?", "stay", "rename to kept", "remove"}[k] }
+func (k Keep) String() string {
+	return [...]string{"?", "stay", "rename to kept", "remove", "move aside"}[k]
+}
 
 var keepTable = &table[Keep]{
 	name: "6.3 (maintenance)",
-	cols: []column{{"O", yesNo}, {"counted", yesNo}, {"kept", yesNo}, {"named", yesNo}, {"merge", yesNo}, {"ours", yesNo}},
+	cols: []column{{"O", yesNo}, {"counted", yesNo}, {"kept", yesNo}, {"named", yesNo}, {"merge", yesNo}, {"ours", yesNo},
+		{"why", []string{"after a head", "on damage", "on a new replica"}}, {"after", yesNo}},
 	rows: []row[Keep]{
-		{"1", []set{yes, all, all, all, all, all}, KeepStay},
-		{"2a", []set{no, yes, no, no, all, all}, KeepRename},
-		{"2b", []set{no, yes, no, yes, yes, all}, KeepRename},
-		{"3a", []set{no, yes, yes, no, all, all}, KeepStay},
-		{"3b", []set{no, yes, yes, yes, yes, all}, KeepStay},
-		{"4", []set{no, yes, all, yes, no, all}, KeepRemove},
-		{"5", []set{no, no, no, all, all, yes}, KeepStay},
-		{"6a", []set{no, no, yes, all, all, all}, KeepStay},
-		{"6b", []set{no, no, no, all, all, no}, KeepStay},
+		{"1", []set{yes, all, all, all, all, all, afterHead, all}, KeepStay},
+		{"2a", []set{no, yes, no, no, all, all, afterHead, all}, KeepRename},
+		{"2b", []set{no, yes, no, yes, yes, all, afterHead, all}, KeepRename},
+		{"3a", []set{no, yes, yes, no, all, all, afterHead, all}, KeepStay},
+		{"3b", []set{no, yes, yes, yes, yes, all, afterHead, all}, KeepStay},
+		{"4", []set{no, yes, all, yes, no, all, afterHead, all}, KeepRemove},
+		{"5", []set{no, no, no, all, all, yes, afterHead, all}, KeepStay},
+		{"6a", []set{no, no, yes, all, all, all, afterHead, all}, KeepStay},
+		{"6b", []set{no, no, no, all, all, no, afterHead, all}, KeepStay},
+		// Damaged: uploads go in TXID order, so the damaged file and every
+		// file that may hold a TXID after it were never uploaded. They go
+		// aside, a full copy among them that restores alone too. What the
+		// replica goes on from stays.
+		{"7a", []set{all, all, all, all, all, all, of(uint8(KeepOnDamage)), yes}, KeepAside},
+		{"7b", []set{all, all, all, all, all, all, of(uint8(KeepOnDamage)), no}, KeepStay},
+		// The head of a new replica is confirmed: every file of the staging
+		// folder is of another replica (the first file of the new one waits
+		// in new/), and goes aside before that file takes its place.
+		{"8", []set{all, all, all, all, all, all, of(uint8(KeepOnNewReplica)), all}, KeepAside},
 	},
 }
 
+var afterHead = of(uint8(KeepAfterHead))
+
 func (KeepIn) table() *table[Keep] { return keepTable }
 func (k KeepIn) values() []uint8 {
-	return []uint8{b(k.Start), b(k.Counted), b(k.Kept), b(k.Named), b(k.Merge), b(k.Ours)}
+	return []uint8{b(k.Start), b(k.Counted), b(k.Kept), b(k.Named), b(k.Merge), b(k.Ours), uint8(k.Why), b(k.After)}
 }
 
 // Compared is how a snapshot compares with the history at its TXID.

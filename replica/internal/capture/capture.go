@@ -735,7 +735,12 @@ func (c *Capturer) finishCreate() error {
 			}
 			continue
 		}
-		aside = append(aside, Aside{Name: e.Name(), Why: "staged before a new replica"})
+		in := history.KeepIn{Why: history.KeepOnNewReplica, Kept: strings.HasSuffix(e.Name(), keptSuffix)}
+		if v, err := decideKeep(filepath.Join(c.dir, e.Name()), in); err != nil {
+			return err
+		} else if v == history.KeepAside {
+			aside = append(aside, Aside{Name: e.Name(), Why: "staged before a new replica"})
+		}
 	}
 	m, err := moveAside(c.path, c.dir, "new", aside, c.opt.Now())
 	if len(m.Files) > 0 && c.opt.OnMoved != nil {
@@ -1849,10 +1854,6 @@ func (c *Capturer) checkpointHeld(limit int64) error {
 // stageLockedHook, when set by a test, runs as stageLocked starts.
 var stageLockedHook func()
 
-// keepHook, when set by a test, gets the verdict of maintenance on each
-// file of the staging folder (DoneKeeping) before it is carried out.
-var keepHook func(name string, k history.Keep)
-
 // beforeRestart, when set by a test, runs between the checkpoint of
 // checkpointHeld and the RESTART that follows it.
 var beforeRestart func()
@@ -2926,12 +2927,9 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 				c.keptMu.Unlock()
 			}
 		}
-		verdict, derr := history.Decide(in)
-		if derr != nil {
-			return derr
-		}
-		if keepHook != nil {
-			keepHook(name, verdict)
+		verdict, err := decideKeep(name, in)
+		if err != nil {
+			return err
 		}
 		switch verdict {
 		case history.KeepStay:
@@ -3020,7 +3018,12 @@ func (c *Capturer) damaged(at Point, why error) error {
 		for _, e := range files {
 			// What the replica goes on from (uploaded and kept files
 			// among them) stays.
-			if e.Err == nil && e.File.Min() <= at.TXID {
+			in := history.KeepIn{Why: history.KeepOnDamage, Kept: e.Kept,
+				Ours:  e.Err == nil && e.File.Header.Replica == c.replica,
+				After: e.Err != nil || e.File.Min() > at.TXID}
+			if v, err := decideKeep(filepath.Join(c.dir, e.Name), in); err != nil {
+				return err
+			} else if v != history.KeepAside {
 				continue
 			}
 			why := "staged after the damaged file, not uploaded"

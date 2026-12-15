@@ -16,6 +16,10 @@ import (
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
+// fateHook, when set by a test, gets the verdict of table 6.2 on each file
+// of the staging folder at a start, by its name, before it is carried out.
+var fateHook func(name string, f history.Fate)
+
 // The local side of a start (design 6.1, 6.2): the database on the disk
 // is the truth. When the start can prove that it goes on from the end T of
 // the replica, it goes on from there. When it cannot, whatever the cause
@@ -163,6 +167,9 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 		fate, err := history.Decide(history.Staged{Kind: kind, Start: e.Name == start, K: k})
 		if err != nil {
 			return v, err
+		}
+		if fateHook != nil {
+			fateHook(e.Name, fate)
 		}
 		switch fate {
 		case history.FateAside:

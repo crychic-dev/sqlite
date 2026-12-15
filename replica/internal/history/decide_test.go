@@ -320,31 +320,43 @@ func TestDecideKeep(t *testing.T) {
 							if c && !ours || o && (k || !ours) {
 								continue // counted files and O are files of this replica, O never kept
 							}
-							all = append(all, KeepIn{o, c, k, n, m, ours})
+							for _, why := range []KeepWhy{KeepAfterHead, KeepOnDamage, KeepOnNewReplica} {
+								for _, after := range bools {
+									all = append(all, KeepIn{o, c, k, n, m, ours, why, after})
+								}
+							}
 						}
 					}
 				}
 			}
 		}
 	}
+	head := func(k KeepIn) bool { return k.Why == KeepAfterHead }
 	by := check(t, all, []expect[KeepIn, Keep]{
-		{"O", func(k KeepIn) bool { return k.Start }, KeepStay},
+		{"O", func(k KeepIn) bool { return head(k) && k.Start }, KeepStay},
 		{"counted, not named or merge wants it", func(k KeepIn) bool {
-			return !k.Start && k.Counted && !k.Kept && (!k.Named || k.Merge)
+			return head(k) && !k.Start && k.Counted && !k.Kept && (!k.Named || k.Merge)
 		}, KeepRename},
 		{"counted kept, not named or merge wants it", func(k KeepIn) bool {
-			return !k.Start && k.Counted && k.Kept && (!k.Named || k.Merge)
+			return head(k) && !k.Start && k.Counted && k.Kept && (!k.Named || k.Merge)
 		}, KeepStay},
-		{"counted, named, merge done", func(k KeepIn) bool { return !k.Start && k.Counted && k.Named && !k.Merge }, KeepRemove},
-		{"not counted .lsr", func(k KeepIn) bool { return !k.Start && !k.Counted && !k.Kept && k.Ours }, KeepStay},
-		{"the rest", func(k KeepIn) bool { return !k.Start && !k.Counted && (k.Kept || !k.Ours) }, KeepStay},
+		{"counted, named, merge done", func(k KeepIn) bool { return head(k) && !k.Start && k.Counted && k.Named && !k.Merge }, KeepRemove},
+		{"not counted .lsr", func(k KeepIn) bool { return head(k) && !k.Start && !k.Counted && !k.Kept && k.Ours }, KeepStay},
+		{"the rest", func(k KeepIn) bool { return head(k) && !k.Start && !k.Counted && (k.Kept || !k.Ours) }, KeepStay},
+		{"damaged and after", func(k KeepIn) bool { return k.Why == KeepOnDamage && k.After }, KeepAside},
+		{"before the damaged file", func(k KeepIn) bool { return k.Why == KeepOnDamage && !k.After }, KeepStay},
+		{"on a new replica", func(k KeepIn) bool { return k.Why == KeepOnNewReplica }, KeepAside},
 	})
-	if len(by) != 6 {
+	if len(by) != 9 {
 		t.Errorf("%d kinds of files", len(by))
 	}
 	for _, k := range all {
-		if v, _ := Decide(k); v == KeepRemove && !(k.Counted && k.Named && !k.Merge && !k.Start) {
+		v, _ := Decide(k)
+		if v == KeepRemove && !(head(k) && k.Counted && k.Named && !k.Merge && !k.Start) {
 			t.Errorf("%+v: removed", k)
+		}
+		if v == KeepAside && k.Why == KeepAfterHead {
+			t.Errorf("%+v: moved aside after a head", k)
 		}
 	}
 	var snaps []SnapshotIn
