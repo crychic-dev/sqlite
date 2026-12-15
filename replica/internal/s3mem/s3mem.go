@@ -61,6 +61,9 @@ type Request struct {
 	IfMatch     string
 	IfNoneMatch bool
 	Multipart   bool
+	// ETag is the If-None-Match of a conditional GET, empty for any other
+	// request.
+	ETag string
 }
 
 // Action is what a fault does with a request.

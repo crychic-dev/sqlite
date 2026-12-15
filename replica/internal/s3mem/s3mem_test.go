@@ -195,3 +195,49 @@ func TestEmptyIfMatch(t *testing.T) {
 		t.Errorf("%d versions", len(v))
 	}
 }
+
+// A conditional GET answers as the client's does: unchanged (304) when
+// the ETag is the object's, the object otherwise, 404 when there is
+// none. A fault sees it with its ETag, and can delay or fail it.
+func TestConditionalGet(t *testing.T) {
+	ctx := context.Background()
+	s := New()
+	e1, _ := s.PutObject(ctx, "k", strings.NewReader("a"), 1, s3.PutOptions{})
+	b, etag, modified, err := s.GetObjectIfNoneMatch(ctx, "k", e1, 10)
+	if err != nil || modified || b != nil || etag != e1 {
+		t.Errorf("the ETag it has: %q %s modified %v, %v", b, etag, modified, err)
+	}
+	e2, _ := s.PutObject(ctx, "k", strings.NewReader("b"), 1, s3.PutOptions{})
+	b, etag, modified, err = s.GetObjectIfNoneMatch(ctx, "k", e1, 10)
+	if err != nil || !modified || string(b) != "b" || etag != e2 {
+		t.Errorf("an older ETag: %q %s modified %v, %v", b, etag, modified, err)
+	}
+	if _, _, _, err := s.GetObjectIfNoneMatch(ctx, "none", e1, 10); !errors.Is(err, s3.ErrNotFound) {
+		t.Errorf("no object: %v", err)
+	}
+	if _, _, _, err := s.GetObjectIfNoneMatch(ctx, "k", e1, 0); err == nil {
+		t.Error("past its limit: no error")
+	}
+	if _, _, _, err := s.GetObjectIfNoneMatch(ctx, "k", "", 10); err == nil || status(err) != 0 {
+		t.Errorf("an empty ETag: %v, want it refused before the store", err)
+	}
+
+	var seen []Request
+	s.SetFault(func(r Request) Fault {
+		seen = append(seen, r)
+		if r.Op == "GET" && r.ETag != "" {
+			return Fault{Action: Fail, Status: 503, Code: "SlowDown", Delay: 20 * time.Millisecond}
+		}
+		return Fault{}
+	})
+	start := time.Now()
+	if _, _, _, err := s.GetObjectIfNoneMatch(ctx, "k", e2, 10); status(err) != 503 || time.Since(start) < 20*time.Millisecond {
+		t.Errorf("the fault: %v after %v", err, time.Since(start))
+	}
+	if _, _, err := s.GetObject(ctx, "k", 10); err != nil {
+		t.Errorf("a GET with no condition: %v", err)
+	}
+	if len(seen) != 2 || seen[0].ETag != e2 || seen[1].ETag != "" {
+		t.Errorf("seen %+v", seen)
+	}
+}
