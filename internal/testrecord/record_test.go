@@ -60,10 +60,12 @@ func TestResetDuring(t *testing.T) {
 	}
 }
 
-// ResetOrSyncDuring counts the stalls in which the race detector reset its
-// memory and the syncs over 5ms of the files named, each moment once, and
-// no other stall or call.
-func TestResetOrSyncDuring(t *testing.T) {
+// ResetOrDiskDuring counts the stalls in which the race detector reset its
+// memory and the reads, writes and syncs over 5ms of the files named, each
+// moment once, and no other stall or call: not a truncate, not a call on
+// another file, not one of IOWatchAs named as another's. ResetOrDiskCounts
+// counts them.
+func TestResetOrDiskDuring(t *testing.T) {
 	var r Record
 	at := time.Now()
 	ms := func(n int) time.Time { return at.Add(time.Duration(n) * time.Millisecond) }
@@ -73,13 +75,22 @@ func TestResetOrSyncDuring(t *testing.T) {
 	)
 	r.addIO("/d", "/d/a.db-wal", vfs.OpSync, ms(40), 40*time.Millisecond) // overlaps the reset
 	r.addIO("/d", "/d/a.db", vfs.OpSync, ms(300), 100*time.Millisecond)
-	r.addIO("/d", "/d/a.db", vfs.OpWrite, ms(500), 100*time.Millisecond)       // not a sync
-	r.addIO("/d", "/d/stage/1.lsr", vfs.OpSync, ms(700), 100*time.Millisecond) // not named
-	if got, want := r.ResetOrSyncDuring(ms(0), ms(1000), "a.db", "a.db-wal"), 180*time.Millisecond; got != want {
-		t.Errorf("ResetOrSyncDuring %v, want %v", got, want)
+	r.addIO("/d", "/d/a.db", vfs.OpWrite, ms(500), 100*time.Millisecond)
+	r.addIO("/d", "/d/a.db-wal", vfs.OpRead, ms(550), 100*time.Millisecond)                       // overlaps the write
+	r.addIO("/d", "/d/a.db-wal", vfs.OpTruncate, ms(700), 50*time.Millisecond)                    // not taken
+	r.addIO("/d", "/d/stage/1.lsr", vfs.OpSync, ms(750), 100*time.Millisecond)                    // not named
+	r.addIOAs("/d", "the replicator's ", "/d/a.db-wal", vfs.OpRead, ms(900), 50*time.Millisecond) // another's
+	if got, want := r.ResetOrDiskDuring(ms(0), ms(1000), "a.db", "a.db-wal"), 330*time.Millisecond; got != want {
+		t.Errorf("ResetOrDiskDuring %v, want %v", got, want)
 	}
-	if got, want := r.ResetOrSyncDuring(ms(50), ms(350), "a.db", "a.db-wal"), 80*time.Millisecond; got != want {
-		t.Errorf("ResetOrSyncDuring of a part %v, want %v", got, want)
+	if got, want := r.ResetOrDiskDuring(ms(50), ms(350), "a.db", "a.db-wal"), 80*time.Millisecond; got != want {
+		t.Errorf("ResetOrDiskDuring of a part %v, want %v", got, want)
+	}
+	if got, want := r.ResetOrDiskCounts(ms(0), ms(1000), "a.db", "a.db-wal"), (DiskCounts{Resets: 1, Reads: 1, Writes: 1, Syncs: 2}); got != want {
+		t.Errorf("ResetOrDiskCounts %v, want %v", got, want)
+	}
+	if got, want := r.ResetOrDiskCounts(ms(350), ms(560), "a.db", "a.db-wal"), (DiskCounts{Reads: 1, Writes: 1, Syncs: 1}); got != want {
+		t.Errorf("ResetOrDiskCounts of a part %v, want %v", got, want)
 	}
 }
 
