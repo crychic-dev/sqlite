@@ -632,6 +632,14 @@ func (s *noETag) GetObject(ctx context.Context, key string, limit int64) ([]byte
 	return b, etag, err
 }
 
+func (s *noETag) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) ([]byte, string, bool, error) {
+	b, now, modified, err := s.Store.GetObjectIfNoneMatch(ctx, key, etag, limit)
+	if s.get && key == testPath+"/head" {
+		now = ""
+	}
+	return b, now, modified, err
+}
+
 // The answer to the write that makes the head has no ETag: the writer
 // reads the head for it, and its next write still goes over the ETag of
 // its base. Another writer took over meanwhile: the write is refused, and
