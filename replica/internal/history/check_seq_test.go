@@ -57,7 +57,7 @@ func TestCheckNextPushEnd(t *testing.T) {
 	open.Head.Epoch = 2
 	open.Head.Runs = append(open.Head.Runs, Run{Epoch: 2})
 	next = nextOf(t, sealed(open))
-	next.Head.Runs[1] = NewRun(2, open.Head.End)
+	next.Head.Runs[1] = begun(2, open.Head.End)
 	appendTo(&next, 203)
 	if err := checkTake(t, open, next, good); !errors.Is(err, ErrAppend) {
 		t.Errorf("data on the open run: %v", err)

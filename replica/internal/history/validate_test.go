@@ -30,8 +30,9 @@ func (m Meta) clone() Meta {
 }
 
 // epochs is a valid Meta over three epochs: epoch 1 from the snapshot at
-// 1 to 50, epoch 2 from 51 to 90 with a full file at 60, epoch 3 from 91
-// to 140, a snapshot at 100, merged files that stop at the marks.
+// 1 to 50 (sequence numbers 1 to 49), epoch 2 from 51 to 90 after its
+// fence at 50 with a full file at 60, epoch 3 from 91 to 140 after its
+// fence at 91, a snapshot at 100, merged files that stop at the marks.
 func epochs() Meta {
 	full := file(2, L1, 60, 70, 4)
 	full.Full = true
@@ -47,8 +48,8 @@ func epochs() Meta {
 		Format: Format, Replica: testReplica, Version: 9, Epoch: 3, Writer: testWriter,
 		Runs: []Run{
 			txRun(1, 2, 50, st(1), st(50)),
-			txRun(2, 51, 90, st(50), st(90)),
-			txRun(3, 91, 140, st(90), st(140)),
+			fencedRun(2, 50, 51, 90, st(50), st(90)),
+			fencedRun(3, 91, 91, 140, st(90), st(140)),
 		},
 		Marks: []Mark{
 			{TXID: 1, State: st(1), Snapshot: true},
@@ -57,7 +58,7 @@ func epochs() Meta {
 			{TXID: 90, State: st(90), Start: Span{From: 2, To: 3}},
 			{TXID: 100, State: st(100), Snapshot: true},
 		},
-		End:      Point{Seq: 140 - 1, TXID: 140, State: st(140), Time: 140_000},
+		End:      Point{Seq: 141, TXID: 140, State: st(140), Time: 140_000},
 		Manifest: &ManifestRef{Epoch: 3, N: 6, SHA256: Digest{6}},
 		Prev:     Digest{1},
 	}
@@ -72,10 +73,11 @@ func TestValidateGood(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	// An empty run of the epoch, as an epoch begins.
+	// An empty run of the epoch, as an epoch begins: the end at its fence.
 	m := epochs()
 	m.Head.Epoch = 4
-	m.Head.Runs = append(m.Head.Runs, txRun(4, 141, 140, st(140), st(140)))
+	m.Head.Runs = append(m.Head.Runs, begun(4, m.Head.End))
+	m.Head.End.Seq++
 	if err := m.Validate(); err != nil {
 		t.Errorf("empty run: %v", err)
 	}
@@ -111,7 +113,7 @@ func TestValidateRefuses(t *testing.T) {
 		{"no run of the epoch", func(m *Meta) { m.Head.Runs[2].Epoch = 2; m.Head.Runs[1].Epoch = 1; m.Head.Runs[0].Epoch = 0 }},
 		{"run of the epoch stops before the end", func(m *Meta) { m.Head.Runs[2] = m.Head.Runs[2].To(139, st(139)) }},
 		{"run of the epoch ends in another state", func(m *Meta) { m.Head.Runs[2].Post = st(7) }},
-		{"empty run changes the state", func(m *Meta) { m.Head.Runs[2] = txRun(3, 141, 140, st(139), st(140)) }},
+		{"empty run changes the state", func(m *Meta) { m.Head.Runs[2] = fencedRun(3, 91, 91, 90, st(90), st(140)) }},
 		{"marks out of order", func(m *Meta) { m.Head.Marks[0], m.Head.Marks[1] = m.Head.Marks[1], m.Head.Marks[0] }},
 		{"marks twice", func(m *Meta) { m.Head.Marks[2] = m.Head.Marks[1] }},
 		{"mark 0", func(m *Meta) { m.Head.Marks = append([]Mark{{TXID: 0, State: st(0), Full: true}}, m.Head.Marks...) }},

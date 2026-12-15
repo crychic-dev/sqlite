@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -171,7 +172,7 @@ func (b *Builder) L0Key(t uint64) (string, bool) {
 }
 
 // Named is every key the head names but the head's own: the manifest, its
-// files, the level 0 files of the runs.
+// files, the fences and the level 0 files of the runs.
 func (b *Builder) Named() []string {
 	m := b.meta
 	var out []string
@@ -182,6 +183,9 @@ func (b *Builder) Named() []string {
 		out = append(out, b.layout.Key(f.Key()))
 	}
 	for _, r := range m.Head.Runs {
+		for s := r.FLo; s <= r.FHi && !r.Open(); s++ {
+			out = append(out, b.layout.Log(s))
+		}
 		for t := r.First(); t <= r.Last() && t >= r.First(); t++ {
 			out = append(out, b.layout.L0(r.Epoch, t))
 		}
@@ -545,27 +549,56 @@ func (b *Builder) Retain(s uint64) error {
 	return b.publish(next, true, nil)
 }
 
-// NewEpoch begins the next epoch, as a writer that starts does: a start
-// mark at the end, and an empty run after it.
+// NewEpoch begins the next epoch, as a writer that starts does: the head
+// one, which opens the run of the epoch, the fence of the epoch at the log
+// key after the end, and the head two, which takes the fence in and adds
+// a start mark at the end.
 func (b *Builder) NewEpoch() error {
-	next := clone(b.meta)
-	h := &next.Head
 	e := b.epoch + 1
-	h.Runs = slices.DeleteFunc(h.Runs, history.Run.Empty)
-	s := h.End.State
-	h.Runs = append(h.Runs, history.NewRun(e, h.End))
-	marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: s, Start: history.Span{From: b.epoch, To: e}})
+	one, err := b.meta.HeadOne(e, nil)
 	if err != nil {
 		return err
 	}
-	h.Marks = marks
 	old := *b
+	undo := func() {
+		b.epoch, b.process, b.confirmed, b.dropped = old.epoch, old.process, old.confirmed, old.dropped
+	}
 	b.epoch, b.process = e, newID()
 	b.confirmed, b.dropped = map[uint64]lsr.State{}, map[history.Key]bool{}
-	if err := b.publish(next, false, nil); err != nil {
-		b.epoch, b.process, b.confirmed, b.dropped = old.epoch, old.process, old.confirmed, old.dropped
+	if err := b.publish(one, false, []history.Appended{}); err != nil {
+		undo()
 		return err
 	}
+	// From here on, a failure leaves the head one, as a start that stopped
+	// after it does.
+	end := one.Head.End
+	f := lsr.Fence{Replica: b.layout.Replica, Epoch: e, TXID: end.TXID, State: end.State,
+		Lineage: b.lineage, Process: b.process, Nonce: newID()}
+	raw, err := lsr.EncodeFence(f)
+	if err != nil {
+		return err
+	}
+	if err := b.putLog(end.Seq+1, raw); err != nil {
+		return err
+	}
+	objs := []history.Appended{{Fence: &history.Fence{Replica: f.Replica, Epoch: e, TXID: end.TXID, State: end.State}}}
+	two, err := b.meta.HeadTwo(objs)
+	if err != nil {
+		return err
+	}
+	return b.publish(two, false, objs)
+}
+
+// putLog puts raw at the log key seq, with the SHA-256 of raw in its
+// metadata, as a writer puts a log object.
+func (b *Builder) putLog(seq uint64, raw []byte) error {
+	key := b.layout.Log(seq)
+	sum := sha256.Sum256(raw)
+	opt := s3.PutOptions{IfNoneMatch: true, Metadata: map[string]string{"sha256": hex.EncodeToString(sum[:])}}
+	if _, err := b.store.PutObject(context.Background(), key, bytes.NewReader(raw), int64(len(raw)), opt); err != nil {
+		return err
+	}
+	b.objects[key] = raw
 	return nil
 }
 

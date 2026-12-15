@@ -167,18 +167,18 @@ func TestCheckNextGood(t *testing.T) {
 		}, nil},
 		{"new epoch", epochs, func(m *Meta) {
 			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, txRun(4, 141, 140, st(140), st(140)))
+			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
 			addMark(t, m, Mark{TXID: 140, State: st(140), Start: Span{From: 3, To: 4}})
 		}, nil},
 		{"new epoch after an empty one", func() Meta {
 			m := epochs()
 			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, txRun(4, 141, 140, st(140), st(140)))
+			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
 			m.Head.Marks = append(m.Head.Marks, Mark{TXID: 140, State: st(140), Start: Span{From: 3, To: 4}})
 			return m
 		}, func(m *Meta) {
 			m.Head.Epoch = 5
-			m.Head.Runs[3] = txRun(5, 141, 140, st(140), st(140))
+			m.Head.Runs[3] = NewRun(5, m.Head.End)
 			m.Head.Marks[len(m.Head.Marks)-1].Start = Span{From: 3, To: 5}
 		}, nil},
 	}
@@ -258,8 +258,9 @@ func TestCheckNextRefuses(t *testing.T) {
 
 		// Appending.
 		{"past run grows", epochs, func(m *Meta) {
+			// The data of 91 where the fence of epoch 3 was, that fence after it.
 			m.Head.Runs[1] = m.Head.Runs[1].To(91, st(91))
-			m.Head.Runs[2] = m.Head.Runs[2].From(92, st(91))
+			m.Head.Runs[2] = fencedRun(3, 92, 92, 140, st(91), st(140))
 		}, nil, ErrAppend},
 		{"run of a past epoch appears", func() Meta {
 			m := epochs()
@@ -281,16 +282,16 @@ func TestCheckNextRefuses(t *testing.T) {
 		{"new epoch moves the end", epochs, func(m *Meta) {
 			appendTo(m, 141)
 			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, txRun(4, 142, 141, st(141), st(141)))
+			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
 			addMark(t, m, Mark{TXID: 141, State: st(141), Start: Span{From: 3, To: 4}})
 		}, nil, ErrEpochChange},
 		{"new epoch with no start mark", epochs, func(m *Meta) {
 			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, txRun(4, 141, 140, st(140), st(140)))
+			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
 		}, nil, ErrEpochChange},
 		{"new epoch with maintenance", epochs, func(m *Meta) {
 			m.Head.Epoch = 4
-			m.Head.Runs = append(m.Head.Runs, txRun(4, 141, 140, st(140), st(140)))
+			m.Head.Runs = append(m.Head.Runs, NewRun(4, m.Head.End))
 			addMark(t, m, Mark{TXID: 140, State: st(140), Start: Span{From: 3, To: 4}})
 			m.Head.Runs[0] = m.Head.Runs[0].From(31, st(30))
 		}, nil, ErrEpochChange},

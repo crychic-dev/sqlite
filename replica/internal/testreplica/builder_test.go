@@ -6,6 +6,7 @@
 package testreplica
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -45,6 +46,14 @@ func TestBuilder(t *testing.T) {
 		{"commit full", func() error { return b.CommitFull(db(1024, 3, 4)) }},
 		{"snapshot", func() error { return b.Snapshot(5) }},
 		{"new epoch", func() error { return b.NewEpoch() }},
+		{"the new epoch begins with its fence", func() error {
+			h := b.Meta().Head
+			r := h.Runs[len(h.Runs)-1]
+			if r.Epoch != 2 || r.FLo != r.FHi || r.FHi != h.End.Seq || !r.Empty() || !slices.Contains(store.Keys(), b.Layout().Log(r.FLo)) {
+				return fmt.Errorf("runs %+v, end %+v", h.Runs, h.End)
+			}
+			return nil
+		}},
 		{"commit in epoch 2", func() error { return b.Commit(db(1024, 4, 5)) }},
 		{"retain", func() error { return b.Retain(5) }},
 	}

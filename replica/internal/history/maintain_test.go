@@ -151,7 +151,7 @@ func TestTrim(t *testing.T) {
 			// 1 goes, with the runs, files and marks before 100.
 			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Max < 100 || f.Max == 100 && f.Level != Snapshot })
 			m.Head.Marks = slices.DeleteFunc(m.Head.Marks, func(k Mark) bool { return k.TXID < 100 })
-			m.Head.Runs = []Run{txRun(3, 101, 140, st(100), st(140))}
+			m.Head.Runs = []Run{m.Head.Runs[2].From(101, st(100))}
 		}},
 	}
 	for _, c := range cases {
@@ -399,20 +399,23 @@ func (s *sim) trim() {
 	}
 }
 
-// restart begins a new epoch, as a writer that starts again does.
+// restart begins a new epoch, as a writer that starts again does: the head
+// one, the fence after the end, and the head two that takes it in.
 func (s *sim) restart() {
-	next := s.m.clone()
-	h := &next.Head
-	h.Epoch++
-	h.Runs = slices.DeleteFunc(h.Runs, Run.Empty)
-	h.Runs = append(h.Runs, NewRun(h.Epoch, h.End))
-	marks, err := AddMark(h.Marks, Mark{TXID: h.End.TXID, State: h.End.State, Start: Span{From: h.Epoch - 1, To: h.Epoch}})
+	e := s.m.Head.Epoch + 1
+	one, err := s.m.HeadOne(e, nil)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	h.Marks = marks
 	s.confirmed, s.dropped = map[uint64]bool{}, map[Key]bool{}
-	s.write(next, nil)
+	s.write(one, []Appended{})
+	end := s.m.Head.End
+	f := []Appended{{Fence: &Fence{Replica: testReplica, Epoch: e, TXID: end.TXID, State: end.State}}}
+	two, err := s.m.HeadTwo(f)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.write(two, f)
 }
 
 // check: every TXID staged in the last 30 minutes restores, and the end of

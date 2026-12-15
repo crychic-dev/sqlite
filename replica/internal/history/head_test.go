@@ -444,9 +444,10 @@ func TestHeadV2RoundTrip(t *testing.T) {
 	if n != (Run{Epoch: 5, FLo: 10, FHi: 9, Lo: 10, Hi: 9, TXID: 9, Pre: st(8), Post: st(8)}) || !n.Empty() || n.First() != 9 || n.Last() != 8 {
 		t.Fatalf("NewRun %+v", n)
 	}
-	h.Epoch, h.Runs = 5, append(h.Runs[:2:2], n)
+	// An epoch after the first begins with its fence.
+	h.Epoch, h.Runs = 5, append(h.Runs[:2:2], begun(5, h.End))
 	h.Append(st(9), 9_000)
-	if r := h.Runs[2]; r.Hi != 10 || r.Last() != 9 || r.Post != st(9) || h.End != (Point{Seq: 10, TXID: 9, State: st(9), Time: 9_000}) {
+	if r := h.Runs[2]; r.Hi != 11 || r.Last() != 9 || r.Post != st(9) || h.End != (Point{Seq: 11, TXID: 9, State: st(9), Time: 9_000}) {
 		t.Fatalf("after Append: run %+v, end %+v", r, h.End)
 	}
 	if err := h.Validate(); err != nil {
@@ -462,10 +463,22 @@ func TestHeadV2RoundTrip(t *testing.T) {
 	}
 }
 
-// txRun is the run of epoch from TXID lo to hi as today's protocol writes
-// it: no fence, the sequence number of a TXID one less.
+// txRun is the run of epoch 1 of a new replica from TXID lo to hi: no
+// fence, the sequence number of a TXID one less.
 func txRun(epoch, lo, hi uint64, pre, post lsr.State) Run {
 	return Run{Epoch: epoch, FLo: lo - 1, FHi: lo - 2, Lo: lo - 1, Hi: hi - 1, TXID: lo, Pre: pre, Post: post}
+}
+
+// fencedRun is the run of an epoch that began with its fence at sequence
+// number seq, its data from TXID lo to hi at the numbers after it.
+func fencedRun(epoch, seq, lo, hi uint64, pre, post lsr.State) Run {
+	return Run{Epoch: epoch, FLo: seq, FHi: seq, Lo: seq + 1, Hi: seq + 1 + hi - lo, TXID: lo, Pre: pre, Post: post}
+}
+
+// begun is the empty run of a new epoch after the end of h, its fence at
+// the next sequence number.
+func begun(epoch uint64, end Point) Run {
+	return fencedRun(epoch, end.Seq+1, end.TXID+1, end.TXID, end.State, end.State)
 }
 
 // TestSeqMap: a sequence number from the floor to the end has one TXID,
