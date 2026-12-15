@@ -10,8 +10,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
+
+	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
 // Get reads the object at key as the client's Get does: n bytes from byte
@@ -64,4 +67,28 @@ func (s *Store) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limi
 		return nil, "", false, fmt.Errorf("s3mem: GET %s: larger than %d bytes", key, limit)
 	}
 	return slices.Clone(o.body), o.etag, true, nil
+}
+
+// GetRange reads n bytes of the object from byte off as the client's
+// GetRange does, with the size, ETag and metadata of the object. A range
+// that starts at or past the end is a 416.
+func (s *Store) GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error) {
+	if off < 0 || n <= 0 {
+		return s3.Range{}, fmt.Errorf("s3mem: GET %s: %d bytes from %d", key, n, off)
+	}
+	f, err := s.enter(ctx, Request{Op: "GET", Key: key})
+	if err != nil {
+		return s3.Range{}, err
+	}
+	o, ok := s.lookup(key)
+	switch {
+	case f.Action == Lose || f.Action == Late:
+		return s3.Range{}, noAnswer("GET", key)
+	case !ok:
+		return s3.Range{}, errorOf("GET", key, http.StatusNotFound, "NoSuchKey")
+	case off >= int64(len(o.body)):
+		return s3.Range{}, errorOf("GET", key, http.StatusRequestedRangeNotSatisfiable, "InvalidRange")
+	}
+	b := o.body[off:min(off+n, int64(len(o.body)))]
+	return s3.Range{Body: slices.Clone(b), Size: int64(len(o.body)), ETag: o.etag, Metadata: maps.Clone(o.meta)}, nil
 }

@@ -1165,3 +1165,54 @@ func statusOf(err error) int {
 	}
 	return 0
 }
+
+// GetRange gives the bytes of the range, the length of the object from
+// Content-Range, its ETag and metadata. An answer that is not the range
+// asked for fails the call.
+func TestGetRange(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		contentRange string
+		body         string
+		ok           bool
+	}{
+		{206, "bytes 2-4/100", "234", true},
+		{206, "bytes 2-3/4", "23", true},     // the object ends
+		{206, "bytes 2-3/100", "23", false},  // cut short
+		{206, "bytes 2-4/100", "23", false},  // fewer bytes than it says
+		{206, "bytes 3-5/100", "345", false}, // another range
+		{206, "bytes 2-4/*", "234", false},   // no length
+		{200, "", "0123456789", false},       // the range ignored
+	} {
+		c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.Header.Get("Range") != "bytes=2-4" {
+				t.Errorf("%s with Range %q", r.Method, r.Header.Get("Range"))
+			}
+			w.Header().Set("ETag", `"e1"`)
+			w.Header().Set("X-Amz-Meta-Sha256", "abc")
+			if tc.contentRange != "" {
+				w.Header().Set("Content-Range", tc.contentRange)
+			}
+			w.WriteHeader(tc.status)
+			io.WriteString(w, tc.body)
+		})
+		got, err := c.GetRange(context.Background(), "k", 2, 3)
+		if (err == nil) != tc.ok {
+			t.Errorf("%d %q %q: %v", tc.status, tc.contentRange, tc.body, err)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		_, _, total, _ := contentRange(tc.contentRange)
+		if string(got.Body) != tc.body || got.Size != total || got.ETag != `"e1"` || got.Metadata["sha256"] != "abc" {
+			t.Errorf("%q: %+v", tc.contentRange, got)
+		}
+	}
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) { t.Error("sent") })
+	for _, r := range [][2]int64{{-1, 3}, {0, 0}, {0, -1}} {
+		if _, err := c.GetRange(context.Background(), "k", r[0], r[1]); err == nil {
+			t.Errorf("GetRange of %d bytes from %d: no error", r[1], r[0])
+		}
+	}
+}

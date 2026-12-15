@@ -546,3 +546,32 @@ func TestPartHashChecked(t *testing.T) {
 		t.Errorf("read back %q, %v", got, err)
 	}
 }
+
+// GetRange reads a range of an object with the length of the whole and
+// its metadata. A range past the end is a 416, a key with no object
+// ErrNotFound.
+func TestGetRangeStore(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	key := prefix + "obj"
+	etag, err := c.PutObject(ctx, key, strings.NewReader("0123456789"), 10, PutOptions{Metadata: map[string]string{"sha256": "abc"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []struct {
+		off, n int64
+		want   string
+	}{{0, 4, "0123"}, {6, 4, "6789"}, {8, 100, "89"}, {0, 1 << 20, "0123456789"}} {
+		got, err := c.GetRange(ctx, key, r.off, r.n)
+		if err != nil || string(got.Body) != r.want || got.Size != 10 || got.ETag != etag || got.Metadata["sha256"] != "abc" {
+			t.Errorf("%d bytes from %d: %+v, %v", r.n, r.off, got, err)
+		}
+	}
+	var e *Error
+	if _, err := c.GetRange(ctx, key, 10, 4); !errors.As(err, &e) || e.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("a range past the end: %v", err)
+	}
+	if _, err := c.GetRange(ctx, prefix+"none", 0, 4); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a key with no object: %v, want ErrNotFound", err)
+	}
+}

@@ -395,6 +395,59 @@ func (c *Client) Get(ctx context.Context, key string, off, n int64) (io.ReadClos
 	return resp.Body, nil
 }
 
+// Range is what a ranged GET gave: the bytes of the range, and of the
+// whole object its size (from Content-Range), ETag and metadata.
+type Range struct {
+	Body     []byte
+	Size     int64
+	ETag     string
+	Metadata map[string]string // by the names given to Put
+}
+
+// GetRange reads n bytes of the object at key from byte off, fewer only
+// when the object ends first. A range that starts at or past the end,
+// also of an empty object, fails with a 416. An answer that is not the
+// range asked for, or that holds fewer bytes than it says, is an error.
+func (c *Client) GetRange(ctx context.Context, key string, off, n int64) (Range, error) {
+	if err := checkKey(key); err != nil {
+		return Range{}, err
+	}
+	if off < 0 || n <= 0 {
+		return Range{}, fmt.Errorf("s3: GET %s: %d bytes from %d", key, n, off)
+	}
+	h := http.Header{}
+	h.Set("Range", "bytes="+strconv.FormatInt(off, 10)+"-"+strconv.FormatInt(off+n-1, 10))
+	resp, err := c.do(ctx, request{op: "GET", method: http.MethodGet, key: key, header: h})
+	if err != nil {
+		return Range{}, err
+	}
+	defer resp.Body.Close()
+	start, end, total, ok := contentRange(resp.Header.Get("Content-Range"))
+	if resp.StatusCode != http.StatusPartialContent || !ok || start != off || end != min(off+n-1, total-1) ||
+		resp.ContentLength >= 0 && resp.ContentLength != end-start+1 {
+		return Range{}, fmt.Errorf("s3: GET %s: asked for %d bytes from %d, got %d %q", key, n, off, resp.StatusCode, scrub(resp.Request, resp.Header.Get("Content-Range")))
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, end-start+1))
+	if err != nil {
+		return Range{}, fmt.Errorf("s3: GET %s: %w: %w", key, ErrNoAnswer, err)
+	}
+	if int64(len(b)) != end-start+1 {
+		return Range{}, fmt.Errorf("s3: GET %s: %w: %d bytes of %d", key, ErrNoAnswer, len(b), end-start+1)
+	}
+	return Range{Body: b, Size: total, ETag: resp.Header.Get("ETag"), Metadata: metadataOf(resp.Header)}, nil
+}
+
+// metadataOf is the metadata the headers h of an answer carry.
+func metadataOf(h http.Header) map[string]string {
+	m := map[string]string{}
+	for name, vs := range h {
+		if k, ok := strings.CutPrefix(strings.ToLower(name), "x-amz-meta-"); ok && len(vs) > 0 {
+			m[k] = vs[0]
+		}
+	}
+	return m
+}
+
 // GetObject reads the whole object at key and its ETag. An object larger
 // than limit bytes is an error.
 func (c *Client) GetObject(ctx context.Context, key string, limit int64) (body []byte, etag string, err error) {
@@ -591,14 +644,9 @@ func (c *Client) Head(ctx context.Context, key string) (Info, error) {
 		return Info{}, err
 	}
 	done(resp)
-	info := Info{Size: resp.ContentLength, ETag: resp.Header.Get("ETag"), Metadata: map[string]string{}}
+	info := Info{Size: resp.ContentLength, ETag: resp.Header.Get("ETag"), Metadata: metadataOf(resp.Header)}
 	if t, err := http.ParseTime(resp.Header.Get("Last-Modified")); err == nil {
 		info.LastModified = t
-	}
-	for name, vs := range resp.Header {
-		if m, ok := strings.CutPrefix(strings.ToLower(name), "x-amz-meta-"); ok && len(vs) > 0 {
-			info.Metadata[m] = vs[0]
-		}
 	}
 	return info, nil
 }
