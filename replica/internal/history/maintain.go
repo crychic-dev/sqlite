@@ -112,6 +112,8 @@ func (m Meta) Merges(level int, cuts []uint64) ([]Merge, error) {
 func (m Meta) copyLists() Meta {
 	m.Head.Runs = slices.Clone(m.Head.Runs)
 	m.Head.Marks = slices.Clone(m.Head.Marks)
+	m.Head.Recent = slices.Clone(m.Head.Recent)
+	m.Head.Gone = slices.Clone(m.Head.Gone)
 	if r := m.Head.Manifest; r != nil {
 		c := *r
 		m.Head.Manifest = &c

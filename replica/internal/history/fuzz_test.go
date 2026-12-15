@@ -16,7 +16,10 @@ import (
 func FuzzDecodeHead(f *testing.F) {
 	seq := example()
 	seq.Head.End.Seq, seq.Head.Floor = 7, 3
-	for _, m := range []Meta{example(), epochs(), seq} {
+	delta := example()
+	delta.Head.Recent = []File{file(1, L2, 2, 160, 5), file(1, L1, 121, 160, 4)}
+	delta.Head.Gone = []Key{delta.Manifest.Files[1].Key()}
+	for _, m := range []Meta{example(), epochs(), seq, delta} {
 		b, err := EncodeHead(m.Head)
 		if err != nil {
 			f.Fatal(err)

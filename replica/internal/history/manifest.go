@@ -68,6 +68,25 @@ type jsonFile struct {
 	SHA256 Digest    `json:"sha256"`
 }
 
+func toJSONFile(f File) jsonFile {
+	return jsonFile{Epoch: f.Epoch, Level: f.Level, Min: f.Min, Max: f.Max, N: f.N, Full: f.Full,
+		Pre: toJSONState(f.Pre), Post: toJSONState(f.Post), Time: f.Time, Made: f.Made, Size: f.Size, SHA256: f.SHA256}
+}
+
+func (f jsonFile) file() File {
+	return File{Epoch: f.Epoch, Level: f.Level, Min: f.Min, Max: f.Max, N: f.N, Full: f.Full,
+		Pre: f.Pre.state(), Post: f.Post.state(), Time: f.Time, Made: f.Made, Size: f.Size, SHA256: f.SHA256}
+}
+
+// jsonKey is the key of a file, as Gone holds it.
+type jsonKey struct {
+	Epoch uint64 `json:"epoch"`
+	Level int    `json:"level"`
+	Min   uint64 `json:"min"`
+	Max   uint64 `json:"max"`
+	N     uint64 `json:"n"`
+}
+
 type jsonManifest struct {
 	Format  int        `json:"format"`
 	Replica ID         `json:"replica"`
@@ -95,8 +114,7 @@ func EncodeManifest(m Manifest) ([]byte, Digest, error) {
 func encodeManifest(m Manifest) ([]byte, error) {
 	j := jsonManifest{Format: m.Format, Replica: m.Replica, Files: make([]jsonFile, 0, len(m.Files))}
 	for _, f := range m.Files {
-		j.Files = append(j.Files, jsonFile{Epoch: f.Epoch, Level: f.Level, Min: f.Min, Max: f.Max, N: f.N, Full: f.Full,
-			Pre: toJSONState(f.Pre), Post: toJSONState(f.Post), Time: f.Time, Made: f.Made, Size: f.Size, SHA256: f.SHA256})
+		j.Files = append(j.Files, toJSONFile(f))
 	}
 	return json.Marshal(j)
 }
@@ -113,8 +131,7 @@ func DecodeManifest(b []byte, sum Digest) (Manifest, error) {
 	}
 	m := Manifest{Format: j.Format, Replica: j.Replica}
 	for _, f := range j.Files {
-		m.Files = append(m.Files, File{Epoch: f.Epoch, Level: f.Level, Min: f.Min, Max: f.Max, N: f.N, Full: f.Full,
-			Pre: f.Pre.state(), Post: f.Post.state(), Time: f.Time, Made: f.Made, Size: f.Size, SHA256: f.SHA256})
+		m.Files = append(m.Files, f.file())
 	}
 	if err := m.Validate(); err != nil {
 		return Manifest{}, fmt.Errorf("%w: manifest: %w", ErrCorrupt, err)
@@ -125,6 +142,54 @@ func DecodeManifest(b []byte, sum Digest) (Manifest, error) {
 	}
 	sums.add(m, sum)
 	return m, nil
+}
+
+// compareKeys is the order of the keys of files in Gone: that of
+// compareFiles.
+func compareKeys(a, b Key) int {
+	return cmp.Or(cmp.Compare(a.Min, b.Min), cmp.Compare(a.Max, b.Max), cmp.Compare(a.Level, b.Level),
+		cmp.Compare(a.Epoch, b.Epoch), cmp.Compare(a.N, b.N))
+}
+
+// Files are the files m names, in the order of compareFiles: those of its
+// manifest but the keys of Gone, and those of Recent. The caller does not
+// change the list, which is the manifest's own when there is no delta.
+func (m Meta) Files() []File {
+	h := m.Head
+	if len(h.Recent) == 0 && len(h.Gone) == 0 {
+		return m.Manifest.Files
+	}
+	out := make([]File, 0, len(m.Manifest.Files)-len(h.Gone)+len(h.Recent))
+	for _, f := range m.Manifest.Files {
+		if _, gone := slices.BinarySearchFunc(h.Gone, f.Key(), compareKeys); !gone {
+			out = append(out, f)
+		}
+	}
+	out = append(out, h.Recent...)
+	slices.SortFunc(out, compareFiles)
+	return out
+}
+
+// Rebase is m with a new manifest, number n of epoch, that holds the files
+// m names, and no delta, and the bytes of that manifest. Both m and the
+// version it gives must be valid.
+func (m Meta) Rebase(epoch, n uint64) (Meta, []byte, error) {
+	if err := m.Validate(); err != nil {
+		return Meta{}, nil, err
+	}
+	man := Manifest{Format: Format, Replica: m.Head.Replica, Files: slices.Clone(m.Files())}
+	raw, sum, err := EncodeManifest(man)
+	if err != nil {
+		return Meta{}, nil, err
+	}
+	next := m.copyLists()
+	next.Manifest = man
+	next.Head.Manifest = &ManifestRef{Epoch: epoch, N: n, SHA256: sum}
+	next.Head.Recent, next.Head.Gone = nil, nil
+	if err := next.Validate(); err != nil {
+		return Meta{}, nil, err
+	}
+	return next, raw, nil
 }
 
 // sums is the manifests whose SHA-256 the package computed last, each

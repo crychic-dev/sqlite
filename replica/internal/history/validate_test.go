@@ -19,6 +19,8 @@ func (m Meta) clone() Meta {
 	c := m
 	c.Head.Runs = slices.Clone(m.Head.Runs)
 	c.Head.Marks = slices.Clone(m.Head.Marks)
+	c.Head.Recent = slices.Clone(m.Head.Recent)
+	c.Head.Gone = slices.Clone(m.Head.Gone)
 	if m.Head.Manifest != nil {
 		r := *m.Head.Manifest
 		c.Head.Manifest = &r

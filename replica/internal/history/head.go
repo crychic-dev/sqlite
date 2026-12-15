@@ -51,6 +51,12 @@ type Head struct {
 	// Manifest names the manifest. Every valid version has one, since it
 	// names a snapshot and only a manifest names snapshots.
 	Manifest *ManifestRef
+	// Recent and Gone are the delta of the files named after the manifest:
+	// the files named since (in the order of compareFiles), and the keys
+	// of files of the manifest no longer named (in the order of
+	// compareKeys). The version names the files Meta.Files gives.
+	Recent []File
+	Gone   []Key
 	// Prev is the SHA-256 of the version before, zero in version 1. It is
 	// there to look into what happened, not to decide anything.
 	Prev Digest
@@ -215,6 +221,8 @@ type jsonHead struct {
 	Floor    uint64     `json:"floor,omitempty"`
 	End      jsonPoint  `json:"end"`
 	Manifest *jsonRef   `json:"manifest,omitempty"`
+	Recent   []jsonFile `json:"recent,omitempty"`
+	Gone     []jsonKey  `json:"gone,omitempty"`
 	Prev     *Digest    `json:"prev,omitempty"`
 	// Sum is the SHA-256 of the same JSON without the field sum.
 	Sum *Digest `json:"sum,omitempty"`
@@ -243,6 +251,12 @@ func (h Head) toJSON() jsonHead {
 	if r := h.Manifest; r != nil {
 		j.Manifest = &jsonRef{Epoch: r.Epoch, N: r.N, SHA256: r.SHA256}
 	}
+	for _, f := range h.Recent {
+		j.Recent = append(j.Recent, toJSONFile(f))
+	}
+	for _, k := range h.Gone {
+		j.Gone = append(j.Gone, jsonKey{Epoch: k.Epoch, Level: k.Level, Min: k.Min, Max: k.Max, N: k.N})
+	}
 	if h.Prev != (Digest{}) {
 		p := h.Prev
 		j.Prev = &p
@@ -270,6 +284,14 @@ func (j jsonHead) head() Head {
 	}
 	if r := j.Manifest; r != nil {
 		h.Manifest = &ManifestRef{Epoch: r.Epoch, N: r.N, SHA256: r.SHA256}
+	}
+	// An empty list read is nil, and DecodeHead refuses the bytes, which
+	// are not those of the head it reads.
+	for _, f := range j.Recent {
+		h.Recent = append(h.Recent, f.file())
+	}
+	for _, k := range j.Gone {
+		h.Gone = append(h.Gone, Key{Kind: KeyFile, Epoch: k.Epoch, Level: k.Level, Min: k.Min, Max: k.Max, N: k.N})
 	}
 	if j.Prev != nil {
 		h.Prev = *j.Prev

@@ -7,6 +7,7 @@ package history
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"unicode/utf8"
 
@@ -55,6 +56,37 @@ func (h Head) Validate() error {
 	}
 	if r := h.Manifest; r != nil && (r.Epoch < 1 || r.Epoch > h.Epoch) {
 		return invalid("manifest of epoch %d in a head of epoch %d", r.Epoch, h.Epoch)
+	}
+	return h.validDelta()
+}
+
+// validDelta checks Recent and Gone on their own: in order, once each, of
+// files, none in both, and only after a manifest.
+func (h Head) validDelta() error {
+	if h.Manifest == nil && (len(h.Recent) > 0 || len(h.Gone) > 0) {
+		return invalid("a delta of files and no manifest")
+	}
+	for i, f := range h.Recent {
+		if err := f.validate(); err != nil {
+			return err
+		}
+		if f.Epoch > h.Epoch {
+			return invalid("recent file %v in a head of epoch %d", f.Key(), h.Epoch)
+		}
+		if i > 0 && compareFiles(h.Recent[i-1], f) >= 0 {
+			return invalid("recent file %v after %v", f.Key(), h.Recent[i-1].Key())
+		}
+	}
+	for i, k := range h.Gone {
+		if k.Kind != KeyFile {
+			return invalid("gone key %v not of a file", k)
+		}
+		if i > 0 && compareKeys(h.Gone[i-1], k) >= 0 {
+			return invalid("gone key %v after %v", k, h.Gone[i-1])
+		}
+		if _, ok := slices.BinarySearchFunc(h.Recent, k, func(f File, k Key) int { return compareKeys(f.Key(), k) }); ok {
+			return invalid("file %v both recent and gone", k)
+		}
 	}
 	return nil
 }
@@ -184,12 +216,25 @@ func (m Meta) validate() (map[uint64]lsr.State, error) {
 			return nil, invalid("manifest of replica %v in replica %v", m.Manifest.Replica, h.Replica)
 		}
 	}
+	// The delta goes with its manifest: a file gone is one of it, a recent
+	// one is not.
+	for _, k := range h.Gone {
+		if _, ok := slices.BinarySearchFunc(m.Manifest.Files, k, func(f File, k Key) int { return compareKeys(f.Key(), k) }); !ok {
+			return nil, invalid("gone file %v not in the manifest", k)
+		}
+	}
+	for _, f := range h.Recent {
+		if _, ok := slices.BinarySearchFunc(m.Manifest.Files, f, compareFiles); ok {
+			return nil, invalid("recent file %v already in the manifest", f.Key())
+		}
+	}
+	files := m.Files()
 	marks := map[uint64]Mark{}
 	for _, k := range h.Marks {
 		marks[k.TXID] = k
 	}
 	snapshots := map[uint64]bool{}
-	for _, f := range m.Manifest.Files {
+	for _, f := range files {
 		k := f.Key()
 		if f.Epoch > h.Epoch {
 			return nil, invalid("file %v in a head of epoch %d", k, h.Epoch)
@@ -267,7 +312,7 @@ func (m Meta) known() (map[uint64]lsr.State, error) {
 	for _, x := range h.Marks {
 		add(x.TXID, x.State, "a mark")
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		add(f.Min-1, f.Pre, "the pre of file %v", f.Key())
 		add(f.Max, f.Post, "the post of file %v", f.Key())
 	}
