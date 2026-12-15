@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 )
 
@@ -806,4 +808,113 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 	}
 	syncNow(t, r)
 	sameAs(t, to, name)
+}
+
+// A restart compares each staged file of a TXID up to the end with the
+// object the replica names, one HEAD of the store for each. A HEAD that
+// fails leaves the file as it is: the start goes on, and a later start
+// judges it.
+func TestStartKeptFilesHeads(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	const n = 20
+	for i := range n {
+		run(t, r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		syncNow(t, r)
+	}
+	end := r.Status().Uploaded
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h := head(t, cfg)
+	_, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := history.Layout{Path: path, Replica: h.Replica}
+	// The staged files of TXIDs up to the end the replica names a level 0
+	// object for, by the key of that object.
+	staged := map[string]string{}
+	for txid := uint64(1); txid <= end; txid++ {
+		for _, file := range []string{stagedName(name, txid), capture.KeptName(stagedName(name, txid))} {
+			if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
+				continue
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			for _, run := range h.Runs {
+				if run.Lo <= txid && txid <= run.Hi {
+					staged[layout.L0(run.Epoch, txid)] = filepath.Base(file)
+				}
+			}
+		}
+	}
+	if len(staged) < n/2 {
+		t.Fatalf("%d staged files up to TXID %d the replica names, want %d or more", len(staged), end, n/2)
+	}
+	failKey := ""
+	for k := range staged {
+		if strings.HasSuffix(staged[k], ".kept") {
+			failKey = k
+			break
+		}
+	}
+	if failKey == "" {
+		t.Fatalf("no kept file among %v", staged)
+	}
+	// It lost its kept name, as in a crash before the rename: a run counts
+	// such a file by its TXID, unless the start left it unproven.
+	kept := staged[failKey]
+	staged[failKey] = strings.TrimSuffix(kept, ".kept")
+	if err := os.Rename(filepath.Join(stageDir(name), kept), filepath.Join(stageDir(name), staged[failKey])); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	heads := map[string]int{}
+	f := func(key string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		heads[key]++
+		return strings.HasSuffix(key, failKey)
+	}
+	cnt.head.Store(&f)
+	r = newReplica(t, name, cfg)
+	cnt.head.Store(nil)
+	for k := range staged {
+		found := false
+		for key := range heads {
+			found = found || strings.HasSuffix(key, k)
+		}
+		if !found {
+			t.Errorf("no HEAD of %s", k)
+		}
+	}
+	if len(heads) != len(staged) {
+		t.Errorf("HEADs of %d objects, want %d: %v", len(heads), len(staged), heads)
+	}
+	unproven := filepath.Join(stageDir(name), staged[failKey])
+	if _, err := os.Stat(unproven); err != nil {
+		t.Fatalf("the file whose HEAD failed: %v", err)
+	}
+	if got := asideFiles(t, name); len(got) != 0 {
+		t.Errorf("aside %v", got)
+	}
+	run(t, r.db, "INSERT INTO t VALUES (-1)")
+	syncNow(t, r)
+	if _, err := os.Stat(unproven); err != nil {
+		t.Fatalf("the file whose HEAD failed, after an upload: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The next start proves it, and removes it.
+	r = newReplica(t, name, cfg)
+	if _, err := os.Stat(unproven); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the file proven at the next start: %v", err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -351,6 +351,11 @@ const (
 	// StagedRest: anything else: after T and not on the chain, of another
 	// branch, damaged, not readable, of another replica, not compared.
 	StagedRest
+	// StagedUnproven: a staged or kept file of this replica of a TXID before
+	// T, read whole and checked, whose SHA-256 could not be compared: the
+	// store did not answer for the object the history names. Neither
+	// removed nor moved: a later start judges it.
+	StagedUnproven
 )
 
 // Staged is the inputs of the decision on one file of the staging folder at
@@ -380,13 +385,14 @@ var kNames = []string{"?", "goes on", "at T", "empty", "other"}
 
 var stagedTable = &table[Fate]{
 	name: "6.2 (each staged file at a start)",
-	cols: []column{{"kind", []string{"chain", "named", "rest"}}, {"O", yesNo}, {"K", kNames}},
+	cols: []column{{"kind", []string{"chain", "named", "rest", "unproven"}}, {"O", yesNo}, {"K", kNames}},
 	rows: []row[Fate]{
 		{"1", []set{of(uint8(StagedChain)), all, of(uint8(KGoOn))}, FateUpload},
 		{"1b", []set{of(uint8(StagedChain)), all, of(uint8(KAtEnd), uint8(KEmpty), uint8(KOther))}, FateAside},
 		{"2", []set{of(uint8(StagedNamed)), no, all}, FateDelete},
 		{"2b", []set{of(uint8(StagedNamed)), yes, all}, FateKeep},
 		{"3", []set{of(uint8(StagedRest)), all, all}, FateAside},
+		{"4", []set{of(uint8(StagedUnproven)), all, all}, FateKeep},
 	},
 }
 

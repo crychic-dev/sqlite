@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -42,6 +43,9 @@ type startVerdict struct {
 	// are removed, by base name.
 	aside []capture.Aside
 	drop  []string
+	// unproven are the files left as they are because the store did not
+	// answer for the object they are compared with, by base name.
+	unproven []string
 	// why is the reason of a full copy.
 	why error
 }
@@ -84,19 +88,34 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 		last = e
 		next, pre = e.File.TXID()+1, e.File.Post
 	}
-	// The files of TXIDs up to T whose bytes are those the history names.
-	matches := map[string]bool{}
+	// The files of TXIDs up to T whose bytes are those the history names,
+	// and those before T whose object the store did not answer for.
+	matches, unproven := map[string]bool{}, map[string]bool{}
 	var atEnd *capture.Entry
-	for i := range l.Entries {
+	var compared []int
+	for i, e := range l.Entries {
+		if own(e) && e.File.TXID() <= end.TXID && e.File.Min() == e.File.TXID() {
+			compared = append(compared, i)
+		}
+	}
+	sums, err := namedSums(ctx, m, named, l.Entries, compared)
+	if err != nil {
+		return v, err
+	}
+	for j, i := range compared {
 		e := &l.Entries[i]
-		if !own(*e) || e.File.TXID() > end.TXID || e.File.Min() != e.File.TXID() {
+		r := sums[j]
+		if r.err != nil {
+			// A file before T only decides whether it is removed: it
+			// stays as it is. The file of T decides where the database
+			// is: the start fails, as on a failed read of the head.
+			if e.File.TXID() == end.TXID {
+				return v, r.err
+			}
+			unproven[e.Name] = true
 			continue
 		}
-		sum, ok, err := named(ctx, m, e.File.TXID())
-		if err != nil {
-			return v, err
-		}
-		if ok && sum == history.Digest(e.SHA256) {
+		if r.ok && r.sum == history.Digest(e.SHA256) {
 			matches[e.Name] = true
 			if e.File.TXID() == end.TXID && e.File.Post == end.State && (atEnd == nil || atEnd.Kept) {
 				atEnd = e
@@ -155,6 +174,8 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 			why = "staged before this disk took the replica over"
 		case matches[e.Name]:
 			kind = history.StagedNamed
+		case unproven[e.Name]:
+			kind = history.StagedUnproven
 		case e.Err != nil:
 			why = "damaged or not readable: " + e.Err.Error()
 		case e.File.Header.Replica != replica:
@@ -176,6 +197,10 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 			v.aside = append(v.aside, capture.Aside{Name: e.Name, Why: why})
 		case history.FateDelete:
 			v.drop = append(v.drop, e.Name)
+		case history.FateKeep:
+			if unproven[e.Name] {
+				v.unproven = append(v.unproven, e.Name)
+			}
 		}
 	}
 	if v.next == history.NextFullCopy {
@@ -187,6 +212,36 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 		}
 	}
 	return v, nil
+}
+
+// namedResult is what namedSum gave for one staged file.
+type namedResult struct {
+	sum history.Digest
+	ok  bool
+	err error
+}
+
+// namedParallel is the most requests namedSums sends at once.
+const namedParallel = 8
+
+// namedSums is named for each of the entries at idx, namedParallel at a
+// time, in the order of idx. Only an error of ctx fails it: the error of
+// one file is its result.
+func namedSums(ctx context.Context, m history.Meta, named namedSum, entries []capture.Entry, idx []int) ([]namedResult, error) {
+	out := make([]namedResult, len(idx))
+	sem := make(chan struct{}, namedParallel)
+	var wg sync.WaitGroup
+	for j, i := range idx {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			r := &out[j]
+			r.sum, r.ok, r.err = named(ctx, m, entries[i].File.TXID())
+		}()
+	}
+	wg.Wait()
+	return out, ctx.Err()
 }
 
 // namedSum is the namedSum of the store of r.

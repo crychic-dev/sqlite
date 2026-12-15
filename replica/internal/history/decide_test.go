@@ -159,7 +159,7 @@ func TestDecideLocal(t *testing.T) {
 
 func TestDecideStaged(t *testing.T) {
 	var all []Staged
-	for _, kind := range []StagedKind{StagedChain, StagedNamed, StagedRest} {
+	for _, kind := range []StagedKind{StagedChain, StagedNamed, StagedRest, StagedUnproven} {
 		for _, o := range bools {
 			for _, k := range []K{KGoOn, KAtEnd, KEmpty, KOther} {
 				all = append(all, Staged{kind, o, k})
@@ -172,6 +172,7 @@ func TestDecideStaged(t *testing.T) {
 		{"2", func(s Staged) bool { return s.Kind == StagedNamed && !s.Start }, FateDelete},
 		{"2b", func(s Staged) bool { return s.Kind == StagedNamed && s.Start }, FateKeep},
 		{"3", func(s Staged) bool { return s.Kind == StagedRest }, FateAside},
+		{"4", func(s Staged) bool { return s.Kind == StagedUnproven }, FateKeep},
 	})
 	for _, s := range all {
 		v, _ := Decide(s)

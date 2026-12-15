@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrTakenOver、ErrDiverged、ErrHeadMissing 或 ErrStopped
   - 看坏发布之前的数据，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 11ae7a89d49f
+translatedFrom: 2c29c8febe25
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -125,7 +125,7 @@ err := replica.Start(ctx, db, store, replica.AlwaysTakeOver())
 
 在写这份副本的机器上，`Start` 只在能证明库是从副本末尾接着往下走的时候，才从末尾接着传：暂存文件从末尾一路接下来，每个都整个读过、核过，WAL 从最后一个接着往下，或者库就是副本末尾的那个状态。证明不了，就以库为准：`Start` 把库作为一份整库接在副本末尾之后，`OnEvent` 收到一个 `EventFullCopy`，它的 `Err` 写明原因。这会发生在：程序停着时有人改了库（用 `sqlite3` 命令行或别的会做检查点的工具），库被替换，或者放回了一份旧拷贝，`synchronous=NORMAL` 下断电剪掉了副本里已经有的提交，或者 WAL 同步失败剪掉了它们、复制器还没发现进程就结束了，以及暂存目录丢了或坏了。什么都不丢：副本原来停在的那个状态，在 `Retention` 留着它的期间都能按 TXID 恢复，更早的状态照[存储里有什么](#存储里有什么)说的那样留着。
 
-`Start` 不上传、副本里又没有同样字节的暂存文件（在末尾之后、又不在通往这个库的路上的，另一条分支的，坏了的，别的副本的），从不删除。`Start` 把它们挪进一个单独的目录 `app.db-replica/aside/<时间>-start/`，`OnEvent` 收到一个 `EventMovedAside`，写明目录和每个文件的原因。`Start` 新建副本时，同样把之前暂存的所有文件挪进 `app.db-replica/aside/<时间>-new/`。之后没有东西再读它们：想看就看一眼，然后删掉这个目录。
+`Start` 不上传、副本里又没有同样字节的暂存文件（在末尾之后、又不在通往这个库的路上的，另一条分支的，坏了的，别的副本的），从不删除。`Start` 把它们挪进一个单独的目录 `app.db-replica/aside/<时间>-start/`，`OnEvent` 收到一个 `EventMovedAside`，写明目录和每个文件的原因。`Start` 新建副本时，同样把之前暂存的所有文件挪进 `app.db-replica/aside/<时间>-new/`。之后没有东西再读它们：想看就看一眼，然后删掉这个目录。末尾之前的暂存文件，如果因为存储没有回应它对应的对象，`Start` 没法拿它和副本比对，它就原样留着，下一次 `Start` 再比。
 
 要留副本的状态、不要库的（`synchronous=NORMAL` 下断电后，副本里可能有库丢掉的提交）：从事件里取整库之前的那个 TXID，把它当作分叉点，照[退回分叉点](#退回分叉点)做。
 

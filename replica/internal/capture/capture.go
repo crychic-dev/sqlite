@@ -238,6 +238,10 @@ type Plan struct {
 	// removed: Options.OnMoved gets where they went.
 	Aside []Aside
 	Drop  []string
+	// Unproven are files of the staging folder up to Uploaded the start
+	// could not compare with the replica, by base name: this run never
+	// counts them, so they stay until a start judges them.
+	Unproven []string
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
@@ -496,6 +500,9 @@ type Capturer struct {
 	// file took, told once.
 	keptMu      sync.Mutex
 	kept, taken map[string]bool
+	// unproven are the files of Plan.Unproven, by name: set before staging
+	// begins, read only after.
+	unproven map[string]bool
 }
 
 // Open starts staging the changes of the database name, which the driver
@@ -1070,6 +1077,10 @@ func (c *Capturer) release(hold bool) {
 func (c *Capturer) start(ctx context.Context, p Plan) error {
 	if err := c.settle(p); err != nil {
 		return err
+	}
+	c.unproven = map[string]bool{}
+	for _, name := range p.Unproven {
+		c.unproven[filepath.Join(c.dir, name)] = true
 	}
 	// Before anything is staged, for the limit.
 	if err := c.countPending(p.Uploaded); err != nil {
@@ -2955,7 +2966,7 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 			Kept:  kept,
 			Ours:  ok,
 		}
-		if ok && max <= done {
+		if ok && max <= done && !c.unproven[name] {
 			in.Counted, in.Named, in.Merge = true, true, max > keep
 			if kept {
 				c.keptMu.Lock()

@@ -136,10 +136,10 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 		return capture.Plan{How: capture.FromSnapshot, Replica: replica, Uploaded: 1}, nil
 	case headcas.FullCopy:
 		return capture.Plan{How: capture.Full, Replica: replica, At: at, Uploaded: end.TXID, Since: end.Time,
-			Why: v.why, Aside: v.aside, Drop: v.drop}, nil
+			Why: v.why, Aside: v.aside, Drop: v.drop, Unproven: v.unproven}, nil
 	case headcas.Resume:
 		p := capture.Plan{How: capture.At, Replica: replica, At: at, Uploaded: end.TXID, Since: end.Time,
-			Aside: v.aside, Drop: v.drop}
+			Aside: v.aside, Drop: v.drop, Unproven: v.unproven}
 		if v.k == history.KGoOn {
 			p.How, p.At, p.From = capture.GoOn, capture.Point{}, v.from.Name
 		}
@@ -223,7 +223,7 @@ func (r *replicator) fill(ctx context.Context, v startVerdict) (capture.Plan, er
 	r.dropFill = true
 	return capture.Plan{How: capture.Fill, Replica: [16]byte(base.Head.Replica), Fill: res.Name,
 		At: capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}, Page1: page1, Uploaded: end.TXID, Since: end.Time,
-		Aside: v.aside, Drop: v.drop}, nil
+		Aside: v.aside, Drop: v.drop, Unproven: v.unproven}, nil
 }
 
 // readPage1 is page 1 of the database file name, of pages of size bytes.
