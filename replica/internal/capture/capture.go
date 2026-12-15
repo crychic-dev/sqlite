@@ -1460,17 +1460,27 @@ var errCutUnchecked = errors.New("capture: a failed sync of the WAL cut it, whic
 // the staged files the cut took, and stages the full copy, as this process
 // would have.
 func (c *Capturer) checkCut(cut vfs.WALCut) error {
-	if l := c.cutLost; l != nil && (l.Generation != c.numbering || l.Replica != c.replica) {
-		return fmt.Errorf("capture: a report of cuts of numbering %d is held at numbering %d: Damaged tells it first", l.Generation, c.numbering)
+	// The report held and this one become one (table six): of the same
+	// replica and numbering only.
+	if l := c.cutLost; l != nil {
+		merge, err := history.Decide(history.MergeIn{SameKind: true, SameReplica: l.Replica == c.replica, SameGeneration: l.Generation == c.numbering})
+		if err != nil {
+			return err
+		}
+		if !merge {
+			return fmt.Errorf("capture: a report of cuts of numbering %d is held at numbering %d: Damaged tells it first", l.Generation, c.numbering)
+		}
 	}
-	var staged, unstaged Loss
+	// What the cut took of each kind of commit, as far as it can be told.
+	// The cut is recorded only once its Ftruncate returned with no error.
+	tookStaged, tookUnstaged := history.TookNone, history.TookNone
 	var end uint32 // the last frame staged of the generation cut
 	switch {
 	case !cut.Header:
 		if c.pos > 0 {
-			staged = LossMaybe
+			tookStaged = history.TookUnknown
 		}
-		unstaged = LossMaybe
+		tookUnstaged = history.TookUnknown
 	default:
 		if cut.Salt == c.gen {
 			end = c.pos
@@ -1479,16 +1489,24 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 		case cut.Frames >= end:
 		case cut.Partial:
 			// The frames cut may only repeat the last commit staged.
-			staged = LossMaybe
+			tookStaged = history.TookUnknown
 		default:
-			staged = LossCut
+			tookStaged = history.TookSome
 		}
 		switch kept := max(cut.Frames, end); {
 		case cut.Index && cut.MaxFrame > kept:
-			unstaged = LossCut
+			tookUnstaged = history.TookSome
 		case !cut.Index && cut.Before > kept:
-			unstaged = LossMaybe
+			tookUnstaged = history.TookUnknown
 		}
+	}
+	staged, err := lossOf(tookStaged)
+	if err != nil {
+		return err
+	}
+	unstaged, err := lossOf(tookUnstaged)
+	if err != nil {
+		return err
 	}
 	c.cutTook = staged != LossNone || unstaged != LossNone
 	if unstaged != LossNone {
@@ -1523,6 +1541,24 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 	c.ends = c.ends[:i]
 	c.pos, c.cksum = kept, cksum
 	return nil
+}
+
+// lossOf is how one column of the report of a cut tells what it took
+// (table six).
+func lossOf(took history.Took) (Loss, error) {
+	l, err := history.Decide(history.LossIn{Took: took})
+	if err != nil {
+		return LossNone, err
+	}
+	switch l {
+	case history.LossNone:
+		return LossNone, nil
+	case history.LossCut:
+		return LossCut, nil
+	case history.LossMaybe:
+		return LossMaybe, nil
+	}
+	return LossNone, fmt.Errorf("capture: a loss %v", l)
 }
 
 // merge is the commits e and f say were cut, both, e or f nil for none.
