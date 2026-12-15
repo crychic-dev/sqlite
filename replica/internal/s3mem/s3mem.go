@@ -55,6 +55,9 @@ type Modes struct {
 	// HEAD of a key give the object as the first read of it found it,
 	// whatever was written since (P5 broken).
 	Cache bool
+	// ReuseETags gives the writes of a key the ETags "r1" and "r2" in turn,
+	// so that two versions of a key have the same ETag (P4 broken).
+	ReuseETags bool
 	// RatePerKey answers 429 to a write of a key written less than this
 	// before (R2 takes one write of a key a second).
 	RatePerKey time.Duration
@@ -535,6 +538,9 @@ func (s *Store) put(key string, b []byte, parts int, meta map[string]string, opt
 		return "", errorOf("PUT", key, http.StatusPreconditionFailed, "PreconditionFailed")
 	}
 	etag := etagOf(b, opt.Multipart, parts)
+	if m.ReuseETags {
+		etag = [2]string{`"r2"`, `"r1"`}[(len(s.versions[key])+1)%2]
+	}
 	s.objects[key] = &object{body: b, etag: etag, meta: meta, modified: now}
 	s.versions[key] = append(s.versions[key], Version{Body: b, ETag: etag, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Time: now})
 	s.lastWrite[key] = now

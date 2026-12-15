@@ -477,3 +477,33 @@ func TestCache(t *testing.T) {
 		t.Errorf("GetObject with no cache: %q %s %v", b, etag, err)
 	}
 }
+
+// Reused ETags: the writes of a key take the ETags "r1" and "r2" in turn,
+// so a writer that holds an ETag two writes old writes over the key.
+func TestReuseETags(t *testing.T) {
+	ctx := context.Background()
+	s := New()
+	s.SetModes(Modes{ReuseETags: true})
+	put := func(body, ifMatch string) (string, error) {
+		opt := s3.PutOptions{}
+		if ifMatch != "" {
+			opt.IfMatch = new(ifMatch)
+		}
+		return s.PutObject(ctx, "k", strings.NewReader(body), int64(len(body)), opt)
+	}
+	e1, _ := put("a", "")
+	e2, err := put("b", e1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e3, err := put("c", e2)
+	if err != nil || e1 != `"r1"` || e2 != `"r2"` || e3 != e1 {
+		t.Fatalf("ETags %s %s %s, %v", e1, e2, e3, err)
+	}
+	if _, err := put("d", e1); err != nil {
+		t.Errorf("a write over the ETag of the first version: %v, want it taken", err)
+	}
+	if b, _, _ := s.Object("k"); string(b) != "d" {
+		t.Errorf("the object %q", b)
+	}
+}
