@@ -26,16 +26,19 @@ func TestProbeRefuses(t *testing.T) {
 	for _, tc := range []struct {
 		modes s3mem.Modes
 		step  string
+		want  error
 	}{
-		{s3mem.Modes{IgnoreIfNoneMatch: true}, history.ProbePut},
-		{s3mem.Modes{IgnoreMultipartIfNoneMatch: true}, history.ProbeMultipart},
-		{s3mem.Modes{MatchMissingWrites: true}, history.ProbeMatchMissing},
-		{s3mem.Modes{IgnoreIfMatch: true}, history.ProbeMatchWrong},
+		{s3mem.Modes{IgnoreIfNoneMatch: true}, history.ProbePut, ErrNoConditionalWrites},
+		{s3mem.Modes{IgnoreMultipartIfNoneMatch: true}, history.ProbeMultipart, ErrNoConditionalWrites},
+		{s3mem.Modes{MatchMissingWrites: true}, history.ProbeMatchMissing, ErrNoConditionalWrites},
+		{s3mem.Modes{IgnoreIfMatch: true}, history.ProbeMatchWrong, ErrNoConditionalWrites},
+		{s3mem.Modes{Cache: true}, history.ProbeGetChanged, ErrStaleReads},
+		{s3mem.Modes{IgnoreBodyHash: true}, history.ProbeHashPart, ErrNoBodyHash},
 	} {
 		e := newEnv(t)
 		e.store.SetModes(tc.modes)
 		_, err := e.start("a", local(1), Options{})
-		if !errors.Is(err, ErrNoConditionalWrites) || !strings.Contains(err.Error(), tc.step) {
+		if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), tc.step) {
 			t.Errorf("%+v: %v, want the step %s", tc.modes, err, tc.step)
 		}
 		for _, k := range e.store.Keys() {
@@ -128,19 +131,19 @@ func TestProbeCleansItsOwn(t *testing.T) {
 // closes connections that sat idle, and a write sent on one as it closes
 // gets no answer.
 func TestProbeNoAnswer(t *testing.T) {
-	steps := []string{history.ProbePut, history.ProbeMultipart, history.ProbeMatchMissing, history.ProbeMatchRight, history.ProbeMatchWrong}
+	write := map[string]bool{"PUT": true, "CreateMultipartUpload": true, "UploadPart": true, "CompleteMultipartUpload": true}
 	faults := []s3mem.Fault{
 		{Action: s3mem.Lose},
 		{Action: s3mem.Drop},
 		{Action: s3mem.Fail, Status: 503, Code: "ServiceUnavailable"},
 	}
-	for _, step := range steps {
+	for _, step := range history.ProbeSteps {
 		for nth := 1; nth <= 2; nth++ {
 			for _, f := range faults {
 				e := newEnv(t)
 				n := 0
 				e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
-					if r.Op == "PUT" && strings.HasSuffix(r.Key, "/"+step) {
+					if write[r.Op] && strings.HasSuffix(r.Key, "/"+step) {
 						if n++; n == nth {
 							return f
 						}
@@ -154,6 +157,9 @@ func TestProbeNoAnswer(t *testing.T) {
 				if got := e.keysUnder(testPath + "/probe/"); len(got) != 0 {
 					t.Errorf("%s, write %d, %+v: left %v", step, nth, f, got)
 				}
+				if n == 0 {
+					t.Errorf("%s: no write of the step seen", step)
+				}
 			}
 		}
 	}
@@ -166,7 +172,7 @@ func probeKey(step string) string {
 
 // newProber is a prober on the store of e.
 func newProber(e *env) prober {
-	return prober{c: &Committer{cfg: e.config("a")}, body: e.store}
+	return prober{c: &Committer{cfg: e.config("a")}}
 }
 
 // P5: a store whose conditional reads see the object written last passes,
@@ -424,7 +430,7 @@ func TestProbeLiars(t *testing.T) {
 		l.Store, l.previous = e.store, map[string][2]string{}
 		cfg := e.config("a")
 		cfg.Store = &l
-		p := prober{c: &Committer{cfg: cfg}, body: &l}
+		p := prober{c: &Committer{cfg: cfg}}
 		if err := tc.step(p, ctx, probeKey(tc.key)); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
 		}

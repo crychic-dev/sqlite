@@ -32,9 +32,11 @@ const probeTries = 3
 const probeLeft = time.Hour
 
 // probe checks that the store keeps the conditional writes the head
-// needs (design 10.2), each step on a key of its own, the steps at once.
-// A step that fails gives ErrNoConditionalWrites with its name. A write of
-// a step that got no answer, or an answer that may pass (5xx), says
+// needs (design 10.2), that a GET with If-None-Match sees the last write
+// (P5) and that the store refuses a body that is not its SHA-256 (P3),
+// each step on a key of its own, the steps at once. A step that fails
+// gives ErrNoConditionalWrites, ErrStaleReads or ErrNoBodyHash with its
+// name. A write of a step that got no answer, or an answer that may pass (5xx), says
 // nothing of those rules: a store also closes connections that sat idle,
 // and a write sent on one as it closes gets no answer. The step then runs
 // again on a new key, where a write it sends cannot meet one of its own
@@ -67,6 +69,9 @@ func (s *starter) probe(ctx context.Context) error {
 		{history.ProbeMatchMissing, p.matchMissing},
 		{history.ProbeMatchRight, p.matchRight},
 		{history.ProbeMatchWrong, p.matchWrong},
+		{history.ProbeGetChanged, p.conditionalGet},
+		{history.ProbeHashPart, p.hashPart},
+		{history.ProbeHashPut, p.hashPut},
 	}
 	errs := make([]error, len(steps))
 	var wg sync.WaitGroup
@@ -105,10 +110,11 @@ func (s *starter) probe(ctx context.Context) error {
 }
 
 // mayPass says whether a step that failed with err may pass on a new key:
-// no answer or a 5xx, not a broken rule, and not a store that kept
-// answering 429 (ErrSlowDown).
+// no answer or a 5xx, not a rule the store broke, and not a store that
+// kept answering 429 (ErrSlowDown).
 func mayPass(err error) bool {
-	return s3.Retryable(err) && !errors.Is(err, ErrNoConditionalWrites) && !errors.Is(err, ErrSlowDown)
+	return s3.Retryable(err) && !errors.Is(err, ErrNoConditionalWrites) && !errors.Is(err, ErrStaleReads) &&
+		!errors.Is(err, ErrNoBodyHash) && !errors.Is(err, ErrSlowDown)
 }
 
 // cleanProbes deletes the objects of probes of this disk an hour old or
@@ -135,11 +141,9 @@ func (s *starter) cleanProbes(ctx context.Context, current history.ID) {
 	}
 }
 
-// prober runs the steps of the probe. body is the store again, for the
-// steps of P3 and P5, which need more of it than Store.
+// prober runs the steps of the probe.
 type prober struct {
-	c    *Committer
-	body bodyStore
+	c *Committer
 }
 
 // errBroken is a step whose answer breaks the rules.
@@ -254,18 +258,6 @@ func (p prober) matchWrong(ctx context.Context, key string) error {
 	return nil
 }
 
-// bodyStore is what the steps of P3 and P5 need of the store besides
-// Store. *s3.Client has these methods, and so has the store in memory of
-// the tests.
-type bodyStore interface {
-	GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) (body []byte, newETag string, modified bool, err error)
-	PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error)
-	CreateMultipartUpload(ctx context.Context, key string, opt s3.PutOptions) (string, error)
-	UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error)
-	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error)
-	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
-}
-
 // probeRead is the most a step reads of an object of the probe.
 const probeRead = 1 << 10
 
@@ -286,7 +278,7 @@ func (p prober) conditionalGet(ctx context.Context, key string) error {
 	if err != nil {
 		return refused(err, "a write with If-Match of the ETag of the object taken")
 	}
-	b, etag, modified, err := p.body.GetObjectIfNoneMatch(ctx, key, e1, probeRead)
+	b, etag, modified, err := p.c.cfg.Store.GetObjectIfNoneMatch(ctx, key, e1, probeRead)
 	switch {
 	case err != nil:
 		return stale(err, "a GET with If-None-Match of the ETag before a write")
@@ -342,16 +334,19 @@ func (p prober) hashPart(ctx context.Context, key string) (err error) {
 	part := []byte(newID().String())
 	wrong := sha256.Sum256(append([]byte("not "), part...))
 	var id string
-	if err := p.slow(ctx, func() (err error) { id, err = p.body.CreateMultipartUpload(ctx, key, s3.PutOptions{}); return err }); err != nil {
+	if err := p.slow(ctx, func() (err error) {
+		id, err = p.c.cfg.Store.CreateMultipartUpload(ctx, key, s3.PutOptions{})
+		return err
+	}); err != nil {
 		return passes(err, "a multipart upload begun")
 	}
 	defer func() {
 		if err != nil {
 			// Best effort: a lifecycle rule of the bucket drops what is left.
-			p.body.AbortMultipartUpload(ctx, key, id)
+			p.c.cfg.Store.AbortMultipartUpload(ctx, key, id)
 		}
 	}()
-	err = p.slow(ctx, func() error { _, err := p.body.UploadPart(ctx, key, id, 1, part, wrong); return err })
+	err = p.slow(ctx, func() error { _, err := p.c.cfg.Store.UploadPart(ctx, key, id, 1, part, wrong); return err })
 	switch {
 	case err == nil:
 		return noHash("a part signed with a wrong SHA-256 was taken")
@@ -360,13 +355,13 @@ func (p prober) hashPart(ctx context.Context, key string) (err error) {
 	}
 	var etag string
 	if err := p.slow(ctx, func() (err error) {
-		etag, err = p.body.UploadPart(ctx, key, id, 1, part, sha256.Sum256(part))
+		etag, err = p.c.cfg.Store.UploadPart(ctx, key, id, 1, part, sha256.Sum256(part))
 		return err
 	}); err != nil {
 		return passes(err, "the part signed with its own SHA-256 taken")
 	}
 	if err := p.slow(ctx, func() error {
-		_, err := p.body.CompleteMultipartUpload(ctx, key, id, []s3.Part{{PartNumber: 1, ETag: etag}}, false)
+		_, err := p.c.cfg.Store.CompleteMultipartUpload(ctx, key, id, []s3.Part{{PartNumber: 1, ETag: etag}}, false)
 		return err
 	}); err != nil {
 		return passes(err, "the upload completed")
@@ -387,7 +382,7 @@ func (p prober) hashPut(ctx context.Context, key string) error {
 	body := []byte(newID().String())
 	wrong := sha256.Sum256(append([]byte("not "), body...))
 	err := p.slow(ctx, func() error {
-		_, err := p.body.PutBytes(ctx, key, body, s3.PutOptions{SHA256: &wrong, Once: true})
+		_, err := p.c.cfg.Store.PutBytes(ctx, key, body, s3.PutOptions{SHA256: &wrong, Once: true})
 		return err
 	})
 	switch {

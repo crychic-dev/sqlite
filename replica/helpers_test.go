@@ -7,6 +7,7 @@ package replica
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -677,6 +678,60 @@ func (s *countedStore) List(ctx context.Context, prefix, startAfter string) iter
 		return func(yield func(s3.Object, error) bool) { yield(s3.Object{}, err) }
 	}
 	return s.storeAPI.List(ctx, prefix, startAfter)
+}
+
+func (s *countedStore) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) ([]byte, string, bool, error) {
+	if err, _ := s.fault(ctx, "GET", key); err != nil {
+		return nil, "", false, err
+	}
+	return s.storeAPI.GetObjectIfNoneMatch(ctx, key, etag, limit)
+}
+
+func (s *countedStore) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	err, lost := s.fault(ctx, "PUT", key)
+	if err != nil {
+		return "", err
+	}
+	etag, err := s.storeAPI.PutBytes(ctx, key, b, opt)
+	if lost {
+		return "", fmt.Errorf("counted: PUT %s: %w", key, s3.ErrNoAnswer)
+	}
+	return etag, err
+}
+
+func (s *countedStore) CreateMultipartUpload(ctx context.Context, key string, opt s3.PutOptions) (string, error) {
+	if err, _ := s.fault(ctx, "CreateMultipartUpload", key); err != nil {
+		return "", err
+	}
+	return s.storeAPI.CreateMultipartUpload(ctx, key, opt)
+}
+
+func (s *countedStore) UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error) {
+	if err, _ := s.fault(ctx, "UploadPart", key); err != nil {
+		return "", err
+	}
+	return s.storeAPI.UploadPart(ctx, key, uploadID, num, body, sum)
+}
+
+// CompleteMultipartUpload is the write of the object: a PUT to the
+// counter.
+func (s *countedStore) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error) {
+	err, lost := s.fault(ctx, "PUT", key)
+	if err != nil {
+		return "", err
+	}
+	etag, err := s.storeAPI.CompleteMultipartUpload(ctx, key, uploadID, parts, ifNoneMatch)
+	if lost {
+		return "", fmt.Errorf("counted: PUT %s: %w", key, s3.ErrNoAnswer)
+	}
+	return etag, err
+}
+
+func (s *countedStore) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	if err, _ := s.fault(ctx, "AbortMultipartUpload", key); err != nil {
+		return err
+	}
+	return s.storeAPI.AbortMultipartUpload(ctx, key, uploadID)
 }
 
 // l0Key is the key of the level 0 file of txid in the replica of cfg.

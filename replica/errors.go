@@ -459,6 +459,8 @@ func publicErr(err error, path, url string) error {
 		return fmt.Errorf("replica: AcceptLocal with the empty database %s: an empty database is restored from the replica, start without it", path)
 	case errors.Is(err, headcas.ErrNoConditionalWrites):
 		return fmt.Errorf("%w: %s: %v", ErrNoConditionalWrites, url, err)
+	case errors.Is(err, headcas.ErrStaleReads), errors.Is(err, headcas.ErrNoBodyHash):
+		return fmt.Errorf("replica: the store of %s cannot keep a replica: %v", url, err)
 	case errors.Is(err, headcas.ErrSlowDown):
 		return fmt.Errorf("replica: %s limits the rate of requests: start again later: %w", url, err)
 	}

@@ -32,6 +32,7 @@ package headcas
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +54,12 @@ type Store interface {
 	Head(ctx context.Context, key string) (s3.Info, error)
 	List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error]
 	Delete(ctx context.Context, key string) error
+	GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) (body []byte, newETag string, modified bool, err error)
+	PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error)
+	CreateMultipartUpload(ctx context.Context, key string, opt s3.PutOptions) (string, error)
+	UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error)
+	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error)
+	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
 }
 
 // Config is what a writer of the head is.

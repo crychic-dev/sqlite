@@ -1020,3 +1020,67 @@ func (a *modelAPI) Delete(ctx context.Context, key string) error {
 	}
 	return a.mem.Delete(ctx, key)
 }
+
+func (a *modelAPI) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) ([]byte, string, bool, error) {
+	if a.isDead() {
+		return nil, "", false, noAnswer("GET", key)
+	}
+	return a.mem.GetObjectIfNoneMatch(ctx, key, etag, limit)
+}
+
+// PutBytes may be held or lose its answer as PutObject.
+func (a *modelAPI) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	a.mu.Lock()
+	dead, hold, lose := a.dead, a.hold, a.lose
+	a.mu.Unlock()
+	if dead {
+		return "", noAnswer("PUT", key)
+	}
+	a.m.mu.Lock()
+	x := a.m.faults.Float64()
+	a.m.mu.Unlock()
+	switch {
+	case x < hold:
+		b := slices.Clone(b)
+		a.m.mu.Lock()
+		a.m.held = append(a.m.held, func() {
+			a.mem.PutBytes(context.Background(), key, b, opt)
+		})
+		a.m.mu.Unlock()
+		return "", noAnswer("PUT", key)
+	case x < hold+lose:
+		if _, err := a.mem.PutBytes(ctx, key, b, opt); err != nil {
+			return "", err
+		}
+		return "", noAnswer("PUT", key)
+	}
+	return a.mem.PutBytes(ctx, key, b, opt)
+}
+
+func (a *modelAPI) CreateMultipartUpload(ctx context.Context, key string, opt s3.PutOptions) (string, error) {
+	if a.isDead() {
+		return "", noAnswer("CreateMultipartUpload", key)
+	}
+	return a.mem.CreateMultipartUpload(ctx, key, opt)
+}
+
+func (a *modelAPI) UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error) {
+	if a.isDead() {
+		return "", noAnswer("UploadPart", key)
+	}
+	return a.mem.UploadPart(ctx, key, uploadID, num, body, sum)
+}
+
+func (a *modelAPI) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error) {
+	if a.isDead() {
+		return "", noAnswer("CompleteMultipartUpload", key)
+	}
+	return a.mem.CompleteMultipartUpload(ctx, key, uploadID, parts, ifNoneMatch)
+}
+
+func (a *modelAPI) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	if a.isDead() {
+		return noAnswer("AbortMultipartUpload", key)
+	}
+	return a.mem.AbortMultipartUpload(ctx, key, uploadID)
+}
