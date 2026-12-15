@@ -327,3 +327,42 @@ func TestStartRecheckOnceAfterAdopting(t *testing.T) {
 	}
 	e.check()
 }
+
+// The store goes down once the head one landed: the fence is sent at most
+// as often as any other request of a start, and the start fails with no
+// deadline from its caller, saying it wrote the head.
+func TestStartFenceStoreDownBounded(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	var mu sync.Mutex
+	down, puts := false, 0
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case !down && r.Op == "PUT" && r.Key == testPath+"/head":
+			down = true // after this one
+			return s3mem.Fault{}
+		case !down:
+			return s3mem.Fault{}
+		case r.Op == "PUT" && strings.Contains(r.Key, "/log/"):
+			if puts++; puts > 100 {
+				// Sent again and again: refused for good, so that the
+				// test ends.
+				return s3mem.Fault{Action: s3mem.Fail, Status: 403, Code: "AccessDenied"}
+			}
+		}
+		return s3mem.Fault{Action: s3mem.Fail, Status: 503, Code: "SlowDown"}
+	})
+	out := new(Outcome)
+	_, err := e.start("a", local(1), Options{Outcome: out})
+	if err == nil {
+		t.Fatal("Start with the store down: no error")
+	}
+	if puts > 3 {
+		t.Fatalf("the fence sent %d times, want at most 3", puts)
+	}
+	if f, ferr := Fenced(e.stateFile("a"), *out); ferr != nil || f != history.FencedWrote {
+		t.Fatalf("Fenced %v %v, want %v (%v)", f, ferr, history.FencedWrote, err)
+	}
+}

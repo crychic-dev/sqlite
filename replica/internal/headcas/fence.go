@@ -89,19 +89,29 @@ func (s *starter) fence(ctx context.Context) ([]history.Appended, []history.Tail
 	}
 }
 
+// startTries is how many times a start sends a request it got no answer
+// to, at most, as the client of the store sends any other request: after
+// that the start fails, whatever the deadline of its caller.
+const startTries = 3
+
 // putFence puts the fence b at the log key seq with If-None-Match, the
-// same bytes again after no answer, until the key holds an object: the
-// fence (stood), or another one, read (design 5.3, S7).
+// same bytes again after no answer, at most startTries times, until the
+// key holds an object: the fence (stood), or another one, read (design
+// 5.3, S7).
 func (s *starter) putFence(ctx context.Context, seq uint64, b []byte) (history.LogObject, bool, error) {
 	c := s.c
 	key := c.layout.Log(seq)
 	sum := sha256.Sum256(b)
 	opt := s3.PutOptions{IfNoneMatch: true, Once: true, SHA256: &sum,
 		Metadata: map[string]string{metaSHA256: hex.EncodeToString(sum[:]), metaEpoch: strconv.FormatUint(c.epoch, 10)}}
-	for first := true; ; first = false {
-		if !first {
+	var last error
+	for try := 1; ; try++ {
+		if try > startTries {
+			return history.LogObject{}, false, fmt.Errorf("headcas: the fence at %s, sent %d times: %w", key, startTries, last)
+		}
+		if try > 1 {
 			if err := c.cfg.Sleep(ctx, max(c.Hmin(), retryWait)); err != nil {
-				return history.LogObject{}, false, err
+				return history.LogObject{}, false, fmt.Errorf("%w: %w", err, last)
 			}
 		}
 		_, err := c.cfg.Store.PutBytes(ctx, key, b, opt)
@@ -110,18 +120,20 @@ func (s *starter) putFence(ctx context.Context, seq uint64, b []byte) (history.L
 			return history.LogObject{}, true, nil
 		case status(err) == 429:
 			c.slowDown()
+			last = err
 			continue
 		case !errors.Is(err, s3.ErrPreconditionFailed) && !s3.Retryable(err):
 			return history.LogObject{}, false, fmt.Errorf("headcas: the fence at %s: %w", key, err)
-		case !errors.Is(err, s3.ErrPreconditionFailed):
-			// No answer, or one that may pass: the key is read before the
-			// same bytes go again.
 		}
+		// No answer, or one that may pass: the key is read before the
+		// same bytes go again.
+		last = err
 		o, err := c.readLog(ctx, c.layout, seq)
 		switch {
 		case err != nil:
 			// Not known what the key holds: the same bytes again, which a
 			// fence that landed answers with 412.
+			last = fmt.Errorf("%w, and reading the key: %w", last, err)
 			continue
 		case o.Missing:
 			continue
