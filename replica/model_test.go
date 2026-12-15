@@ -801,8 +801,20 @@ func (m *model) rules(next history.Meta, now time.Time) history.Rules {
 		}
 		return hdr, post, true
 	}
+	// Each sequence number the version appends holds a fence at its log
+	// key, or else the level 0 file of the next TXID.
 	var appended []history.Appended
-	for t := m.prev.Head.End.TXID + 1; t <= h.End.TXID; t++ {
+	t := m.prev.Head.End.TXID
+	for seq := m.prev.Head.End.Seq + 1; seq <= h.End.Seq; seq++ {
+		if vs := m.mem.Versions(l.Log(seq)); len(vs) > 0 {
+			f, err := lsr.DecodeFence(vs[0].Body)
+			if err != nil {
+				m.t.Fatalf("the log object at %d: %v", seq, err)
+			}
+			appended = append(appended, history.Appended{Fence: &history.Fence{Replica: f.Replica, Epoch: f.Epoch, TXID: f.TXID, State: f.State}})
+			continue
+		}
+		t++
 		hdr, post, ok := ends(t)
 		if !ok {
 			m.t.Fatalf("version %d of the head appends TXID %d of epoch %d, never written (I3)", h.Version, t, h.Epoch)

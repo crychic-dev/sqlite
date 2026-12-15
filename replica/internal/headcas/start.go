@@ -142,9 +142,13 @@ type Create func(ctx context.Context, l history.Layout) (history.Meta, error)
 const retryWait = time.Second
 
 // Start decides whether this machine writes the replica at cfg.Path, and
-// begins its epoch (design 6.4). It writes nothing to the bucket when it
-// refuses: ErrOtherWriter, ErrDiverged, ErrHeadMissing. It goes on
-// sending a write that had no answer until ctx is done.
+// begins its epoch (design 5.3): it reads the head and its tail, writes
+// the head one, puts the fence of the epoch in the log after what is in
+// its way, and writes the head two. It writes nothing to the bucket when
+// it refuses: ErrOtherWriter, ErrDiverged, ErrHeadMissing, ErrBroken.
+// After the head one it stops with ErrTakenOver when another writer
+// moved the head on. It goes on sending a write that had no answer until
+// ctx is done.
 func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create) (*Started, error) {
 	if err := cfg.defaults(); err != nil {
 		return nil, err
@@ -480,7 +484,7 @@ func (s *starter) created(etag string) (*Started, []byte, string, error) {
 	return &Started{Committer: c, Mode: Created}, nil, "", nil
 }
 
-// decide is steps 4 to 6 over the head raw.
+// decide is S3 to S9 over the head raw, read at S2.
 func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started, error) {
 	c, st := s.c, s.c.st
 	h, err := history.DecodeHead(raw)
@@ -523,9 +527,9 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		_ = SaveState(c.cfg.StateFile, c.st)
 	}
 	// S3: the tail of the head, read once what the head says of this disk
-	// is known (Outcome): a failure here says it too. Nothing in the tail
-	// is taken in yet.
-	if _, err := s.readTail(ctx, l, h, raw); err != nil {
+	// is known (Outcome): a failure here says it too.
+	tail, err := s.readTail(ctx, l, h, raw)
+	if err != nil {
 		return nil, err
 	}
 	// Table two: a head this disk wrote goes on (with a head written in
@@ -551,8 +555,12 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if err != nil {
 		return nil, fmt.Errorf("headcas: the manifest of the head: %w", err)
 	}
-
-	mode, err := s.local.Decide(ctx, m, tookOver)
+	// S4 over the history with its tail: it ends where the tail ends.
+	view, err := m.WithTail(tail)
+	if err != nil {
+		return nil, fmt.Errorf("headcas: the head with its tail: %w", err)
+	}
+	mode, err := s.local.Decide(ctx, view, tookOver)
 	if err != nil {
 		return nil, err
 	}
@@ -563,7 +571,7 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		}
 	}
 
-	// Step 6: the new epoch.
+	// S6: the head one.
 	c.layout = l
 	c.base, c.baseRaw, c.baseETag, c.baseOwned = m, raw, etag, restart
 	c.pending, c.previous = nil, nil
@@ -588,42 +596,84 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		c.st.Creating = nil
 	}
 	c.epoch = h.Epoch + 1
-	next, err := newEpoch(m, c.epoch)
+	objs := tail.Appended(h)
+	one, err := m.HeadOne(c.epoch, objs)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
-	// A new epoch appends nothing and has confirmed nothing yet.
-	a, err := c.build(Change{Next: next, Appended: []history.Appended{}, Confirmed: nothingConfirmed})
+	a, err := c.build(Change{Next: one, Appended: objs, Confirmed: nothingConfirmed})
 	if err != nil {
 		return nil, err
 	}
-	for {
-		// While the head is the base, the same bytes go again (R5).
-		r, err := c.send(ctx, a)
+	r, err := s.sendAll(ctx, a)
+	if err != nil {
+		return nil, err
+	}
+	switch r.kind {
+	case previous:
+		// A write of a process before landed: the head is this disk's.
+		// Read it again and start over it.
+		return nil, errAgain
+	case other:
+		oh, err := history.DecodeHead(r.head)
 		if err != nil {
+			return nil, fmt.Errorf("headcas: the head: %w", err)
+		}
+		return nil, c.otherWriter(oh)
+	case missing:
+		return nil, ErrHeadMissing
+	case noConditional:
+		return nil, fmt.Errorf("%w: 412 twice to a write over the ETag the head has", ErrNoConditionalWrites)
+	}
+	// The writer before is fenced: its next check of the head fails.
+	s.out.Confirmed = true
+
+	// S7: the fence, after what is in its way.
+	objs, err = s.fence(ctx)
+	if err != nil {
+		return nil, err
+	}
+	two, err := c.base.HeadTwo(objs)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCheck, err)
+	}
+	if two.Head.End.TXID != one.Head.End.TXID {
+		// Data was adopted: the database is decided again over the end
+		// that moved, once, now that the fence stands.
+		if mode, err = s.local.Decide(ctx, two, tookOver); err != nil {
 			return nil, err
 		}
-		switch r.kind {
-		case confirmed:
-			s.out.Confirmed = true
-			return &Started{Committer: c, Mode: mode, TookOver: tookOver}, nil
-		case previous:
-			// A write of a process before landed: the head is this disk's.
-			// Read it again and start over it.
-			return nil, errAgain
-		case other:
-			oh, err := history.DecodeHead(r.head)
-			if err != nil {
-				return nil, fmt.Errorf("headcas: the head: %w", err)
-			}
-			return nil, c.otherWriter(oh)
-		case missing:
-			return nil, ErrHeadMissing
-		case noConditional:
-			return nil, fmt.Errorf("%w: 412 twice to a write over the ETag the head has", ErrNoConditionalWrites)
+	}
+
+	// S9: the head two.
+	if a, err = c.build(Change{Next: two, Appended: objs, Confirmed: nothingConfirmed}); err != nil {
+		return nil, err
+	}
+	if r, err = s.sendAll(ctx, a); err != nil {
+		return nil, err
+	}
+	switch r.kind {
+	case confirmed:
+		return &Started{Committer: c, Mode: mode, TookOver: tookOver}, nil
+	case missing:
+		return nil, c.stop(ErrHeadMissing)
+	case noConditional:
+		return nil, c.stop(fmt.Errorf("%w: 412 twice to a write over the ETag the head has", ErrNoConditionalWrites))
+	}
+	return nil, c.stop(c.takenOver(r.head))
+}
+
+// sendAll sends the write a until what became of it is known: the same
+// bytes again while the head is the base (R5), Hmin or retryWait apart.
+func (s *starter) sendAll(ctx context.Context, a attempt) (result, error) {
+	c := s.c
+	for {
+		r, err := c.send(ctx, a)
+		if err != nil || r.kind != notWritten && r.kind != unknown {
+			return r, err
 		}
 		if err := c.cfg.Sleep(ctx, max(c.Hmin(), retryWait)); err != nil {
-			return nil, fmt.Errorf("%w: %w", err, r.cause)
+			return result{}, fmt.Errorf("%w: %w", err, r.cause)
 		}
 	}
 }
@@ -641,23 +691,6 @@ func (c *Committer) otherWriter(h history.Head) error {
 		e.Fork = &f
 	}
 	return e
-}
-
-// newEpoch is the version after m that begins epoch: the same end and
-// manifest, the empty runs gone, an empty run of the epoch after the end,
-// and a start mark at the end.
-func newEpoch(m history.Meta, epoch uint64) (history.Meta, error) {
-	h := m.Head
-	next := m
-	next.Head.Epoch = epoch
-	runs := slices.DeleteFunc(slices.Clone(h.Runs), history.Run.Empty)
-	next.Head.Runs = append(runs, history.NewRun(epoch, h.End))
-	marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Start: history.Span{From: h.Epoch, To: epoch}})
-	if err != nil {
-		return history.Meta{}, err
-	}
-	next.Head.Marks = marks
-	return next, nil
 }
 
 func nothingConfirmed(uint64) (lsr.State, bool) { return lsr.State{}, false }

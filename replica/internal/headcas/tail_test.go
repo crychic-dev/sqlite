@@ -136,13 +136,9 @@ func TestStartReadsTail(t *testing.T) {
 		e := newEnv(t)
 		e.mustStart("a", local(1), Options{})
 		id := e.head().Replica
-		// Data objects of TXID 2 on, and a fence of epoch 1 last.
+		// Data objects of TXID 2 on, of the writer before.
 		for i := range n {
 			seq, txid := uint64(i+1), uint64(i+2)
-			if i == n-1 {
-				e.putLog(seq, fenceOf(t, id, 1, txid-1, st(txid-1)))
-				continue
-			}
 			e.putLog(seq, dataFile(t, id, txid, st(txid-1), st(txid), int64(txid)*1000))
 		}
 		gets := logGets(e)
@@ -264,33 +260,37 @@ func TestStartTailBudget(t *testing.T) {
 // One that changed between the two reads fails the start, and is not
 // taken for a broken replica.
 func TestStartTailLargeObject(t *testing.T) {
-	e := newEnv(t)
-	e.mustStart("a", local(1), Options{})
-	l := e.layoutOf()
-	big := fullFile(t, e.head().Replica, 2, 20, 2000)
-	if len(big) <= logRead {
-		t.Fatalf("a file of %d bytes", len(big))
-	}
-	e.putLog(1, big)
-	gets := logGets(e)
-	if _, err := e.start("a", local(1), Options{}); err != nil {
-		t.Fatal(err)
-	}
-	if got := gets(l.Log(1)); got != 2 {
-		t.Errorf("%d reads of the large object, want 2", got)
-	}
-
-	var reads atomic.Int32
-	other := fullFile(t, e.head().Replica, 2, 20, 2000)
-	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
-		if r.Op == "GET" && r.Key == l.Log(1) && reads.Add(1) == 2 {
-			// After the first read, before the second.
-			return s3mem.Fault{Before: func() { e.putLog(1, other) }}
+	for _, changed := range []bool{false, true} {
+		e := newEnv(t)
+		e.mustStart("a", local(1), Options{})
+		l := e.layoutOf()
+		big := fullFile(t, e.head().Replica, 2, 20, 2000)
+		if len(big) <= logRead {
+			t.Fatalf("a file of %d bytes", len(big))
 		}
-		return s3mem.Fault{}
-	})
-	if _, err := e.start("a", local(1), Options{}); err == nil || errors.Is(err, ErrBroken) || !strings.Contains(err.Error(), "changed between two reads") {
-		t.Fatalf("Start: %v", err)
+		e.putLog(1, big)
+		if !changed {
+			gets := logGets(e)
+			if _, err := e.start("a", local(2), Options{}); err != nil {
+				t.Fatal(err)
+			}
+			if got := gets(l.Log(1)); got != 2 {
+				t.Errorf("%d reads of the large object, want 2", got)
+			}
+			continue
+		}
+		var reads atomic.Int32
+		other := fullFile(t, e.head().Replica, 2, 20, 2000)
+		e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+			if r.Op == "GET" && r.Key == l.Log(1) && reads.Add(1) == 2 {
+				// After the first read, before the second.
+				return s3mem.Fault{Before: func() { e.putLog(1, other) }}
+			}
+			return s3mem.Fault{}
+		})
+		if _, err := e.start("a", local(2), Options{}); err == nil || errors.Is(err, ErrBroken) || !strings.Contains(err.Error(), "changed between two reads") {
+			t.Fatalf("Start: %v", err)
+		}
 	}
 }
 

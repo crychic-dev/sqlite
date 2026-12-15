@@ -287,6 +287,11 @@ func (e *env) check() {
 				Confirmed: func(uint64) (lsr.State, bool) { return lsr.State{}, false },
 				Dropped:   func(k history.Key) bool { return gone[k] },
 				Appended:  l0s(h.Replica, prev.Head.End.TXID, h.End.TXID)}
+			if h.Epoch != prev.Head.Epoch || prev.Head.Runs[len(prev.Head.Runs)-1].Open() {
+				// A head one or a head two takes in the log objects after
+				// the end.
+				rules.Appended = e.logObjects(h.Replica, prev.Head.End.Seq, h.End.Seq)
+			}
 			if err := history.CheckNext(prev, m, rules); err != nil {
 				e.t.Fatalf("version %d of the head after the one before: %v", i, err)
 			}
@@ -362,6 +367,30 @@ func namedFiles(m history.Meta) []history.Key {
 	}
 	for _, f := range m.Manifest.Files {
 		out = append(out, f.Key())
+	}
+	return out
+}
+
+// logObjects are the log objects of the replica after the sequence number
+// from up to to, as a version takes them in.
+func (e *env) logObjects(replica history.ID, from, to uint64) []history.Appended {
+	e.t.Helper()
+	l := history.Layout{Path: testPath, Replica: replica}
+	out := []history.Appended{}
+	for seq := from + 1; seq <= to; seq++ {
+		b, _, ok := e.store.Object(l.Log(seq))
+		if !ok {
+			e.t.Fatalf("no log object at %d", seq)
+		}
+		if f, err := lsr.DecodeFence(b); err == nil {
+			out = append(out, history.Appended{Fence: &history.Fence{Replica: f.Replica, Epoch: f.Epoch, TXID: f.TXID, State: f.State}})
+			continue
+		}
+		h, post, err := lsr.ReadEnds(bytes.NewReader(b), int64(len(b)))
+		if err != nil {
+			e.t.Fatalf("the log object at %d: %v", seq, err)
+		}
+		out = append(out, history.Appended{Header: h, Post: post})
 	}
 	return out
 }

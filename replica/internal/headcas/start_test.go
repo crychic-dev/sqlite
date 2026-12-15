@@ -137,7 +137,7 @@ func TestStartResendsCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := e.store.Versions(testPath + "/head")
-	if len(v) != 2 || !bytes.Equal(v[0].Body, st.Attempts[0]) || !v[0].IfNoneMatch || s.Mode != Resume || e.head().Epoch != 2 {
+	if len(v) != 3 || !bytes.Equal(v[0].Body, st.Attempts[0]) || !v[0].IfNoneMatch || s.Mode != Resume || e.head().Epoch != 2 {
 		t.Fatalf("%d versions, mode %v, epoch %d", len(v), s.Mode, e.head().Epoch)
 	}
 	e.check()
@@ -467,8 +467,8 @@ func TestStartEpochLostAnswer(t *testing.T) {
 	if _, err := e.start("a", local(1), Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if e.head().Epoch != 2 || len(e.store.Versions(testPath+"/head")) != 2 {
-		t.Fatal("not one new epoch")
+	if e.head().Epoch != 2 || len(e.store.Versions(testPath+"/head")) != 3 {
+		t.Fatal("not one new epoch: a head one and a head two")
 	}
 	e.check()
 }
@@ -831,6 +831,9 @@ func TestStartResendsSameBytes(t *testing.T) {
 	cfg := e.config("a")
 	var sends [][]byte
 	cfg.beforeSend = func(raw []byte) error {
+		if !isHeadOne(raw) {
+			return nil
+		}
 		sends = append(sends, raw)
 		if len(sends) != 3 {
 			return nil
@@ -853,7 +856,7 @@ func TestStartResendsSameBytes(t *testing.T) {
 			t.Errorf("send %d: other bytes than the first", i+1)
 		}
 	}
-	if len(sends) != 3 || e.head().Epoch != 2 || len(e.store.Versions(testPath+"/head")) != 2 {
+	if len(sends) != 3 || e.head().Epoch != 2 || len(e.store.Versions(testPath+"/head")) != 3 {
 		t.Fatalf("%d sends, epoch %d, %d versions", len(sends), e.head().Epoch, len(e.store.Versions(testPath+"/head")))
 	}
 	e.check()

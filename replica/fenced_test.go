@@ -333,15 +333,17 @@ func TestFencedRetryAfterTakeover(t *testing.T) {
 	cfgB, cnt := countingStore(t, cfg)
 	cfgB = cfgB.with(takeOver(t, cfg))
 	name := filepath.Join(t.TempDir(), "x.db")
-	// The store goes down once the write of the head is sent: the fill of
-	// the empty database fails after it.
+	// The store goes down once the head one is sent: the start tries its
+	// fence again and again, until its caller gives up.
 	down := func(key string) {
 		if strings.HasSuffix(key, "/head") {
 			cnt.down.Store(1)
 		}
 	}
 	cnt.put.Store(&down)
-	_, err := New(ctx, name, cfgB)
+	gaveUp, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, err := New(gaveUp, name, cfgB)
+	cancel()
 	if err == nil {
 		t.Fatal("Start of b with the store down after the head: no error")
 	}
@@ -395,7 +397,9 @@ func TestFencedAfterFollow(t *testing.T) {
 		}
 	}
 	cnt.put.Store(&down)
-	_, err = New(ctx, name, cfgB)
+	gaveUp, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, err = New(gaveUp, name, cfgB)
+	cancel()
 	cnt.put.Store(nil)
 	cnt.down.Store(0)
 	if err == nil {
