@@ -47,13 +47,17 @@ type Outcome struct {
 	// Sent says a write this start sent may still land: it is neither
 	// confirmed nor settled as one that never lands.
 	Sent bool
+	// OpenOwn says the head this start read is the base the state file
+	// records: a write of this disk that landed, such as the new epoch of
+	// a start before that failed after it.
+	OpenOwn bool
 }
 
 // Fenced is table five for a start that did o, with the state file at
 // path as it is now: whether the start changed the head. An empty path
 // is a state file that cannot be read.
 func Fenced(path string, o Outcome) (history.Fenced, error) {
-	in := history.FencedIn{Confirmed: o.Confirmed, Sent: o.Sent}
+	in := history.FencedIn{Confirmed: o.Confirmed, OpenOwn: o.OpenOwn, Sent: o.Sent}
 	if path != "" {
 		st, _, err := LoadState(path)
 		in.Readable = err == nil
@@ -499,6 +503,11 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	landed := restart && !atBase
 	if landed {
 		s.out.Confirmed = true
+	}
+	// The head is the base this disk confirmed: whatever this start does
+	// next, the writer before it is fenced (table five, row 1b).
+	if atBase {
+		s.out.OpenOwn = true
 	}
 	// The writes the head proves can never land are settled (design 6.6,
 	// the fourth way), and the state file says so at once, so that a

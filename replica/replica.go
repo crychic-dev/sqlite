@@ -410,7 +410,8 @@ func (n *node) holder() *replicator {
 //
 // Every error of Start is a *StartError, whose Fenced says whether this
 // machine changed the head of the replica: HeadNotWritten when it never
-// sent a write of the head, HeadWritten when one landed, and
+// sent a write of the head and read none of its own, HeadWritten when one
+// landed, in this Start or in one before it whose head it read, and
 // HeadMaybeWritten when one may have landed, or may still. errors.Is and
 // errors.As find the error under it.
 //

@@ -316,3 +316,54 @@ func TestFailedStartLeavesOnlyLock(t *testing.T) {
 		}, func(err error) bool { return err != nil && strings.Contains(err.Error(), "page_size(8192)") })
 	})
 }
+
+// A Start that took the replica over, whose write of the head landed, and
+// that failed after it, fenced the machine before. A Start again reads
+// that head as its own, and says so when it fails before it writes one of
+// its own (design 6.6, table five, row 1b).
+func TestFencedRetryAfterTakeover(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	a := newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg)
+	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, a)
+
+	cfgB, cnt := countingStore(t, cfg)
+	cfgB = cfgB.with(takeOver(t, cfg))
+	name := filepath.Join(t.TempDir(), "x.db")
+	// The store goes down once the write of the head is sent: the fill of
+	// the empty database fails after it.
+	down := func(key string) {
+		if strings.HasSuffix(key, "/head") {
+			cnt.down.Store(1)
+		}
+	}
+	cnt.put.Store(&down)
+	_, err := New(ctx, name, cfgB)
+	if err == nil {
+		t.Fatal("Start of b with the store down after the head: no error")
+	}
+	if f := fencedOf(t, err); f != HeadWritten {
+		t.Fatalf("Start of b: Fenced %v, want %v (%v)", f, HeadWritten, err)
+	}
+	cnt.put.Store(nil)
+	cnt.down.Store(0)
+
+	// Again: the head read is b's, and the store goes down before b writes
+	// one.
+	cnt.get.Store(&down)
+	_, err = New(ctx, name, cfgB)
+	if err == nil {
+		t.Fatal("Start of b again with the store down after the head: no error")
+	}
+	if f := fencedOf(t, err); f != HeadWritten {
+		t.Fatalf("Start of b again: Fenced %v, want %v (%v)", f, HeadWritten, err)
+	}
+	cnt.get.Store(nil)
+	cnt.down.Store(0)
+	// It is so: a stops at its next write.
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Sync of a after b took over: %v, want ErrTakenOver", err)
+	}
+}

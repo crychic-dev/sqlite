@@ -298,10 +298,12 @@ type StartError struct {
 type Fenced int
 
 const (
-	// HeadNotWritten: the Start changed no head, and no write of the head
-	// this machine sent is on its way.
+	// HeadNotWritten: the Start changed no head, no write of the head
+	// this machine sent is on its way, and the head it read is not the
+	// one this machine last wrote.
 	HeadNotWritten Fenced = iota + 1
-	// HeadWritten: a write of the head of this machine landed. Another
+	// HeadWritten: a write of the head of this machine landed, in this
+	// Start or in one before it whose head this Start read. Another
 	// machine that wrote the replica before stops at its next write
 	// (ErrTakenOver).
 	HeadWritten
