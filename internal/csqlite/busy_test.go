@@ -33,7 +33,7 @@ func busyRow(c *Conn, timeout int, try time.Duration) (took time.Duration, calls
 // lasted about three times as long.
 func TestBusyPollsCountTheClock(t *testing.T) {
 	c := open(t, ":memory:")
-	c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+	c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, _ func() bool) (bool, bool) {
 		time.Sleep(min(sleep, time.Millisecond))
 		return true, true
 	}, nil)
@@ -49,7 +49,7 @@ func TestBusyPollsCountTheClock(t *testing.T) {
 // on a busy machine does not give up after fewer tries than SQLite would.
 func TestBusyWaitsCountTheSleeps(t *testing.T) {
 	c := open(t, ":memory:")
-	c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+	c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, _ func() bool) (bool, bool) {
 		time.Sleep(2 * sleep)
 		return true, false
 	}, nil)
@@ -185,5 +185,56 @@ func TestBeginsWrite(t *testing.T) {
 		if got := beginsWrite(sql); got != want {
 			t.Errorf("beginsWrite(%q) = %v, want %v", sql, got, want)
 		}
+	}
+}
+
+// The busy wait of a step that writes main gets the reserve the sleep gets
+// (SleepFunc), and only there. A lock it reserved that SQLite did not take
+// goes before the next wait, and that wait gets no reserve: the try that
+// held the lock failed on another, so the lock was not what kept it out.
+// The wait after that gets one again.
+func TestBusyReservesTheWriteLock(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "r.db")
+	a, b := open(t, name), open(t, name)
+	for _, q := range []string{`PRAGMA journal_mode=WAL`, `CREATE TABLE t(x)`} {
+		if err := a.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Exec(`SELECT * FROM t`); err != nil { // b maps the index
+		t.Fatal(err)
+	}
+	var could, reserved bool
+	a.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, reserve func() bool) (bool, bool) {
+		could = reserve != nil
+		reserved = could && reserve()
+		return true, true
+	}, nil)
+	host_busy(a.sp, 5000, 0)
+	if could {
+		t.Fatal("outside a write of main the busy wait could reserve")
+	}
+	a.st.writesMain = true
+	host_busy(a.sp, 5000, 0)
+	if !reserved {
+		t.Fatalf("in a write of main the busy wait could reserve %v and reserved %v", could, reserved)
+	}
+	if err := b.Exec(`INSERT INTO t VALUES (1)`); err == nil || err.(*Error).Code() != 5 {
+		t.Fatalf("b wrote while a held the write lock: %v", err)
+	}
+	host_busy(a.sp, 5000, 1)
+	if could {
+		t.Fatal("the wait after a try that held the lock could reserve")
+	}
+	if err := b.Exec(`INSERT INTO t VALUES (2)`); err != nil {
+		t.Fatalf("b after a let the lock go: %v", err)
+	}
+	host_busy(a.sp, 5000, 2)
+	if !reserved {
+		t.Fatalf("the wait after that could reserve %v and reserved %v", could, reserved)
+	}
+	a.st.stepped()
+	if err := b.Exec(`INSERT INTO t VALUES (3)`); err != nil {
+		t.Fatalf("b after the step ended: %v", err)
 	}
 }

@@ -526,9 +526,9 @@ func TestBatchPollsOtherProcess(t *testing.T) {
 	var batchPolls atomic.Int64
 	w.Raw(func(dc any) error {
 		c := dc.(*conn)
-		c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+		c.c.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}, reserve func() bool) (bool, bool) {
 			writing := c.writing
-			again, polled := c.busyWait(sleep, late, interrupted)
+			again, polled := c.busyWait(sleep, late, interrupted, reserve)
 			if polled && !writing {
 				batchPolls.Add(1)
 			}
