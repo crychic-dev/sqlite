@@ -224,6 +224,56 @@ func TestDiskImageIdle(t *testing.T) {
 	}
 }
 
+// A machine made from an image of the disk taken as the original was
+// writing a version of the head, which then landed, is taken for the
+// original as well: the head is byte for byte the write its state file
+// recorded. It takes the replica over with no person, and the original
+// stops at its next write, as for an image of an idle disk (item 37: the
+// exception the docs state, nothing tells the two disks apart).
+func TestDiskImageAttemptLandsAfter(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "x.db")
+	a := newReplica(t, name, cfg)
+	dbA := openDB(t, name)
+	run(t, dbA, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	syncNow(t, a)
+
+	image := filepath.Join(t.TempDir(), "image.db")
+	var once sync.Once
+	took := false
+	cnt.put.Store(new(func(key string) {
+		if key == "head" || strings.HasSuffix(key, "/head") {
+			once.Do(func() {
+				// The head write is recorded in the state file and on its
+				// way: the image is taken now.
+				copyDir(t, image+"-replica", name+"-replica")
+				if err := os.WriteFile(image, readDB(t, dbA, name), 0o644); err != nil {
+					t.Error(err)
+				}
+				took = true
+			})
+		}
+	}))
+	run(t, dbA, "INSERT INTO t VALUES (2)")
+	syncNow(t, a)
+	cnt.put.Store(nil)
+	if !took {
+		t.Fatal("no write of the head after the image was armed")
+	}
+	fork := a.Status().Uploaded
+
+	b := newReplica(t, image, cfg)
+	if s := b.Status(); s.Epoch <= a.Status().Epoch {
+		t.Fatalf("the image did not take the replica over: epoch %d, the original %d", s.Epoch, a.Status().Epoch)
+	}
+	run(t, dbA, "INSERT INTO t VALUES (3)")
+	var to *TakenOverError
+	if err := a.Sync(context.Background()); !errors.As(err, &to) || to.Fork.TXID != fork {
+		t.Fatalf("Sync of the original: %v, want ErrTakenOver at TXID %d", err, fork)
+	}
+	sameAs(t, cfg, image)
+}
+
 // readDB is the database name, which db has open, as one file: its WAL
 // checkpointed into it.
 func readDB(t *testing.T, db *sql.DB, name string) []byte {
