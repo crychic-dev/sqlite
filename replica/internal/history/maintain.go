@@ -85,7 +85,7 @@ func (m Meta) Merges(level int, cuts []uint64) ([]Merge, error) {
 		return out, nil
 	}
 	l1 := map[uint64]File{}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Level == L1 {
 			l1[f.Min] = f
 		}
@@ -148,7 +148,8 @@ func (m Meta) copyLists() Meta {
 // SHA-256 (keepsEnd).
 //
 // The manifest it names is not changed: the caller names a new one when the
-// files changed.
+// files changed. It takes files off the manifest itself, not by a delta:
+// it is given versions with none.
 func (m Meta) Trim(r Rules) (Meta, bool) {
 	n := m.copyLists()
 	h := &n.Head
@@ -186,13 +187,13 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	}
 	// The L1 files under an L2.
 	var drop []Key
-	for _, g := range n.Manifest.Files {
+	for _, g := range n.Files() {
 		if g.Level != L2 || m.holdsWayIn(g, h.Runs) {
 			continue
 		}
 		var under []Key
 		old := true
-		for _, f := range n.Manifest.Files {
+		for _, f := range n.Files() {
 			if f.Level == L1 && g.Min <= f.Min && f.Max <= g.Max {
 				under = append(under, f.Key())
 				old = old && f.Made <= now-r.L1Keep.Milliseconds()
@@ -205,7 +206,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	n.Manifest.Files = slices.DeleteFunc(n.Manifest.Files, func(f File) bool { return slices.Contains(drop, f.Key()) })
 	// The level 0 files under merged files made L0Keep ago.
 	holds := map[uint64]File{} // by Min: the one that goes farthest, before the end
-	for _, f := range n.Manifest.Files {
+	for _, f := range n.Files() {
 		if f.Level != Snapshot && f.Made <= now-r.L0Keep.Milliseconds() && m.keepsEnd(f.Max) {
 			if g, ok := holds[f.Min]; !ok || f.Max > g.Max {
 				holds[f.Min] = f
@@ -232,7 +233,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	}
 	h.Runs = runs
 	h.SetFloor()
-	changed := !slices.Equal(m.Head.Runs, h.Runs) || !slices.Equal(m.Head.Marks, h.Marks) || !slices.Equal(m.Manifest.Files, n.Manifest.Files)
+	changed := !slices.Equal(m.Head.Runs, h.Runs) || !slices.Equal(m.Head.Marks, h.Marks) || !slices.Equal(m.Files(), n.Files())
 	if !changed {
 		return m, false
 	}
@@ -282,7 +283,7 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 			soon(s.Made + r.Retention.Milliseconds())
 		}
 	}
-	for _, g := range m.Manifest.Files {
+	for _, g := range m.Files() {
 		if g.Level != L2 || m.holdsWayIn(g, m.Head.Runs) {
 			// With a run inside, the L1 files go after the level 0 files,
 			// which come due below.
@@ -290,7 +291,7 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 		}
 		var youngest int64
 		under := false
-		for _, f := range m.Manifest.Files {
+		for _, f := range m.Files() {
 			if f.Level == L1 && g.Min <= f.Min && f.Max <= g.Max {
 				youngest, under = max(youngest, f.Made), true
 			}
@@ -300,7 +301,7 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 		}
 	}
 	for _, x := range m.Head.Runs {
-		for _, f := range m.Manifest.Files {
+		for _, f := range m.Files() {
 			if f.Level != Snapshot && !x.Empty() && f.Min == x.First() && f.Max <= x.Last() && m.keepsEnd(f.Max) {
 				soon(f.Made + r.L0Keep.Milliseconds())
 			}
@@ -336,7 +337,7 @@ func (m Meta) MergeStart(level int) uint64 {
 	if s := m.snapshots(); len(s) > 0 {
 		start = s[0].Max
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Level != Snapshot && f.Level >= level {
 			start = max(start, f.Max)
 		}

@@ -144,7 +144,7 @@ func (m Meta) plannerOf(known map[uint64]lsr.State, target uint64) *planner {
 		p.at[t] = i
 		p.state[i], p.known[i] = known[t]
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Level != Snapshot && f.Max <= target {
 			p.starts[f.Min] = append(p.starts[f.Min], f)
 		}
@@ -263,7 +263,7 @@ func (p *planner) steps(i int) []Step {
 // snapshots are the snapshots of m, oldest first.
 func (m Meta) snapshots() []File {
 	var out []File
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Level == Snapshot {
 			out = append(out, f)
 		}
@@ -280,7 +280,7 @@ func (m Meta) PlanFrom(s File, target uint64) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	if s.Level != Snapshot || !slices.Contains(m.Manifest.Files, s) {
+	if s.Level != Snapshot || !slices.Contains(m.Files(), s) {
 		return Plan{}, invalid("snapshot %v is not named", s.Key())
 	}
 	return p.from(s)
@@ -387,7 +387,7 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 	}
 	// The last file staged by t, and the first after it.
 	var lo uint64
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Time <= at {
 			lo = max(lo, f.Max)
 		}
@@ -400,7 +400,7 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 		return Plan{}, &BeforeSnapshotError{Oldest: oldest}
 	}
 	hi := h.End.TXID
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Time > at && f.Max > lo {
 			hi = min(hi, f.Max)
 		}

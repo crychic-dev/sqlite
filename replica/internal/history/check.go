@@ -170,7 +170,7 @@ func CheckNext(prev, next Meta, r Rules) error {
 		for _, k := range m.Head.Marks {
 			p.strong[k.TXID] = true
 		}
-		for _, f := range m.Manifest.Files {
+		for _, f := range m.Files() {
 			p.strong[f.Max] = true
 		}
 	}
@@ -204,7 +204,7 @@ func CheckFirst(m Meta) error {
 	// The snapshot of TXID 1, the one file, and the empty run of epoch 1
 	// after it, which names no level 0 file.
 	s := h.End.State
-	files := m.Manifest.Files
+	files := m.Files()
 	if len(files) != 1 || files[0].Level != Snapshot || files[0].Epoch != 1 || files[0].Max != 1 ||
 		h.Manifest.Epoch != 1 ||
 		!slices.Equal(h.Runs, []Run{NewRun(1, h.End)}) ||
@@ -271,7 +271,7 @@ func (p *pair) checkEpoch() error {
 	if b.End != a.End {
 		return bad("moves the end")
 	}
-	if !sameRef(a.Manifest, b.Manifest) || !slices.Equal(p.prev.Manifest.Files, p.next.Manifest.Files) {
+	if !sameRef(a.Manifest, b.Manifest) || !slices.Equal(p.prev.Files(), p.next.Files()) {
 		return bad("changes the manifest")
 	}
 	runs := slices.DeleteFunc(slices.Clone(a.Runs), Run.Empty)
@@ -409,10 +409,10 @@ func (p *pair) checkManifest() error {
 // a new file is of this epoch and holds what the version before names.
 func (p *pair) checkFiles() error {
 	before := map[Key]File{}
-	for _, f := range p.prev.Manifest.Files {
+	for _, f := range p.prev.Files() {
 		before[f.Key()] = f
 	}
-	for _, f := range p.next.Manifest.Files {
+	for _, f := range p.next.Files() {
 		old, ok := before[f.Key()]
 		if ok && old != f {
 			return fmt.Errorf("%w: %v is %+v, before %+v", ErrFileChanged, f.Key(), f, old)
@@ -513,12 +513,12 @@ func (p *pair) nameMerged(f File) error {
 // go otherwise.
 func (p *pair) checkRemovedFiles() error {
 	after := map[Key]bool{}
-	for _, f := range p.next.Manifest.Files {
+	for _, f := range p.next.Files() {
 		after[f.Key()] = true
 	}
 	now := p.rules.Now.UnixMilli()
 	snaps := p.prev.snapshots()
-	for _, f := range p.prev.Manifest.Files {
+	for _, f := range p.prev.Files() {
 		if after[f.Key()] {
 			continue
 		}
@@ -537,7 +537,7 @@ func (p *pair) checkRemovedFiles() error {
 		case f.Max <= p.oldest:
 		case f.Level == L1:
 			held := false
-			for _, g := range p.next.Manifest.Files {
+			for _, g := range p.next.Files() {
 				held = held || g.Level == L2 && g.Min <= f.Min && f.Max <= g.Max
 			}
 			if !held || f.Made > now-p.rules.L1Keep.Milliseconds() {
@@ -561,7 +561,7 @@ func (p *pair) checkRemovedL0() error {
 	}
 	line := p.rules.Now.Add(-p.rules.L0Keep).UnixMilli()
 	var holds []File
-	for _, f := range p.next.Manifest.Files {
+	for _, f := range p.next.Files() {
 		if f.Level != Snapshot && f.Made <= line {
 			holds = append(holds, f)
 		}
@@ -689,7 +689,7 @@ func (m Meta) checkStranded(plan func() *planner) error {
 		}
 		return false
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Level != Snapshot && f.Max > oldest && !in(f.Min-1, f.Min-1) {
 			return fmt.Errorf("%w: %v starts at %d, which no restore reaches", ErrStranded, f.Key(), f.Min-1)
 		}
