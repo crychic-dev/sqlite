@@ -13,8 +13,8 @@ import (
 // take is h with the log objects objs taken into its runs, from the
 // sequence number after its end, one after the other. A data object goes
 // on the last run. A fence begins a run of its epoch, or joins the last run
-// when that run has no data object, so that runs of fences alone do not
-// pile up (design 4.2). The end moves to the last object: at a fence, to
+// when that run has no data object, which keeps its epoch, so that runs of
+// fences alone do not pile up (design 4.2). The end moves to the last object: at a fence, to
 // the TXID, state and time the fence follows. A full data object gets a
 // full mark at the TXID before it.
 //
@@ -50,7 +50,10 @@ func take(h Head, objs []Appended) (Head, error) {
 				return bad("fence after TXID %d in %v, the history is at TXID %d in %v", f.TXID, f.State, cur.TXID, cur.State)
 			}
 			if last.Empty() {
-				last.Epoch, last.FHi, last.Lo, last.Hi = f.Epoch, seq, seq+1, seq
+				// The run keeps its epoch: a fence alone is of a start
+				// that wrote no data, and the start mark of the next
+				// start spans from the epoch of the run (HeadTwo).
+				last.FHi, last.Lo, last.Hi = seq, seq+1, seq
 			} else {
 				h.Runs = append(h.Runs, Run{Epoch: f.Epoch, FLo: seq, FHi: seq, Lo: seq + 1, Hi: seq, TXID: cur.TXID + 1, Pre: cur.State, Post: cur.State})
 			}

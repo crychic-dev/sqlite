@@ -752,12 +752,13 @@ func (m Meta) checkStranded(plan func() *planner) error {
 // checkHeadTwo checks the head two of a start (design 5.3 S9), over its head
 // one, prev, whose last run is open. It takes in what S7 adopted and its
 // own fence, the last object, which no other fence of its epoch or later
-// comes before (take): its run closes on its fence, folded with runs of
-// fences alone before it. It adds or extends a start mark at the TXID its
-// fence follows: From is the To of a start mark already there, or else the
-// epoch of the last run of prev but its open one, before the objects (a
-// fence may join that run when it has no data). Nothing else changes: the floor, the
-// manifest, the marks but those of the objects.
+// comes before (take): its run, of its epoch, closes on its fence, folded
+// with a run of fences alone before it. It adds or extends a start mark at
+// the TXID its fence follows: From is the To of a start mark already
+// there, or else the epoch of the last run of prev before its open one
+// that holds data (the first run when none does), before the objects.
+// Nothing else changes: the floor, the manifest, the marks but those of
+// the objects.
 func checkHeadTwo(prev, next Head, objs []Appended, files func() bool) error {
 	e := next.Epoch
 	bad := func(format string, args ...any) error {
@@ -777,12 +778,20 @@ func checkHeadTwo(prev, next Head, objs []Appended, files func() bool) error {
 	if len(x.Runs) == 0 {
 		return bad("has no run before its own")
 	}
-	last := x.Runs[len(x.Runs)-1].Epoch
+	// From: the epoch of the last run before its own that holds data, or
+	// of the first run when none does. The starts of the runs after it
+	// wrote no data.
+	data := len(x.Runs) - 1
+	for data > 0 && x.Runs[data].Empty() {
+		data--
+	}
+	from := x.Runs[data].Epoch
 	x, err := take(x, objs)
 	if err != nil {
 		return err
 	}
-	from := last
+	// The run of its fence is of its epoch: the data after it is.
+	x.Runs[len(x.Runs)-1].Epoch = e
 	if i := slices.IndexFunc(x.Marks, func(k Mark) bool { return k.TXID == x.End.TXID && k.Start != (Span{}) }); i >= 0 {
 		from = x.Marks[i].Start.To
 	}

@@ -139,13 +139,14 @@ func TestCheckNextOpenEpochAdoptsTail(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	// Two stopped starts: their fences make one run, of the last epoch.
+	// Two stopped starts: their fences make one run, of the epoch of the
+	// first of them.
 	two := headOne(t, opened(t), 3, []Appended{fence(2, 200)})
 	three := headOne(t, two, 4, []Appended{fence(3, 200)})
 	if err := checkTake(t, two, three, []Appended{fence(3, 200)}); err != nil {
 		t.Fatalf("two stopped starts: %v", err)
 	}
-	if r := three.Head.Runs[1]; r.Epoch != 3 || r.FLo != 200 || r.FHi != 201 || !r.Empty() || len(three.Head.Runs) != 3 {
+	if r := three.Head.Runs[1]; r.Epoch != 2 || r.FLo != 200 || r.FHi != 201 || !r.Empty() || len(three.Head.Runs) != 3 {
 		t.Errorf("two stopped starts: runs %+v", three.Head.Runs)
 	}
 
@@ -231,7 +232,7 @@ func TestCheckNextOpenEpochAdoptsFull(t *testing.T) {
 
 // headTwo is the head two of the start of prev's epoch, whose head one
 // prev is: the objects S7 adopted and its own fence, objs, taken in, its run
-// closed, and a start mark at the end with From.
+// closed and of its epoch, and a start mark at the end with From.
 func headTwo(t *testing.T, prev Meta, objs []Appended, from uint64) Meta {
 	t.Helper()
 	n := nextOf(t, sealed(prev))
@@ -241,6 +242,7 @@ func headTwo(t *testing.T, prev Meta, objs []Appended, from uint64) Meta {
 	if err != nil {
 		t.Fatal(err)
 	}
+	h.Runs[len(h.Runs)-1].Epoch = h.Epoch
 	n.Head = h
 	addMark(t, &n, Mark{TXID: h.End.TXID, State: h.End.State, Start: Span{From: from, To: h.Epoch}})
 	return n
@@ -339,9 +341,9 @@ func TestCheckNextFoldEmptyRuns(t *testing.T) {
 		m = next
 	}
 	objs := []Appended{fence(6, 200)}
-	// The start mark is from the last run closed before the head two: the
-	// run of the fences of the starts that stopped, of epoch 5.
-	two := headTwo(t, m, objs, 5)
+	// The start mark spans every epoch since the last data: from the run
+	// of epoch 1, which holds data, over the starts that stopped.
+	two := headTwo(t, m, objs, 1)
 	if err := checkTake(t, m, two, objs); err != nil {
 		t.Fatal(err)
 	}

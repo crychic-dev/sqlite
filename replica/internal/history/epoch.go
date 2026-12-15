@@ -32,10 +32,12 @@ func (m Meta) HeadOne(epoch uint64, objs []Appended) (Meta, error) {
 
 // HeadTwo is the head two of a start over its head one m (S9): the open
 // run of m dropped, objs taken in (what S7 adopted, then the fence of the
-// epoch of m, last), and a start mark added or extended at the TXID the
-// fence follows. Its From is the To of a start mark already there, or
-// else the epoch of the run before the run of the fence: never the epoch
-// of a head one whose start stopped before its head two. CheckNext holds
+// epoch of m, last), the run of that fence given the epoch of m, and a
+// start mark added or extended at the TXID the fence follows. Its From is
+// the To of a start mark already there, or else the epoch of the last run
+// before the run of the fence that holds data (the first run when none
+// does): the runs after it are of starts that wrote no data, whose
+// writers end at the same TXID, so the mark spans them. CheckNext holds
 // it to the rules (checkHeadTwo).
 func (m Meta) HeadTwo(objs []Appended) (Meta, error) {
 	h := m.Head
@@ -47,11 +49,16 @@ func (m Meta) HeadTwo(objs []Appended) (Meta, error) {
 		return Meta{}, fmt.Errorf("%w: a head two with no run before its own", ErrAppend)
 	}
 	h.Runs = slices.Clone(h.Runs[:n-1])
-	from := h.Runs[n-2].Epoch
+	i := len(h.Runs) - 1
+	for i > 0 && h.Runs[i].Empty() {
+		i--
+	}
+	from := h.Runs[i].Epoch
 	h, err := take(h, objs)
 	if err != nil {
 		return Meta{}, err
 	}
+	h.Runs[len(h.Runs)-1].Epoch = h.Epoch
 	if i := slices.IndexFunc(h.Marks, func(k Mark) bool { return k.TXID == h.End.TXID && k.Start != (Span{}) }); i >= 0 {
 		from = h.Marks[i].Start.To
 	}
