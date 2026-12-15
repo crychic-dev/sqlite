@@ -6,6 +6,7 @@
 package headcas
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -165,5 +166,57 @@ func TestStartHeadOneStoreDownBounded(t *testing.T) {
 	}
 	if f := e.fencedNow("b", out); f != history.FencedMaybe {
 		t.Fatalf("Fenced %v, want %v", f, history.FencedMaybe)
+	}
+}
+
+// A takeover starts over because the writer before moved on, and the head
+// it reads again is of another replica, made at the path since: the token
+// was for the replica of the first read, and the start does not go past
+// the pin. It stops with ErrOtherWriter and writes nothing over it.
+func TestStartTakeoverRetryOtherReplica(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 2)
+	token := TakeOverToken(e.head())
+	cfg := e.config("b")
+	moved := false
+	headOnes(&cfg, map[int]func(){1: func() {
+		e.mustWrite(a, 3)
+		moved = true
+	}})
+	reads := 0
+	var other history.ID
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		if !moved || r.Op != "GET" || r.Key != testPath+"/head" {
+			return s3mem.Fault{}
+		}
+		if reads++; reads != 2 {
+			return s3mem.Fault{}
+		}
+		// The read of S2 again, after the one that found a's version: a
+		// new replica is at the path first.
+		return s3mem.Fault{Before: func() {
+			other = newID()
+			m, err := e.create(context.Background(), history.Layout{Path: testPath, Replica: other})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			h := &m.Head
+			h.Format, h.Replica, h.Version, h.Epoch = history.Format, other, 1, 1
+			h.Writer = history.Writer{Lineage: newID(), Process: newID(), Attempt: newID(), Host: "c", PID: 1}
+			raw, err := history.EncodeHead(*h)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			e.put(testPath+"/head", raw)
+		}}
+	})
+	if _, err := e.startWith(cfg, local(3), Options{TakeOver: token}); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start b: %v, want ErrOtherWriter", err)
+	}
+	if h := e.head(); h.Replica != other || h.Version != 1 {
+		t.Fatalf("head of replica %v, version %d: b wrote over the other replica", h.Replica, h.Version)
 	}
 }

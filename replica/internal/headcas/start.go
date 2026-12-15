@@ -637,11 +637,12 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	if c.dropNeverLands(h) {
 		_ = SaveState(c.cfg.StateFile, c.st)
 	}
-	// A head read again past the pin: another writer took over since, or
-	// goes on from its head one. This start does not go past it.
+	// A head read again past the pin: another replica made at the path
+	// since, another writer that took over since, or one that goes on from
+	// its head one. This start does not go past it.
 	if p := s.pin; p == nil {
 		s.pin = pinOf(h)
-	} else if !restart && h.Replica == p.replica && (h.Epoch > p.epoch || p.open && h.Epoch == p.epoch && h.Version > p.version) {
+	} else if !restart && (h.Replica != p.replica || h.Epoch > p.epoch || p.open && h.Epoch == p.epoch && h.Version > p.version) {
 		return nil, c.otherWriter(h)
 	}
 	if s.takeOver == nil {
