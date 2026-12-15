@@ -727,3 +727,40 @@ func TestStartCreateMovedURL(t *testing.T) {
 		t.Error("the head of the old URL was sent")
 	}
 }
+
+// A write of the head of unknown outcome stays in the state file when the
+// disk starts a new replica at another URL: it may still land there, and
+// only a head of its URL settles it (design 4.5, item 42).
+func TestNewReplicaKeepsAttempts(t *testing.T) {
+	e := newEnv(t)
+	c := e.mustStart("a", local(1), Options{})
+	e.store.SetFault(func(r s3mem.Request) s3mem.Fault {
+		switch {
+		case r.Op == "PUT" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Fail, Status: 500}
+		case r.Op == "GET" && r.Key == testPath+"/head":
+			return s3mem.Fault{Action: s3mem.Drop}
+		}
+		return s3mem.Fault{}
+	})
+	if _, err := e.write(c, 2); err == nil {
+		t.Fatal("Write: no error")
+	}
+	e.store.SetFault(nil)
+	sent, _, err := LoadState(e.stateFile("a"))
+	if err != nil || len(sent.Attempts) != 1 {
+		t.Fatalf("the state file: %+v %v", sent, err)
+	}
+	cfg := e.config("a")
+	cfg.Path, cfg.URL = "bkt/other", "s3://bkt/other"
+	if _, err := e.startWith(cfg, local(2), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := LoadState(e.stateFile("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Others) != 1 || s.Others[0].URL != testURL || !bytes.Equal(s.Others[0].Raw, sent.Attempts[0]) {
+		t.Fatalf("the writes of unknown outcome at %s: %+v", testURL, s.Others)
+	}
+}

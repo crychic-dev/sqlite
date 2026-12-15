@@ -277,6 +277,42 @@ func (c *Committer) record() error {
 	return SaveState(c.cfg.StateFile, c.st)
 }
 
+// stash moves the writes of unknown outcome the state file holds for its
+// URL among the others, before it begins with another URL or replica:
+// they stay until a head of their URL settles them.
+func (c *Committer) stash() {
+	url := c.attemptsURL()
+	for _, raw := range c.st.Attempts {
+		c.st.Others = append(c.st.Others, Attempt{URL: url, Raw: raw})
+	}
+	c.st.Attempts, c.previous = nil, nil
+}
+
+// attemptsURL is the URL the writes the state file records are sent to:
+// the one of Creating for writes that make a head, else its URL.
+func (c *Committer) attemptsURL() string {
+	if c.st.Base == nil && c.st.Creating != nil {
+		return c.st.Creating.URL
+	}
+	return c.st.URL
+}
+
+// settleOthers drops the others of this URL that the confirmed base
+// settles: those of another replica, whose head is gone for good, and
+// those over a version before it, which can no longer land (design 4.5).
+func (c *Committer) settleOthers() {
+	h := c.base.Head
+	c.st.Others = slices.DeleteFunc(c.st.Others, func(a Attempt) bool {
+		if a.URL != c.cfg.URL {
+			return false
+		}
+		o, err := history.DecodeHead(a.Raw)
+		// A write that does not decode proves nothing: it stays, and says
+		// more is unknown.
+		return err == nil && (o.Replica != h.Replica || o.Version <= h.Version)
+	})
+}
+
 // settle reads the head after a write that had no 200 (R5).
 func (c *Committer) settle(ctx context.Context, putErr error) result {
 	status := 0
@@ -351,6 +387,7 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 	c.pending, c.previous = nil, nil
 	c.refused = 0
 	c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, a.meta.Head.Epoch
+	c.settleOthers()
 	// Every write over the old base is settled: none can land over the new
 	// one. The state file says so now, not at the next write, so that a
 	// start after a crash finds no write of unknown outcome (design 4.5).

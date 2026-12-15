@@ -279,8 +279,10 @@ func (s *starter) newReplica(ctx context.Context) (*Started, []byte, string, err
 		ev = &NewReplica{OldURL: c.st.URL, OldReplica: c.st.Replica, OldEnd: c.st.End, Replica: id}
 	}
 	// The attempts recorded are of another replica, or of another URL: they
-	// go in the same write, so that none is taken for a write of this one.
-	c.st.Creating, c.st.Attempts = &Creating{URL: c.cfg.URL, Replica: id}, nil
+	// stay among the others, unsettled, in the same write, so that none is
+	// taken for a write of this one.
+	c.stash()
+	c.st.Creating = &Creating{URL: c.cfg.URL, Replica: id}
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
 		return nil, nil, "", err
 	}
@@ -407,8 +409,16 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		return nil, fmt.Errorf("headcas: the head: %w", err)
 	}
 	sum := history.Digest(sha256.Sum256(raw))
-	atBase := st.Base != nil && st.Base.SHA256 == sum
-	restart := atBase || slices.ContainsFunc(st.Attempts, func(b []byte) bool { return bytes.Equal(b, raw) })
+	// The base and the writes recorded are of the URL of the state file.
+	here := c.attemptsURL() == c.cfg.URL
+	atBase := here && st.Base != nil && st.Base.SHA256 == sum
+	restart := atBase || here && slices.ContainsFunc(st.Attempts, func(b []byte) bool { return bytes.Equal(b, raw) })
+	// A write this disk sent to this URL before it went to another, which
+	// landed: the head is this disk's (R5), and that write is settled.
+	if i := slices.IndexFunc(st.Others, func(a Attempt) bool { return a.URL == c.cfg.URL && bytes.Equal(a.Raw, raw) }); i >= 0 {
+		restart = true
+		c.st.Others = slices.Delete(slices.Clone(st.Others), i, i+1)
+	}
 	// Table two: a head this disk wrote goes on (with a head written in
 	// every round, the tail after it is empty), another only with a token
 	// or AlwaysTakeOver on an empty database.
@@ -453,6 +463,8 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		c.previous = slices.Clone(st.Attempts)
 	}
 	if st.Replica != h.Replica || st.URL != c.cfg.URL {
+		// The writes recorded are of the replica or URL before.
+		c.stash()
 		c.st.URL, c.st.Replica, c.st.Epoch, c.st.End = c.cfg.URL, h.Replica, 0, 0
 	} else if restart && !atBase {
 		// The head is a write a process of this disk sent: confirmed now,

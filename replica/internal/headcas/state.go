@@ -40,8 +40,20 @@ type State struct {
 	Base *Base
 	// Attempts are the writes of the head over Base sent so far, each
 	// byte for byte, all of one replica: when Base is nil, writes that
-	// make the head of Creating. A new replica drops them.
+	// make the head of Creating.
 	Attempts [][]byte
+	// Others are writes of the head this disk sent to another URL or
+	// replica, whose outcome it does not know: a new replica or another
+	// URL does not settle them (design 4.5). They go once this disk
+	// confirms a head of their URL and replica above their base, or finds
+	// one of them is the head.
+	Others []Attempt
+}
+
+// An Attempt is a write of the head sent to URL, byte for byte.
+type Attempt struct {
+	URL string
+	Raw []byte
 }
 
 // Creating is a replica being made.
@@ -70,7 +82,13 @@ type jsonState struct {
 	Base     *jsonBase     `json:"base,omitempty"`
 	// Attempts are bytes, which JSON keeps as base64, so they read back
 	// exactly.
-	Attempts [][]byte `json:"attempts,omitempty"`
+	Attempts [][]byte    `json:"attempts,omitempty"`
+	Others   []jsonOther `json:"others,omitempty"`
+}
+
+type jsonOther struct {
+	URL string `json:"url"`
+	Raw []byte `json:"raw"`
 }
 
 type jsonCreating struct {
@@ -101,6 +119,9 @@ func LoadState(path string) (s State, ok bool, err error) {
 		return State{}, false, fmt.Errorf("headcas: the state file %s: format %d, lineage %v", path, j.Format, j.Lineage)
 	}
 	s = State{Lineage: j.Lineage, URL: j.URL, Epoch: j.Epoch, End: j.End, Attempts: j.Attempts}
+	for _, o := range j.Others {
+		s.Others = append(s.Others, Attempt{URL: o.URL, Raw: o.Raw})
+	}
 	if j.Replica != nil {
 		s.Replica = *j.Replica
 	}
@@ -118,6 +139,9 @@ func LoadState(path string) (s State, ok bool, err error) {
 // after a crash the file is s or the one before, whole.
 func SaveState(path string, s State) error {
 	j := jsonState{Format: stateFormat, Lineage: s.Lineage, URL: s.URL, Epoch: s.Epoch, End: s.End, Attempts: s.Attempts}
+	for _, o := range s.Others {
+		j.Others = append(j.Others, jsonOther{URL: o.URL, Raw: o.Raw})
+	}
 	if s.Replica != (history.ID{}) {
 		r := s.Replica
 		j.Replica = &r
