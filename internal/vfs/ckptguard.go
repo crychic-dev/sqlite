@@ -267,7 +267,17 @@ func (f *File) Refused() error {
 
 // lockGuarded raises the lock to level, asking ExclusiveGuard first for
 // EXCLUSIVE in WAL mode.
+//
+// SQLite asks for EXCLUSIVE in WAL mode as it closes the database, or before
+// the first write with locking_mode=EXCLUSIVE set once the WAL was open: it
+// then writes the WAL without WAL_WRITE_LOCK. So a write lock the File
+// reserved for it (ReserveWriteLock) goes first. Held while the EXCLUSIVE
+// lock waits for the read of another connection, it would keep the writes
+// of that connection out, each waiting on the other until a busy timeout.
 func (f *File) lockGuarded(level int) int {
+	if level == LockExclusive && f.shm != nil && f.shm.reserved {
+		f.DropReservedWriteLock()
+	}
 	if level != LockExclusive || f.lock >= level || f.noLock || f.shm == nil || ExclusiveGuard == nil {
 		return f.lockTo(level)
 	}

@@ -139,3 +139,86 @@ func TestHookReadStartOfAWriteReserves(t *testing.T) {
 		}
 	}
 }
+
+// A connection that set locking_mode=EXCLUSIVE once its WAL was open takes
+// the EXCLUSIVE lock of the database before its first write, and SQLite then
+// writes the WAL without WAL_WRITE_LOCK. A write lock its sleep reserved
+// goes before that lock is tried: held while the read of another connection
+// keeps the EXCLUSIVE lock from it, it would keep that connection from
+// writing as it waits for it to end, each waiting on the other until a busy
+// timeout.
+func TestHookReadStartInExclusiveModeHoldsNoReserve(t *testing.T) {
+	a, b := twoOnWAL(t)
+	c := open(t, a.Filenames()[0])
+	for _, q := range []string{`PRAGMA locking_mode=EXCLUSIVE`, `PRAGMA busy_timeout=200`} {
+		if err := a.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.InstallBusy()
+	// c commits as a takes a read slot until a sleep of a reserved the
+	// write lock, and then b starts a read, which holds the SHARED lock of
+	// the database file.
+	var busy atomic.Int32
+	reserved := false
+	var bRead *Stmt
+	vfs.SetShmLockHook(func(offset, _, flags int) {
+		if offset < 3 || flags != vfs.ShmLock|vfs.ShmShared || bRead != nil || !busy.CompareAndSwap(0, 1) {
+			return // b and c come here with busy set
+		}
+		defer busy.Store(0)
+		done := make(chan error)
+		if !reserved {
+			go func() { done <- c.Exec(`INSERT INTO t VALUES (0)`) }()
+		} else {
+			go func() {
+				err := b.Exec(`BEGIN`)
+				if err == nil {
+					bRead, _, err = b.Prepare(`SELECT * FROM t`)
+				}
+				if err == nil {
+					_, err = bRead.Step()
+				}
+				done <- err
+			}()
+		}
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	t.Cleanup(func() { vfs.SetShmLockHook(nil) })
+	a.SetSleep(func(d time.Duration, reserve func() bool) {
+		if reserve != nil && reserve() {
+			reserved = true
+		}
+	})
+	// As a waits for b's read, b writes.
+	waits := 0
+	var bWrite error
+	a.SetBusy(func(sleep time.Duration, late bool, interrupted <-chan struct{}) (bool, bool) {
+		waits++
+		if waits == 1 {
+			done := make(chan error)
+			go func() { done <- b.Exec(`INSERT INTO t VALUES (3)`) }()
+			bWrite = <-done
+		}
+		return waits < 3, false
+	}, nil)
+	ps, _, err := a.Prepare(`INSERT INTO t VALUES (1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Finalize()
+	_, err = ps.Step()
+	vfs.SetShmLockHook(nil)
+	if !reserved || waits == 0 || bRead == nil {
+		t.Fatalf("the sleep reserved %v, a waited %d times (%v) and b read %v: the test did not reach the wait", reserved, waits, err, bRead != nil)
+	}
+	if bWrite != nil {
+		t.Errorf("b could not write while a waited for its read: %v", bWrite)
+	}
+	bRead.Finalize()
+	if err := b.Exec(`COMMIT`); err != nil {
+		t.Error(err)
+	}
+}

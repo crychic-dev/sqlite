@@ -941,3 +941,24 @@ func TestReserveWriteLock(t *testing.T) {
 	lockT(t, "b WRITE while a holds it", b.ShmLock(0, 1, ShmLock|ShmExclusive), Busy)
 	lockT(t, "a WRITE unlock", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
 }
+
+// A File that reserved WAL_WRITE_LOCK lets go of it as SQLite asks for the
+// EXCLUSIVE lock of the database: in WAL mode SQLite does as it closes, or
+// with locking_mode=EXCLUSIVE, and then writes without WAL_WRITE_LOCK. The
+// lock goes before the try, which may fail against a reader.
+func TestReserveGoesBeforeExclusive(t *testing.T) {
+	a, b, _ := twoFiles(t)
+	shmMapT(t, a, 0, true)
+	shmMapT(t, b, 0, true)
+	t.Cleanup(func() { a.ShmUnmap(false); b.ShmUnmap(false) })
+	lockT(t, "a SHARED", a.Lock(LockShared), OK)
+	lockT(t, "b SHARED", b.Lock(LockShared), OK)
+	if !a.ReserveWriteLock() {
+		t.Fatal("a: ReserveWriteLock = false, want true")
+	}
+	lockT(t, "a EXCLUSIVE while b reads", a.Lock(LockExclusive), Busy)
+	lockT(t, "b WRITE as a waits for b", b.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lockT(t, "b WRITE unlock", b.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+	lockT(t, "a unlock", a.Unlock(LockNone), OK)
+	lockT(t, "b unlock", b.Unlock(LockNone), OK)
+}
