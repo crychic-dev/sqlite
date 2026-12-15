@@ -265,47 +265,100 @@ func (s *starter) run(ctx context.Context) (*Started, error) {
 	}
 }
 
-// noHead is step 3 with no head at the path. It makes a replica, and gives
-// the head another writer made meanwhile, or the head this disk recorded
-// and sent again, for step 4.
+// noHead is step 3 with no head at the path: table two, rows 1 to 4
+// (design 5.9), over what the state file says of this URL and a LIST of
+// the path. It makes a replica, and gives the head another writer made
+// meanwhile, or the head this disk recorded and sent again, for step 4.
 func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag string, err error) {
 	c, st := s.c, s.c.st
+	// A replica this disk began to make here: its objects are not counted.
+	cr := st.Creating
+	if cr != nil && cr.URL != c.cfg.URL {
+		// A write that makes a head at another URL is left as it is: the
+		// objects it names are there, not here.
+		cr = nil
+	}
+	creating := history.CreateNone
+	switch {
+	case cr != nil && st.Base == nil && len(st.Attempts) > 0:
+		// Recorded counts as sent: a crash between the record and the
+		// send cannot be told from one after it.
+		creating = history.CreateSent
+	case cr != nil:
+		creating = history.CreateUnsent
+	}
 	// The path is listed first, whatever this disk began there: a replica
 	// whose head is gone is never written over (design 4.5, item 22).
 	var ids []string
 	var newest time.Time
-	traces := false
+	listed, headListed := history.ListedNone, false
 	for o, err := range c.cfg.Store.List(ctx, c.cfg.Path+"/", "") {
 		if err != nil {
 			return nil, nil, "", err
 		}
 		rest := strings.TrimPrefix(o.Key, c.cfg.Path+"/")
-		if strings.HasPrefix(rest, "probe/") || rest == "head" {
-			// A head made since the read: the write that makes one
-			// finds it.
+		if strings.HasPrefix(rest, "probe/") {
+			continue
+		}
+		if rest == "head" {
+			// A head made since the read: it is read again.
+			headListed = true
 			continue
 		}
 		id, _, _ := strings.Cut(rest, "/")
+		if cr != nil && id == cr.Replica.String() {
+			continue
+		}
 		if !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 		if o.LastModified.After(newest) {
 			newest = o.LastModified
 		}
-		if !beforeHead(c.cfg.Path, id, o.Key) {
-			traces = true
+		switch {
+		case !beforeHead(c.cfg.Path, id, o.Key):
+			// Objects only a replica with a head puts.
+			listed = history.ListedOther
+		case listed == history.ListedNone:
+			// What a new replica puts before its head: one that was never
+			// made, such as of a machine with no disk of its own killed
+			// there, or one being made.
+			listed = history.ListedCreateOnly
 		}
 	}
-	cr := st.Creating
-	switch {
-	case traces:
-		// Objects only a replica with a head puts: its head is gone.
-		return nil, nil, "", &HeadMissingError{Replicas: ids, Newest: newest}
-	case st.Base == nil && len(st.Attempts) == 1 && cr != nil && cr.URL == c.cfg.URL:
+	// A 404 says there was no head at the read, not at the LIST: the head
+	// is read again before the start stops on a head that is gone, and
+	// when the LIST found one. Found, the start goes the way of a head that
+	// is there, everything gathered again.
+	again := func() ([]byte, string, error) {
+		raw, etag, err := c.getHead(ctx, history.Layout{Path: c.cfg.Path}.Head())
+		if errors.Is(err, s3.ErrNotFound) {
+			return nil, "", nil
+		}
+		return raw, etag, err
+	}
+	if headListed {
+		if raw, etag, err := again(); err != nil || raw != nil {
+			return nil, raw, etag, err
+		}
+	}
+	may, err := history.Decide(history.Eligible{Head: history.HeadMissing, Creating: creating, Listed: listed,
+		Recorded: st.URL == c.cfg.URL && st.Replica != (history.ID{})})
+	if err != nil {
+		return nil, nil, "", err
+	}
+	switch may {
+	case history.SendCreate:
 		// A write that makes the head was sent, with no outcome known:
-		// the same bytes again, if what they name is still there.
+		// the same bytes again (each record is), if what they name is
+		// still there.
 		raw := st.Attempts[0]
 		m, err := s.namedThere(ctx, raw)
+		if errors.Is(err, ErrHeadMissing) {
+			if raw, etag, aerr := again(); aerr != nil || raw != nil {
+				return nil, raw, etag, aerr
+			}
+		}
 		if err != nil {
 			return nil, nil, "", err
 		}
@@ -318,18 +371,19 @@ func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag s
 		c.layout = history.Layout{Path: c.cfg.Path, Replica: m.Head.Replica}
 		c.pending = []attempt{{raw: raw, meta: m}}
 		return s.sendCreate(ctx)
-	case cr != nil && cr.URL == c.cfg.URL:
-		// A replica was being made here and no write of its head went
-		// out. Its objects stay: a machine started from an image of this
-		// disk may be making the same one. A new ID.
+	case history.CreateNewID, history.CreateFresh:
+		// A replica half made here and not sent gets a new ID: its
+		// objects stay, a machine started from an image of this disk may
+		// be making the same one. So do the objects of replicas half made
+		// by others.
 		return s.newReplica(ctx)
-	}
-	// A write that makes a head at another URL is left as it is: the
-	// objects it names are there, not here.
-	if len(ids) > 0 || st.URL == c.cfg.URL && st.Replica != (history.ID{}) {
+	case history.StopNoHead:
+		if raw, etag, err := again(); err != nil || raw != nil {
+			return nil, raw, etag, err
+		}
 		return nil, nil, "", &HeadMissingError{Replicas: ids, Newest: newest}
 	}
-	return s.newReplica(ctx)
+	return nil, nil, "", fmt.Errorf("headcas: table two says %v with no head", may)
 }
 
 // beforeHead says the object key under the folder id of path is one of the

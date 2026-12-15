@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"iter"
 	"os"
 	"slices"
 	"strings"
@@ -470,8 +471,7 @@ func TestStartTwoFirst(t *testing.T) {
 	var b *Started
 	var berr error
 	cfg := e.config("a")
-	// b starts before a uploads its snapshot: had a uploaded it, b would
-	// find the path not empty and get ErrHeadMissing.
+	// b starts as a makes its replica, before a sends its head.
 	cfg.beforeCreate = func() error {
 		b, berr = e.start("b", local(1), Options{})
 		return nil
@@ -484,14 +484,26 @@ func TestStartTwoFirst(t *testing.T) {
 		t.Fatalf("a: %v", err)
 	}
 	e.check()
-	// The head of b deleted: a does not send its write again, the path
-	// is not empty.
+	// The head of b deleted: what is left at the path is only what a new
+	// replica puts before its head, of b and of a, and a LIST cannot tell
+	// it from replicas never made. a does not send its write again: it
+	// makes a replica with an ID of its own, and leaves those objects.
+	ids := []history.ID{e.head().Replica}
+	for _, k := range e.store.Keys() {
+		if r, _, ok := strings.Cut(strings.TrimPrefix(k, testPath+"/"), "/"); ok && r != "probe" && r != ids[0].String() {
+			var id history.ID
+			if err := id.UnmarshalText([]byte(r)); err == nil && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
 	e.store.Delete(context.Background(), testPath+"/head")
-	if _, err := e.start("a", local(1), Options{}); !errors.Is(err, ErrHeadMissing) {
+	s, err := e.start("a", local(1), Options{})
+	if err != nil || s.Mode != Created {
 		t.Fatalf("a after the head was deleted: %v", err)
 	}
-	if _, _, ok := e.store.Object(testPath + "/head"); ok {
-		t.Error("a sent its head")
+	if id := e.head().Replica; slices.Contains(ids, id) {
+		t.Errorf("a made the replica %s again, of %v", id, ids)
 	}
 }
 
@@ -641,21 +653,27 @@ func TestStartCheckRefuses(t *testing.T) {
 	}
 }
 
-// afterNoHead is a store that runs then once, the first time a read of the
-// head finds none.
-type afterNoHead struct {
+// afterList is a store that runs then once, after the first LIST of the
+// path a start makes when it finds no head: what then does is not seen by
+// that LIST.
+type afterList struct {
 	*s3mem.Store
 	then func()
 }
 
-func (s *afterNoHead) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
-	b, etag, err := s.Store.GetObject(ctx, key, limit)
-	if errors.Is(err, s3.ErrNotFound) && key == testPath+"/head" && s.then != nil {
-		then := s.then
-		s.then = nil
-		then()
+func (s *afterList) List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error] {
+	return func(yield func(s3.Object, error) bool) {
+		for o, err := range s.Store.List(ctx, prefix, startAfter) {
+			if !yield(o, err) {
+				break
+			}
+		}
+		if s.then != nil && prefix == testPath+"/" {
+			then := s.then
+			s.then = nil
+			then()
+		}
 	}
-	return b, etag, err
 }
 
 // The write that makes the head is sent again only after the probe: a
@@ -667,7 +685,7 @@ func TestStartResendCreateProbesFirst(t *testing.T) {
 	crashBeforeCreate(t, e)
 	other := []byte("the head of another writer")
 	cfg := e.config("a")
-	cfg.Store = &afterNoHead{Store: e.store, then: func() {
+	cfg.Store = &afterList{Store: e.store, then: func() {
 		e.put(testPath+"/head", other)
 		e.store.SetModes(s3mem.Modes{IgnoreIfNoneMatch: true})
 	}}
