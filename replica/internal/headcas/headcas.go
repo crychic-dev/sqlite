@@ -174,6 +174,10 @@ var (
 	// written: a cache in front of it, or a store that does not answer
 	// conditional reads. A check of the head would read an old one.
 	ErrStaleReads = errors.New("headcas: a conditional read of the store gave an old version")
+	// ErrNoBodyHash: the probe sent a body signed with a wrong SHA-256 and
+	// the store took it, or did not refuse it for its hash: it does not
+	// check the bytes of a large upload against their SHA-256.
+	ErrNoBodyHash = errors.New("headcas: the store does not check the SHA-256 of a body")
 	// ErrSlowDown: the probe got 429 at a step four times in a row. The
 	// store limits the rate, which passes: start again later.
 	ErrSlowDown = errors.New("headcas: the store is limiting the rate of requests")

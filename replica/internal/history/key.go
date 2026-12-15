@@ -46,11 +46,13 @@ const (
 	ProbeMatchRight   = "match-right"   // If-Match with the right ETag
 	ProbeMatchWrong   = "match-wrong"   // If-Match with a wrong ETag
 	ProbeGetChanged   = "get-changed"   // a conditional GET after a write sees it (P5)
+	ProbeHashPart     = "hash-part"     // a part of a wrong SHA-256 is refused (P3)
+	ProbeHashPut      = "hash-put"      // a PUT of a wrong SHA-256 is refused (P3)
 )
 
 // ProbeSteps are the steps of the probe.
 var ProbeSteps = []string{ProbePut, ProbeMultipart, ProbeMatchMissing, ProbeMatchRight, ProbeMatchWrong,
-	ProbeGetChanged}
+	ProbeGetChanged, ProbeHashPart, ProbeHashPut}
 
 // Layout gives the keys of one replica.
 type Layout struct {
