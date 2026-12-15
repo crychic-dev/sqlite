@@ -160,7 +160,7 @@ func TestTrim(t *testing.T) {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		r := testRules()
-		got, changed := prev.Trim(r)
+		got, changed := prev.Trim(r, prev.Head.End.TXID)
 		want := prev.clone()
 		if c.want != nil {
 			c.want(&want)
@@ -200,13 +200,13 @@ func TestTrimAt(t *testing.T) {
 	m := example()
 	m.Manifest.Files[1].Made = testNow.Add(-10 * time.Minute).UnixMilli()
 	seal(&m)
-	at, ok := m.TrimAt(r)
+	at, ok := m.TrimAt(r, m.Head.End.TXID)
 	if want := testNow.Add(20 * time.Minute); !ok || !at.Equal(want) {
 		t.Fatalf("level 0 under an L1 of 10 minutes: %v %v, want %v", at, ok, want)
 	}
 	m.Manifest.Files[1].Made = 1000
 	seal(&m)
-	if at, ok := m.TrimAt(r); !ok || at.After(testNow) {
+	if at, ok := m.TrimAt(r, m.Head.End.TXID); !ok || at.After(testNow) {
 		t.Fatalf("level 0 under an old L1: %v %v", at, ok)
 	}
 	// Nothing to take: no time.
@@ -214,13 +214,13 @@ func TestTrimAt(t *testing.T) {
 	m.Manifest.Files = m.Manifest.Files[:1]
 	m.Head.Runs[0] = m.Head.Runs[0].From(2, st(1))
 	seal(&m)
-	if at, ok := m.TrimAt(r); ok {
+	if at, ok := m.TrimAt(r, m.Head.End.TXID); ok {
 		t.Fatalf("nothing to take, at %v", at)
 	}
 	// The L1 under an L2: a day after the youngest.
 	young := testNow.Add(-23 * time.Hour).UnixMilli()
 	m = layered(1000, young, 1000)
-	if at, ok := m.TrimAt(r); !ok || !at.Equal(time.UnixMilli(young).Add(24*time.Hour)) {
+	if at, ok := m.TrimAt(r, m.Head.End.TXID); !ok || !at.Equal(time.UnixMilli(young).Add(24*time.Hour)) {
 		t.Fatalf("L1 under an L2: %v %v", at, ok)
 	}
 }
@@ -390,8 +390,8 @@ func (s *sim) snapshot() {
 // is: a writer that sees nothing due by TrimAt does not trim.
 func (s *sim) trim() {
 	r := s.rules(nil)
-	next, changed := s.m.Trim(r)
-	if at, ok := s.m.TrimAt(r); changed && (!ok || r.Now.Before(at)) {
+	next, changed := s.m.Trim(r, s.m.Head.End.TXID)
+	if at, ok := s.m.TrimAt(r, s.m.Head.End.TXID); changed && (!ok || r.Now.Before(at)) {
 		s.t.Fatalf("at %v: Trim takes something, TrimAt says %v %v", r.Now, at, ok)
 	}
 	if changed {

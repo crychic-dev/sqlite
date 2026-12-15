@@ -140,19 +140,23 @@ func (m Meta) copyLists() Meta {
 //     them, and the next version takes them. They also stay while the L2
 //     reaches the end and a run starts at it: the L2 holds no level 0 file
 //     then, and the run goes on only by the ends of the L1 files.
-//   - The level 0 files that merged files made L0Keep ago hold, from the
-//     start of each run on: its lo goes past them. The run of a past epoch
-//     left with none goes, the run of the epoch stays empty.
+//   - The data objects that merged files made L0Keep ago hold, one after
+//     the other from the floor: the floor moves to the end of the last of
+//     them, over the fences of a run only with its data (design 5.10). It
+//     never stops inside a merged file or at a mark no merged file ends
+//     at. A run of a past epoch left with no data goes, the run of the
+//     epoch stays empty.
 //
-// Neither the retention line nor a run's lo goes past a merged file or a
-// snapshot that reaches the end of m: the level 0 file of the end stays
-// named, so that a start at the end proves its own staged file by its
-// SHA-256 (keepsEnd).
+// Neither the retention line nor the floor goes over the data object of
+// origin, the TXID of the chain start O (design 6.3), unless origin is 1,
+// the first snapshot, which is no log object: the next start proves its
+// staged file of O by the SHA-256 of that object (keeps). Today's writer
+// gives the end of m.
 //
 // The manifest it names is not changed: the caller names a new one when the
 // files changed. It takes files off the manifest itself, not by a delta:
 // it is given versions with none.
-func (m Meta) Trim(r Rules) (Meta, bool) {
+func (m Meta) Trim(r Rules, origin uint64) (Meta, bool) {
 	n := m.copyLists()
 	h := &n.Head
 	known, err := m.known()
@@ -165,7 +169,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	line := r.Now.Add(-r.Retention).UnixMilli()
 	k := -1
 	for i, s := range snaps {
-		if s.Made <= line && m.keepsEnd(s.Max) {
+		if s.Made <= line && keeps(s.Max, origin) {
 			k = i
 		}
 	}
@@ -190,7 +194,7 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	// The L1 files under an L2.
 	var drop []Key
 	for _, g := range n.Files() {
-		if g.Level != L2 || m.holdsWayIn(g, h.Runs) {
+		if g.Level != L2 || m.holdsWayIn(g, h.Runs, origin) {
 			continue
 		}
 		var under []Key
@@ -206,34 +210,36 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 		}
 	}
 	n.Manifest.Files = slices.DeleteFunc(n.Manifest.Files, func(f File) bool { return slices.Contains(drop, f.Key()) })
-	// The level 0 files under merged files made L0Keep ago.
-	holds := map[uint64]File{} // by Min: the one that goes farthest, before the end
+	// The data objects under merged files made L0Keep ago, from the floor.
+	holds := map[uint64]File{} // by Min: the one that goes farthest
 	for _, f := range n.Files() {
-		if f.Level != Snapshot && f.Made <= now-r.L0Keep.Milliseconds() && m.keepsEnd(f.Max) {
+		if f.Level != Snapshot && f.Made <= now-r.L0Keep.Milliseconds() && keeps(f.Max, origin) {
 			if g, ok := holds[f.Min]; !ok || f.Max > g.Max {
 				holds[f.Min] = f
 			}
 		}
 	}
 	var runs []Run
-	for _, x := range h.Runs {
-		lo := x.First()
-		for lo <= x.Last() {
-			f, ok := holds[lo]
-			if !ok || f.Max > x.Last() {
+	if first := h.Runs[0]; !first.Open() {
+		to := first.First() - 1 // the TXID the floor is at
+		for {
+			f, ok := holds[to+1]
+			if !ok || f.Max > h.End.TXID {
 				break
 			}
-			lo = f.Max + 1
+			to = f.Max
 		}
-		if lo > x.First() {
-			x = x.From(lo, known[lo-1])
+		for _, x := range h.Runs {
+			if !x.Open() && x.First() <= to {
+				x = x.From(min(to, x.Last())+1, known[min(to, x.Last())])
+			}
+			if x.Empty() && !x.Open() && x.Epoch != h.Epoch && x.Last() <= to {
+				continue
+			}
+			runs = append(runs, x)
 		}
-		if x.Empty() && x.Epoch != h.Epoch {
-			continue
-		}
-		runs = append(runs, x)
+		h.Runs = runs
 	}
-	h.Runs = runs
 	h.SetFloor()
 	changed := !slices.Equal(m.Head.Runs, h.Runs) || !slices.Equal(m.Head.Marks, h.Marks) || !slices.Equal(m.Files(), n.Files())
 	if !changed {
@@ -242,24 +248,23 @@ func (m Meta) Trim(r Rules) (Meta, bool) {
 	return n, true
 }
 
-// keepsEnd says the lists may let go of what is up to txid and keep the
-// level 0 file of the end named: txid is before the end, or the end is the
-// first snapshot, which is no level 0 file. The next start compares the
-// staged file of the end with the object the head names for it.
-func (m Meta) keepsEnd(txid uint64) bool {
-	end := m.Head.End.TXID
-	return txid < end || end <= 1
+// keeps says the lists may let go of what is up to txid and keep the data
+// object of origin, the chain start O, named: txid is before it, or O is
+// the first snapshot, which is no log object. The next start compares its
+// staged file of O with the object the head names for it.
+func keeps(txid, origin uint64) bool {
+	return txid < origin || origin <= 1
 }
 
 // holdsWayIn says the L1 files under the L2 g must stay: a run starts
-// inside g (runInside), or at its start while g reaches the end of m. Then
-// the level 0 files of the end stay named (keepsEnd), and the run goes on
-// only by the ends of those L1 files.
-func (m Meta) holdsWayIn(g File, runs []Run) bool {
+// inside g (runInside), or at its start while g reaches the chain start O,
+// origin. Then the data objects from O on stay named (keeps), and the run
+// goes on only by the ends of those L1 files.
+func (m Meta) holdsWayIn(g File, runs []Run, origin uint64) bool {
 	if runInside(g, runs) {
 		return true
 	}
-	return !m.keepsEnd(g.Max) && slices.ContainsFunc(runs, func(x Run) bool { return !x.Empty() && x.First() == g.Min })
+	return !keeps(g.Max, origin) && slices.ContainsFunc(runs, func(x Run) bool { return !x.Empty() && x.First() == g.Min })
 }
 
 // runInside says a run starts inside the L2 g, after its first TXID: the
@@ -268,10 +273,10 @@ func runInside(g File, runs []Run) bool {
 	return slices.ContainsFunc(runs, func(x Run) bool { return g.Min < x.First() && x.First() <= g.Max })
 }
 
-// TrimAt is when Trim takes something from m next, with no new file: a
-// time at or before r.Now when something is due now, false when nothing
-// ever is.
-func (m Meta) TrimAt(r Rules) (time.Time, bool) {
+// TrimAt is when Trim takes something from m next, with no new file and
+// the chain start O at origin: a time at or before r.Now when something is
+// due now, false when nothing ever is.
+func (m Meta) TrimAt(r Rules, origin uint64) (time.Time, bool) {
 	var at int64
 	ok := false
 	soon := func(t int64) {
@@ -281,12 +286,12 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 	}
 	snaps := m.snapshots()
 	for _, s := range snaps[min(1, len(snaps)):] {
-		if m.keepsEnd(s.Max) {
+		if keeps(s.Max, origin) {
 			soon(s.Made + r.Retention.Milliseconds())
 		}
 	}
 	for _, g := range m.Files() {
-		if g.Level != L2 || m.holdsWayIn(g, m.Head.Runs) {
+		if g.Level != L2 || m.holdsWayIn(g, m.Head.Runs, origin) {
 			// With a run inside, the L1 files go after the level 0 files,
 			// which come due below.
 			continue
@@ -302,9 +307,10 @@ func (m Meta) TrimAt(r Rules) (time.Time, bool) {
 			soon(youngest + r.L1Keep.Milliseconds())
 		}
 	}
-	for _, x := range m.Head.Runs {
+	// The floor moves from its first data object on (Trim).
+	if x := m.Head.Runs[0]; !x.Empty() {
 		for _, f := range m.Files() {
-			if f.Level != Snapshot && !x.Empty() && f.Min == x.First() && f.Max <= x.Last() && m.keepsEnd(f.Max) {
+			if f.Level != Snapshot && f.Min == x.First() && f.Max <= m.Head.End.TXID && keeps(f.Max, origin) {
 				soon(f.Made + r.L0Keep.Milliseconds())
 			}
 		}

@@ -90,13 +90,13 @@ func BenchmarkTrim(b *testing.B) {
 	b.Run("Trim", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			s.m.Trim(r)
+			s.m.Trim(r, s.m.Head.End.TXID)
 		}
 	})
 	b.Run("TrimAt", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			s.m.TrimAt(r)
+			s.m.TrimAt(r, s.m.Head.End.TXID)
 		}
 	})
 }

@@ -355,7 +355,7 @@ func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, err
 	if due, ok := r.snapshotDue(v.base); ok {
 		next = earliest(next, due)
 	}
-	if at, ok := v.base.TrimAt(r.sched.rules(now)); ok {
+	if at, ok := v.base.TrimAt(r.sched.rules(now), v.base.Head.End.TXID); ok {
 		next = earliest(next, at)
 	}
 	return next, nil
@@ -832,7 +832,7 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 	if len(r.maint.queue) == 0 {
 		// Most versions: nothing to name, and nothing due to come off the
 		// lists by TrimAt, which Trim never runs ahead of.
-		if at, ok := next.TrimAt(rules); !ok || rules.Now.Before(at) {
+		if at, ok := next.TrimAt(rules, next.Head.End.TXID); !ok || rules.Now.Before(at) {
 			return next, false, nil
 		}
 	}
@@ -889,7 +889,9 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 		n.Manifest.Files = append(n.Manifest.Files, f)
 		added = true
 	}
-	trimmed, cut := n.Trim(rules)
+	// The chain start is the end today: a start proves its staged file of
+	// the end by the object the head names for it.
+	trimmed, cut := n.Trim(rules, n.Head.End.TXID)
 	if !added && !cut {
 		return next, false, void
 	}

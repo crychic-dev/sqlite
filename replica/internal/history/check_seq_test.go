@@ -446,3 +446,64 @@ func TestMergesCutAtFence(t *testing.T) {
 		t.Errorf("merges %+v, want %+v", got, want)
 	}
 }
+
+// trimmed is m trimmed and the version that names what Trim gives, which
+// must pass the checks over m.
+func trimmed(t *testing.T, m Meta, origin uint64) Meta {
+	t.Helper()
+	m = sealed(m)
+	r := testRules()
+	got, _ := m.Trim(r, origin)
+	next := nextOf(t, m)
+	next.Head.Runs, next.Head.Marks, next.Manifest.Files = got.Head.Runs, got.Head.Marks, got.Manifest.Files
+	next.Head.Floor = got.Head.Floor
+	if !slices.Equal(m.Manifest.Files, next.Manifest.Files) {
+		rename(&next)
+	}
+	seal(&next)
+	if err := CheckNext(m, next, r); err != nil {
+		t.Fatalf("the version trimmed: %v", err)
+	}
+	return next
+}
+
+// TestTrimFloor: Trim moves the floor over the data that merged files made
+// L0Keep ago hold, one after the other from the floor, to the end of one
+// of them: never into a merged file, never to a mark no merged file ends
+// at, never over the data object of the chain start O, and over the fences
+// of a run only with its data.
+func TestTrimFloor(t *testing.T) {
+	// L1 121 to 200 and 201 to 205, all made long ago.
+	both := func() Meta {
+		m := fenced(t)
+		m.Manifest.Files = append(m.Manifest.Files, file(2, L1, 201, 205, 5))
+		slices.SortFunc(m.Manifest.Files, compareFiles)
+		return m
+	}
+	for name, c := range map[string]struct {
+		m      func() Meta
+		origin uint64
+		floor  uint64 // a sequence number
+		first  uint64 // the TXID of the first data object after it
+	}{
+		"O past the end": {m: both, origin: 206, floor: 205, first: 206},
+		"O at the end":   {m: both, origin: 205, floor: 199, first: 201},
+		"O inside the first L1 of the epoch before": {m: both, origin: 150, floor: 119, first: 121},
+		"O at 1, the snapshot":                      {m: both, origin: 1, floor: 205, first: 206},
+		// Nothing holds 121 to 200: the run after them keeps its data,
+		// though an L1 holds it.
+		"a hole in what merged files hold": {m: func() Meta {
+			m := both()
+			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Level == L1 && f.Max >= 200 })
+			m.Manifest.Files = append(m.Manifest.Files, file(2, L1, 201, 204, 5))
+			slices.SortFunc(m.Manifest.Files, compareFiles)
+			return m
+		}, origin: 206, floor: 119, first: 121},
+	} {
+		got := trimmed(t, c.m(), c.origin)
+		h := got.Head
+		if h.Floor != c.floor || h.Runs[0].First() != c.first {
+			t.Errorf("%s: floor %d, first run %+v, want floor %d from TXID %d", name, h.Floor, h.Runs[0], c.floor, c.first)
+		}
+	}
+}
