@@ -1,4 +1,4 @@
-<!-- translatedFrom: e9732a41c9f0 -->
+<!-- translatedFrom: 4f8498e187b1 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -32,6 +32,7 @@
 | 一次只能一个写入者 | 64 个 goroutine、`synchronous=FULL`，每秒 54,149 次写，mattn 804 次（[合并提交](docs/group-commit.zh-CN.md)） |
 | 数据只在一台机器上 | 每次提交约一秒后就在 R2 里。换台机器从旧机器停下的地方接着跑，上线删错了数据，一个调用就能拿到删之前的一份拷贝（[复制](docs/replication.zh-CN.md)） |
 | 后台任务得上 Redis 或 RabbitMQ | 每条消息落盘后调用才返回：64 个 goroutine 每秒发布 31,785 条，RabbitMQ 仲裁队列 17,809 条，取走 15,458 条，它是 18,976 条（[队列](docs/queue-compared.zh-CN.md)） |
+| PostgreSQL 更快 | 按主键读一行 3.8 µs，通过 pgx 连的 PostgreSQL 51 µs。调用返回前已落盘的写基本打平，64 个 goroutine 时每秒 48,700 次对 29,500 次（[对比](docs/postgres.zh-CN.md)） |
 | cgo | 不用 cgo，不用 C 编译器，按主键读一行 3.83 µs，mattn（cgo）7.36 µs（[基准测试](#基准测试)） |
 
 数字测自 linux/amd64，AMD EPYC 7B13，4 核。剩下的就是你的业务了。
@@ -328,6 +329,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 | :-- | :-- |
 | [在生产环境跑 SQLite：这个驱动保证什么](docs/principles.zh-CN.md) | 想知道驱动保证什么、保证不了什么、哪些东西不拿来换速度 |
 | [Go SQLite 驱动基准测试：mattn、modernc、ncruces](docs/benchmarks.zh-CN.md) | 想看完整数据，或者在自己机器上跑一遍 |
+| [SQLite 和 PostgreSQL 性能对比：从 Go 实测](docs/postgres.zh-CN.md) | 正在给 Go 程序在 SQLite 和 PostgreSQL 之间做选择，想知道在你的负载下哪个更快 |
 | [不用 cgo 的纯 Go SQLite：这个驱动是怎么做的](docs/architecture.zh-CN.md) | 想知道 C 怎么变成 Go 汇编，或者合并提交怎么工作 |
 | [database is locked](docs/database-is-locked.zh-CN.md) | 有写操作报了 `database is locked`，或者想知道事务怎么写才不会碰上 |
 | [改表结构，写入不报 locked](docs/migrations.zh-CN.md) | 你要给一个正在被服务使用的数据库改表结构或回填数据，想知道什么会占着写锁、占多久 |
