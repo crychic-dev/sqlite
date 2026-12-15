@@ -161,3 +161,39 @@ func TestStartRecordedCreateCountsAsSent(t *testing.T) {
 		t.Fatalf("Fenced again %v, want maybe written", f)
 	}
 }
+
+// A maintenance write this disk confirmed is settled (its attempt is
+// dropped as it is confirmed): after a takeover, a start that is refused
+// says the disk did not write. One whose outcome is not known may still
+// land: the disk may have written (table five, design 6.6).
+func TestStartFencedIgnoresMaintAttempt(t *testing.T) {
+	for _, settled := range []bool{true, false} {
+		e := newEnv(t)
+		c := e.mustStart("a", local(1), Options{})
+		e.mustWrite(c, 2)
+		want := history.FencedNot
+		if !settled {
+			e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
+			if _, err := e.write(c, 3); !errors.Is(err, ErrNotConfirmed) {
+				t.Fatalf("Write: %v", err)
+			}
+			e.store.SetFault(nil)
+			want = history.FencedMaybe
+		}
+		st, _, err := LoadState(e.stateFile("a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(st.Attempts) == 0; got != settled {
+			t.Fatalf("settled %v: %d attempts in the state file", settled, len(st.Attempts))
+		}
+		e.mustStart("b", local(1), Options{TakeOver: e.token("b", local(1))})
+		var out Outcome
+		if _, err := e.start("a", local(1), Options{Outcome: &out}); !errors.Is(err, ErrOtherWriter) {
+			t.Fatalf("settled %v: Start a: %v, want ErrOtherWriter", settled, err)
+		}
+		if f := e.fenced("a", out); f != want {
+			t.Fatalf("settled %v: Fenced %v, want %v", settled, f, want)
+		}
+	}
+}
