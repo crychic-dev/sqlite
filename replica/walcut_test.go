@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -233,4 +234,64 @@ func TestSyncAfterCut(t *testing.T) {
 		t.Fatalf("Sync after the cut was told: %v", err)
 	}
 	sameAs(t, cfg, name)
+}
+
+// A failed sync of the WAL cut commits, and no step of the capturer took
+// the cut yet, as the uploader finds that another machine took the replica
+// over: the fork point it publishes is where the replica leaves this
+// machine, the end of the last version it confirmed, and says that the
+// database may be before it (item 31).
+func TestForkPublishTakesCutQueue(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.DSN = "_pragma=synchronous(NORMAL)"
+	cfg.manual = true
+	cfg.SyncInterval = time.Hour // no step of the capturer but those of the test
+	cfg.checkpointFrames = 8
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(dir, "x.db")
+	outside(t, name, "CREATE TABLE t(x)")
+	r, err := startReplica(context.Background(), name, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close() })
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	// Staged, not uploaded.
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	if err := r.c.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg.with(takeOver(t, cfg)))
+	// The cut, which no step takes before the upload.
+	failed := failWALSync(t, name+"-wal")
+	if _, err := r.db.Exec("INSERT INTO t VALUES (randomblob(40000))"); err != nil {
+		t.Fatalf("the commit whose checkpoint failed: %v", err)
+	}
+	if !failed.Load() {
+		t.Fatal("no sync of the WAL failed")
+	}
+	vfs.SetFault(nil)
+	var to *TakenOverError
+	if err := r.upload(context.Background()); !errors.As(err, &to) {
+		t.Fatalf("the upload after the takeover: %v, want ErrTakenOver", err)
+	}
+	if f := to.Fork; f.TXID != end || f.LowerBound || f.BeforeOldest || !strings.Contains(f.String(), "may be before it") {
+		t.Fatalf("fork point %v, want TXID %d, which the database may be before", f, end)
+	}
+	if s := r.Status(); s.Fork == nil || *s.Fork != to.Fork {
+		t.Fatalf("Status.Fork %v, the error %v", s.Fork, to.Fork)
+	}
+	// A step of the capturer takes the cut after the stop: the status
+	// still says the takeover.
+	if err := r.c.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Status().Err; !errors.As(err, &to) {
+		t.Fatalf("Status.Err after the cut was taken: %v", err)
+	}
 }
