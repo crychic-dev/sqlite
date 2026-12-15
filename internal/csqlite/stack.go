@@ -124,11 +124,15 @@ type stack struct {
 	// wait: it ends one sleep early, and the lock is tried once more.
 	interrupted chan struct{}
 	// sleep is how the connection sleeps when SQLite asks the VFS to
-	// (Conn.SetSleep), nil to sleep as asked. reserved is the File whose
-	// WAL_WRITE_LOCK the last of those sleeps reserved, nil for none
-	// (reserveWrite). Only the goroutine that runs the C touches them.
-	sleep    SleepFunc
-	reserved *vfs.File
+	// (Conn.SetSleep), nil to sleep as asked. writesMain says the step that
+	// runs is of a statement that writes the main database (Stmt.Step):
+	// only its sleeps may reserve. reserved is the File whose WAL_WRITE_LOCK
+	// a sleep of that step reserved, nil for none (reserveWrite), until the
+	// step returns (stepped). Only the goroutine that runs the C touches
+	// them.
+	sleep      SleepFunc
+	writesMain bool
+	reserved   *vfs.File
 }
 
 // stacks finds the stack of a shadow pointer, for a callback that must mark

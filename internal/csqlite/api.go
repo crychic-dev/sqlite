@@ -493,7 +493,9 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 		writes = false
 	}
 	asks := c.st.auth != nil
-	return &Stmt{c: c, p: p, kind: kind, gen: gen, writes: writes, asks: asks, slow: asks || kind&readsWALAuto != 0}, tail, nil
+	begins := beginsWrite(sql)
+	return &Stmt{c: c, p: p, kind: kind, gen: gen, writes: writes, asks: asks, slow: asks || kind&readsWALAuto != 0,
+		begins: begins, writesMain: begins || kind&writesMain != 0}, tail, nil
 }
 
 // NoStatement says that SQLite would prepare no statement from sql, and
@@ -548,6 +550,68 @@ func NoStatement(sql string) bool {
 			return false
 		}
 	}
+}
+
+// beginsWrite says the first statement of sql is BEGIN IMMEDIATE or BEGIN
+// EXCLUSIVE, which starts a write transaction on each database of the
+// connection: those keywords in any case, with white space and comments
+// around them. SQLite prepared the statement, so the rest of it is right.
+func beginsWrite(sql string) bool {
+	w, i := word(sql, skipBlank(sql, 0))
+	if !isWord(w, "begin") {
+		return false
+	}
+	w, _ = word(sql, skipBlank(sql, i))
+	return isWord(w, "immediate") || isWord(w, "exclusive")
+}
+
+// skipBlank is where the first byte of sql from i that is not white space
+// or in a comment is, len(sql) for none.
+func skipBlank(sql string, i int) int {
+	for i < len(sql) {
+		c := sql[i]
+		switch {
+		case c == ' ' || '\t' <= c && c <= '\r':
+			i++
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			for i += 2; i < len(sql) && sql[i] != '\n'; i++ {
+			}
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			for i += 2; i < len(sql) && !(sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/'); i++ {
+			}
+			i += 2
+		default:
+			return i
+		}
+	}
+	return len(sql)
+}
+
+// word is the identifier or keyword of sql that starts at i, and where it
+// ends.
+func word(sql string, i int) (string, int) {
+	j := i
+	for j < len(sql) {
+		c := sql[j] | 0x20
+		if !('a' <= c && c <= 'z' || '0' <= sql[j] && sql[j] <= '9' || sql[j] == '_' || sql[j] == '$' || sql[j] >= 0x80) {
+			break
+		}
+		j++
+	}
+	return sql[i:j], j
+}
+
+// isWord says w is the keyword k, given in lower case, in any case.
+func isWord(w, k string) bool {
+	if len(w) != len(k) {
+		return false
+	}
+	for i := range len(w) {
+		if w[i]|0x20 != k[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // rollbacks is how many transactions SQLite has rolled back on the
@@ -664,18 +728,6 @@ func (c *Conn) SetBusy(f BusyFunc, note LockNote) {
 // of the WAL, nil to sleep as SQLite asks.
 func (c *Conn) SetSleep(f SleepFunc) { c.st.sleep = f }
 
-// DropReservedWriteLock lets go of WAL_WRITE_LOCK that a sleep of the
-// connection reserved (SleepFunc) and SQLite did not take, as when the read
-// was of a statement that does not write, or failed. Nothing is held
-// otherwise. It runs no C, and may be called after the connection broke
-// or closed.
-func (c *Conn) DropReservedWriteLock() {
-	if f := c.st.reserved; f != nil {
-		c.st.reserved = nil
-		f.DropReservedWriteLock()
-	}
-}
-
 // BusyTimeoutNow is the busy timeout of the connection in milliseconds, 0
 // for none, as PRAGMA busy_timeout reads it. ok is false when the
 // connection is broken. It runs no statement, so it also tells after a
@@ -764,6 +816,13 @@ type Stmt struct {
 	// wal_autocheckpoint (stepBefore).
 	asks bool
 	slow bool
+	// begins says the statement is BEGIN IMMEDIATE or EXCLUSIVE (beginsWrite),
+	// and writesMain that it writes the main database, as such a BEGIN or
+	// as a write of a table of main (kind): SQLite writes after it starts a
+	// read of main in its step, which may reserve the write lock for it
+	// (SleepFunc).
+	begins     bool
+	writesMain bool
 }
 
 // lost says whether a statement that writes lost its transaction while it
@@ -805,6 +864,7 @@ func (s *Stmt) Sort() error {
 	kind, gen, err := s.classify()
 	s.kind = kind
 	s.slow = s.asks || kind&readsWALAuto != 0
+	s.writesMain = s.begins || kind&writesMain != 0
 	if err == nil {
 		s.sorted, s.gen = p, gen
 	}
@@ -1022,7 +1082,13 @@ func (s *Stmt) Step() (bool, error) {
 	if queues {
 		*(*int32)(at(cw + wakesOffset)) = 0
 	}
+	if s.writesMain {
+		s.c.st.writesMain = true
+	}
 	r := int32(sqlite3_step(s.c.sp, s.p))
+	if s.writesMain {
+		s.c.st.stepped()
+	}
 	if queues && *(*int32)(at(cw + wakesOffset)) != 0 {
 		s.kind |= wakes
 	}

@@ -64,9 +64,10 @@ func TestBusyWaitsCountTheSleeps(t *testing.T) {
 
 // A sleep SQLite asks between tries to start a read of the WAL goes to the
 // sleep of the connection, which can reserve WAL_WRITE_LOCK of its database
-// there. While it holds it no other connection writes, and SQLite takes it
-// as its own as the connection writes. One SQLite does not take goes with
-// DropReservedWriteLock.
+// there in the step of a statement that writes main (writesMain, as
+// Stmt.Step sets it), and only there. While it holds it no other connection
+// writes, and SQLite takes it as its own as the connection writes. One
+// SQLite does not take goes as the step returns (stepped).
 func TestSleepReservesTheWriteLock(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "r.db")
 	a, b := open(t, name), open(t, name)
@@ -79,11 +80,16 @@ func TestSleepReservesTheWriteLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	var asked time.Duration
-	reserved := false
+	reserved, could := false, false
 	a.SetSleep(func(d time.Duration, reserve func() bool) {
-		asked = d
-		reserved = reserve()
+		asked, could = d, reserve != nil
+		reserved = could && reserve()
 	})
+	host_sleep(a.sp, 39)
+	if asked != 39*time.Microsecond || could {
+		t.Fatalf("outside a write of main the sleep got %v and could reserve %v, want 39us and false", asked, could)
+	}
+	a.st.writesMain = true
 	host_sleep(a.sp, 39)
 	if asked != 39*time.Microsecond || !reserved {
 		t.Fatalf("the sleep of the connection got %v and reserved %v, want 39us and true", asked, reserved)
@@ -96,11 +102,12 @@ func TestSleepReservesTheWriteLock(t *testing.T) {
 	if err := a.Exec(`INSERT INTO t VALUES (1)`); err != nil {
 		t.Fatal(err)
 	}
-	a.DropReservedWriteLock() // SQLite took it: nothing to let go
+	a.st.stepped() // SQLite took it: nothing to let go
 	if err := b.Exec(`INSERT INTO t VALUES (2)`); err != nil {
 		t.Fatalf("b after a committed: %v", err)
 	}
-	// A reservation SQLite does not take stays until it is dropped.
+	// A reservation SQLite does not take stays until the step ends.
+	a.st.writesMain = true
 	host_sleep(a.sp, 39)
 	if !reserved {
 		t.Fatal("the second sleep did not reserve")
@@ -111,13 +118,15 @@ func TestSleepReservesTheWriteLock(t *testing.T) {
 	if err := b.Exec(`INSERT INTO t VALUES (3)`); err == nil {
 		t.Fatal("b wrote while a held the write lock it reserved")
 	}
-	a.DropReservedWriteLock()
+	a.st.stepped()
 	if err := b.Exec(`INSERT INTO t VALUES (3)`); err != nil {
-		t.Fatalf("b after a dropped the lock: %v", err)
+		t.Fatalf("b after the step ended: %v", err)
 	}
 	// With no sleep set, SQLite sleeps as asked and nothing is reserved.
 	a.SetSleep(nil)
+	a.st.writesMain = true
 	host_sleep(a.sp, 39)
+	a.st.stepped()
 	if err := b.Exec(`INSERT INTO t VALUES (4)`); err != nil {
 		t.Fatalf("b with no sleep set on a: %v", err)
 	}
@@ -144,12 +153,37 @@ func TestSleepWithAnAttachedDatabaseReservesNothing(t *testing.T) {
 	}
 	reserved := false
 	a.SetSleep(func(d time.Duration, reserve func() bool) { reserved = reserve() })
+	a.st.writesMain = true
 	host_sleep(a.sp, 39)
+	a.st.stepped()
 	if reserved {
-		a.DropReservedWriteLock()
 		t.Fatal("the sleep reserved the write lock of main with a database attached")
 	}
 	if err := b.Exec(`INSERT INTO t VALUES (1)`); err != nil {
 		t.Fatalf("b: %v", err)
+	}
+}
+
+// beginsWrite finds BEGIN IMMEDIATE and EXCLUSIVE in any case, with white
+// space and comments around the keywords, and nothing else.
+func TestBeginsWrite(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"BEGIN IMMEDIATE":                          true,
+		"begin exclusive transaction":              true,
+		" -- a\n\t/* b */Begin/**/Immediate;":      true,
+		"BEGIN EXCLUSIVE; SELECT 1":                true,
+		"BEGIN":                                    false,
+		"BEGIN DEFERRED":                           false,
+		"BEGIN TRANSACTION immediate":              false,
+		"BEGINIMMEDIATE":                           false,
+		"BEGIN IMMEDIATELY":                        false,
+		"SELECT 'BEGIN IMMEDIATE'":                 false,
+		"/* BEGIN IMMEDIATE":                       false,
+		"INSERT INTO t VALUES ('BEGIN EXCLUSIVE')": false,
+		"": false,
+	} {
+		if got := beginsWrite(sql); got != want {
+			t.Errorf("beginsWrite(%q) = %v, want %v", sql, got, want)
+		}
 	}
 }

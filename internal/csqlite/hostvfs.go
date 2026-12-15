@@ -114,7 +114,11 @@ func host_sleep(sp, us uintptr) {
 	d := time.Duration(i32(us)) * time.Microsecond
 	if v, ok := stacks.Load(stackBase(sp)); ok {
 		if st := v.(*stack); st.sleep != nil {
-			st.sleep(d, st.reserveWrite)
+			var reserve func() bool
+			if st.writesMain {
+				reserve = st.reserveWrite
+			}
+			st.sleep(d, reserve)
 			return
 		}
 	}
@@ -124,8 +128,13 @@ func host_sleep(sp, us uintptr) {
 // SleepFunc sleeps for d, as SQLite asks between two tries to start a read
 // of the WAL, and may end the sleep early once reserve, called as often as
 // it likes, took WAL_WRITE_LOCK of the database for the connection
-// (vfs.File.ReserveWriteLock): the next try then starts the read. It runs on
-// the goroutine that called SQLite, inside the call.
+// (vfs.File.ReserveWriteLock): the next try then starts the read. reserve is
+// nil when the read is not known to be one SQLite writes after: in the step
+// of a statement that writes the main database, or of BEGIN IMMEDIATE or
+// EXCLUSIVE, it is (Stmt.Step). Otherwise SQLite would not take the lock,
+// and it would keep the other writers out with nothing written. A lock
+// reserved goes, when SQLite did not take it, as the step returns. It runs
+// on the goroutine that called SQLite, inside the call.
 type SleepFunc func(d time.Duration, reserve func() bool)
 
 // reserveWrite reserves WAL_WRITE_LOCK of the database of the connection,
@@ -413,3 +422,15 @@ func host_shm_unmap(sp, f, del uintptr) (ret uintptr) {
 }
 
 const sqliteCantOpen = 14
+
+// stepped ends the step of a statement that writes the main database: its
+// sleeps reserve no more, and a lock one of them reserved that SQLite did
+// not take goes now, when the statement failed before it wrote. A lock
+// SQLite took is its own, and stays. It runs no C.
+func (st *stack) stepped() {
+	st.writesMain = false
+	if f := st.reserved; f != nil {
+		st.reserved = nil
+		f.DropReservedWriteLock()
+	}
+}
