@@ -742,6 +742,7 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	case previous:
 		// A write of a process before landed: the head is this disk's.
 		// Read it again and start over it, pinned to it.
+		s.out.Confirmed = true
 		if oh, err := history.DecodeHead(r.head); err == nil {
 			s.pin = pinOf(oh)
 		}

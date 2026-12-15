@@ -100,9 +100,14 @@ func TestStartOwnPreviousAttempt412PinnedMovedOn(t *testing.T) {
 			e.put(testPath+"/head", b)
 		}}
 	})
-	_, err := e.startWith(cfg, local(1), Options{TakeOver: token})
+	var out Outcome
+	_, err := e.startWith(cfg, local(1), Options{TakeOver: token, Outcome: &out})
 	if !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start b again: %v, want ErrOtherWriter", err)
+	}
+	// The head one it took for its own landed: the disk wrote the head.
+	if f := e.fenced("b", out); f != history.FencedWrote {
+		t.Fatalf("Fenced %v, want written", f)
 	}
 	if h := e.head(); h.Writer.Host != "c" || h.Epoch != 2 {
 		t.Fatalf("head of %s, epoch %d: the start went past it", h.Writer.Host, h.Epoch)
