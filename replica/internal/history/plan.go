@@ -66,13 +66,15 @@ const (
 	StepL0                       // the level 0 files of a run, one TXID after another
 )
 
-// Step is a step of a restore: a file of the manifest, or the level 0
-// files of the TXIDs From to To of a run.
+// Step is a step of a restore: a file of the manifest, or the data
+// objects of the TXIDs From to To of a run, at the sequence numbers Lo to
+// Hi.
 type Step struct {
 	Kind     StepKind
 	File     File   // for StepFile
 	Epoch    uint64 // of the run, for StepL0
 	From, To uint64 // the TXIDs the step applies
+	Lo, Hi   uint64 // the sequence numbers, for StepL0
 	Pre      lsr.State
 	// Post is the state after the step when PostKnown. It is not known only
 	// for the last step, when it stops at a target whose state the
@@ -254,7 +256,8 @@ func (p *planner) steps(i int) []Step {
 				x = p.lastOK[last]
 			}
 		}
-		out = append(out, Step{Kind: StepL0, Epoch: r.Epoch, From: c + 1, To: p.nodes[x], Pre: s, Post: p.state[x], PostKnown: p.known[x]})
+		out = append(out, Step{Kind: StepL0, Epoch: r.Epoch, From: c + 1, To: p.nodes[x], Lo: r.Lo + c + 1 - r.TXID, Hi: r.Lo + p.nodes[x] - r.TXID,
+			Pre: s, Post: p.state[x], PostKnown: p.known[x]})
 		i = x
 	}
 	return out

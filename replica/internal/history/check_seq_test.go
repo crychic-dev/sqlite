@@ -507,3 +507,35 @@ func TestTrimFloor(t *testing.T) {
 		}
 	}
 }
+
+// TestPlanSeqToTXID: a step of data objects says their sequence numbers,
+// from the TXIDs of its run, and stops at the end of the run: the next
+// run's data comes after its fences.
+func TestPlanSeqToTXID(t *testing.T) {
+	m := fenced(t)
+	m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Level == L1 && f.Max == 200 })
+	m = sealed(m)
+	p, err := m.Plan(205)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type l0 struct{ epoch, from, to, lo, hi uint64 }
+	var got []l0
+	for _, s := range p.Steps {
+		if s.Kind == StepL0 {
+			got = append(got, l0{s.Epoch, s.From, s.To, s.Lo, s.Hi})
+		}
+	}
+	want := []l0{{1, 121, 200, 120, 199}, {2, 201, 205, 201, 205}}
+	if !slices.Equal(got, want) {
+		t.Errorf("steps %+v, want %+v", got, want)
+	}
+	// Into the middle of a run.
+	p, err = m.Plan(203)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := p.Steps[len(p.Steps)-1]; s.Kind != StepL0 || s.From != 201 || s.To != 203 || s.Lo != 201 || s.Hi != 203 {
+		t.Errorf("last step %+v", s)
+	}
+}
