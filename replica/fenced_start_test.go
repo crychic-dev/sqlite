@@ -14,6 +14,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica/internal/headcas"
+	"github.com/liustack/sqlite/replica/internal/history"
 )
 
 // A Start that fails before it reads the head reads the state file first:
@@ -27,8 +28,11 @@ func TestStartFencedBeforeS2(t *testing.T) {
 		want  Fenced
 	}{
 		{"no state file", func(string) error { return nil }, HeadNotWritten},
+		{"a state file with nothing pending", func(path string) error {
+			return headcas.SaveState(path, headcas.State{Lineage: history.ID{1}, URL: cfg.store().URL})
+		}, HeadNotWritten},
 		{"a write pending", func(path string) error {
-			return headcas.SaveState(path, headcas.State{URL: cfg.store().URL, Attempts: [][]byte{[]byte("a write of the head")}})
+			return headcas.SaveState(path, headcas.State{Lineage: history.ID{1}, URL: cfg.store().URL, Attempts: [][]byte{[]byte("a write of the head")}})
 		}, HeadMaybeWritten},
 		{"a state file that does not read", func(path string) error {
 			return os.WriteFile(path, []byte("{"), 0o600)
