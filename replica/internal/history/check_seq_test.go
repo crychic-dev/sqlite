@@ -358,3 +358,70 @@ func TestCheckNextFullMarkOnlyNamed(t *testing.T) {
 		t.Errorf("head two, a full object with no mark: no error")
 	}
 }
+
+// fenced is the example after a start of epoch 2 (head one, fence at 200,
+// head two) and data 201 to 205 of epoch 2, with an L1 of 121 to 200 made
+// long ago.
+func fenced(t *testing.T) Meta {
+	m := headTwo(t, opened(t), []Appended{fence(2, 200)}, 1)
+	m.Manifest.Files = append(m.Manifest.Files, file(1, L1, 121, 200, 4))
+	slices.SortFunc(m.Manifest.Files, compareFiles)
+	m = nextOf(t, sealed(m))
+	r := &m.Head.Runs[1]
+	*r = r.To(205, st(205))
+	m.Head.End = Point{Seq: r.Hi, TXID: 205, State: st(205), Time: 205_000}
+	return sealed(m)
+}
+
+// TestCheckNextFloor: the floor moves on over data that merged files made
+// L0Keep ago hold, and over fences, which need none, and never goes back.
+func TestCheckNextFloor(t *testing.T) {
+	prev := fenced(t)
+	if err := prev.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct {
+		next func(m *Meta)
+		is   error
+	}{
+		"over held data": {next: func(m *Meta) { m.Head.Runs[0] = m.Head.Runs[0].From(121, st(120)) }},
+		"over every data object of a past epoch": {next: func(m *Meta) {
+			m.Head.Runs = m.Head.Runs[1:]
+		}},
+		"over the fence after them": {next: func(m *Meta) {
+			m.Head.Runs = m.Head.Runs[1:]
+			m.Head.Runs[0].FLo = m.Head.Runs[0].Lo
+		}},
+	}
+	for name, c := range cases {
+		next := nextOf(t, prev)
+		c.next(&next)
+		err := checkTake(t, prev, next, []Appended{})
+		if c.is == nil && err != nil || c.is != nil && !errors.Is(err, c.is) {
+			t.Errorf("%s: %v, want %v", name, err, c.is)
+		}
+	}
+	// Over data that a merged file made a minute ago holds.
+	young := fenced(t)
+	for i, f := range young.Manifest.Files {
+		if f.Level == L1 && f.Max == 200 {
+			young.Manifest.Files[i].Made = recent
+		}
+	}
+	young = sealed(young)
+	early := nextOf(t, young)
+	early.Head.Runs = early.Head.Runs[1:]
+	if err := checkTake(t, young, early, []Appended{}); !errors.Is(err, ErrL0Keep) {
+		t.Errorf("over data a young merged file holds: %v", err)
+	}
+	// Back over the fence.
+	passed := nextOf(t, prev)
+	passed.Head.Runs = passed.Head.Runs[1:]
+	passed.Head.Runs[0].FLo = passed.Head.Runs[0].Lo
+	passed = sealed(passed)
+	back := nextOf(t, passed)
+	back.Head.Runs[0].FLo--
+	if err := checkTake(t, passed, back, []Appended{}); !errors.Is(err, ErrFloorBack) {
+		t.Errorf("back over the fence: %v", err)
+	}
+}

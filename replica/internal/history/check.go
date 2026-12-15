@@ -26,6 +26,8 @@ var (
 	ErrNotNext = errors.New("history: not the next version")
 	// ErrEndBack: the end went back, or changed without moving.
 	ErrEndBack = errors.New("history: the end went back")
+	// ErrFloorBack: the floor went back.
+	ErrFloorBack = errors.New("history: the floor went back")
 	// ErrStateChanged: a TXID whose state both versions say, or whose
 	// state the writer confirmed, is in another state.
 	ErrStateChanged = errors.New("history: a TXID changed its state")
@@ -178,7 +180,7 @@ func CheckNext(prev, next Meta, r Rules) error {
 		p.oldest = s[0].Max
 	}
 	for _, check := range []func() error{
-		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkAppended, p.checkRuns, p.checkManifest,
+		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkAppended, p.checkRuns, p.checkFloor, p.checkManifest,
 		p.checkFiles, p.checkRemovedFiles, p.checkMarks, p.checkRemovedL0,
 		func() error { return next.checkRestorable(p.endPlanner) },
 		func() error { return next.checkStranded(p.endPlanner) },
@@ -254,6 +256,16 @@ func (p *pair) checkEnd() error {
 	a, b := p.prev.Head.End, p.next.Head.End
 	if b.Seq < a.Seq || b.TXID < a.TXID || b.Seq == a.Seq && b != a {
 		return fmt.Errorf("%w: end %+v after %+v", ErrEndBack, b, a)
+	}
+	return nil
+}
+
+// checkFloor: the floor does not go back. What it moves over, the data
+// that merged files hold or that is before the oldest snapshot, and fences,
+// which need nothing, checkRuns and checkRemovedL0 check.
+func (p *pair) checkFloor() error {
+	if a, b := p.prev.Head.Floor, p.next.Head.Floor; b < a {
+		return fmt.Errorf("%w: floor %d after %d", ErrFloorBack, b, a)
 	}
 	return nil
 }
