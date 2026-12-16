@@ -160,3 +160,34 @@ func TestManifestDelta(t *testing.T) {
 		t.Fatalf("rebase to an epoch past the head's: %v", err)
 	}
 }
+
+// WithFiles names a list of files by the delta over the manifest, which
+// Files gives back, and a list with the files of the manifest has none.
+func TestWithFiles(t *testing.T) {
+	base := example()
+	snap, l1 := base.Manifest.Files[0], base.Manifest.Files[1]
+	next := file(1, L1, 121, 160, 4)
+	l2 := file(1, L2, 2, 160, 5)
+	for _, c := range []struct {
+		name         string
+		files        []File
+		recent, gone int
+	}{
+		{"the manifest", []File{l1, snap}, 0, 0},
+		{"one more", []File{next, snap, l1}, 1, 0},
+		{"an L2 for an L1", []File{snap, l2, next}, 2, 1},
+	} {
+		m := base.WithFiles(slices.Clone(c.files))
+		if err := m.Validate(); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		want := slices.Clone(c.files)
+		slices.SortFunc(want, compareFiles)
+		if got := m.Files(); !slices.Equal(got, want) {
+			t.Errorf("%s: files %v, want %v", c.name, got, want)
+		}
+		if len(m.Head.Recent) != c.recent || len(m.Head.Gone) != c.gone {
+			t.Errorf("%s: recent %v, gone %v", c.name, m.Head.Recent, m.Head.Gone)
+		}
+	}
+}

@@ -168,8 +168,9 @@ func look(ctx context.Context, cfg Config, key string, f *history.File, again *s
 func named(cfg Config, m history.Meta) map[string]*history.File {
 	l := cfg.layout(m.Head.Replica)
 	out := map[string]*history.File{}
-	for i := range m.Manifest.Files {
-		f := &m.Manifest.Files[i]
+	files := m.Files()
+	for i := range files {
+		f := &files[i]
 		out[l.Key(f.Key())] = f
 	}
 	for _, r := range m.Head.Runs {

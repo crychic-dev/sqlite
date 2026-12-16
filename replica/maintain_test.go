@@ -66,7 +66,8 @@ func maintainNow(t *testing.T, r *testReplica) {
 }
 
 // meta is the version of the head of the replica of cfg, with its
-// manifest.
+// manifest. The files it names are its Files: those of the manifest and
+// of the delta of the head.
 func meta(t *testing.T, cfg config) history.Meta {
 	t.Helper()
 	h := head(t, cfg)
@@ -100,7 +101,7 @@ func named(t *testing.T, cfg config, m history.Meta) map[string]bool {
 	if r := m.Head.Manifest; r != nil {
 		out[l.Manifest(r.Epoch, r.N)] = true
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out[l.Key(f.Key())] = true
 	}
 	for _, r := range m.Head.Runs {
@@ -118,7 +119,7 @@ func endSpanOnly(t *testing.T, m history.Meta) {
 	t.Helper()
 	end := m.Head.End.TXID
 	var from uint64
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Max < end {
 			from = max(from, f.Max+1)
 		}
@@ -136,7 +137,7 @@ func endSpanOnly(t *testing.T, m history.Meta) {
 // levels counts the files of m by level, level 0 included.
 func levels(m history.Meta) map[int]int {
 	out := map[int]int{}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out[f.Level]++
 	}
 	for _, r := range m.Head.Runs {
@@ -276,7 +277,7 @@ func TestMaintain(t *testing.T) {
 			m.restores(txid)
 		}
 	}
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level == history.L1 && f.Max%5 == 0 {
 			m.restores(f.Max)
 		}
@@ -359,7 +360,7 @@ func TestRetention(t *testing.T) {
 		m.commit(i, 20*time.Minute)
 		v := meta(t, m.cfg)
 		var snaps []history.File
-		for _, f := range v.Manifest.Files {
+		for _, f := range v.Files() {
 			if f.Level == history.Snapshot {
 				snaps = append(snaps, f)
 				made[f.Key().String()] = true
@@ -396,7 +397,7 @@ func TestRetention(t *testing.T) {
 	}
 	v := meta(t, m.cfg)
 	kept := 0
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level == history.Snapshot {
 			kept++
 		}
@@ -430,9 +431,9 @@ func TestIdleRestartSnapshot(t *testing.T) {
 	m.clock.Add(25 * time.Hour)
 	m.maintain()
 	v := meta(t, m.cfg)
-	i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot && f.Max == end })
-	if i < 0 || v.Manifest.Files[i].Epoch != 2 {
-		t.Fatalf("no snapshot of TXID %d of epoch 2: %v", end, v.Manifest.Files)
+	i := slices.IndexFunc(v.Files(), func(f history.File) bool { return f.Level == history.Snapshot && f.Max == end })
+	if i < 0 || v.Files()[i].Epoch != 2 {
+		t.Fatalf("no snapshot of TXID %d of epoch 2: %v", end, v.Files())
 	}
 	if v.Head.End.TXID != end {
 		t.Fatalf("the end moved to %d with no write", v.Head.End.TXID)
@@ -750,7 +751,7 @@ func TestMaintainCheckFails(t *testing.T) {
 	cfg.maintHook = func(m *history.Meta) {
 		if bug {
 			// Every snapshot taken away: the version does not restore.
-			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot })
+			*m = m.WithFiles(slices.DeleteFunc(slices.Clone(m.Files()), func(f history.File) bool { return f.Level == history.Snapshot }))
 			m.Head.Marks = slices.DeleteFunc(m.Head.Marks, func(k history.Mark) bool { return k.Snapshot })
 		}
 	}
@@ -879,7 +880,7 @@ func TestIdle(t *testing.T) {
 	// of the end, whose level 0 file stays named, and the files after the
 	// floor need one before them.
 	snaps := 0
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level == history.Snapshot && f.Max < v.Head.End.TXID {
 			snaps++
 		}
@@ -941,7 +942,7 @@ func TestDeletesFail(t *testing.T) {
 		}
 	}
 	v := meta(t, m.cfg)
-	if i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.L1 && f.Max == v.Head.End.TXID }); i < 0 {
+	if i := slices.IndexFunc(v.Files(), func(f history.File) bool { return f.Level == history.L1 && f.Max == v.Head.End.TXID }); i < 0 {
 		t.Fatalf("no L1 file ends at %d", v.Head.End.TXID)
 	}
 	lv := levels(meta(t, m.cfg))
@@ -986,6 +987,9 @@ func TestTwinNamesUnconfirmedManifest(t *testing.T) {
 	if cfg.mem == nil {
 		t.Skip("holds a request in the store in memory")
 	}
+	// Each version with maintenance names a manifest of its own.
+	maxDelta = 0
+	defer func() { maxDelta = 64 }()
 	ctx := context.Background()
 	m := newMaintained(t, cfg)
 	for i := range 3 {
@@ -1117,14 +1121,14 @@ func TestSnapshotTime(t *testing.T) {
 	if got := m.r.Status().Uploaded; got != txid+1 {
 		t.Fatalf("the replica ends at %d, not %d", got, txid+1)
 	}
-	i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot && f.Max == txid })
+	i := slices.IndexFunc(v.Files(), func(f history.File) bool { return f.Level == history.Snapshot && f.Max == txid })
 	if i < 0 {
-		t.Fatalf("no snapshot of TXID %d: %v", txid, v.Manifest.Files)
+		t.Fatalf("no snapshot of TXID %d: %v", txid, v.Files())
 	}
-	if slices.ContainsFunc(v.Manifest.Files, func(f history.File) bool { return f.Level != history.Snapshot && f.Max >= txid }) {
+	if slices.ContainsFunc(v.Files(), func(f history.File) bool { return f.Level != history.Snapshot && f.Max >= txid }) {
 		t.Fatalf("a merged file ends at TXID %d or after", txid)
 	}
-	if f := v.Manifest.Files[i]; f.Time != staged.UnixMilli() {
+	if f := v.Files()[i]; f.Time != staged.UnixMilli() {
 		t.Errorf("the snapshot of TXID %d has the time %v after it was staged", txid, time.UnixMilli(f.Time).Sub(staged))
 	}
 	out, got := restoreTo(t, m.cfg, restoreAt{At: staged.Add(time.Second)})
@@ -1247,7 +1251,7 @@ func TestMergesReadLocal(t *testing.T) {
 	if n := files(mergedDir(m.name)); n > 60 {
 		t.Fatalf("%d merged files kept", n)
 	}
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level == history.L1 && f.Max%3 == 0 {
 			m.restores(f.Max)
 		}
@@ -1438,7 +1442,7 @@ func TestSnapshotAfterRenumber(t *testing.T) {
 		t.Fatalf("%d full copies, want the one in place of the damaged file", s.FullCopies)
 	}
 	v := meta(t, m.cfg)
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level != history.Snapshot {
 			continue
 		}

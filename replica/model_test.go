@@ -789,7 +789,7 @@ func (m *model) checkStore() {
 	}
 	// I6: each start mark after the oldest snapshot restores.
 	oldest := uint64(0)
-	for _, f := range now.Manifest.Files {
+	for _, f := range now.Files() {
 		if f.Level == history.Snapshot && (oldest == 0 || f.Max < oldest) {
 			oldest = f.Max
 		}
@@ -937,7 +937,7 @@ func modelNamedFiles(m history.Meta) []history.Key {
 	if r := m.Head.Manifest; r != nil {
 		out = append(out, history.Key{Kind: history.KeyManifest, Epoch: r.Epoch, N: r.N})
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out = append(out, f.Key())
 	}
 	return out

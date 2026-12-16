@@ -493,10 +493,10 @@ func removedKeys(prev, next history.Meta) []history.Key {
 		out = append(out, history.Key{Kind: history.KeyManifest, Epoch: a.Epoch, N: a.N})
 	}
 	kept := map[history.Key]bool{}
-	for _, f := range next.Manifest.Files {
+	for _, f := range next.Files() {
 		kept[f.Key()] = true
 	}
-	for _, f := range prev.Manifest.Files {
+	for _, f := range prev.Files() {
 		if !kept[f.Key()] {
 			out = append(out, f.Key())
 		}

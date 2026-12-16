@@ -153,9 +153,9 @@ func (m Meta) copyLists() Meta {
 // staged file of O by the SHA-256 of that object (keeps). Today's writer
 // gives the end of m.
 //
-// The manifest it names is not changed: the caller names a new one when the
-// files changed. It takes files off the manifest itself, not by a delta:
-// it is given versions with none.
+// The manifest it names is not changed: the files it takes off go into
+// the delta (WithFiles), and the caller names a new manifest when it
+// rebases.
 func (m Meta) Trim(r Rules, origin uint64) (Meta, bool) {
 	n := m.copyLists()
 	h := &n.Head
@@ -163,6 +163,7 @@ func (m Meta) Trim(r Rules, origin uint64) (Meta, bool) {
 	if err != nil {
 		return m, false
 	}
+	files := slices.Clone(m.Files())
 	now := r.Now.UnixMilli()
 	// Retention.
 	snaps := m.snapshots()
@@ -175,7 +176,7 @@ func (m Meta) Trim(r Rules, origin uint64) (Meta, bool) {
 	}
 	if k > 0 {
 		keep := snaps[k]
-		n.Manifest.Files = slices.DeleteFunc(n.Manifest.Files, func(f File) bool {
+		files = slices.DeleteFunc(files, func(f File) bool {
 			return f.Max < keep.Max || f.Max == keep.Max && f.Level != Snapshot
 		})
 		h.Marks = slices.DeleteFunc(h.Marks, func(x Mark) bool { return x.TXID < keep.Max })
@@ -193,13 +194,13 @@ func (m Meta) Trim(r Rules, origin uint64) (Meta, bool) {
 	}
 	// The L1 files under an L2.
 	var drop []Key
-	for _, g := range n.Files() {
+	for _, g := range files {
 		if g.Level != L2 || m.holdsWayIn(g, h.Runs, origin) {
 			continue
 		}
 		var under []Key
 		old := true
-		for _, f := range n.Files() {
+		for _, f := range files {
 			if f.Level == L1 && g.Min <= f.Min && f.Max <= g.Max {
 				under = append(under, f.Key())
 				old = old && f.Made <= now-r.L1Keep.Milliseconds()
@@ -209,10 +210,10 @@ func (m Meta) Trim(r Rules, origin uint64) (Meta, bool) {
 			drop = append(drop, under...)
 		}
 	}
-	n.Manifest.Files = slices.DeleteFunc(n.Manifest.Files, func(f File) bool { return slices.Contains(drop, f.Key()) })
+	files = slices.DeleteFunc(files, func(f File) bool { return slices.Contains(drop, f.Key()) })
 	// The data objects under merged files made L0Keep ago, from the floor.
 	holds := map[uint64]File{} // by Min: the one that goes farthest
-	for _, f := range n.Files() {
+	for _, f := range files {
 		if f.Level != Snapshot && f.Made <= now-r.L0Keep.Milliseconds() && keeps(f.Max, origin) {
 			if g, ok := holds[f.Min]; !ok || f.Max > g.Max {
 				holds[f.Min] = f
@@ -241,11 +242,11 @@ func (m Meta) Trim(r Rules, origin uint64) (Meta, bool) {
 		h.Runs = runs
 	}
 	h.SetFloor()
-	changed := !slices.Equal(m.Head.Runs, h.Runs) || !slices.Equal(m.Head.Marks, h.Marks) || !slices.Equal(m.Files(), n.Files())
+	changed := !slices.Equal(m.Head.Runs, h.Runs) || !slices.Equal(m.Head.Marks, h.Marks) || !slices.Equal(m.Files(), files)
 	if !changed {
 		return m, false
 	}
-	return n, true
+	return n.WithFiles(files), true
 }
 
 // keeps says the lists may let go of what is up to txid and keep the data

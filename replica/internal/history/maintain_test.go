@@ -168,7 +168,7 @@ func TestTrim(t *testing.T) {
 		if changed != (c.want != nil) {
 			t.Errorf("%s: changed %v", c.name, changed)
 		}
-		if !slices.Equal(got.Head.Runs, want.Head.Runs) || !slices.Equal(got.Head.Marks, want.Head.Marks) || !slices.Equal(got.Manifest.Files, want.Manifest.Files) {
+		if !slices.Equal(got.Head.Runs, want.Head.Runs) || !slices.Equal(got.Head.Marks, want.Head.Marks) || !slices.Equal(got.Files(), want.Manifest.Files) {
 			t.Errorf("%s:\n got runs %v marks %v files %v\nwant runs %v marks %v files %v", c.name,
 				got.Head.Runs, got.Head.Marks, keysOf(got), want.Head.Runs, want.Head.Marks, keysOf(want))
 			continue
@@ -177,7 +177,7 @@ func TestTrim(t *testing.T) {
 			continue
 		}
 		next := nextOf(t, prev)
-		next.Head.Runs, next.Head.Marks, next.Manifest.Files = got.Head.Runs, got.Head.Marks, got.Manifest.Files
+		next.Head.Runs, next.Head.Marks, next.Manifest.Files = got.Head.Runs, got.Head.Marks, got.Files()
 		rename(&next)
 		seal(&next)
 		if err := CheckNext(prev, next, r); err != nil {
@@ -188,7 +188,7 @@ func TestTrim(t *testing.T) {
 
 func keysOf(m Meta) []string {
 	var out []string
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out = append(out, f.Key().String())
 	}
 	return out
@@ -391,6 +391,7 @@ func (s *sim) snapshot() {
 func (s *sim) trim() {
 	r := s.rules(nil)
 	next, changed := s.m.Trim(r, s.m.Head.End.TXID)
+	next = flat(next)
 	if at, ok := s.m.TrimAt(r, s.m.Head.End.TXID); changed && (!ok || r.Now.Before(at)) {
 		s.t.Fatalf("at %v: Trim takes something, TrimAt says %v %v", r.Now, at, ok)
 	}
@@ -593,4 +594,12 @@ func TestTrimRetentionKeepsLatest(t *testing.T) {
 	if _, err := s.m.Plan(1); !errors.Is(err, ErrBeforeSnapshot) {
 		t.Fatalf("TXID 1 after retention: %v", err)
 	}
+}
+
+// flat is m with the files it names in its manifest, and no delta: the
+// sims name a new manifest whenever the files change.
+func flat(m Meta) Meta {
+	m.Manifest.Files = slices.Clone(m.Files())
+	m.Head.Recent, m.Head.Gone = nil, nil
+	return m
 }

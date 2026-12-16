@@ -435,7 +435,7 @@ func (s *starter) namedThere(ctx context.Context, raw []byte) (history.Meta, err
 	} else if err != nil {
 		return history.Meta{}, err
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if _, err := s.c.cfg.Store.Head(ctx, l.Key(f.Key())); errors.Is(err, s3.ErrNotFound) {
 			return history.Meta{}, fmt.Errorf("%w: a file of the head this machine sent is gone: %w", ErrHeadMissing, err)
 		} else if err != nil {

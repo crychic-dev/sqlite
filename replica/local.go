@@ -258,7 +258,7 @@ func storeNamedSum(client storeAPI, path string) namedSum {
 
 func namedSumOf(ctx context.Context, client storeAPI, path string, m history.Meta, txid uint64) (history.Digest, bool, error) {
 	if txid == 1 {
-		for _, f := range m.Manifest.Files {
+		for _, f := range m.Files() {
 			if f.Level == history.Snapshot && f.Min == 1 && f.Max == 1 {
 				return f.SHA256, true, nil
 			}

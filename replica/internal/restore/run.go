@@ -298,7 +298,7 @@ func stillNamed(cfg Config, m, now history.Meta, used []read) (string, bool) {
 		if f == nil {
 			continue
 		}
-		if !same || !slices.ContainsFunc(now.Manifest.Files, func(g history.File) bool { return g.Key() == f.Key() && g.SHA256 == f.SHA256 }) {
+		if !same || !slices.ContainsFunc(now.Files(), func(g history.File) bool { return g.Key() == f.Key() && g.SHA256 == f.SHA256 }) {
 			return l.Key(f.Key()), false
 		}
 	}

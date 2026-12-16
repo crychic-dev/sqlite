@@ -496,6 +496,8 @@ func (r *replicator) confirmedState(txid uint64) (lsr.State, bool) {
 func cloneHead(m history.Meta) history.Meta {
 	m.Head.Runs = slices.Clone(m.Head.Runs)
 	m.Head.Marks = slices.Clone(m.Head.Marks)
+	m.Head.Recent = slices.Clone(m.Head.Recent)
+	m.Head.Gone = slices.Clone(m.Head.Gone)
 	if p := m.Head.Manifest; p != nil {
 		c := *p
 		m.Head.Manifest = &c
@@ -507,6 +509,8 @@ func cloneHead(m history.Meta) history.Meta {
 func cloneMeta(m history.Meta) history.Meta {
 	m.Head.Runs = slices.Clone(m.Head.Runs)
 	m.Head.Marks = slices.Clone(m.Head.Marks)
+	m.Head.Recent = slices.Clone(m.Head.Recent)
+	m.Head.Gone = slices.Clone(m.Head.Gone)
 	if p := m.Head.Manifest; p != nil {
 		c := *p
 		m.Head.Manifest = &c

@@ -377,7 +377,7 @@ func (r *replicator) mergeDue(base history.Meta, level int) time.Time {
 		every = r.sched.l2
 	}
 	var made int64
-	for _, f := range base.Manifest.Files {
+	for _, f := range base.Files() {
 		if f.Level == level {
 			made = max(made, f.Made)
 		}
@@ -634,7 +634,7 @@ func (r *replicator) cleanMerged(base history.Meta) error {
 	}
 	var wanted []history.File
 	start := base.MergeStart(history.L2)
-	for _, f := range base.Manifest.Files {
+	for _, f := range base.Files() {
 		if f.Level == history.L1 && f.Min > start {
 			wanted = append(wanted, f)
 		}
@@ -837,7 +837,7 @@ func namedKeys(l history.Layout, m history.Meta) map[string]bool {
 	if ref := m.Head.Manifest; ref != nil {
 		out[l.Manifest(ref.Epoch, ref.N)] = true
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out[l.Key(f.Key())] = true
 	}
 	for _, run := range m.Head.Runs {
@@ -869,7 +869,7 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 	snaps := base.Snapshots()
 	oldest := snaps[0].Max
 	named := map[history.Key]bool{}
-	for _, f := range base.Manifest.Files {
+	for _, f := range base.Files() {
 		named[f.Key()] = true
 	}
 	// stateAt is the state at txid as base says it, or as this epoch
@@ -882,6 +882,7 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 	}
 	var void []history.File
 	added := false
+	files := slices.Clone(n.Files())
 	for _, f := range r.maint.queue {
 		if named[f.Key()] {
 			continue
@@ -914,9 +915,10 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 				continue
 			}
 		}
-		n.Manifest.Files = append(n.Manifest.Files, f)
+		files = append(files, f)
 		added = true
 	}
+	n = n.WithFiles(files)
 	// The chain start is the end today: a start proves its staged file of
 	// the end by the object the head names for it.
 	trimmed, cut := n.Trim(rules, n.Head.End.TXID)
@@ -929,41 +931,69 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 	return trimmed, true, void
 }
 
-// withMaintenance is next with the work on the replica due, and the
-// manifest it names uploaded when its files changed. It says whether the
-// work changed next. Under busy.
+// maxDelta is the most entries the delta of the head (Recent and Gone)
+// holds: past it, the version names a new manifest with all its files.
+// Tests change it.
+var maxDelta = 64
+
+// withMaintenance is next with the work on the replica due. A file named
+// or taken off the lists goes into the delta of the head (Recent, Gone),
+// and the version names a new manifest, which it uploads, only when the
+// delta grows past maxDelta, or the version names an L2 or takes a
+// snapshot off: a manifest a few times an hour, not one each minute. It
+// says whether the work changed next. Under busy.
 func (r *replicator) withMaintenance(ctx context.Context, base, next history.Meta) (history.Meta, bool, error) {
 	n, changed, void := r.maintChange(base, next)
 	r.voidQueued(void)
 	if !changed {
 		return next, false, nil
 	}
-	if slices.Equal(n.Manifest.Files, base.Manifest.Files) {
+	if !rebases(base, n) {
 		return n, true, nil
 	}
-	files := slices.Clone(n.Manifest.Files)
+	files := slices.Clone(n.Files())
 	slices.SortFunc(files, compareKeys)
 	if b := r.maint.built; b != nil && slices.Equal(b.files, files) {
 		n.Manifest, n.Head.Manifest = b.man, &b.ref
+		n.Head.Recent, n.Head.Gone = nil, nil
 		return n, true, nil
 	}
 	layout, epoch := r.com.Layout(), r.com.Epoch()
-	raw, sum, err := history.EncodeManifest(history.Manifest{Format: history.Format, Replica: base.Head.Replica, Files: files})
+	rebased, raw, err := n.Rebase(epoch, r.n.Add(1))
 	if err != nil {
 		return history.Meta{}, false, fmt.Errorf("%w: %w", headcas.ErrCheck, err)
 	}
-	man, err := history.DecodeManifest(raw, sum)
-	if err != nil {
-		return history.Meta{}, false, fmt.Errorf("%w: %w", headcas.ErrCheck, err)
-	}
-	k := history.Key{Kind: history.KeyManifest, Epoch: epoch, N: r.n.Add(1)}
-	if err := r.putOnce(ctx, layout.Key(k), raw); err != nil {
+	ref := *rebased.Head.Manifest
+	if err := r.putOnce(ctx, layout.Manifest(ref.Epoch, ref.N), raw); err != nil {
 		return history.Meta{}, false, err
 	}
-	ref := history.ManifestRef{Epoch: epoch, N: k.N, SHA256: sum}
-	r.maint.built = &builtManifest{files: files, ref: ref, man: man}
-	n.Manifest, n.Head.Manifest = man, &ref
-	return n, true, nil
+	r.maint.built = &builtManifest{files: files, ref: ref, man: rebased.Manifest}
+	return rebased, true, nil
+}
+
+// rebases says the version n after base names a new manifest: its delta
+// holds more than maxDelta entries, it names an L2, or it takes a snapshot
+// off the lists.
+func rebases(base, n history.Meta) bool {
+	if len(n.Head.Recent)+len(n.Head.Gone) > maxDelta {
+		return true
+	}
+	before, after := map[history.Key]bool{}, map[history.Key]bool{}
+	for _, f := range base.Files() {
+		before[f.Key()] = true
+	}
+	for _, f := range n.Files() {
+		after[f.Key()] = true
+		if f.Level == history.L2 && !before[f.Key()] {
+			return true
+		}
+	}
+	for _, f := range base.Files() {
+		if f.Level == history.Snapshot && !after[f.Key()] {
+			return true
+		}
+	}
+	return false
 }
 
 // compareKeys orders files by key, for the comparison of two lists.
@@ -1025,7 +1055,7 @@ func (r *replicator) maintConfirmed(conf headcas.Confirmed) {
 	layout := r.com.Layout()
 	due := r.sched.now().Add(r.sched.grace)
 	named := map[history.Key]bool{}
-	for _, f := range conf.Meta.Manifest.Files {
+	for _, f := range conf.Meta.Files() {
 		named[f.Key()] = true
 	}
 	m.queue = slices.DeleteFunc(m.queue, func(f history.File) bool { return named[f.Key()] })

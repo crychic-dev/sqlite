@@ -490,7 +490,7 @@ func trimmed(t *testing.T, m Meta, origin uint64) Meta {
 	r := testRules()
 	got, _ := m.Trim(r, origin)
 	next := nextOf(t, m)
-	next.Head.Runs, next.Head.Marks, next.Manifest.Files = got.Head.Runs, got.Head.Marks, got.Manifest.Files
+	next.Head.Runs, next.Head.Marks, next.Manifest.Files = got.Head.Runs, got.Head.Marks, got.Files()
 	next.Head.Floor = got.Head.Floor
 	if !slices.Equal(m.Manifest.Files, next.Manifest.Files) {
 		rename(&next)

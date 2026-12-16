@@ -170,6 +170,29 @@ func (m Meta) Files() []File {
 	return out
 }
 
+// WithFiles is m naming files, which it takes as its own, by a delta
+// over the manifest m names: Recent the files the manifest does not hold,
+// Gone the keys of those of the manifest files does not hold. A file of
+// the manifest is named as it is there.
+func (m Meta) WithFiles(files []File) Meta {
+	slices.SortFunc(files, compareFiles)
+	n := m
+	n.Head.Recent, n.Head.Gone = nil, nil
+	in := map[Key]bool{}
+	for _, f := range files {
+		in[f.Key()] = true
+		if _, ok := slices.BinarySearchFunc(m.Manifest.Files, f, compareFiles); !ok {
+			n.Head.Recent = append(n.Head.Recent, f)
+		}
+	}
+	for _, f := range m.Manifest.Files {
+		if !in[f.Key()] {
+			n.Head.Gone = append(n.Head.Gone, f.Key())
+		}
+	}
+	return n
+}
+
 // Rebase is m with a new manifest, number n of epoch, that holds the files
 // m names, and no delta, and the bytes of that manifest. Both m and the
 // version it gives must be valid.

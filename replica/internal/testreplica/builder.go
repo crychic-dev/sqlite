@@ -182,7 +182,7 @@ func (b *Builder) Named() []string {
 	if r := m.Head.Manifest; r != nil {
 		out = append(out, b.layout.Manifest(r.Epoch, r.N))
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out = append(out, b.layout.Key(f.Key()))
 	}
 	for _, r := range m.Head.Runs {
@@ -280,10 +280,10 @@ func (b *Builder) publish(next history.Meta, files bool, appended []history.Appe
 	b.n = n
 	// The keys of this epoch the version takes off the lists.
 	kept := map[history.Key]bool{}
-	for _, f := range next.Manifest.Files {
+	for _, f := range next.Files() {
 		kept[f.Key()] = true
 	}
-	for _, f := range prev.Manifest.Files {
+	for _, f := range prev.Files() {
 		if f.Epoch == b.epoch && !kept[f.Key()] {
 			b.dropped[f.Key()] = true
 		}
@@ -501,7 +501,7 @@ func (b *Builder) Merge(level int, min, max uint64) error {
 		}
 	case history.L2:
 		next := min
-		for _, f := range b.meta.Manifest.Files {
+		for _, f := range b.meta.Files() {
 			if f.Level == history.L1 && f.Min == next && f.Max <= max {
 				x, err := b.input(b.layout.Key(f.Key()))
 				if err != nil {
