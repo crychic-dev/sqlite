@@ -222,6 +222,33 @@ func TestRestoreNoHead(t *testing.T) {
 	}
 }
 
+// Restore at a path whose head is gone and that holds the objects of a
+// replica fails with ErrHeadMissing, not ErrNoReplica, and writes nothing,
+// with TakeOver too.
+func TestRestoreHeadGone(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	writeHistory(t, cfg)
+	c, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, path+"/head"); err != nil {
+		t.Fatal(err)
+	}
+	before := keys(t, cfg)
+	name := filepath.Join(t.TempDir(), "app.db")
+	for _, opts := range [][]RestoreOption{nil, {TakeOver()}} {
+		_, err := Restore(ctx, name, cfg.store(), opts...)
+		if !errors.Is(err, ErrHeadMissing) || errors.Is(err, ErrNoReplica) {
+			t.Fatalf("Restore %d options with the head gone: %v, want ErrHeadMissing", len(opts), err)
+		}
+	}
+	if got := keys(t, cfg); !slices.Equal(got, before) {
+		t.Fatalf("Restore with the head gone wrote %v, before %v", got, before)
+	}
+}
+
 // What this disk staged and did not upload is moved aside before Restore
 // with TakeOver writes the head, and never uploaded: it is of the database
 // Restore replaced. A takeover that fails after its head one leaves it

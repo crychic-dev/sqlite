@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrNeedsRestore、ErrTakenOver、ErrHeadMissing、ErrBroken 或 ErrStopped
   - 看坏发布之前的数据，把库退回到更早的状态，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 2428e7c0fb13
+translatedFrom: 79c742c60cb7
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -102,7 +102,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 
 不带 `TakeOver()` 时，`Restore` 报 `ErrOtherWriter`，什么都不写，它的 `*replica.OtherWriterError` 写明最后写副本的是哪台机器、副本停在哪里。带上它，`Restore` 先在存储里接手：从此由这台机器写副本，旧机器要是还在跑，下一次写时就会停下（见[被接手](#被接手)）。`TakeOver()` 不绑定头对象的某一版：旧机器在那之前写的都在副本里，之后写的只在它自己的盘上。所以先把它停掉。接着 `Restore` 恢复最新状态，或者 `replica.At`、`replica.AtTXID` 选的状态，做恢复会做的每一项核对（见[下文](#恢复成文件)），再放到位。带 `TakeOver()` 的 `Restore` 的每个错误都是 `*replica.StartError`，它的 `Fenced` 说有没有改过头对象。接手之后的错误都说 `replica.HeadWritten`，比如下载时存储断了：旧机器下一次写时停下，不带 `TakeOver()` 再跑一次 `Restore`，就从那里接着走。
 
-库的路径上已经有库、`-wal` 或 `-journal`，或者有进程在复制这个库，`Restore` 都会拒绝：停掉程序，把库和它的 `-wal`、`-shm` 移到旁边（不要删），再跑一次。它从不覆盖文件。存储里没有副本时，它报 `replica.ErrNoReplica`。这块盘以前为被换掉的库暂存的文件挪进 `app.db-replica/aside/<时间>-restore/`，从不上传。
+库的路径上已经有库、`-wal` 或 `-journal`，或者有进程在复制这个库，`Restore` 都会拒绝：停掉程序，把库和它的 `-wal`、`-shm` 移到旁边（不要删），再跑一次。它从不覆盖文件。存储里没有副本时，它报 `replica.ErrNoReplica`，头对象没了而副本的对象还在时，报 `replica.ErrHeadMissing`。这块盘以前为被换掉的库暂存的文件挪进 `app.db-replica/aside/<时间>-restore/`，从不上传。
 
 副本里有数据而库是空的，库不会自己恢复，`Start` 什么都不写。在新盘上，比如新机器上 `sqlite.Open` 建出的库，`Start` 报 `replica.ErrOtherWriter`，和任何不是最后写副本的机器一样。在写这份副本的机器上，库丢了而暂存目录 `app.db-replica/` 还在时，它报 `replica.ErrNeedsRestore`。跑 `Restore`（最后写副本的是别的机器时带上 `TakeOver()`），或者带 `replica.RestoreIfEmpty()` 启动（见[下文](#没有持久盘的机器)）：这时 `Start` 在返回之前把最新状态恢复进库，做恢复会做的每一项核对。`replica.OnEvent` 会收到一个带 TXID 的 `EventRestored`，`Status` 的 `Restores` 也会加一。
 

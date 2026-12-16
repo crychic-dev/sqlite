@@ -30,9 +30,10 @@ type Options struct {
 	// when another wrote it last.
 	RestoreIfEmpty bool
 	// Restore says the start is of a restore (design 5.6): it never makes
-	// a head (no head is ErrNoHead), and without TakeOver it ends once
-	// table two and Local.Decide said it may go on, writing nothing to
-	// the bucket: Started has no Committer then.
+	// a head (no head is ErrNoHead, or ErrHeadMissing when the path holds
+	// objects only a replica with a head puts), and without TakeOver it
+	// ends once table two and Local.Decide said it may go on, writing
+	// nothing to the bucket: Started has no Committer then.
 	Restore bool
 	// Outcome, when not nil, is filled with what the start did to the
 	// head, whether it fails or not: Fenced reads it.
@@ -249,9 +250,7 @@ func (s *starter) run(ctx context.Context) (*Started, error) {
 	c := s.c
 	for {
 		raw, etag, err := c.getHead(ctx, history.Layout{Path: c.cfg.Path}.Head())
-		if errors.Is(err, s3.ErrNotFound) && s.opt.Restore {
-			return nil, ErrNoHead
-		} else if errors.Is(err, s3.ErrNotFound) {
+		if errors.Is(err, s3.ErrNotFound) {
 			var done *Started
 			done, raw, etag, err = s.noHead(ctx)
 			if done != nil || err != nil {
@@ -272,6 +271,7 @@ func (s *starter) run(ctx context.Context) (*Started, error) {
 // (design 5.9), over what the state file says of this URL and a LIST of
 // the path. It makes a replica, and gives the head another writer made
 // meanwhile, or the head this disk recorded and sent again, for step 4.
+// A restore makes none, and fails with ErrNoHead or a *HeadMissingError.
 func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag string, err error) {
 	c, st := s.c, s.c.st
 	// A replica this disk began to make here. Its objects are sorted as any
@@ -343,6 +343,18 @@ func (s *starter) noHead(ctx context.Context) (done *Started, raw []byte, etag s
 		if raw, etag, err := again(); err != nil || raw != nil {
 			return nil, raw, etag, err
 		}
+	}
+	if s.opt.Restore {
+		// A restore makes no head: there is no replica, or its head is
+		// gone when the path holds objects only a replica with a head
+		// puts.
+		if listed != history.ListedOther {
+			return nil, nil, "", ErrNoHead
+		}
+		if raw, etag, err := again(); err != nil || raw != nil {
+			return nil, raw, etag, err
+		}
+		return nil, nil, "", &HeadMissingError{Replicas: ids, Newest: newest}
 	}
 	may, err := history.Decide(history.Eligible{Head: history.HeadMissing, Creating: creating, Listed: listed,
 		Recorded: st.URL == c.cfg.URL && st.Replica != (history.ID{})})

@@ -119,8 +119,10 @@ func restoreOpts(opts []RestoreOption) (restoreOptions, error) {
 	return o, nil
 }
 
-// ErrNoReplica is the error of Restore, RestoreFile, Verify and RemoveLocal when
-// there is no replica at the URL: no head.
+// ErrNoReplica is the error of Restore, RestoreFile, Verify and
+// RemoveLocal when there is no replica at the URL: no head. Restore, which
+// lists the path, fails with ErrHeadMissing instead when objects of a
+// replica are there.
 var ErrNoReplica = errors.New("replica: there is no replica at the URL")
 
 // restoreErr is err of package restore as an error of this package.
@@ -287,7 +289,9 @@ func nothingAt(names ...string) error {
 // staged for the database it replaces: it is never uploaded. Never copy
 // staged files from another machine, and never move files from the aside
 // folder back into the staging folder: they are kept for a person to read
-// or delete. Restore fails when the store holds no replica.
+// or delete. Restore fails with ErrNoReplica when the store holds no
+// replica, and with ErrHeadMissing when the head is gone and objects of a
+// replica are there.
 //
 // To put your own database back after Restore, put back all three of its
 // files, or move the -wal and -shm at name aside first: SQLite applies a

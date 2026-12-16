@@ -160,8 +160,9 @@ var (
 	// and nothing let this one take over. Nothing was written to the
 	// bucket.
 	ErrOtherWriter = errors.New("headcas: another writer writes this replica")
-	// ErrNoHead: a restore found no head at the path. Restore never makes
-	// one. Nothing was written to the bucket.
+	// ErrNoHead: a restore found no head at the path, and no object only a
+	// replica with a head puts. Restore never makes one. Nothing was
+	// written to the bucket.
 	ErrNoHead = errors.New("headcas: there is no head at the path")
 	// ErrHeadMissing: the head is gone from a path that had a replica.
 	ErrHeadMissing = errors.New("headcas: the head of the replica is missing")
