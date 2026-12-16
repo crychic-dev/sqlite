@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -585,4 +586,63 @@ func TestRestoreTakeOverCrashes(t *testing.T) {
 			sameAs(t, cfg, other)
 		})
 	}
+}
+
+// Restore of the latest state on a new disk leaves the object of its end
+// in the staging folder: the next Start goes on from it. A migration run
+// before that Start, which leaves its commits in the WAL, is then staged
+// as the next TXID, not as a full copy.
+func TestRestoreWritesChainStart(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	a := newReplica(t, name, cfg)
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, a)
+	end := a.Status().Uploaded
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	other := filepath.Join(t.TempDir(), "app.db")
+	if p, err := Restore(ctx, other, cfg.store(), TakeOver()); err != nil || p.TXID != end {
+		t.Fatalf("Restore: %+v %v, want TXID %d", p, err, end)
+	}
+	if _, err := os.Stat(filepath.Join(stageDir(other), capture.FileName(end, end))); err != nil {
+		t.Fatalf("the staged file of the end after Restore: %v", err)
+	}
+	// The migration leaves the WAL as it is when it closes.
+	raw, err := csqlite.Open(other, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.NoCheckpointOnClose(); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"CREATE TABLE m(x)", "INSERT INTO t VALUES (3)"} {
+		if err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	raw.Close()
+	if _, err := os.Stat(other + "-wal"); err != nil {
+		t.Fatalf("the WAL of the migration: %v", err)
+	}
+
+	var got events
+	b := newReplica(t, other, cfg.with(OnEvent(got.add)))
+	if s := b.Status(); s.Restores != 0 || s.FullCopies != 0 {
+		t.Fatalf("Start after Restore and the migration: %d restores, %d full copies, want none: events %s", s.Restores, s.FullCopies, got.String())
+	}
+	syncNow(t, b)
+	if s := b.Status().Uploaded; s != end+1 {
+		t.Fatalf("uploaded to TXID %d, want the migration at %d", s, end+1)
+	}
+	run(t, b.db, "INSERT INTO t VALUES (4)")
+	syncNow(t, b)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, other)
 }

@@ -7,6 +7,8 @@ package replica
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,6 +25,7 @@ import (
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/restore"
+	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
 // A RestoreOption picks the state Restore and RestoreFile bring back,
@@ -282,16 +285,18 @@ func nothingAt(names ...string) error {
 // it never writes over a file. Every file is checked as RestoreFile
 // checks it.
 //
-// The next Start goes on from the restored state. When it is earlier than
-// the latest (a roll back), Start uploads it as the newest state of the
-// replica, after every state the replica holds. Before it writes to the
-// store or puts the database in place, Restore moves aside what this disk
-// staged for the database it replaces: it is never uploaded. Never copy
-// staged files from another machine, and never move files from the aside
-// folder back into the staging folder: they are kept for a person to read
-// or delete. Restore fails with ErrNoReplica when the store holds no
-// replica, and with ErrHeadMissing when the head is gone and objects of a
-// replica are there.
+// The next Start goes on from the restored state. Restored to the latest
+// state, the staging folder gets the file of its end, so that Start goes
+// on from it also over commits made before it that are still in the WAL.
+// When it is earlier than the latest (a roll back), Start uploads it as
+// the newest state of the replica, after every state the replica holds.
+// Before it writes to the store or puts the database in place, Restore
+// moves aside what this disk staged for the database it replaces: it is
+// never uploaded. Never copy staged files from another machine, and never
+// move files from the aside folder back into the staging folder: they are
+// kept for a person to read or delete. Restore fails with ErrNoReplica
+// when the store holds no replica, and with ErrHeadMissing when the head
+// is gone and objects of a replica are there.
 //
 // To put your own database back after Restore, put back all three of its
 // files, or move the -wal and -shm at name aside first: SQLite applies a
@@ -359,6 +364,11 @@ func restoreInPlace(ctx context.Context, name string, store Store, o restoreOpti
 		return Point{}, restoreErr(err)
 	}
 	defer res.Remove()
+	if o.txid == 0 && o.at.IsZero() {
+		if err := putChainStart(ctx, name, client, path, res); err != nil {
+			return Point{}, fmt.Errorf("replica: putting the object of the end in the staging folder of %s: %w", name, err)
+		}
+	}
 	if err := placeRestored(name, res.Name, o); err != nil {
 		return Point{}, err
 	}
@@ -366,6 +376,77 @@ func restoreInPlace(ctx context.Context, name string, store Store, o restoreOpti
 		return Point{}, fmt.Errorf("replica: %s is in place, and syncing its folder failed: %w", name, err)
 	}
 	return pointAt(res.Point.TXID, res.Point.Time), nil
+}
+
+// putChainStart puts the log object of the end of the replica, res.Meta,
+// into the staging folder of the database name, which Restore restored
+// to that end, unless a staged file of that TXID is there: the next Start
+// goes on from it, also after a migration that ran before it and left its
+// commits in the WAL. The object is read with the SHA-256 of its upload,
+// and is put in only while the head read after it still names its key
+// above the floor (a key at or below it may have been deleted and made
+// again). An object gone or not named, or bytes that do not check, are
+// not put: the next Start then finds no file at the end.
+func putChainStart(ctx context.Context, name string, client storeAPI, path string, res *restore.Result) error {
+	m := res.Meta
+	end := m.Head.End
+	if res.Point.TXID != end.TXID || end.TXID == 1 {
+		return nil
+	}
+	replica := [16]byte(m.Head.Replica)
+	entries, err := capture.StagedEntries(name)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Err == nil && e.File.Header.Replica == replica && e.File.Min() == end.TXID && e.File.TXID() == end.TXID {
+			return nil
+		}
+	}
+	var seq uint64
+	for _, run := range m.Head.Runs {
+		if run.Has(end.TXID) {
+			seq = run.Lo + end.TXID - run.TXID
+		}
+	}
+	if seq == 0 {
+		return nil
+	}
+	layout := history.Layout{Path: path, Replica: m.Head.Replica}
+	key := layout.Log(seq)
+	info, err := client.Head(ctx, key)
+	if errors.Is(err, s3.ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	var sum [sha256.Size]byte
+	if b, err := hex.DecodeString(info.Metadata[metaSHA256]); err != nil || len(b) != len(sum) {
+		return nil
+	} else {
+		copy(sum[:], b)
+	}
+	body, err := client.Get(ctx, key, 0, -1)
+	if errors.Is(err, s3.ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	defer body.Close()
+	want := capture.ChainStart{Replica: replica, TXID: end.TXID, Post: end.State, SHA256: sum}
+	_, err = capture.PutChainStart(name, body, want, func() (bool, error) {
+		raw, _, err := client.GetObject(ctx, layout.Head(), 64<<20)
+		if err != nil {
+			return false, err
+		}
+		h, err := history.DecodeHead(raw)
+		if err != nil {
+			return false, err
+		}
+		txid, ok := h.TXIDAt(seq)
+		return h.Replica == m.Head.Replica && ok && txid == end.TXID && seq > h.Floor, nil
+	})
+	return err
 }
 
 // restoreHead is the part of Restore over the head of the replica at path
