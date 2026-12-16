@@ -383,6 +383,10 @@ func TestGone(t *testing.T) {
 		if !errors.Is(err, s3.ErrNotFound) {
 			t.Fatalf("restore with a file gone: %v", err)
 		}
+		// The head names the file all along.
+		if strings.Contains(err.Error(), "no longer named") {
+			t.Errorf("the error says the head no longer named a file: %v", err)
+		}
 		if e.attempts != 1+maxAgain {
 			t.Errorf("%d attempts, want %d", e.attempts, 1+maxAgain)
 		}

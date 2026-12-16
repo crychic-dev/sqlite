@@ -263,7 +263,7 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 			last = fmt.Errorf("%w, and %w", last, err)
 		}
 	}
-	return nil, m, fmt.Errorf("restore: each of %d attempts read an object the head then no longer named: %w", 1+maxAgain, last)
+	return nil, m, fmt.Errorf("restore: gave up after %d attempts, each begun again on an object gone or a head that moved on, the last with: %w", 1+maxAgain, last)
 }
 
 // read is a file of the version a restore planned from that it read: a
