@@ -854,3 +854,26 @@ func TestAttemptsDroppedAfterLaterConfirm(t *testing.T) {
 		t.Fatalf("the state file: base %+v end %d, want version %d end 2", s.Base, s.End, c.Base().Head.Version)
 	}
 }
+
+// A version that keeps the manifest takes files off by its delta: a file
+// of the manifest it puts in Gone, and one the version before named in
+// Recent that it drops. Both are removed, the file it still names is not.
+func TestRemovedKeysDelta(t *testing.T) {
+	file := func(lo, hi uint64) history.File {
+		return history.File{Epoch: 1, Level: history.L1, Min: lo, Max: hi, N: hi}
+	}
+	a, b, c := file(2, 4), file(5, 7), file(8, 9)
+	base := history.Meta{Head: history.Head{Manifest: &history.ManifestRef{Epoch: 1, N: 1}},
+		Manifest: history.Manifest{Files: []history.File{a, b}}}
+	prev := base.WithFiles([]history.File{a, b, c})
+	next := base.WithFiles([]history.File{a})
+	if len(prev.Head.Recent) != 1 || len(next.Head.Gone) != 1 {
+		t.Fatalf("the delta before %v, after %v", prev.Head.Recent, next.Head.Gone)
+	}
+	got := removedKeys(prev, next)
+	want := []history.Key{b.Key(), c.Key()}
+	slices.SortFunc(got, func(x, y history.Key) int { return int(x.Min) - int(y.Min) })
+	if !slices.Equal(got, want) {
+		t.Fatalf("removed %v, want %v", got, want)
+	}
+}
