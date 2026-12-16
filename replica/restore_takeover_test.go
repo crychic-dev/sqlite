@@ -223,9 +223,11 @@ func TestRestoreNoHead(t *testing.T) {
 }
 
 // What this disk staged and did not upload is moved aside before Restore
-// puts the database in place, and never uploaded: it is of the database
-// Restore replaced (design 5.6, step 3).
+// with TakeOver writes the head, and never uploaded: it is of the database
+// Restore replaced. A takeover that fails after its head one leaves it
+// aside, and Restore run again goes on.
 func TestRestoreMovesStageBeforeTakeover(t *testing.T) {
+	ctx := context.Background()
 	cfg, cnt := countingStore(t, testConfig(t))
 	name := filepath.Join(t.TempDir(), "app.db")
 	setUp(t, name)
@@ -241,10 +243,32 @@ func TestRestoreMovesStageBeforeTakeover(t *testing.T) {
 		t.Fatalf("the staged file after the end: %v", err)
 	}
 	cnt.down.Store(0)
+	// Another machine takes the replica over, and this one takes it back.
+	if _, err := Restore(ctx, filepath.Join(t.TempDir(), "app.db"), cfg.store(), TakeOver()); err != nil {
+		t.Fatal(err)
+	}
 	moveDBAside(t, name)
-	p, err := Restore(context.Background(), name, cfg.store())
+	var heads atomic.Int32
+	hook := func(key string) {
+		if strings.HasSuffix(key, "/head") && heads.Add(1) == 1 {
+			// The head one of the takeover: the store is down after it.
+			cnt.down.Store(1)
+		}
+	}
+	cnt.put.Store(&hook)
+	_, err := Restore(ctx, name, cfg.store(), TakeOver())
+	cnt.put.Store(nil)
+	cnt.down.Store(0)
+	var se *StartError
+	if !errors.As(err, &se) || se.Fenced != HeadWritten {
+		t.Fatalf("Restore with the store down after the head one: %v, want a StartError, head written", err)
+	}
+	if _, err := os.Stat(stagedName(name, end+1)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the staged file after the end is still staged after the head one: %v", err)
+	}
+	p, err := Restore(ctx, name, cfg.store())
 	if err != nil || p.TXID != end {
-		t.Fatalf("Restore: %+v %v, want TXID %d", p, err, end)
+		t.Fatalf("Restore again: %+v %v, want TXID %d", p, err, end)
 	}
 	if files := asideFiles(t, name); !slices.Contains(files, staged) {
 		t.Fatalf("aside %v, want %s", files, staged)
