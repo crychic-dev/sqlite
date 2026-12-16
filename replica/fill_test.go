@@ -30,7 +30,7 @@ func bigHistory(t *testing.T, cfg config) string {
 }
 
 // A new machine whose Start with RestoreIfEmpty is killed as it copies the
-// replica into its empty database (design 5.4): the copy is one
+// replica into its empty database: the copy is one
 // transaction, which the kill rolls back. The database is still empty, and
 // the next Start fills it, with no person and no full copy.
 func TestFillKilledDuringCopyRestarts(t *testing.T) {
@@ -68,8 +68,8 @@ func TestFillKilledDuringCopyRestarts(t *testing.T) {
 }
 
 // A new machine whose Start with RestoreIfEmpty is killed once the copy
-// into its empty database committed, before page 1 is staged (design
-// 5.4): the database is no longer empty, and is not the end of the replica
+// into its empty database committed, before page 1 is staged: the
+// database is no longer empty, and is not the end of the replica
 // (SQLite gave page 1 the counters of the database). Nothing proves it
 // goes on from the end, the mark of the fill neither: the next Start makes
 // a full copy, with no person, and the replica holds the database.

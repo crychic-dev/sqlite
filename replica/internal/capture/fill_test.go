@@ -227,8 +227,8 @@ func userVersion(t *testing.T, name string) (v int, tables int) {
 }
 
 // A fill checks, under SQLite's write lock of the database it copies into,
-// that the WAL still ends where the read of the start found it (design
-// 5.3, S10): a commit since then that leaves the database empty, a
+// that the WAL still ends where the read of the start found it: a
+// commit since then that leaves the database empty, a
 // PRAGMA user_version, is not copied over. One of this process after the
 // attach, one of another process after the driver's write lock and before
 // the copy, and one of another process that checkpointed TRUNCATE twice,

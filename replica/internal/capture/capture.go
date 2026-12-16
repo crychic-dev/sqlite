@@ -1102,8 +1102,8 @@ func (c *Capturer) fill(ctx context.Context, p Plan) error {
 	return c.pinStart()
 }
 
-// copyIn is the copy of fill, under the driver's write lock (design 5.3,
-// S10). It copies on a connection of its own: the one of the start holds
+// copyIn is the copy of fill, under the driver's write lock. It copies
+// on a connection of its own: the one of the start holds
 // its read until the copy holds SQLite's write lock of the database. The
 // check is made there, under that lock, which keeps every other connection
 // from a commit: the database is still empty, and the WAL ends where the

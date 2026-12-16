@@ -376,7 +376,7 @@ func TestRestoreFileRefusesTakeOver(t *testing.T) {
 }
 
 // Restore with TakeOver on a new machine while the machine that writes
-// the replica uploads (design 5.6, step 4): an object it makes after the
+// the replica uploads: an object it makes after the
 // tail Restore read is adopted at the fence, and Restore goes on, with it
 // in the state it restores. A head the writer moves on as the head one is
 // sent starts the takeover over from the head. Neither touches the path of
@@ -456,7 +456,7 @@ func TestRestoreTakeOverAdopts(t *testing.T) {
 	}
 }
 
-// Restore with TakeOver on a new machine, killed on its way (design 5.6):
+// Restore with TakeOver on a new machine, killed on its way:
 // before the head two, before the database is in place, and once the
 // database has its name and the restore its temporary one still. Each
 // time the writer before is fenced, and what is run next goes on with no

@@ -682,7 +682,7 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 		return errWrittenBefore(r.name)
 	case errors.Is(err, capture.ErrNotEmpty), errors.Is(err, capture.ErrChanged):
 		// Written to, or checkpointed, while the replica was restored for
-		// it (design 5.3, S10).
+		// it.
 		return fmt.Errorf("replica: %s changed while %s was restored for it (a program wrote to it, or checkpointed it): the restore was not copied over it. To have the database of the replica, stop the programs that open %s, move it with its -wal and -shm aside, and start again. Started again as it is, a database that holds data becomes the newest state of the replica, as a full copy: %w", r.name, r.store.URL, r.name, err)
 	case errors.As(err, &pse):
 		return pageSizeError(r.name, pse.Fill, pse.Database)
@@ -1429,7 +1429,7 @@ func lossOf(l capture.Loss) Loss {
 // twoNames is the error of Start on the database name, whose file fi has n
 // names (hard links): it lists the other names in the folder of name. A
 // Restore killed after it linked the database to its name leaves the file
-// of the restore under its temporary name there (design 6.9).
+// of the restore under its temporary name there.
 func twoNames(name string, fi os.FileInfo, n uint64) error {
 	var others []string
 	dir := filepath.Dir(name)
