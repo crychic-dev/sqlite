@@ -127,12 +127,13 @@ func TestStartFillConflictingStaged(t *testing.T) {
 		t.Fatalf("the staged file of a: %v", err)
 	}
 	// b goes on from the image, and its PUT of the next TXID lands in the
-	// tail after its head.
-	cfgB, cntB := countingStore(t, base)
-	rb := newReplica(t, b, cfgB)
-	cntB.down.Store(1)
+	// tail after its head. It goes through the store of a: the image holds
+	// the state file of a, which names the URL of that store, and a store
+	// of its own on MinIO is another proxy at another URL.
+	rb := newReplica(t, b, cfgA)
+	cntA.down.Store(1)
 	run(t, rb.db, "INSERT INTO t VALUES (2)")
-	failClose(t, cntB, rb)
+	failClose(t, cntA, rb)
 	theirs, err := os.ReadFile(stagedName(b, end+1))
 	if err != nil {
 		t.Fatalf("the staged file of b: %v", err)
