@@ -8,6 +8,7 @@ package replica
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -76,47 +77,73 @@ func TestForkAfterNormalPowerLoss(t *testing.T) {
 	}
 }
 
-// A machine stopped once the head named its full copy (db.Close writes
-// the head), and another took over: the fork point is the full copy, which
-// restores as the database it copied.
+// A machine's full copy counts, and another takes over. When the machine
+// stopped once the head named the full copy (db.Close writes the head),
+// the fork point is the full copy, which restores as the database it
+// copied. When it crashed before a head named it, its disk keeps the end
+// of the last head it wrote, before the full copy: the fork point is a
+// lower bound there, which the replica restores.
 func TestForkAfterFullCopyCrash(t *testing.T) {
-	cfg := testConfig(t)
-	name := filepath.Join(t.TempDir(), "app.db")
-	setUp(t, name)
-	r := newReplica(t, name, cfg)
-	run(t, r.db, "INSERT INTO t VALUES (1)")
-	syncNow(t, r)
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	putBack := saveDB(t, name)
-	r = newReplica(t, name, cfg)
-	run(t, r.db, "INSERT INTO t VALUES (2)")
-	syncNow(t, r)
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	putBack()
-	r = newReplica(t, name, cfg)
-	syncNow(t, r)
-	full, want := r.Status().Uploaded, dump(t, name)
-	if err := r.Close(); err != nil {
-		t.Fatal(err)
-	}
-	// The disk as it was then.
-	img := t.TempDir()
-	copyDir(t, img, filepath.Dir(name))
-	newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(RestoreIfEmpty()))
-	_, err := New(context.Background(), filepath.Join(img, "app.db"), cfg)
-	var ow *OtherWriterError
-	if !errors.As(err, &ow) || ow.Fork == nil {
-		t.Fatalf("Start of the crashed disk: %v, want ErrOtherWriter with a fork point", err)
-	}
-	if f := *ow.Fork; f.TXID != full || f.LowerBound || f.BeforeOldest {
-		t.Fatalf("fork point %v, want the full copy at TXID %d", f, full)
-	}
-	if out, got := restoreTo(t, cfg, restoreAt{TXID: full}); got != full || dump(t, out) != want {
-		t.Fatal("the fork point does not restore as the full copy")
+	for _, crash := range []bool{false, true} {
+		t.Run(fmt.Sprintf("crash=%v", crash), func(t *testing.T) {
+			cfg := testConfig(t)
+			name := filepath.Join(t.TempDir(), "app.db")
+			setUp(t, name)
+			r := newReplica(t, name, cfg)
+			run(t, r.db, "INSERT INTO t VALUES (1)")
+			syncNow(t, r)
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			putBack := saveDB(t, name)
+			r = newReplica(t, name, cfg)
+			run(t, r.db, "INSERT INTO t VALUES (2)")
+			syncNow(t, r)
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			putBack()
+			r = newReplica(t, name, cfg)
+			syncNow(t, r)
+			full, want := r.Status().Uploaded, dump(t, name)
+			named := head(t, cfg).End.TXID
+			img := t.TempDir()
+			if crash {
+				if named >= full {
+					t.Fatalf("the head ends at TXID %d, the full copy is at %d: it names it", named, full)
+				}
+				// The crash: the disk as it was right then.
+				copyDir(t, img, filepath.Dir(name))
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !crash {
+				copyDir(t, img, filepath.Dir(name))
+			}
+			newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(RestoreIfEmpty()))
+			_, err := New(context.Background(), filepath.Join(img, "app.db"), cfg)
+			var ow *OtherWriterError
+			if !errors.As(err, &ow) || ow.Fork == nil {
+				t.Fatalf("Start of the disk: %v, want ErrOtherWriter with a fork point", err)
+			}
+			f := *ow.Fork
+			switch {
+			case !crash && (f.TXID != full || f.LowerBound || f.BeforeOldest):
+				t.Fatalf("fork point %+v, want the full copy at TXID %d", f, full)
+			case crash && (f.TXID != named || !f.LowerBound || f.BeforeOldest):
+				t.Fatalf("fork point %+v, want a lower bound at TXID %d, the end of the last head written", f, named)
+			}
+			if crash {
+				if _, got := restoreTo(t, cfg, restoreAt{TXID: named}); got != named {
+					t.Fatalf("the lower bound restores TXID %d, want %d", got, named)
+				}
+				return
+			}
+			if out, got := restoreTo(t, cfg, restoreAt{TXID: full}); got != full || dump(t, out) != want {
+				t.Fatal("the fork point does not restore as the full copy")
+			}
+		})
 	}
 }
 

@@ -207,29 +207,51 @@ func TestSyncNoHeadWrites(t *testing.T) {
 }
 
 // Only a read of the head sent after the PUT of an object counts it: with
-// every check read failing, a Sync never returns nil, Latest does not
-// move, and a head the commit path could write never stands in for the
-// check.
+// every check read failing, a Sync never returns nil and Latest does not
+// move. A write of the head is due after each object, and none is sent
+// for it: the write the commit path would make never stands in for the
+// check. Once a check read goes through, the object counts, and the write
+// of the head follows a check read.
 func TestHeadWriteDoesNotCount(t *testing.T) {
+	defer setTail(t, 1, 1<<20)()
 	cfg, s := recordingStore(t, testConfig(t))
 	cfg.manual = true
 	name := filepath.Join(t.TempDir(), "x.db")
 	r := newReplica(t, name, cfg)
 	run(t, r.db, "CREATE TABLE t(x)")
 	syncNow(t, r)
-	latest := r.Status().Uploaded
+	latest, before := r.Status().Uploaded, head(t, cfg)
+	if before.End.TXID != latest {
+		t.Fatalf("the head ends at TXID %d, the last counted is %d: no write after each object", before.End.TXID, latest)
+	}
 	s.set(func() error { return down503("GET") }, nil)
 	run(t, r.db, "INSERT INTO t VALUES (1)")
+	s.take()
 	for range 3 {
 		if err := r.Sync(context.Background()); err == nil {
 			t.Fatal("Sync returned nil with every check read failing")
 		}
 	}
+	if reqs := s.take(); slices.Contains(reqs, "PUT head") {
+		t.Fatalf("a write of the head went with the check read failing: %q", reqs)
+	}
 	if got := r.Status().Uploaded; got != latest {
 		t.Fatalf("Latest moved from TXID %d to %d with no check read", latest, got)
 	}
+	if h := head(t, cfg); h.Version != before.Version {
+		t.Fatalf("the head moved from version %d to %d with no check read", before.Version, h.Version)
+	}
 	s.set(nil, nil)
 	syncNow(t, r)
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	reqs := s.take()
+	if c, w := slices.Index(reqs, "GET-IF-NONE-MATCH head"), slices.Index(reqs, "PUT head"); c < 0 || w < c {
+		t.Fatalf("the Syncs after sent %q, want a check read, then the write of the head", reqs)
+	}
+	if h := head(t, cfg); h.End.TXID != r.Status().Uploaded {
+		t.Fatalf("the head ends at TXID %d, the last counted is %d", h.End.TXID, r.Status().Uploaded)
+	}
 	sameAs(t, cfg, name)
 }
 
@@ -351,8 +373,10 @@ func TestHeadRefusedInStatus(t *testing.T) {
 
 // Writes of the head that fail do not hold the commits back: each object
 // counts by its check read, the tail grows past the length at which the
-// head is written, and a restore reads it all. db.Close writes the head
-// once the store takes it.
+// head is written, and a restore reads it all. A failed write does not end
+// the round: a backlog with a write of the head after each object, each
+// refused, goes up in one Sync. db.Close writes the head once the store
+// takes it.
 func TestHeadFailsTailGrows(t *testing.T) {
 	defer setTail(t, 4, 1<<20)()
 	cfg, s := recordingStore(t, testConfig(t))
@@ -376,10 +400,25 @@ func TestHeadFailsTailGrows(t *testing.T) {
 	if refused.Load() == 0 {
 		t.Fatal("no write of the head was tried with 11 objects past the head")
 	}
+	tailWrite = 1
+	for i := range 2 * notConfirmedTries {
+		run(t, r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", 100+i))
+		if err := r.c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tried := refused.Load()
+	syncNow(t, r)
+	if n := refused.Load() - tried; n < 2*notConfirmedTries {
+		t.Fatalf("%d writes of the head tried for a backlog of %d objects, one after each", n, 2*notConfirmedTries)
+	}
 	if h := head(t, cfg); h.Version != before.Version {
 		t.Fatalf("the head moved to version %d with every write refused", h.Version)
 	}
 	staged := r.Status().Staged
+	if got := r.Status().Uploaded; got != staged {
+		t.Fatalf("Latest is TXID %d after the backlog, staged %d", got, staged)
+	}
 	if got := sameAs(t, cfg, name); got != staged {
 		t.Fatalf("the replica restores TXID %d, staged %d", got, staged)
 	}
@@ -839,7 +878,9 @@ func TestBigIncrementalUpload(t *testing.T) {
 // A writer frozen with a backlog across a takeover and a sweep that took
 // the fence at its next log key away: its PUT there lands, the check read
 // after it finds the head of the other machine, and it stops. It counts
-// nothing, and puts nothing after that key.
+// nothing, and puts nothing after that key. The fork point it gives is its
+// last object counted, which the head it wrote does not name, exactly: the
+// other machine's start is there.
 func TestBacklogFrozenAcrossGC(t *testing.T) {
 	ctx := context.Background()
 	plain := testConfig(t)
@@ -850,6 +891,9 @@ func TestBacklogFrozenAcrossGC(t *testing.T) {
 	run(t, a.db, "CREATE TABLE t(x)")
 	syncNow(t, a)
 	latest, next := a.Status().Uploaded, a.last.Seq+1
+	if h := head(t, cfg); h.End.TXID >= latest {
+		t.Fatalf("the head ends at TXID %d, the last counted is %d", h.End.TXID, latest)
+	}
 	cnt.down.Store(1)
 	for i := range 3 {
 		run(t, a.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
@@ -883,8 +927,12 @@ func TestBacklogFrozenAcrossGC(t *testing.T) {
 	cnt.put.Store(&hook)
 	err = a.Sync(ctx)
 	cnt.put.Store(nil)
-	if !errors.Is(err, ErrTakenOver) {
-		t.Fatalf("Sync after a takeover and a sweep: %v, want ErrTakenOver", err)
+	var to *TakenOverError
+	if !errors.As(err, &to) {
+		t.Fatalf("Sync after a takeover and a sweep: %v, want a TakenOverError", err)
+	}
+	if f := to.Fork; f.TXID != latest || f.LowerBound {
+		t.Fatalf("the fork point is %+v, want TXID %d exactly", f, latest)
 	}
 	if n := puts.Load(); n != 1 {
 		t.Fatalf("%d PUTs of the log after the takeover, want 1", n)
@@ -905,8 +953,9 @@ func TestBacklogFrozenAcrossGC(t *testing.T) {
 // it is one history, and the writer counts it. Where the twin put another,
 // the writer stops at the 412. Where the twin's object went in a sweep
 // after the twin moved the head on, the writer's PUT lands, its check read
-// finds a head it did not write, and it stops. A writer that stops counts
-// nothing, and puts nothing after the key.
+// finds a head it did not write, and it stops. The writer has a backlog
+// after the key: one that stops counts nothing, and puts nothing after the
+// key, and one that counts the twin's object goes on with the backlog.
 func TestTwinBacklogAcrossGC(t *testing.T) {
 	for _, twin := range []string{"same file", "other file", "other file swept"} {
 		t.Run(twin, func(t *testing.T) {
@@ -920,11 +969,16 @@ func TestTwinBacklogAcrossGC(t *testing.T) {
 			syncNow(t, r)
 			writeHeadNow(t, r)
 			latest, seq := r.Status().Uploaded, r.last.Seq+1
-			run(t, r.db, "INSERT INTO t VALUES (1)")
-			if err := r.c.Sync(ctx); err != nil {
-				t.Fatal(err)
+			for i := range 3 {
+				run(t, r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+				if err := r.c.Sync(ctx); err != nil {
+					t.Fatal(err)
+				}
 			}
-			txid := r.Status().Staged
+			txid, last := latest+1, r.Status().Staged
+			if last != txid+2 {
+				t.Fatalf("staged TXIDs %d to %d, want 3", txid, last)
+			}
 			c, _, err := plain.store().open()
 			if err != nil {
 				t.Fatal(err)
@@ -956,18 +1010,21 @@ func TestTwinBacklogAcrossGC(t *testing.T) {
 			cnt.put.Store(&hook)
 			err = r.Sync(ctx)
 			cnt.put.Store(nil)
-			if n := puts.Load(); n != 1 {
-				t.Fatalf("%d PUTs of the log, want 1", n)
-			}
 			if twin == "same file" {
 				if err != nil {
 					t.Fatalf("Sync over the same file put by the twin: %v", err)
 				}
-				if got := r.Status().Uploaded; got != txid {
-					t.Fatalf("Latest is TXID %d, want %d", got, txid)
+				if n := puts.Load(); n != 3 {
+					t.Fatalf("%d PUTs of the log, want 3", n)
+				}
+				if got := r.Status().Uploaded; got != last {
+					t.Fatalf("Latest is TXID %d, want %d", got, last)
 				}
 				sameAs(t, cfg, name)
 				return
+			}
+			if n := puts.Load(); n != 1 {
+				t.Fatalf("%d PUTs of the log, want 1", n)
 			}
 			if !errors.Is(err, ErrTakenOver) {
 				t.Fatalf("Sync over the twin: %v, want ErrTakenOver", err)
