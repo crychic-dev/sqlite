@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/liustack/sqlite/replica/internal/capture"
@@ -99,13 +100,15 @@ func headKey(t *testing.T, cfg config) string {
 	return history.Layout{Path: path}.Head()
 }
 
-// An empty database whose staging holds a write of the replica that is
-// not the one in the tail (another branch, from the disk an image of this
-// one went on with): the disk does not hold the tail (E), so with the
-// option for an empty database the start takes the replica over (table
-// two, row 6). The fill restores the end of its head two, which took the
-// tail in from the log, and uploads nothing of the staging: the file of
-// the other branch goes aside.
+// An empty database whose staging holds a write that is not the one in
+// the tail of its own head (a late PUT of the disk this one is an image
+// of, which went on along another branch): the head is the one this disk
+// wrote, but the disk does not hold the tail, so with the option for an
+// empty database the start takes the replica over, on its own head. A
+// takeover moves the file of the other branch aside before its head one:
+// a start that fails after the head one leaves it there. The fill
+// restores the end of its head two, which took the tail in from the log,
+// and uploads nothing of the staging.
 func TestStartFillConflictingStaged(t *testing.T) {
 	base := testConfig(t)
 	cfgA, cntA := countingStore(t, base)
@@ -122,45 +125,64 @@ func TestStartFillConflictingStaged(t *testing.T) {
 	cntA.down.Store(1)
 	run(t, ra.db, "INSERT INTO t VALUES (3)")
 	failClose(t, cntA, ra)
-	mine, err := os.ReadFile(stagedName(a, end+1))
+	theirs, err := os.ReadFile(stagedName(a, end+1))
 	if err != nil {
 		t.Fatalf("the staged file of a: %v", err)
 	}
-	// b goes on from the image, and its PUT of the next TXID lands in the
-	// tail after its head. It goes through the store of a: the image holds
-	// the state file of a, which names the URL of that store, and a store
-	// of its own on MinIO is another proxy at another URL.
+	want := dump(t, a)
+	// b goes on from the image: its start writes the head, and it stages a
+	// write of its own it does not upload. It goes through the store of a:
+	// the image holds the state file of a, which names the URL of that
+	// store, and a store of its own on MinIO is another proxy at another
+	// URL.
 	rb := newReplica(t, b, cfgA)
 	cntA.down.Store(1)
 	run(t, rb.db, "INSERT INTO t VALUES (2)")
 	failClose(t, cntA, rb)
-	theirs, err := os.ReadFile(stagedName(b, end+1))
+	mine, err := os.ReadFile(stagedName(b, end+1))
 	if err != nil {
 		t.Fatalf("the staged file of b: %v", err)
 	}
+	// The write of a lands in the tail after the head of b.
 	putTail(t, base, theirs)
-	want := dump(t, b)
-	// a loses its database, not its staging.
+	// b loses its database, not its staging.
 	for _, s := range []string{"", "-wal", "-shm"} {
-		if err := os.Remove(a + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(b + s); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
 		}
 	}
-	ra = newReplica(t, a, cfgA.with(RestoreIfEmpty()))
-	if got := ra.Status().Latest.TXID; got != end+1 {
+	var logs atomic.Bool
+	hook := func(key string) {
+		if strings.Contains(key, "/log/") && logs.CompareAndSwap(false, true) {
+			// The fence of the takeover: the store is down after it.
+			cntA.down.Store(1)
+		}
+	}
+	cntA.put.Store(&hook)
+	_, err = startReplica(context.Background(), b, cfgA.with(RestoreIfEmpty()))
+	cntA.put.Store(nil)
+	cntA.down.Store(0)
+	if err == nil || !logs.Load() {
+		t.Fatalf("the start with the store down after the fence: %v, fence put %v", err, logs.Load())
+	}
+	if _, err := os.Stat(stagedName(b, end+1)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the staged file of b is still staged after a takeover failed past its head one: %v", err)
+	}
+	rb = newReplica(t, b, cfgA.with(RestoreIfEmpty()))
+	if got := rb.Status().Latest.TXID; got != end+1 {
 		t.Fatalf("the replica ends at TXID %d, want %d", got, end+1)
 	}
-	if err := ra.Close(); err != nil {
+	if err := rb.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := dump(t, a); got != want {
-		t.Fatalf("a holds\n%s\nwant the state of b\n%s", got, want)
+	if got := dump(t, b); got != want {
+		t.Fatalf("b holds\n%s\nwant the state of a\n%s", got, want)
 	}
-	if _, err := os.Stat(stagedName(a, end+1)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the staged file of a is still staged: %v", err)
+	if _, err := os.Stat(stagedName(b, end+1)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the staged file of b is still staged: %v", err)
 	}
-	if !slices.Contains(asideFiles(t, a), capture.FileName(end+1, end+1)) {
-		t.Fatalf("aside: %v, want the staged file of a", asideFiles(t, a))
+	if !slices.Contains(asideFiles(t, b), capture.FileName(end+1, end+1)) {
+		t.Fatalf("aside: %v, want the staged file of b", asideFiles(t, b))
 	}
 	sum := sha256.Sum256(mine)
 	c, _, err := base.store().open()
@@ -169,7 +191,7 @@ func TestStartFillConflictingStaged(t *testing.T) {
 	}
 	for _, k := range keys(t, base) {
 		if body, _, err := c.GetObject(context.Background(), k, 64<<20); err == nil && sha256.Sum256(body) == sum {
-			t.Fatalf("the staged file of a went up at %s", k)
+			t.Fatalf("the staged file of b went up at %s", k)
 		}
 	}
 }
