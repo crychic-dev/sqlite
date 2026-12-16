@@ -1399,6 +1399,7 @@ func (c *Capturer) Path() string { return c.path }
 // and only checkpoints, until nothing staged is pending.
 func (c *Capturer) step() error {
 	// The writers may wait for the next step.
+	defer c.gaveUp.Store(false)
 	if vfs.WALStopped(c.path) {
 		// The cut, when the process is alone, is made as the sync fails:
 		// it is checked before the connections close and the WAL opens.
