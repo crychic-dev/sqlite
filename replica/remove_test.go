@@ -969,3 +969,33 @@ func TestRemoveLocalNoDbMovesAside(t *testing.T) {
 		t.Fatalf("left at the path: %v", left)
 	}
 }
+
+// RemoveLocal killed once it judged the database one the replica holds and
+// wrote its note, before it removed anything: run again, it moves every
+// file aside, as its note says, and judges nothing again. It removes
+// nothing and needs no store.
+func TestRemoveLocalIntentOnlyMoves(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name, staged := removable(t, cfg)
+	want := dump(t, name)
+	opened := sqliteName(t, name)
+	dir := opened + ".removed-killed"
+	if err := writeIntent(opened, dir); err != nil {
+		t.Fatal(err)
+	}
+	cnt.down.Store(1)
+	defer cnt.down.Store(0)
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo != dir || rm.Why == nil {
+		t.Fatalf("RemoveLocal after the kill: %+v %v, want every file moved into %s", rm, err, dir)
+	}
+	if got := dump(t, filepath.Join(dir, filepath.Base(name))); got != want {
+		t.Fatalf("the database moved aside\n%s\nwant\n%s", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, filepath.Base(name)+"-replica", "stage", filepath.Base(staged))); err != nil {
+		t.Fatalf("the staged file moved aside: %v", err)
+	}
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left at the path: %v", left)
+	}
+}
