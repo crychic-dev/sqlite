@@ -320,7 +320,9 @@ func TestFloorAfterUnsyncedDeletes(t *testing.T) {
 	}}
 	m := newMaintained(t, cfg)
 	mu.Lock()
-	stage = capture.StageDir(m.name)
+	// The folder as the capturer names it in its changes: the path of the
+	// database resolved, which on darwin is not the one t.TempDir gives.
+	stage = m.r.c.Dir()
 	mu.Unlock()
 	// Busy, then idle: no new staged file syncs the folder between the
 	// removals a confirmed head makes and the next version.
