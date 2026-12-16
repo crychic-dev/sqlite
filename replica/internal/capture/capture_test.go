@@ -2643,3 +2643,144 @@ func TestDamagedReportsGeneration(t *testing.T) {
 		t.Fatalf("a cut after Damaged: %+v, want generation 1 of replica %x", c.cutLost, c.replica)
 	}
 }
+
+// A full copy read while a writer commits all along is a state the
+// database had: it is read in one read transaction. The copy restored
+// alone passes integrity_check and holds what one commit left: rows 1 to
+// 300+v, each of version v.
+func TestFullCopyIsSnapshot(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(i INTEGER PRIMARY KEY, v INTEGER, b BLOB)")
+	// The rows spread over some hundred pages, and each commit changes
+	// every one: version v of each row, and one row more.
+	run(t, db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 300) "+
+		"INSERT INTO t SELECT i, 0, printf('%0900d', i) FROM n")
+	step(t, c)
+	stop := make(chan struct{})
+	var commits atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		for v := 1; ; v++ {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := commitVersion(db, v); err != nil {
+				done <- err
+				return
+			}
+			commits.Add(1)
+		}
+	}()
+	for range 10 {
+		was := commits.Load()
+		c.mu.Lock()
+		err := c.fullCopy(errors.New("a full copy for the test"))
+		c.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commits.Load() == was {
+			t.Log("no commit during the copy")
+		}
+		files, err := c.StagedFiles()
+		if err != nil {
+			t.Fatal(err)
+		}
+		full := files[len(files)-1]
+		if !full.Header.Full {
+			t.Fatal("the last staged file is not a full copy")
+		}
+		checkCopy(t, full)
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d commits", commits.Load())
+	step(t, c)
+	sameAs(t, c, name)
+}
+
+// commitVersion sets every row of t to version v and adds row 300+v, in
+// one commit.
+func commitVersion(db *sql.DB, v int) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE t SET v = ?", v); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT INTO t VALUES (?, ?, printf('%0900d', ?))", 300+v, v, 300+v); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// checkCopy restores the full file f alone, and checks it is a database
+// the writer of TestFullCopyIsSnapshot left.
+func checkCopy(t *testing.T, f StagedFile) {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "copy.db")
+	o, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(f.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	dec, err := lsr.NewDecoder(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		p, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.WriteAt(p.Data, int64(p.Pgno-1)*int64(f.Header.PageSize)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := o.Truncate(int64(f.Header.Pages) * int64(f.Header.PageSize)); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileState(t, o, f.Header.PageSize); got != f.Post {
+		t.Fatalf("TXID %d: the copy restores to %v, its header says %v", f.TXID(), got, f.Post)
+	}
+	o.Close()
+	conn, err := csqlite.Open(out, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, q := range []struct{ sql, want string }{
+		{"PRAGMA integrity_check", "ok"},
+		{"SELECT count(*) = max(i) AND min(i) = 1 AND count(DISTINCT v) = 1 AND max(i) = 300 + max(v) FROM t", "1"},
+		{"SELECT count(*) FROM t WHERE b != printf('%0900d', i)", "0"},
+	} {
+		s, _, err := conn.Prepare(q.sql)
+		if err != nil {
+			t.Fatalf("TXID %d: %s: %v", f.TXID(), q.sql, err)
+		}
+		row, err := s.Step()
+		var got string
+		if err == nil && row {
+			got, err = s.ColumnText(0)
+		}
+		s.Finalize()
+		if err != nil || got != q.want {
+			t.Fatalf("TXID %d: %s gives %q (%v), want %q", f.TXID(), q.sql, got, err, q.want)
+		}
+	}
+}
