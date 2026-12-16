@@ -266,8 +266,8 @@ Measured with `TestLostOnKill` ([bench/README.md](../bench/README.md)): a proces
 
 | Writes a second | Kills | Acknowledged writes missing | Newest write in the replica, before the kill | Restore |
 | --: | --: | --: | --: | --: |
-| 100 | 10 | 46 to 139 | 0.48 to 1.41 s, mean 1.01, 9 of 10 under 1.3 | 1.0 to 1.4 s |
-| 1,000 | 10 | 605 to 1,529 | 0.61 to 1.54 s, mean 0.97, 9 of 10 under 1.5 | 1.0 to 1.3 s |
+| 100 | 10 | 32 to 111 | 0.33 to 1.13 s, mean 0.80, all 10 under 1.2 | 1.2 to 1.5 s |
+| 1,000 | 10 | 331 to 1,055 | 0.34 to 1.07 s, mean 0.69, all 10 under 1.1 | 1.2 to 1.6 s |
 
 The one-second window holds only while uploads keep up with writes: at 1,000 small rows a second, the WAL grows by about 0.1 MB/s. At full speed, 64 goroutines write 30 to 40 MB/s. When the link to the store carries less than the WAL grows, what waits for upload keeps growing, and a lost machine loses all of it.
 
