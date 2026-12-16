@@ -450,13 +450,19 @@ func TestStatsMemory(t *testing.T) {
 	if m.InUseBytes <= 0 || m.HighWaterBytes < m.InUseBytes || m.HighWaterBytes < 1000000 {
 		t.Fatalf("memory %+v, after a row of a megabyte", m)
 	}
-	// A large block SQLite frees leaves InUseBytes, not HighWaterBytes. It
-	// takes SQLite past the most it held before, whatever ran before.
-	big := max(16<<20, m.HighWaterBytes-m.InUseBytes+(1<<20))
+	// A large block SQLite frees leaves InUseBytes, not HighWaterBytes. The
+	// blob alone is more than the most SQLite held before. The heap gives
+	// spans back on timers (an arena no connection used for a second, spans
+	// a class kept and did not need), the tests before leave such spans,
+	// and they may go back between the two reports, so what is mapped
+	// beside the blob is not known here. That the mark counts the block on
+	// top of it is TestMemoryHighWater of internal/csqlite, where no timer
+	// comes.
+	big := max(16<<20, m.HighWaterBytes+(1<<20))
 	mExec(t, db, `SELECT length(randomblob(?))`, big)
 	after := Stats().Memory
-	if after.HighWaterBytes < m.InUseBytes+big {
-		t.Errorf("the most SQLite held is %d, it held %d and then a blob of %d", after.HighWaterBytes, m.InUseBytes, big)
+	if after.HighWaterBytes < big {
+		t.Errorf("the most SQLite held is %d, it held at most %d and then a blob of %d", after.HighWaterBytes, m.HighWaterBytes, big)
 	}
 	if after.InUseBytes > m.InUseBytes+big/2 {
 		t.Errorf("SQLite holds %d, it held %d before a blob of %d it freed", after.InUseBytes, m.InUseBytes, big)
