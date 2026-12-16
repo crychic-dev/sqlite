@@ -6,6 +6,7 @@
 package replica
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -931,4 +932,40 @@ func TestRemoveLocalJudgesNew(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// With no database, RemoveLocal cannot tell whether the staged files hold
+// writes the replica does not: a commit staged as the store was down is
+// only there. It removes nothing, and moves the staging folder aside.
+func TestRemoveLocalNoDbMovesAside(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	cnt.down.Store(1) // what follows stays staged
+	run(t, r.db, "INSERT INTO t VALUES (2)")
+	failClose(t, cnt, r)
+	unsent := filepath.Join(stageDir(name), capture.FileName(r.Status().Uploaded+1, r.Status().Uploaded+1))
+	want, err := os.ReadFile(unsent)
+	if err != nil {
+		t.Fatalf("the staged file not uploaded: %v", err)
+	}
+	for _, s := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(name + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	rm, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || rm.MovedTo == "" || rm.Why == nil {
+		t.Fatalf("RemoveLocal with no database: %+v %v, want the files moved aside", rm, err)
+	}
+	got, err := os.ReadFile(filepath.Join(rm.MovedTo, filepath.Base(name)+"-replica", "stage", filepath.Base(unsent)))
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("the staged file not uploaded, aside: %d bytes, %v", len(got), err)
+	}
+	if left := localFiles(name); len(left) != 0 {
+		t.Fatalf("left at the path: %v", left)
+	}
 }
