@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/internal/testrecord"
 )
 
 // A write transaction that keeps the driver's write lock holds off neither
@@ -161,7 +163,13 @@ func TestSnapshotBesideLongStep(t *testing.T) {
 
 // Writers whose WAL is long wait for a long step once, not at each commit.
 func TestWritersWaitOnceForStep(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "x.db")
+	dir := t.TempDir()
+	// Each commit syncs the WAL (synchronous=FULL), which a busy disk can
+	// hold for seconds: the bound is on the time the disk did not hold.
+	var rec testrecord.Record
+	rec.IO(t, dir)
+	rec.Beat(t)
+	name := filepath.Join(dir, "x.db")
 	opt := testOptions(t)
 	opt.CheckpointFrames = 4
 	c := open(t, name, opt)
@@ -170,11 +178,17 @@ func TestWritersWaitOnceForStep(t *testing.T) {
 	c.mu.Lock()
 	t.Cleanup(sync.OnceFunc(c.mu.Unlock))
 	start := time.Now()
-	for range 30 {
+	for i := range 30 {
+		from := time.Now()
 		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
+		if to := time.Now(); to.Sub(from) >= stepWait/2 {
+			rec.Add(from, to, "commit %d took %s", i, testrecord.MS(to.Sub(from)))
+		}
 	}
-	if d := time.Since(start); d > time.Second {
-		t.Fatalf("30 commits beside a long step took %v", d)
+	end := time.Now()
+	// A wait at each commit would take 30 stepWaits, one wait takes one.
+	if d, io := end.Sub(start), rec.IODuring(start, end); d-io > 10*stepWait {
+		t.Fatalf("30 commits beside a long step took %v, %v of it in calls on the files over 5ms:\n%s", d, io, rec.During(start, end))
 	}
 }
 
