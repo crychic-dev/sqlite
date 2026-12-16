@@ -7,6 +7,7 @@ package restore
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -153,14 +154,19 @@ func readHead(ctx context.Context, cfg Config) (history.Head, error) {
 // that was named.
 // So it does too when the manifest is gone or another than the head
 // names, and the head, read again, moved on: a late PUT may have made an
-// old manifest again.
+// old manifest again. The log objects it read are held to the floor of
+// the head read once they are downloaded instead (design 5.11 step 5): a
+// floor at or past one of them begins it again from that head. A tail
+// that does not follow the head is ErrBroken while the head, read again,
+// is the same version, and begins it again from the head read when not.
 func Restore(ctx context.Context, cfg Config, target Target) (*Result, error) {
 	res, _, err := restoreAgain(ctx, cfg, target)
 	return res, err
 }
 
 // restoreAgain is Restore, and the last version of the head it read, the
-// zero Meta when it read none.
+// zero Meta when it read none: with its tail taken in (history.WithTail)
+// when the restore read the tail and succeeded.
 func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, history.Meta, error) {
 	if err := cfg.check(); err != nil {
 		return nil, history.Meta{}, err
@@ -190,16 +196,42 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 			}
 			m = read
 		}
-		res, used, err := restoreMeta(ctx, cfg, m, target)
-		if err != nil && !errors.Is(err, ErrBadFile) && !errors.Is(err, ErrIntegrity) {
-			if !gone(err) {
-				return nil, m, err
+		res, used, err := restoreMeta(ctx, cfg, m, target, true)
+		var ag *againError
+		switch {
+		case errors.As(err, &ag):
+			// The head moved on as the restore read the log (design 5.11
+			// steps 2 and 5): from the version read then.
+			again, last = &ag.now, err
+			continue
+		case errors.Is(err, history.ErrTail):
+			// The tail does not follow the head: broken only while the
+			// head is the one it was read after (design 4.4).
+			now, rerr := readMetaOver(ctx, cfg, &m)
+			switch {
+			case rerr != nil && !gone(rerr) && !errors.Is(rerr, errMoved):
+				return nil, m, errors.Join(err, rerr)
+			case rerr == nil && now.Head.Replica == m.Head.Replica && now.Head.Version == m.Head.Version:
+				return nil, m, fmt.Errorf("%w: %w", headcas.ErrBroken, err)
+			case rerr == nil:
+				again = &now
 			}
 			last = err
 			continue
+		case err != nil && !errors.Is(err, ErrBadFile) && !errors.Is(err, ErrIntegrity) && (gone(err) || errors.Is(err, errMoved)):
+			last = err
+			continue
+		case err != nil && !errors.Is(err, ErrBadFile) && !errors.Is(err, ErrIntegrity) && lowest(used) == 0:
+			return nil, m, err
 		}
 		// The database the files made, or a file that is not what the
-		// head says, holds only while the head names every file read.
+		// head says, holds only while the head names every file of the
+		// manifest read. The log objects read are proven by the floor: a
+		// restore that succeeded proved them by the read of the head after
+		// the log. A failure after a read of the log is an error of the
+		// replica only while the head read again has its floor below every
+		// log key read: a key at or below the floor proves nothing, the
+		// writer may have deleted it and a late PUT made it again.
 		now, rerr := readMetaOver(ctx, cfg, &m)
 		if rerr != nil {
 			if res != nil {
@@ -212,11 +244,15 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 			continue
 		}
 		key, named := stillNamed(cfg, m, now, used)
-		switch {
+		switch low := lowest(used); {
+		case err != nil && now.Head.Replica == m.Head.Replica && low > 0 && now.Head.Floor >= low:
+			again = &now
+			last = fmt.Errorf("restore: the floor of the head moved to %d, at or past the log key %d the restore read: %w", now.Head.Floor, low, err)
+			continue
 		case named && err != nil:
 			return nil, m, err
 		case named:
-			return res, m, nil
+			return res, res.Meta, nil
 		}
 		if res != nil {
 			res.Remove()
@@ -227,41 +263,74 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 			last = fmt.Errorf("%w, and %w", last, err)
 		}
 	}
-	return nil, m, fmt.Errorf("restore: each of %d attempts read an object the head then no longer named: %w", 1+maxAgain, last)
+	return nil, m, fmt.Errorf("restore: gave up after %d attempts, each begun again on an object gone or a head that moved on, the last with: %w", 1+maxAgain, last)
 }
 
 // read is a file of the version a restore planned from that it read: a
-// file of the manifest, or the level 0 file of TXID txid of epoch.
+// file of the manifest, or the log key seq, which holds the data object of
+// TXID txid (0 for the first key of the tail, read before the restore
+// knows what it holds).
 type read struct {
-	file        *history.File
-	epoch, txid uint64
+	file      *history.File
+	seq, txid uint64
+}
+
+// lowest is the first log key of used, 0 when used holds none.
+func lowest(used []read) uint64 {
+	var low uint64
+	for _, r := range used {
+		if r.file == nil && (low == 0 || r.seq < low) {
+			low = r.seq
+		}
+	}
+	return low
 }
 
 // stillNamed says whether now, the head read again, names each file of
-// used, which a restore read of m. It gives the key of one it does not.
+// the manifest in used, which a restore read of m. It gives the key of
+// one it does not. The log keys of used are not looked at: the floor of
+// the head proves them.
 func stillNamed(cfg Config, m, now history.Meta, used []read) (string, bool) {
 	l := cfg.layout(m.Head.Replica)
 	same := now.Head.Replica == m.Head.Replica
 	for _, r := range used {
-		if f := r.file; f != nil {
-			if !same || !slices.ContainsFunc(now.Manifest.Files, func(g history.File) bool { return g.Key() == f.Key() && g.SHA256 == f.SHA256 }) {
-				return l.Key(f.Key()), false
-			}
+		f := r.file
+		if f == nil {
 			continue
 		}
-		if !same || !slices.ContainsFunc(now.Head.Runs, func(run history.Run) bool {
-			return run.Epoch == r.epoch && run.Lo <= r.txid && r.txid <= run.Hi
-		}) {
-			return l.L0(r.epoch, r.txid), false
+		if !same || !slices.ContainsFunc(now.Files(), func(g history.File) bool { return g.Key() == f.Key() && g.SHA256 == f.SHA256 }) {
+			return l.Key(f.Key()), false
 		}
 	}
 	return "", true
 }
 
+// againError is the error of an attempt whose log reads the head read
+// after them does not prove: the floor of now is at or past a log key the
+// attempt read, or now is of another replica. The next attempt plans from
+// now (design 5.11 step 5).
+type againError struct {
+	now history.Meta
+	why string
+}
+
+func (e *againError) Error() string { return "restore: " + e.why }
+
+// keepTail is the most bytes of the objects of a tail a restore keeps from
+// its read of the tail, so that it does not download them again.
+const keepTail = 64 << 20
+
+// inTail says t may be a state of the tail of m: the latest, one by time,
+// or a TXID after the end of m (design 5.11 step 2).
+func (t Target) inTail(m history.Meta) bool {
+	return t.latest() || !t.at.IsZero() || t.txid > m.Head.End.TXID
+}
+
 // Fill restores the end of m, a version the writer confirmed, as Start
-// does for an empty database (design 6.4 step 7). It does not read the
-// head: an object of m that is gone means another writer took the replica
-// over and deleted it, and it fails with headcas.ErrTakenOver.
+// does for an empty database (design 6.4 step 7, 5.11): that end and no
+// other state, so it reads no tail after it. It does not read the head:
+// an object of m that is gone means another writer took the replica over
+// and deleted it, and it fails with headcas.ErrTakenOver.
 func Fill(ctx context.Context, cfg Config, m history.Meta) (*Result, error) {
 	if err := cfg.check(); err != nil {
 		return nil, err
@@ -269,7 +338,7 @@ func Fill(ctx context.Context, cfg Config, m history.Meta) (*Result, error) {
 	if cfg.onAttempt != nil {
 		cfg.onAttempt(1)
 	}
-	res, _, err := restoreMeta(ctx, cfg, m, Latest())
+	res, _, err := restoreMeta(ctx, cfg, m, Latest(), false)
 	if gone(err) {
 		return nil, fmt.Errorf("%w: an object of the version this writer confirmed is gone: %w", headcas.ErrTakenOver, err)
 	}
@@ -284,9 +353,9 @@ func plan(ctx context.Context, cfg Config, m history.Meta, target Target, used *
 		return m.Plan(target.txid)
 	case !target.at.IsZero():
 		l := cfg.layout(m.Head.Replica)
-		return m.PlanTime(target.at, func(epoch, txid uint64) (int64, error) {
-			key := l.L0(epoch, txid)
-			*used = append(*used, read{epoch: epoch, txid: txid})
+		return m.PlanTime(target.at, func(_, seq, txid uint64) (int64, error) {
+			key := l.Log(seq)
+			*used = append(*used, read{seq: seq, txid: txid})
 			h, err := readHeader(ctx, cfg, key)
 			if err != nil {
 				return 0, err
@@ -316,11 +385,14 @@ func readHeader(ctx context.Context, cfg Config, key string) (lsr.Header, error)
 
 // job is a file of a plan.
 type job struct {
-	key         string
-	file        *history.File // a file of the manifest, nil for a level 0 file
-	epoch, txid uint64        // of a level 0 file
+	key       string
+	file      *history.File // a file of the manifest, nil for a data object
+	seq, txid uint64        // of a data object
 	// full says a level 0 file must be full: a full mark is before it.
 	full bool
+	// body is the bytes of a log object the read of the tail kept, nil
+	// when it is downloaded.
+	body []byte
 	// dir and name are where it was downloaded.
 	dir  *os.Root
 	name string
@@ -377,7 +449,8 @@ func jobs(l history.Layout, m history.Meta, p history.Plan) []*job {
 			out = append(out, &job{key: l.Key(f.Key()), file: &f})
 		case history.StepL0:
 			for t := s.From; t <= s.To; t++ {
-				out = append(out, &job{key: l.L0(s.Epoch, t), epoch: s.Epoch, txid: t, full: full[t-1]})
+				seq := s.Lo + t - s.From
+				out = append(out, &job{key: l.Log(seq), seq: seq, txid: t, full: full[t-1]})
 			}
 		}
 		out[len(out)-1].end = s
@@ -392,25 +465,73 @@ func newName(cfg Config) string {
 	return cfg.Beside + "." + hex.EncodeToString(id[:])
 }
 
-// restoreMeta restores target from the version m (design 6.10 steps 2 to
-// 7). It gives the files of m it read or began to read, also when it
-// fails.
-func restoreMeta(ctx context.Context, cfg Config, m history.Meta, target Target) (*Result, []read, error) {
+// restoreMeta restores target from the version m (design 5.11 steps 2 to
+// 7). A reader (Restore, Verify, CheckLocal) reads the tail of m when the
+// target may be in it, plans from m and its tail, and proves the log keys
+// it read, the 404 that ended the tail too, by a read of the head after
+// them: the floor of that head must be below them all, else the attempt
+// ends with an *againError. The fill (reader false) restores the end of m
+// and proves nothing (design 5.0). A tail that does not follow m is an
+// error under history.ErrTail. It gives the files of m and the log keys it
+// read or began to read, also when it fails.
+func restoreMeta(ctx context.Context, cfg Config, m history.Meta, target Target, reader bool) (*Result, []read, error) {
 	var used []read
-	p, err := plan(ctx, cfg, m, target, &used)
+	l := cfg.layout(m.Head.Replica)
+	view := m
+	bodies := map[uint64][]byte{}
+	if reader && target.inTail(m) {
+		used = append(used, read{seq: m.Head.End.Seq + 1})
+		var kept int
+		objs, err := headcas.ReadLogs(ctx, cfg.Store, l, m.Head.End.Seq+1, func(seq uint64, b []byte) {
+			if kept+len(b) <= keepTail {
+				bodies[seq], kept = b, kept+len(b)
+			}
+		})
+		if err != nil {
+			return nil, used, fmt.Errorf("restore: reading the tail of the head: %w", err)
+		}
+		t, err := m.Head.CheckTail(objs, headcas.TailBudget)
+		if err != nil {
+			return nil, used, err
+		}
+		if view, err = m.WithTail(t); err != nil {
+			return nil, used, err
+		}
+	}
+	p, err := plan(ctx, cfg, view, target, &used)
 	if err != nil {
 		return nil, used, err
 	}
-	js := jobs(cfg.layout(m.Head.Replica), m, p)
+	js := jobs(l, view, p)
 	for _, j := range js {
-		used = append(used, read{file: j.file, epoch: j.epoch, txid: j.txid})
+		used = append(used, read{file: j.file, seq: j.seq, txid: j.txid})
 	}
-	res, err := restoreJobs(ctx, cfg, m, target, p, js)
+	low := lowest(used)
+	var prove func(context.Context) error
+	if reader && low > 0 {
+		prove = func(ctx context.Context) error {
+			now, err := readMetaOver(ctx, cfg, &m)
+			switch {
+			case err != nil:
+				return err
+			case now.Head.Replica != m.Head.Replica:
+				return &againError{now: now, why: fmt.Sprintf("the head is of replica %v, read after the log of replica %v", now.Head.Replica, m.Head.Replica)}
+			case now.Head.Floor >= low:
+				return &againError{now: now, why: fmt.Sprintf("the floor of the head moved to %d, at or past the log key %d the restore read", now.Head.Floor, low)}
+			}
+			return nil
+		}
+	}
+	res, err := restoreJobs(ctx, cfg, view, target, p, js, bodies, prove)
 	return res, used, err
 }
 
-// restoreJobs restores target from js, the files of the plan p of m.
-func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target, p history.Plan, js []*job) (_ *Result, err error) {
+// restoreJobs restores target from js, the files of the plan p of m. It
+// downloads the log objects first, then calls prove, when not nil, then
+// downloads the files of the manifest (design 5.11 steps 5 and 6). A log
+// object whose bytes the read of the tail kept (bodies, by sequence
+// number) is not downloaded again.
+func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target, p history.Plan, js []*job, bodies map[uint64][]byte, prove func(context.Context) error) (_ *Result, err error) {
 	base := newName(cfg)
 	dir := base + ".files"
 	if err := os.Mkdir(dir, 0o755); err != nil {
@@ -437,12 +558,31 @@ func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target,
 			os.Remove(name)
 		}
 	}()
-	// The files but the snapshot first: the writer deletes those soonest
-	// (step 5).
+	// The files but the snapshot first: the writer deletes those soonest.
+	// The log objects before the files: the floor proves them (step 5).
+	var logs, rest []*job
 	for i, j := range js[1:] {
 		j.dir, j.name = files, fmt.Sprintf("%d.lsr", i)
+		if j.file == nil {
+			j.body = bodies[j.seq]
+			logs = append(logs, j)
+		} else {
+			rest = append(rest, j)
+		}
 	}
-	if err := download(ctx, cfg, m.Head.Replica, js[1:]); err != nil {
+	derr := download(ctx, cfg, m.Head.Replica, logs)
+	if prove != nil {
+		// Also when a log object failed: a key read again by a late PUT
+		// after the floor passed it is not an error of the replica.
+		var ag *againError
+		if perr := prove(ctx); errors.As(perr, &ag) || derr == nil && perr != nil {
+			return nil, perr
+		}
+	}
+	if derr != nil {
+		return nil, derr
+	}
+	if err := download(ctx, cfg, m.Head.Replica, rest); err != nil {
 		return nil, err
 	}
 	a := &applier{f: f}
@@ -461,7 +601,7 @@ func restoreJobs(ctx context.Context, cfg Config, m history.Meta, target Target,
 			}
 		}
 	}
-	point := history.Point{TXID: p.Target, State: a.state, Time: a.last.Time}
+	point := Point{TXID: p.Target, State: a.state, Time: a.last.Time}
 	if a.last.MaxTXID != p.Target {
 		return nil, fmt.Errorf("restore: the plan ends at TXID %d, not %d", a.last.MaxTXID, p.Target)
 	}
@@ -531,9 +671,12 @@ send:
 
 // fetch downloads the file of j into j.name in j.dir and checks it whole.
 func fetch(ctx context.Context, cfg Config, replica history.ID, j *job) error {
-	body, err := cfg.Store.Get(ctx, j.key, 0, -1)
-	if err != nil {
-		return fmt.Errorf("restore: %s: %w", j.key, err)
+	var body io.ReadCloser = io.NopCloser(bytes.NewReader(j.body))
+	if j.body == nil {
+		var err error
+		if body, err = cfg.Store.Get(ctx, j.key, 0, -1); err != nil {
+			return fmt.Errorf("restore: %s: %w", j.key, err)
+		}
 	}
 	defer body.Close()
 	out, err := j.dir.OpenFile(j.name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)

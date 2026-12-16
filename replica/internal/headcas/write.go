@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -22,11 +23,17 @@ import (
 
 // Committer writes the versions of the head of one epoch, one at a time.
 // It is not safe for concurrent use: the commit path alone writes the
-// head.
+// head. Fork may run beside it (an upload of the work on the replica that
+// finds another object at its key).
 type Committer struct {
 	cfg    Config
 	layout history.Layout
 	st     State // as the state file has it, or will before the next write
+	// endMu guards st.End where the commit path moves it on (HeldAt) and
+	// where another goroutine reads it (Fork). The commit path reads it
+	// without. A pointer, so that a test may copy a Committer as a machine
+	// cloned with its memory.
+	endMu *sync.Mutex
 
 	// The confirmed version: what the next version is written over.
 	base     history.Meta
@@ -42,10 +49,6 @@ type Committer struct {
 	// previous are the writes over base a process of this disk before
 	// sent, from the state file.
 	previous [][]byte
-	// confirmedEnd is the end of the last version this process confirmed,
-	// 0 for none: a lower bound of the fork of a twin.
-	confirmedEnd   uint64
-	confirmedEpoch uint64
 	// dropped is the keys of files and manifests the versions this
 	// process confirmed took off the lists: never named again.
 	dropped map[history.Key]bool
@@ -93,6 +96,26 @@ type Confirmed struct {
 // Base is the confirmed version, which the next is written over. The
 // caller does not change it.
 func (c *Committer) Base() history.Meta { return c.base }
+
+// HeldAt says the database of this disk held the state of the replica at
+// txid: a start went on from it, a fill copied it in, or the object of
+// txid this writer made counted. The local point of a fork (ForkOf),
+// which the state file records with the next write of the head, moves on
+// to it, never back. A version of the head confirmed does not move it.
+func (c *Committer) HeldAt(txid uint64) {
+	c.endMu.Lock()
+	c.st.End = max(c.st.End, txid)
+	c.endMu.Unlock()
+}
+
+// HeldAtStart is HeldAt for what a start found, before the commit path
+// runs: the state file records it at once, so that a takeover before the
+// next write of the head does not leave the disk with no local point. The
+// objects counted after it are recorded with the writes of the head.
+func (c *Committer) HeldAtStart(txid uint64) error {
+	c.HeldAt(txid)
+	return SaveState(c.cfg.StateFile, c.st)
+}
 
 // Epoch is the epoch of the versions this writer writes.
 func (c *Committer) Epoch() uint64 { return c.epoch }
@@ -195,12 +218,15 @@ func (c *Committer) takenOver(raw []byte) error {
 // fork is the fork of this writer, read from the head h of a writer after
 // it.
 func (c *Committer) fork(h history.Head) (Fork, error) {
-	sent := make([]history.Head, len(c.pending))
-	for i, a := range c.pending {
-		sent[i] = a.meta.Head
-	}
-	return ForkOf(h, c.epoch, c.confirmedEnd, sent)
+	c.endMu.Lock()
+	end := c.st.End
+	c.endMu.Unlock()
+	return ForkOf(h, c.epoch, end)
 }
+
+// Fork is the fork of this writer, read from the head h of a writer after
+// it.
+func (c *Committer) Fork(h history.Head) (Fork, error) { return c.fork(h) }
 
 type resultKind int
 
@@ -225,10 +251,19 @@ type result struct {
 // try sends one write of ch.Next over the base and finds out what became
 // of it.
 func (c *Committer) try(ctx context.Context, ch Change) (result, error) {
+	a, err := c.build(ch)
+	if err != nil {
+		return result{}, err
+	}
+	return c.send(ctx, a)
+}
+
+// build checks ch.Next against the base and gives the bytes of its write.
+func (c *Committer) build(ch Change) (attempt, error) {
 	next := ch.Next
 	h := &next.Head
 	if h.Epoch != c.epoch {
-		return result{}, fmt.Errorf("%w: a version of epoch %d from the writer of epoch %d", ErrCheck, h.Epoch, c.epoch)
+		return attempt{}, fmt.Errorf("%w: a version of epoch %d from the writer of epoch %d", ErrCheck, h.Epoch, c.epoch)
 	}
 	h.Version = c.base.Head.Version + 1
 	h.Prev = sha256.Sum256(c.baseRaw)
@@ -237,13 +272,22 @@ func (c *Committer) try(ctx context.Context, ch Change) (result, error) {
 	rules := history.Rules{Now: c.cfg.Wall(), L0Keep: l.L0Keep, L1Keep: l.L1Keep, Retention: l.Retention,
 		Confirmed: ch.Confirmed, Dropped: func(k history.Key) bool { return c.dropped[k] }, Appended: ch.Appended}
 	if err := history.CheckNext(c.base, next, rules); err != nil {
-		return result{}, fmt.Errorf("%w: %w", ErrCheck, err)
+		return attempt{}, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
 	raw, err := history.EncodeHead(*h)
 	if err != nil {
-		return result{}, fmt.Errorf("%w: %w", ErrCheck, err)
+		return attempt{}, fmt.Errorf("%w: %w", ErrCheck, err)
 	}
-	c.pending = append(c.pending, attempt{raw: raw, meta: next, intent: ch.Intent})
+	return attempt{raw: raw, meta: next, intent: ch.Intent}, nil
+}
+
+// send sends the write a over the base, one more send of its bytes, and
+// finds out what became of it. The state file records each send, the same
+// bytes sent again too (design 6.6): a send refused with a 4xx takes off
+// its own record only.
+func (c *Committer) send(ctx context.Context, a attempt) (result, error) {
+	raw := a.raw
+	c.pending = append(c.pending, a)
 	if err := c.record(); err != nil {
 		c.pending = c.pending[:len(c.pending)-1]
 		return result{}, err
@@ -289,9 +333,6 @@ func (c *Committer) track() {
 	c.st.Attempts = slices.Clone(c.previous)
 	for _, a := range c.pending {
 		c.st.Attempts = append(c.st.Attempts, a.raw)
-	}
-	if c.confirmedEnd > 0 {
-		c.st.Epoch, c.st.End = c.confirmedEpoch, c.confirmedEnd
 	}
 }
 
@@ -432,14 +473,16 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 	a := c.pending[i]
 	removed := removedKeys(c.base, a.meta)
 	for _, k := range removed {
-		if k.Kind != history.KeyL0 {
+		if k.Kind != history.KeyLog {
 			c.dropped[k] = true
 		}
 	}
 	c.base, c.baseRaw, c.baseETag, c.baseOwned = a.meta, a.raw, etag, true
 	c.pending, c.previous = nil, nil
 	c.refused = 0
-	c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, a.meta.Head.Epoch
+	// The epoch of the last version confirmed: a fork read from the state
+	// file is of it. The local point stays where it is (HeldAt).
+	c.st.Epoch = a.meta.Head.Epoch
 	// Every write over the old base is settled: none can land over the new
 	// one. The state file says so now, not at the next write, so that a
 	// start after a crash finds no write of unknown outcome (design 4.5).
@@ -453,32 +496,38 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 }
 
 // removedKeys is the keys prev names and next does not: its manifest,
-// files of its manifest, and level 0 files of its runs.
+// files of its manifest, and the log objects of its runs: fences and data.
 func removedKeys(prev, next history.Meta) []history.Key {
 	var out []history.Key
 	if a, b := prev.Head.Manifest, next.Head.Manifest; a != nil && (b == nil || a.Epoch != b.Epoch || a.N != b.N) {
 		out = append(out, history.Key{Kind: history.KeyManifest, Epoch: a.Epoch, N: a.N})
 	}
 	kept := map[history.Key]bool{}
-	for _, f := range next.Manifest.Files {
+	for _, f := range next.Files() {
 		kept[f.Key()] = true
 	}
-	for _, f := range prev.Manifest.Files {
+	for _, f := range prev.Files() {
 		if !kept[f.Key()] {
 			out = append(out, f.Key())
 		}
 	}
-	runs := map[uint64]history.Run{}
-	for _, r := range next.Head.Runs {
-		runs[r.Epoch] = r
-	}
 	for _, r := range prev.Head.Runs {
-		n, ok := runs[r.Epoch]
-		for t := r.Lo; t <= r.Hi; t++ {
-			if !ok || t < n.Lo || t > n.Hi {
-				out = append(out, history.Key{Kind: history.KeyL0, Epoch: r.Epoch, Min: t, Max: t})
+		for s := r.FLo; s <= r.Hi && !r.Open(); s++ {
+			if !namesLog(next.Head, s) {
+				out = append(out, history.Key{Kind: history.KeyLog, Seq: s})
 			}
 		}
 	}
 	return out
+}
+
+// namesLog says a run of h names the log object, a fence or data, at the
+// sequence number seq.
+func namesLog(h history.Head, seq uint64) bool {
+	for _, r := range h.Runs {
+		if !r.Open() && r.FLo <= seq && seq <= r.Hi {
+			return true
+		}
+	}
+	return false
 }

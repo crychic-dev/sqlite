@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
@@ -138,7 +139,7 @@ func TestStartResendsCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := e.store.Versions(testPath + "/head")
-	if len(v) != 2 || !bytes.Equal(v[0].Body, st.Attempts[0]) || !v[0].IfNoneMatch || s.Mode != Resume || e.head().Epoch != 2 {
+	if len(v) != 3 || !bytes.Equal(v[0].Body, st.Attempts[0]) || !v[0].IfNoneMatch || s.Mode != Resume || e.head().Epoch != 2 {
 		t.Fatalf("%d versions, mode %v, epoch %d", len(v), s.Mode, e.head().Epoch)
 	}
 	e.check()
@@ -255,8 +256,8 @@ func TestStartRestartEmpty(t *testing.T) {
 	e.check()
 }
 
-// The head another disk wrote: ErrOtherWriter with a token and who wrote,
-// and nothing written, not even a probe.
+// The head another disk wrote: ErrOtherWriter with who wrote, and nothing
+// written, not even a probe.
 func TestStartOtherWriter(t *testing.T) {
 	e := newEnv(t)
 	c := e.mustStart("a", local(1), Options{})
@@ -268,16 +269,17 @@ func TestStartOtherWriter(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	h := e.head()
-	if ow.Token != TakeOverToken(h) || ow.Host != "a" || ow.End.TXID != 4 || ow.Fork != nil {
+	if ow.Host != "a" || ow.Version != h.Version || ow.End.TXID != 4 || ow.Fork != nil {
 		t.Errorf("%+v", ow)
 	}
 	if !slices.Equal(e.store.Keys(), before) {
 		t.Errorf("keys %v, before %v", e.store.Keys(), before)
 	}
-	// With the token: taken over, a new epoch with a start mark at 4.
-	s, err := e.start("b", local(4), Options{TakeOver: ow.Token})
+	// A restore with TakeOver: taken over, a new epoch with a start mark
+	// at 4.
+	s, err := e.start("b", local(4), Options{Restore: true, TakeOver: true})
 	if err != nil || !s.TookOver || s.Mode != Resume || e.head().Epoch != h.Epoch+1 {
-		t.Fatalf("Start with the token: %v", err)
+		t.Fatalf("Start with TakeOver: %v", err)
 	}
 	// a finds out at its next write, with the fork at 4.
 	_, err = e.write(c, 5)
@@ -294,37 +296,44 @@ func TestStartOtherWriter(t *testing.T) {
 	e.check()
 }
 
-// A token of a version before the head now: ErrOtherWriter again, with a
-// new token.
-func TestStartStaleToken(t *testing.T) {
+// TakeOver binds no version of the head: refused at one version, a
+// restore with TakeOver takes over the head as it is when it runs, after
+// the writer before wrote more (design 6.4: the leave is not bound to a
+// version).
+func TestStartTakeOverBindsNoVersion(t *testing.T) {
 	e := newEnv(t)
 	c := e.mustStart("a", local(1), Options{})
-	_, err := e.start("b", local(1), Options{})
-	var ow *OtherWriterError
-	if !errors.As(err, &ow) {
+	if _, err := e.start("b", local(1), Options{}); !errors.Is(err, ErrOtherWriter) {
 		t.Fatal(err)
 	}
-	stale := ow.Token
 	e.mustWrite(c, 2)
-	_, err = e.start("b", local(2), Options{TakeOver: stale})
-	if !errors.As(err, &ow) || ow.Token == stale || ow.Token != TakeOverToken(e.head()) {
-		t.Fatalf("Start with a stale token: %v", err)
+	s, err := e.start("b", local(2), Options{Restore: true, TakeOver: true})
+	if err != nil || !s.TookOver {
+		t.Fatalf("Start with TakeOver after the head moved on: %v", err)
 	}
-	e.mustWrite(c, 3)
+	if h := e.head(); h.End.TXID != 2 || h.Writer.Host != "b" {
+		t.Fatalf("head ends at %d, written by %s", h.End.TXID, h.Writer.Host)
+	}
+	if _, err := e.write(c, 3); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Write of a: %v", err)
+	}
 	e.check()
 }
 
-// AlwaysTakeOver takes over with an empty database, and only then.
-func TestStartAlwaysTakeOver(t *testing.T) {
+// RestoreIfEmpty takes over with an empty database, and only then.
+func TestStartRestoreIfEmpty(t *testing.T) {
 	e := newEnv(t)
 	c := e.mustStart("a", local(1), Options{})
 	e.mustWrite(c, 3)
-	if _, err := e.start("b", local(3), Options{AlwaysTakeOver: true}); !errors.Is(err, ErrOtherWriter) {
-		t.Fatalf("AlwaysTakeOver with a database: %v", err)
+	if _, err := e.start("b", local(3), Options{RestoreIfEmpty: true}); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("RestoreIfEmpty with a database: %v", err)
 	}
-	s, err := e.start("b", local(0), Options{AlwaysTakeOver: true})
+	if _, err := e.start("b", local(0), Options{}); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("an empty database without RestoreIfEmpty: %v", err)
+	}
+	s, err := e.start("b", local(0), Options{RestoreIfEmpty: true})
 	if err != nil || !s.TookOver || s.Mode != Fill {
-		t.Fatalf("AlwaysTakeOver with an empty database: %v", err)
+		t.Fatalf("RestoreIfEmpty with an empty database: %v", err)
 	}
 	if _, err := e.write(c, 4); !errors.Is(err, ErrTakenOver) {
 		t.Fatalf("Write of a: %v", err)
@@ -345,20 +354,39 @@ func TestStartDiverged(t *testing.T) {
 	e.check()
 }
 
-// A machine that takes over and does not reach the end goes on with a full
-// copy: the token of the takeover is all it needs.
-func TestStartTakeOverAndAccept(t *testing.T) {
+// A restore (design 5.6): without TakeOver it reads the head and writes
+// nothing, refused over the head of another writer, and goes on over the
+// head of this disk with no Committer. With TakeOver it takes over a head
+// of another writer and of this disk alike. With no head it fails with
+// ErrNoHead and makes none.
+func TestStartRestore(t *testing.T) {
 	e := newEnv(t)
+	if _, err := e.start("b", local(0), Options{Restore: true, TakeOver: true}); !errors.Is(err, ErrNoHead) {
+		t.Fatalf("a restore with no head: %v, want ErrNoHead", err)
+	}
+	if keys := e.store.Keys(); len(keys) != 0 {
+		t.Fatalf("a restore with no head wrote %v", keys)
+	}
 	c := e.mustStart("a", local(1), Options{})
 	e.mustWrite(c, 5)
-	l := diverged(2, 9)
-	var ow *OtherWriterError
-	if _, err := e.start("b", l, Options{}); !errors.As(err, &ow) {
-		t.Fatal(err)
+	before := e.store.Keys()
+	if _, err := e.start("b", local(0), Options{Restore: true}); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("a restore without TakeOver: %v, want ErrOtherWriter", err)
 	}
-	s, err := e.start("b", l, Options{TakeOver: ow.Token})
-	if err != nil || s.Mode != FullCopy || !s.TookOver {
-		t.Fatalf("Start with the token: %v", err)
+	s, err := e.start("a", local(0), Options{Restore: true})
+	if err != nil || s.Committer != nil || s.TookOver {
+		t.Fatalf("a restore over the head of this disk: %v %+v", err, s)
+	}
+	if !slices.Equal(e.store.Keys(), before) {
+		t.Fatalf("keys %v, before %v", e.store.Keys(), before)
+	}
+	h := e.head()
+	s, err = e.start("b", local(0), Options{Restore: true, TakeOver: true})
+	if err != nil || !s.TookOver || e.head().Epoch != h.Epoch+1 || e.head().Writer.Host != "b" {
+		t.Fatalf("a restore with TakeOver: %v", err)
+	}
+	if _, err := e.write(c, 6); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Write of a: %v", err)
 	}
 	e.check()
 }
@@ -372,29 +400,6 @@ func TestStartCorruptHead(t *testing.T) {
 	if err == nil || errors.Is(err, ErrOtherWriter) || !errors.Is(err, history.ErrCorrupt) {
 		t.Fatalf("Start: %v", err)
 	}
-}
-
-// Another writer between the read of the head and the new epoch:
-// ErrOtherWriter.
-func TestStartRaceEpoch(t *testing.T) {
-	e := newEnv(t)
-	c := e.mustStart("a", local(1), Options{})
-	e.mustWrite(c, 2)
-	var ow *OtherWriterError
-	if _, err := e.start("b", local(2), Options{}); !errors.As(err, &ow) {
-		t.Fatal(err)
-	}
-	cfg := e.config("b")
-	cfg.beforeSend = once(func() error {
-		e.mustWrite(c, 3) // a writes on, between the read and the write of b
-		return nil
-	})
-	_, err := e.startWith(cfg, local(2), Options{TakeOver: ow.Token})
-	if !errors.As(err, &ow) || ow.End.TXID != 3 {
-		t.Fatalf("Start: %v", err)
-	}
-	e.mustWrite(c, 4)
-	e.check()
 }
 
 // The head deleted between the read and the new epoch: ErrHeadMissing.
@@ -468,8 +473,8 @@ func TestStartEpochLostAnswer(t *testing.T) {
 	if _, err := e.start("a", local(1), Options{}); err != nil {
 		t.Fatal(err)
 	}
-	if e.head().Epoch != 2 || len(e.store.Versions(testPath+"/head")) != 2 {
-		t.Fatal("not one new epoch")
+	if e.head().Epoch != 2 || len(e.store.Versions(testPath+"/head")) != 3 {
+		t.Fatal("not one new epoch: a head one and a head two")
 	}
 	e.check()
 }
@@ -494,8 +499,7 @@ func TestStartTwoFirst(t *testing.T) {
 	var b *Started
 	var berr error
 	cfg := e.config("a")
-	// b starts before a uploads its snapshot: had a uploaded it, b would
-	// find the path not empty and get ErrHeadMissing.
+	// b starts as a makes its replica, before a sends its head.
 	cfg.beforeCreate = func() error {
 		b, berr = e.start("b", local(1), Options{})
 		return nil
@@ -508,14 +512,26 @@ func TestStartTwoFirst(t *testing.T) {
 		t.Fatalf("a: %v", err)
 	}
 	e.check()
-	// The head of b deleted: a does not send its write again, the path
-	// is not empty.
+	// The head of b deleted: what is left at the path is only what a new
+	// replica puts before its head, of b and of a, and a LIST cannot tell
+	// it from replicas never made. a does not send its write again: it
+	// makes a replica with an ID of its own, and leaves those objects.
+	ids := []history.ID{e.head().Replica}
+	for _, k := range e.store.Keys() {
+		if r, _, ok := strings.Cut(strings.TrimPrefix(k, testPath+"/"), "/"); ok && r != "probe" && r != ids[0].String() {
+			var id history.ID
+			if err := id.UnmarshalText([]byte(r)); err == nil && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
 	e.store.Delete(context.Background(), testPath+"/head")
-	if _, err := e.start("a", local(1), Options{}); !errors.Is(err, ErrHeadMissing) {
+	s, err := e.start("a", local(1), Options{})
+	if err != nil || s.Mode != Created {
 		t.Fatalf("a after the head was deleted: %v", err)
 	}
-	if _, _, ok := e.store.Object(testPath + "/head"); ok {
-		t.Error("a sent its head")
+	if id := e.head().Replica; slices.Contains(ids, id) {
+		t.Errorf("a made the replica %s again, of %v", id, ids)
 	}
 }
 
@@ -625,24 +641,6 @@ func TestStartRefusedWritesNothing(t *testing.T) {
 	}
 }
 
-// An empty database is restored from the replica, never put after it:
-// AcceptLocal with one is refused.
-func TestStartAcceptEmpty(t *testing.T) {
-	e := newEnv(t)
-	c := e.mustStart("a", local(1), Options{})
-	e.mustWrite(c, 5)
-	before := e.store.Keys()
-	for _, l := range []Local{local(0)} {
-		_, err := e.start("a", l, Options{AcceptLocal: AcceptToken(e.head(), st(0))})
-		if !errors.Is(err, ErrAcceptEmpty) || !strings.Contains(err.Error(), "restore") {
-			t.Fatalf("AcceptLocal with an empty database: %v", err)
-		}
-	}
-	if !slices.Equal(e.store.Keys(), before) {
-		t.Errorf("keys %v, before %v", e.store.Keys(), before)
-	}
-}
-
 // Local.Decide sees the head, and its error stops Start before anything
 // is written, not even a probe.
 func TestStartCheckRefuses(t *testing.T) {
@@ -665,21 +663,27 @@ func TestStartCheckRefuses(t *testing.T) {
 	}
 }
 
-// afterNoHead is a store that runs then once, the first time a read of the
-// head finds none.
-type afterNoHead struct {
+// afterList is a store that runs then once, after the first LIST of the
+// path a start makes when it finds no head: what then does is not seen by
+// that LIST.
+type afterList struct {
 	*s3mem.Store
 	then func()
 }
 
-func (s *afterNoHead) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
-	b, etag, err := s.Store.GetObject(ctx, key, limit)
-	if errors.Is(err, s3.ErrNotFound) && key == testPath+"/head" && s.then != nil {
-		then := s.then
-		s.then = nil
-		then()
+func (s *afterList) List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error] {
+	return func(yield func(s3.Object, error) bool) {
+		for o, err := range s.Store.List(ctx, prefix, startAfter) {
+			if !yield(o, err) {
+				break
+			}
+		}
+		if s.then != nil && prefix == testPath+"/" {
+			then := s.then
+			s.then = nil
+			then()
+		}
 	}
-	return b, etag, err
 }
 
 // The write that makes the head is sent again only after the probe: a
@@ -691,7 +695,7 @@ func TestStartResendCreateProbesFirst(t *testing.T) {
 	crashBeforeCreate(t, e)
 	other := []byte("the head of another writer")
 	cfg := e.config("a")
-	cfg.Store = &afterNoHead{Store: e.store, then: func() {
+	cfg.Store = &afterList{Store: e.store, then: func() {
 		e.put(testPath+"/head", other)
 		e.store.SetModes(s3mem.Modes{IgnoreIfNoneMatch: true})
 	}}
@@ -769,13 +773,12 @@ func TestNewReplicaKeepsAttempts(t *testing.T) {
 
 // A takeover whose write of the head was refused leaves the head of the
 // other writer as the base of the state file, not as a head of this disk:
-// a start after it, with no token, is refused, and says it wrote nothing
+// a start after it, without TakeOver, is refused, and says it wrote nothing
 // (design 4.5, BaseOwned).
 func TestStartRefusedTakeoverBaseNotOwn(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
 	e.mustWrite(a, 3)
-	token := TakeOverToken(e.head())
 	var refused atomic.Bool
 	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
 		refused.Store(true)
@@ -789,7 +792,7 @@ func TestStartRefusedTakeoverBaseNotOwn(t *testing.T) {
 		}
 		return e.sleep(ctx, d)
 	}
-	if _, err := e.startWith(cfg, diverged(1, 9), Options{TakeOver: token}); !errors.Is(err, stop) {
+	if _, err := e.startWith(cfg, diverged(1, 9), Options{TakeOver: true}); !errors.Is(err, stop) {
 		t.Fatalf("takeover refused: %v", err)
 	}
 	e.store.SetFault(nil)
@@ -800,12 +803,66 @@ func TestStartRefusedTakeoverBaseNotOwn(t *testing.T) {
 	var out Outcome
 	_, err = e.start("b", diverged(1, 9), Options{Outcome: &out})
 	if !errors.Is(err, ErrOtherWriter) {
-		t.Fatalf("Start of b with no token: %v, want ErrOtherWriter", err)
+		t.Fatalf("Start of b without TakeOver: %v, want ErrOtherWriter", err)
 	}
 	if f, err := Fenced(e.stateFile("b"), out); err != nil || f != history.FencedNot {
 		t.Errorf("Fenced %v %v, want %v", f, err, history.FencedNot)
 	}
 	e.mustWrite(a, 4)
+	e.check()
+}
+
+// One record per send (design 6.6): a write of the head that gets no 200
+// and finds the head still its base is sent again with the same bytes,
+// and the state file holds one record for each send. A send refused with
+// a 4xx takes off only its own record, so a first send that lands late is
+// still known by its bytes. Merging the sends of the same bytes into one
+// record, which the 4xx then takes off, makes a writer take its own late
+// write for another writer's.
+func TestStartResendsSameBytes(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart("a", local(1), Options{})
+	n := 0
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
+		switch n++; n {
+		case 1:
+			return s3mem.Fault{Action: s3mem.Late}
+		case 2:
+			return s3mem.Fault{Action: s3mem.Fail, Status: 429, Code: "SlowDown"}
+		}
+		return s3mem.Fault{}
+	}))
+	cfg := e.config("a")
+	var sends [][]byte
+	cfg.beforeSend = func(raw []byte) error {
+		if !isHeadOne(raw) {
+			return nil
+		}
+		sends = append(sends, raw)
+		if len(sends) != 3 {
+			return nil
+		}
+		st, _, err := LoadState(cfg.StateFile)
+		if err != nil {
+			return err
+		}
+		if len(st.Attempts) != 2 || !bytes.Equal(st.Attempts[0], sends[0]) || !bytes.Equal(st.Attempts[1], sends[0]) {
+			t.Errorf("the state file at the third send holds %d records, want the first send's bytes twice", len(st.Attempts))
+		}
+		// The first send lands now.
+		return e.store.Held()[0].Release()
+	}
+	if _, err := e.startWith(cfg, local(1), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, raw := range sends {
+		if !bytes.Equal(raw, sends[0]) {
+			t.Errorf("send %d: other bytes than the first", i+1)
+		}
+	}
+	if len(sends) != 3 || e.head().Epoch != 2 || len(e.store.Versions(testPath+"/head")) != 3 {
+		t.Fatalf("%d sends, epoch %d, %d versions", len(sends), e.head().Epoch, len(e.store.Versions(testPath+"/head")))
+	}
 	e.check()
 }
 

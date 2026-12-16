@@ -46,7 +46,7 @@ type conn struct {
 	// write ends (writeLock.release).
 	wake        bool
 	busyTimeout time.Duration
-	walLimit    int64            // the WAL is started over once it is longer, in bytes: 0 for never (wallimit.go)
+	walLimit    int64            // the WAL is started over once it is longer, in bytes: 0 for never, but see walLimitOf (wallimit.go)
 	replicated  bool             // the connection is set up for replication of its file: its replicator checkpoints (replhook.go)
 	replGen     uint32           // the writeLock.replGen it was set up for
 	walWas      int64            // the wal_autocheckpoint it had before it was set up for replication

@@ -33,11 +33,6 @@ func st(t uint64) lsr.State {
 	return lsr.State{Sum: lsr.Hash{Hi: 7, Lo: t}, Pages: uint32(t%50) + 1, PageSize: 4096}
 }
 
-// elsewhere is a made up state no TXID of the replica is in.
-func elsewhere(t uint64) lsr.State {
-	return lsr.State{Sum: lsr.Hash{Hi: 9, Lo: t}, Pages: 1, PageSize: 4096}
-}
-
 // env is a store, a clock, and the disks of machines.
 type env struct {
 	t     *testing.T
@@ -124,7 +119,7 @@ func (e *env) create(ctx context.Context, l history.Layout) (history.Meta, error
 	}
 	return history.Meta{
 		Head: history.Head{
-			Runs:     []history.Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: st(1), Post: st(1)}},
+			Runs:     []history.Run{history.NewRun(1, history.Point{TXID: 1, State: st(1)})},
 			Marks:    []history.Mark{{TXID: 1, State: st(1), Snapshot: true}},
 			End:      history.Point{TXID: 1, State: st(1), Time: 1000},
 			Manifest: &history.ManifestRef{Epoch: 1, N: 1, SHA256: sum},
@@ -164,8 +159,13 @@ func (e *env) start(name string, l Local, opt Options) (*Started, error) {
 
 func (e *env) startWith(cfg Config, l Local, opt Options) (*Started, error) {
 	s, err := Start(context.Background(), cfg, l, opt, e.create)
-	if err == nil {
+	if err == nil && s.Committer != nil {
 		e.noteConfirmed(s.Committer.baseRaw)
+		// As the replicator: the database went on from the end of the
+		// head, or a fill copied it in.
+		if s.Mode == Resume || s.Mode == Fill {
+			s.Committer.HeldAt(s.Committer.Base().Head.End.TXID)
+		}
 	}
 	return s, err
 }
@@ -202,9 +202,9 @@ func clone(m history.Meta) history.Meta {
 func appended(c *Committer, end uint64) Change {
 	m := clone(c.Base())
 	from := m.Head.End.TXID
-	m.Head.End = history.Point{TXID: end, State: st(end), Time: int64(end) * 1000}
 	r := &m.Head.Runs[len(m.Head.Runs)-1]
-	r.Hi, r.Post = end, st(end)
+	*r = r.To(end, st(end))
+	m.Head.End = history.Point{Seq: r.Hi, TXID: end, State: st(end), Time: int64(end) * 1000}
 	return Change{Next: m, Appended: l0s(m.Head.Replica, from, end), Confirmed: stConfirmed(end), Intent: end}
 }
 
@@ -226,6 +226,14 @@ func stConfirmed(end uint64) func(uint64) (lsr.State, bool) {
 // write writes the version that appends up to end, and notes it when
 // confirmed.
 func (e *env) write(c *Committer, end uint64) (Confirmed, error) {
+	// As the replicator: the objects a version appends counted before it.
+	c.HeldAt(end)
+	return e.writeUncounted(c, end)
+}
+
+// writeUncounted is write for a twin whose objects are not counted: the
+// keys of their sequence numbers hold the objects of the other twin.
+func (e *env) writeUncounted(c *Committer, end uint64) (Confirmed, error) {
 	got, err := c.Write(context.Background(), appended(c, end))
 	if err == nil {
 		e.noteConfirmed(c.baseRaw)
@@ -287,6 +295,11 @@ func (e *env) check() {
 				Confirmed: func(uint64) (lsr.State, bool) { return lsr.State{}, false },
 				Dropped:   func(k history.Key) bool { return gone[k] },
 				Appended:  l0s(h.Replica, prev.Head.End.TXID, h.End.TXID)}
+			if h.Epoch != prev.Head.Epoch || prev.Head.Runs[len(prev.Head.Runs)-1].Open() {
+				// A head one or a head two takes in the log objects after
+				// the end.
+				rules.Appended = e.logObjects(h.Replica, prev.Head.End.Seq, h.End.Seq)
+			}
 			if err := history.CheckNext(prev, m, rules); err != nil {
 				e.t.Fatalf("version %d of the head after the one before: %v", i, err)
 			}
@@ -362,6 +375,30 @@ func namedFiles(m history.Meta) []history.Key {
 	}
 	for _, f := range m.Manifest.Files {
 		out = append(out, f.Key())
+	}
+	return out
+}
+
+// logObjects are the log objects of the replica after the sequence number
+// from up to to, as a version takes them in.
+func (e *env) logObjects(replica history.ID, from, to uint64) []history.Appended {
+	e.t.Helper()
+	l := history.Layout{Path: testPath, Replica: replica}
+	out := []history.Appended{}
+	for seq := from + 1; seq <= to; seq++ {
+		b, _, ok := e.store.Object(l.Log(seq))
+		if !ok {
+			e.t.Fatalf("no log object at %d", seq)
+		}
+		if f, err := lsr.DecodeFence(b); err == nil {
+			out = append(out, history.Appended{Fence: &history.Fence{Replica: f.Replica, Epoch: f.Epoch, TXID: f.TXID, State: f.State}})
+			continue
+		}
+		h, post, err := lsr.ReadEnds(bytes.NewReader(b), int64(len(b)))
+		if err != nil {
+			e.t.Fatalf("the log object at %d: %v", seq, err)
+		}
+		out = append(out, history.Appended{Header: h, Post: post})
 	}
 	return out
 }

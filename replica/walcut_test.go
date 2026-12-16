@@ -60,7 +60,7 @@ func walCutRun(t *testing.T, cfg config) (r *testReplica, name string, first uin
 	t.Cleanup(func() { r.Close() })
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
-	first = head(t, cfg).End.TXID
+	first = r.Status().Uploaded
 	failed := failWALSync(t, name+"-wal")
 	_, err = r.db.Exec("INSERT INTO t VALUES (randomblob(40000))")
 	// With synchronous=NORMAL the commit checkpoints as it gives the write
@@ -317,7 +317,7 @@ func TestForkPublishTakesCutQueue(t *testing.T) {
 	if err := r.c.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg.with(takeOver(t, cfg)))
+	newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg.with(RestoreIfEmpty()))
 	// The cut, which no step takes before the upload.
 	failed := failWALSync(t, name+"-wal")
 	if _, err := r.db.Exec("INSERT INTO t VALUES (randomblob(40000))"); err != nil {

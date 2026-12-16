@@ -87,10 +87,11 @@ func TestSnapshotNotSynced(t *testing.T) {
 		}
 	})
 	t.Cleanup(func() { SetTrace(nil) })
-	snap, _, err := c.Snapshot(context.Background())
+	s, err := c.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	snap := s.Name
 	SetTrace(nil)
 	if err := lsrVerify(snap); err != nil {
 		t.Fatal(err)

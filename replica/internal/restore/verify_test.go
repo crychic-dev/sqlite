@@ -70,7 +70,7 @@ func testVerify(t *testing.T, list bool) {
 		v, err := Verify(ctx, e.cfg)
 		must(t, err)
 		// The snapshot, the L1 and the level 0 files 6 to 8.
-		if v.Point != e.b.Meta().Head.End || v.Read != 5 || v.Checked != 4 || v.Skipped != 0 {
+		if !v.Point.At(e.b.Meta().Head.End) || v.Read != 5 || v.Checked != 4 || v.Skipped != 0 {
 			t.Errorf("verified %+v", v)
 		}
 		// A HEAD for each file the restore did not read, or one LIST.
@@ -85,7 +85,7 @@ func testVerify(t *testing.T, list bool) {
 	})
 	t.Run("gone and named", func(t *testing.T) {
 		e := verifyEnv(t)
-		key, _ := e.b.L0Key(3)
+		key, _ := e.b.LogKey(3)
 		must(t, e.store.Delete(ctx, key))
 		_, err := Verify(ctx, e.cfg)
 		if !errors.Is(err, ErrMissing) || !strings.Contains(err.Error(), key) {
@@ -127,7 +127,7 @@ func testVerify(t *testing.T, list bool) {
 	})
 	t.Run("damaged", func(t *testing.T) {
 		e := verifyEnv(t)
-		key, _ := e.b.L0Key(7)
+		key, _ := e.b.LogKey(7)
 		raw := append([]byte(nil), e.b.Object(key)...)
 		raw[len(raw)-1] ^= 1
 		must(t, e.b.Replace(key, raw))
@@ -235,7 +235,7 @@ func TestVerifyStaleList(t *testing.T) {
 		e := verifyEnv(t)
 		h := &hooked{Store: e.store}
 		e.cfg.Store, e.cfg.ListsDeletes = h, trust
-		key, _ := e.b.L0Key(3)
+		key, _ := e.b.LogKey(3)
 		info, err := e.store.Head(ctx, key)
 		must(t, err)
 		must(t, e.store.Delete(ctx, key))

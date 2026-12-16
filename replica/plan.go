@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -75,28 +76,34 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	if err := dropLeftovers(r.name); err != nil {
 		return capture.Plan{}, err
 	}
+	// The bytes this disk holds, for E (design 2): of each file of the
+	// staging folder that checks, staged or kept.
+	var held map[history.Digest][16]byte
+	hold := func() {
+		held = map[history.Digest][16]byte{}
+		for _, e := range l.Entries {
+			if e.Err == nil {
+				held[history.Digest(e.SHA256)] = e.File.Header.Replica
+			}
+		}
+	}
+	hold()
 	local := headcas.Local{
 		Empty: l.Empty,
+		Held: func(replica history.ID, sum history.Digest) bool {
+			r, ok := held[sum]
+			return ok && r == [16]byte(replica)
+		},
 		Decide: func(ctx context.Context, m history.Meta, takeOver bool) (headcas.Mode, error) {
-			// Today an empty database is filled from any replica this disk
-			// may write: the option of the design is not there yet.
-			v, err := decideStart(ctx, l, m, r.namedSum, true, takeOver)
+			v, err := decideStart(ctx, l, m, r.namedSum, r.opt.restoreIfEmpty, takeOver)
 			if err != nil {
 				return 0, err
 			}
-			// A takeover by Start is for a database the replica restores
-			// into, or one that goes on from its end. A database that
-			// would follow the replica as a full copy, on a takeover, is
-			// outside what Start decides alone: the design takes the
-			// replica over only by a restore, which replaces the database.
-			// It stops, and the token of the error puts the database after
-			// the replica.
-			if takeOver && v.next == history.NextFullCopy && r.opt.acceptLocal != headcas.AcceptToken(m.Head, l.State) {
-				e := &headcas.DivergedError{Token: headcas.AcceptToken(m.Head, l.State), LocalState: l.State, End: m.Head.End}
-				if n := len(l.Staged); n > 0 {
-					e.Local, e.LocalTime = l.Staged[n-1].TXID(), l.Staged[n-1].Header.Time
-				}
-				return 0, e
+			// A takeover by Start is only of an empty database
+			// (RestoreIfEmpty), which is filled or at the end: never a
+			// full copy (design 6.4).
+			if takeOver && v.next == history.NextFullCopy {
+				return 0, fmt.Errorf("replica: the start of %s takes the replica over with a full copy of a database that is not empty: a bug", r.name)
 			}
 			r.verdict = v
 			switch v.next {
@@ -108,11 +115,32 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 				return headcas.FullCopy, nil
 			case history.NextStopPageSize:
 				return 0, pageSizeError(r.name, int(m.Head.End.State.PageSize), l.PageSize)
+			case history.NextNeedsRestore:
+				return 0, needsRestore(r.name, r.store.URL, m.Head.End)
 			}
 			return 0, fmt.Errorf("replica: the start of %s found %v", r.name, v.next)
 		},
+		// A takeover moves the staged files the verdict sends aside before
+		// its head one, or before its head two when it became one at S7:
+		// wherever it is killed after, the next start does
+		// not find them, and they are not moved back when it stops. A
+		// Decide after it (a takeover that starts over) sees the files
+		// left.
+		TakeOver: func(context.Context) error {
+			if len(r.verdict.aside) == 0 {
+				return nil
+			}
+			m, err := l.MoveAside(r.verdict.aside)
+			if len(m.Files) > 0 {
+				r.asideAtStart = m.Dir
+				l = withoutMoved(l, m)
+				hold()
+				r.verdict.aside = slices.DeleteFunc(r.verdict.aside, func(a capture.Aside) bool { return movedOut(m, a.Name) })
+			}
+			return err
+		},
 	}
-	opt := headcas.Options{TakeOver: r.opt.takeOver, AcceptLocal: r.opt.acceptLocal, AlwaysTakeOver: r.opt.alwaysTakeOver, Outcome: r.outcome}
+	opt := headcas.Options{RestoreIfEmpty: r.opt.restoreIfEmpty, Outcome: r.outcome}
 	r.wall = r.sched.now()
 	started, err := headcas.Start(ctx, r.headConfig(), local, opt, func(ctx context.Context, layout history.Layout) (history.Meta, error) {
 		return r.create(ctx, l, layout)
@@ -120,9 +148,14 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	if err != nil {
 		return capture.Plan{}, publicErr(err, r.name, r.store.URL)
 	}
-	r.com, r.newReplica = started.Committer, started.NewReplica
+	r.com, r.newReplica, r.startMode = started.Committer, started.NewReplica, started.Mode
 	base := r.com.Base()
-	r.setLatest(base)
+	r.setHead(base)
+	r.last = base.Head.End
+	// The time the history has at the end, for a snapshot of it taken
+	// once a later version no longer ends there (snapshotIn).
+	r.maint.times[r.last.TXID] = r.last.Time
+	r.setLatest(r.last)
 	end := base.Head.End
 	replica := [16]byte(base.Head.Replica)
 	at := capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}
@@ -133,13 +166,15 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	switch started.Mode {
 	case headcas.Created:
 		// The snapshot create staged and uploaded is TXID 1.
-		return capture.Plan{How: capture.FromSnapshot, Replica: replica, Uploaded: 1}, nil
+		first := base.Files()[0]
+		return capture.Plan{How: capture.FromSnapshot, Replica: replica, Uploaded: 1,
+			Counted: []capture.Counted{{TXID: 1, SHA256: first.SHA256, Size: first.Size}}}, nil
 	case headcas.FullCopy:
 		return capture.Plan{How: capture.Full, Replica: replica, At: at, Uploaded: end.TXID, Since: end.Time,
-			Why: v.why, Aside: v.aside, Drop: v.drop, Unproven: v.unproven}, nil
+			Why: v.why, Aside: v.aside, Drop: v.drop, New: v.newFate, NewWhy: v.newWhy}, nil
 	case headcas.Resume:
 		p := capture.Plan{How: capture.At, Replica: replica, At: at, Uploaded: end.TXID, Since: end.Time,
-			Aside: v.aside, Drop: v.drop, Unproven: v.unproven}
+			Aside: v.aside, Drop: v.drop, Counted: v.counted, New: v.newFate, NewWhy: v.newWhy}
 		if v.k == history.KGoOn {
 			p.How, p.At, p.From = capture.GoOn, capture.Point{}, v.from.Name
 		}
@@ -175,7 +210,7 @@ func (r *replicator) create(ctx context.Context, l capture.Local, layout history
 	s := f.Post
 	return history.Meta{
 		Head: history.Head{
-			Runs:     []history.Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}},
+			Runs:     []history.Run{history.NewRun(1, history.Point{TXID: 1, State: s})},
 			Marks:    []history.Mark{{TXID: 1, State: s, Snapshot: true}},
 			End:      history.Point{TXID: 1, State: s, Time: f.Header.Time},
 			Manifest: &history.ManifestRef{Epoch: 1, N: n, SHA256: sum},
@@ -223,7 +258,7 @@ func (r *replicator) fill(ctx context.Context, v startVerdict) (capture.Plan, er
 	r.dropFill = true
 	return capture.Plan{How: capture.Fill, Replica: [16]byte(base.Head.Replica), Fill: res.Name,
 		At: capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}, Page1: page1, Uploaded: end.TXID, Since: end.Time,
-		Aside: v.aside, Drop: v.drop, Unproven: v.unproven}, nil
+		Aside: v.aside, Drop: v.drop, New: v.newFate, NewWhy: v.newWhy}, nil
 }
 
 // readPage1 is page 1 of the database file name, of pages of size bytes.
@@ -280,4 +315,19 @@ func dropLeftovers(name string) error {
 		}
 	}
 	return nil
+}
+
+// movedOut says the file of the staging folder of base name name is among
+// the files m moved aside.
+func movedOut(m capture.Moved, name string) bool {
+	return slices.ContainsFunc(m.Files, func(a capture.Aside) bool { return a.Name == name })
+}
+
+// withoutMoved is l without the files m moved aside.
+func withoutMoved(l capture.Local, m capture.Moved) capture.Local {
+	l.Entries = slices.DeleteFunc(slices.Clone(l.Entries), func(e capture.Entry) bool { return movedOut(m, e.Name) })
+	// A staged file is named by its path, an entry and a file moved by base
+	// name.
+	l.Staged = slices.DeleteFunc(slices.Clone(l.Staged), func(f capture.StagedFile) bool { return movedOut(m, filepath.Base(f.Name)) })
+	return l
 }

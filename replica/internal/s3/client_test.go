@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -721,6 +722,70 @@ func TestOnce(t *testing.T) {
 	if !Retryable(err) || n.Load() != 1 {
 		t.Errorf("PutObject with Once: sent %d times, %v", n.Load(), err)
 	}
+	n.Store(0)
+	if _, err := c.HeadOnce(context.Background(), "k"); !Retryable(err) || n.Load() != 1 {
+		t.Errorf("HeadOnce: sent %d times, %v", n.Load(), err)
+	}
+	n.Store(0)
+	if _, err := c.Head(context.Background(), "k"); !Retryable(err) || n.Load() != tries {
+		t.Errorf("Head: sent %d times, %v", n.Load(), err)
+	}
+}
+
+// With Once, the request that writes the object goes one time: the PUT,
+// or the completion of a multipart upload. The steps before the completion
+// write nothing, and go again: a part that fails is sent again alone. An
+// error before the request that writes is ErrNotSent, and one of it is
+// not.
+func TestOnceWritesOnce(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("0123456789")
+	sum := sha256.Sum256(data)
+	opt := PutOptions{IfNoneMatch: true, Once: true, SHA256: &sum}
+	rc := &recorder{failN: map[string]int{"create": 1, "part": 1}}
+	c := rc.client(t)
+	c.partSize = 4
+	c.retryWait = time.Millisecond
+	if _, err := c.PutObject(ctx, "k", bytes.NewReader(data), 10, opt); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"create", "create",
+		"part 1 " + hexSum(data[0:4]) + " 0123", "part 1 " + hexSum(data[0:4]) + " 0123",
+		"part 2 " + hexSum(data[4:8]) + " 4567", "part 3 " + hexSum(data[8:]) + " 89", "complete"}
+	if got := rc.take(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	steps := func(got []string, step string) int {
+		n := 0
+		for _, s := range got {
+			if strings.Fields(s)[0] == step {
+				n++
+			}
+		}
+		return n
+	}
+	rc.fail = map[string]int{"complete": http.StatusServiceUnavailable}
+	_, err := c.PutObject(ctx, "k", bytes.NewReader(data), 10, opt)
+	if got := rc.take(); !Retryable(err) || errors.Is(err, ErrNotSent) || steps(got, "complete") != 1 {
+		t.Errorf("a completion that fails: sent %q, %v", got, err)
+	}
+	rc.fail = map[string]int{"part": http.StatusServiceUnavailable}
+	_, err = c.PutObject(ctx, "k", bytes.NewReader(data), 10, opt)
+	if got := rc.take(); !errors.Is(err, ErrNotSent) || steps(got, "part") != tries || steps(got, "complete") != 0 {
+		t.Errorf("a part that fails: sent %q, %v", got, err)
+	}
+	rc.fail = nil
+	_, err = c.PutObject(ctx, "k", bytes.NewReader([]byte("0123456788")), 10, opt)
+	if !errors.Is(err, ErrBodyChanged) || !errors.Is(err, ErrNotSent) {
+		t.Errorf("changed bytes: %v, want ErrBodyChanged and ErrNotSent", err)
+	}
+	rc.take()
+	c.partSize = 64 << 20
+	rc.fail = map[string]int{"put": http.StatusServiceUnavailable}
+	_, err = c.PutObject(ctx, "k", bytes.NewReader(data), 10, opt)
+	if got := rc.take(); !Retryable(err) || errors.Is(err, ErrNotSent) || len(got) != 1 {
+		t.Errorf("one PUT that fails: sent %q, %v", got, err)
+	}
 }
 
 // GetObject reads the whole object and its ETag, and refuses one larger
@@ -837,5 +902,387 @@ func TestSummedBody(t *testing.T) {
 				t.Errorf("signed with %v, want %v", hashes, want)
 			}
 		})
+	}
+}
+
+// GetObjectIfNoneMatch sends the ETag it is given as If-None-Match: a 304
+// says the object is unchanged, with no body, and a 200 gives the object
+// and its ETag. An empty ETag is refused and nothing is sent, and a 304
+// that names another ETag is an error.
+func TestGetObjectIfNoneMatch(t *testing.T) {
+	var sent atomic.Int32
+	etag304 := `"e1"`
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		sent.Add(1)
+		if r.Method != http.MethodGet || r.Header.Get("Range") != "" {
+			t.Errorf("%s with Range %q", r.Method, r.Header.Get("Range"))
+		}
+		if !strings.Contains(r.Header.Get("Authorization"), "if-none-match") {
+			t.Errorf("If-None-Match not signed: %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("If-None-Match") == `"e1"` {
+			w.Header().Set("ETag", etag304)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"e2"`)
+		io.WriteString(w, "0123456789")
+	})
+	ctx := context.Background()
+	b, etag, modified, err := c.GetObjectIfNoneMatch(ctx, "k", `"e1"`, 10)
+	if err != nil || modified || b != nil || etag != `"e1"` {
+		t.Errorf("unchanged: %q %s modified %v, %v", b, etag, modified, err)
+	}
+	b, etag, modified, err = c.GetObjectIfNoneMatch(ctx, "k", `"e0"`, 10)
+	if err != nil || !modified || string(b) != "0123456789" || etag != `"e2"` {
+		t.Errorf("changed: %q %s modified %v, %v", b, etag, modified, err)
+	}
+	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, "k", `"e0"`, 9); err == nil {
+		t.Error("an object past its limit: no error")
+	}
+	etag304 = `"e9"`
+	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, "k", `"e1"`, 10); err == nil {
+		t.Error("a 304 of another ETag: no error")
+	}
+	n := sent.Load()
+	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, "k", "", 10); err == nil || sent.Load() != n {
+		t.Errorf("an empty ETag: %v, %d requests sent", err, sent.Load()-n)
+	}
+}
+
+// recorder is a fake store that answers every request of a PUT or a
+// multipart upload, and writes down each one: its step, and for a body
+// the SHA-256 it was signed with and the bytes it carried.
+type recorder struct {
+	mu    sync.Mutex
+	steps []string
+	fail  map[string]int // a status to answer to a step
+	// failN is how many of the next requests of a step get 503.
+	failN map[string]int
+}
+
+func (rc *recorder) client(t *testing.T) *Client {
+	return fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := r.URL.Query()
+		var step string
+		switch {
+		case q.Has("uploads"):
+			step = "create"
+		case q.Has("partNumber"):
+			step = fmt.Sprintf("part %s %s %s", q.Get("partNumber"), r.Header.Get("X-Amz-Content-Sha256"), body)
+		case r.Method == http.MethodPost:
+			step = "complete"
+		case r.Method == http.MethodDelete:
+			step = "abort"
+		default:
+			step = fmt.Sprintf("put %s %s", r.Header.Get("X-Amz-Content-Sha256"), body)
+		}
+		rc.mu.Lock()
+		rc.steps = append(rc.steps, step)
+		status := rc.fail[strings.Fields(step)[0]]
+		if rc.failN[strings.Fields(step)[0]] > 0 {
+			rc.failN[strings.Fields(step)[0]]--
+			status = http.StatusServiceUnavailable
+		}
+		rc.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		switch strings.Fields(step)[0] {
+		case "create":
+			io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>`)
+		case "complete":
+			io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"e"</ETag></CompleteMultipartUploadResult>`)
+		case "abort":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.Header().Set("ETag", `"e"`)
+		}
+	})
+}
+
+func (rc *recorder) take() []string {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	s := rc.steps
+	rc.steps = nil
+	return s
+}
+
+func hexSum(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+// PutBytes sends the bytes it is given in one PUT, signed with the
+// SHA-256 the caller gives, which it does not compute again: a store
+// that checks it refuses bytes that are not those. It needs the SHA-256,
+// and takes no more than a part. Each try sends the same bytes.
+func TestPutBytes(t *testing.T) {
+	rc := &recorder{}
+	c := rc.client(t)
+	c.retryWait = time.Millisecond
+	ctx := context.Background()
+	b := []byte("0123456789")
+	sum := sha256.Sum256(b)
+	if _, err := c.PutBytes(ctx, "k", b, PutOptions{SHA256: &sum}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rc.take(), []string{"put " + hexSum(b) + " 0123456789"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	// Taken as it is given.
+	other := sha256.Sum256([]byte("other"))
+	if _, err := c.PutBytes(ctx, "k", b, PutOptions{SHA256: &other}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rc.take(), []string{"put " + hexSum([]byte("other")) + " 0123456789"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	// Sent again after a 503, the same bytes.
+	rc.fail = map[string]int{"put": http.StatusServiceUnavailable}
+	if _, err := c.PutBytes(ctx, "k", b, PutOptions{SHA256: &sum}); err == nil {
+		t.Fatal("PutBytes after 503s: no error")
+	}
+	for _, s := range rc.take() {
+		if s != "put "+hexSum(b)+" 0123456789" {
+			t.Errorf("sent again: %q", s)
+		}
+	}
+	rc.fail = nil
+	for _, tc := range []struct {
+		name     string
+		partSize int64
+		opt      PutOptions
+	}{
+		{"no SHA-256", 64 << 20, PutOptions{}},
+		{"multipart", 64 << 20, PutOptions{SHA256: &sum, Multipart: true}},
+		{"larger than a part", 4, PutOptions{SHA256: &sum}},
+	} {
+		c.partSize = tc.partSize
+		if _, err := c.PutBytes(ctx, "k", b, tc.opt); err == nil {
+			t.Errorf("%s: no error", tc.name)
+		}
+		if s := rc.take(); len(s) > 0 {
+			t.Errorf("%s: sent %q", tc.name, s)
+		}
+	}
+}
+
+// With the SHA-256 of the whole object given, a multipart upload hashes
+// each part from the bytes it reads, never from a Summed body, adds them
+// to the SHA-256 of the whole, and aborts before the completion when it
+// is not the one given. One PUT is not sent when the bytes it read are
+// not of it.
+func TestPutChecksWhole(t *testing.T) {
+	rc := &recorder{}
+	c := rc.client(t)
+	c.partSize = 4
+	ctx := context.Background()
+	data := []byte("0123456789")
+	right := sha256.Sum256(data)
+	wrong := right
+	wrong[0] ^= 1
+	parts := []string{
+		"part 1 " + hexSum(data[0:4]) + " 0123",
+		"part 2 " + hexSum(data[4:8]) + " 4567",
+		"part 3 " + hexSum(data[8:]) + " 89",
+	}
+	// A Summed body whose sums are wrong: not used.
+	body := &summed{data: data, sums: map[[2]int64][32]byte{{0, 4}: wrong, {4, 4}: wrong, {8, 2}: wrong}}
+	if _, err := c.PutObject(ctx, "k", body, 10, PutOptions{SHA256: &right}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rc.take(), append(append([]string{"create"}, parts...), "complete"); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	_, err := c.PutObject(ctx, "k", bytes.NewReader(data), 10, PutOptions{SHA256: &wrong})
+	if !errors.Is(err, ErrBodyChanged) {
+		t.Errorf("a wrong SHA-256 of the whole: %v, want ErrBodyChanged", err)
+	}
+	if got, want := rc.take(), append(append([]string{"create"}, parts...), "abort"); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	// Bytes that changed after the caller hashed them.
+	_, err = c.PutObject(ctx, "k", bytes.NewReader([]byte("0123456788")), 10, PutOptions{SHA256: &right})
+	if !errors.Is(err, ErrBodyChanged) {
+		t.Errorf("changed bytes: %v, want ErrBodyChanged", err)
+	}
+	if got := rc.take(); len(got) == 0 || got[len(got)-1] != "abort" || slices.Contains(got, "complete") {
+		t.Errorf("sent %q", got)
+	}
+	// One PUT.
+	c.partSize = 64 << 20
+	if _, err := c.PutObject(ctx, "k", bytes.NewReader(data), 10, PutOptions{SHA256: &right}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rc.take(), []string{"put " + hexSum(data) + " 0123456789"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	_, err = c.PutObject(ctx, "k", &summed{data: data, sums: map[[2]int64][32]byte{{0, 10}: wrong}}, 10, PutOptions{SHA256: &wrong})
+	if !errors.Is(err, ErrBodyChanged) {
+		t.Errorf("one PUT of a wrong SHA-256: %v, want ErrBodyChanged", err)
+	}
+	if got := rc.take(); len(got) > 0 {
+		t.Errorf("sent %q", got)
+	}
+}
+
+// The steps of a multipart upload, one call each, each sent once: a part
+// signed with the SHA-256 the caller gives, a completion that names the
+// parts given and takes If-None-Match, and an abort.
+func TestMultipartSteps(t *testing.T) {
+	var mu sync.Mutex
+	var steps []string
+	status := 0
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := r.URL.Query()
+		mu.Lock()
+		defer mu.Unlock()
+		var step string
+		switch {
+		case q.Has("uploads"):
+			step = "create " + r.Header.Get("X-Amz-Meta-Sha256")
+		case q.Has("partNumber"):
+			step = fmt.Sprintf("part %s %s %s %s", q.Get("uploadId"), q.Get("partNumber"), r.Header.Get("X-Amz-Content-Sha256"), body)
+		case r.Method == http.MethodPost:
+			step = fmt.Sprintf("complete %s %q %s", q.Get("uploadId"), r.Header.Get("If-None-Match"), body)
+		case r.Method == http.MethodDelete:
+			step = "abort " + q.Get("uploadId")
+		}
+		steps = append(steps, step)
+		if status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		switch strings.Fields(step)[0] {
+		case "create":
+			io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>`)
+		case "part":
+			w.Header().Set("ETag", `"p`+q.Get("partNumber")+`"`)
+		case "complete":
+			io.WriteString(w, `<CompleteMultipartUploadResult><ETag>"e-2"</ETag></CompleteMultipartUploadResult>`)
+		case "abort":
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+	take := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		s := steps
+		steps = nil
+		return s
+	}
+	ctx := context.Background()
+	id, err := c.CreateMultipartUpload(ctx, "k", PutOptions{Metadata: map[string]string{"sha256": "ab"}})
+	if err != nil || id != "U1" {
+		t.Fatalf("CreateMultipartUpload: %q, %v", id, err)
+	}
+	wrong := sha256.Sum256([]byte("other"))
+	e1, err := c.UploadPart(ctx, "k", id, 1, []byte("0123"), wrong)
+	if err != nil || e1 != `"p1"` {
+		t.Fatalf("UploadPart: %q, %v", e1, err)
+	}
+	etag, err := c.CompleteMultipartUpload(ctx, "k", id, []Part{{1, e1}}, true)
+	if err != nil || etag != `"e-2"` {
+		t.Fatalf("CompleteMultipartUpload: %q, %v", etag, err)
+	}
+	if err := c.AbortMultipartUpload(ctx, "k", id); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"create ab",
+		"part U1 1 " + hexSum([]byte("other")) + " 0123",
+		`complete U1 "*" <CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&#34;p1&#34;</ETag></Part></CompleteMultipartUpload>`,
+		"abort U1",
+	}
+	if got := take(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent\n%q\nwant\n%q", got, want)
+	}
+	if _, err := c.CompleteMultipartUpload(ctx, "k", id, []Part{{1, e1}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := take(); len(got) != 1 || !strings.HasPrefix(got[0], `complete U1 "" `) {
+		t.Errorf("sent %q", got)
+	}
+
+	// Each sent once.
+	mu.Lock()
+	status = http.StatusServiceUnavailable
+	mu.Unlock()
+	for name, call := range map[string]func() error{
+		"create":   func() error { _, err := c.CreateMultipartUpload(ctx, "k", PutOptions{}); return err },
+		"part":     func() error { _, err := c.UploadPart(ctx, "k", id, 1, []byte("0123"), wrong); return err },
+		"complete": func() error { _, err := c.CompleteMultipartUpload(ctx, "k", id, []Part{{1, e1}}, true); return err },
+		"abort":    func() error { return c.AbortMultipartUpload(ctx, "k", id) },
+	} {
+		if err := call(); statusOf(err) != http.StatusServiceUnavailable {
+			t.Errorf("%s: %v, want 503", name, err)
+		}
+		if got := take(); len(got) != 1 {
+			t.Errorf("%s: sent %d times", name, len(got))
+		}
+	}
+}
+
+func statusOf(err error) int {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.StatusCode
+	}
+	return 0
+}
+
+// GetRange gives the bytes of the range, the length of the object from
+// Content-Range, its ETag and metadata. An answer that is not the range
+// asked for fails the call.
+func TestGetRange(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		contentRange string
+		body         string
+		ok           bool
+	}{
+		{206, "bytes 2-4/100", "234", true},
+		{206, "bytes 2-3/4", "23", true},     // the object ends
+		{206, "bytes 2-3/100", "23", false},  // cut short
+		{206, "bytes 2-4/100", "23", false},  // fewer bytes than it says
+		{206, "bytes 3-5/100", "345", false}, // another range
+		{206, "bytes 2-4/*", "234", false},   // no length
+		{200, "", "0123456789", false},       // the range ignored
+	} {
+		c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.Header.Get("Range") != "bytes=2-4" {
+				t.Errorf("%s with Range %q", r.Method, r.Header.Get("Range"))
+			}
+			w.Header().Set("ETag", `"e1"`)
+			w.Header().Set("X-Amz-Meta-Sha256", "abc")
+			if tc.contentRange != "" {
+				w.Header().Set("Content-Range", tc.contentRange)
+			}
+			w.WriteHeader(tc.status)
+			io.WriteString(w, tc.body)
+		})
+		got, err := c.GetRange(context.Background(), "k", 2, 3)
+		if (err == nil) != tc.ok {
+			t.Errorf("%d %q %q: %v", tc.status, tc.contentRange, tc.body, err)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		_, _, total, _ := contentRange(tc.contentRange)
+		if string(got.Body) != tc.body || got.Size != total || got.ETag != `"e1"` || got.Metadata["sha256"] != "abc" {
+			t.Errorf("%q: %+v", tc.contentRange, got)
+		}
+	}
+	c := fakeStore(t, func(w http.ResponseWriter, r *http.Request) { t.Error("sent") })
+	for _, r := range [][2]int64{{-1, 3}, {0, 0}, {0, -1}} {
+		if _, err := c.GetRange(context.Background(), "k", r[0], r[1]); err == nil {
+			t.Errorf("GetRange of %d bytes from %d: no error", r[1], r[0])
+		}
 	}
 }

@@ -7,6 +7,7 @@ package replica
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -26,7 +27,6 @@ import (
 	"time"
 
 	_ "github.com/liustack/sqlite"
-	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/s3"
 	"github.com/liustack/sqlite/replica/internal/s3mem"
@@ -416,11 +416,25 @@ type counter struct {
 	// nothing, 3 applies each PUT and answers nothing, and lets the other
 	// requests through.
 	down atomic.Int32
-	// lose is how many of the next PUTs go to the store and lose their
+	// lose is how many of the next writes of an object (a PUT, the
+	// completion of a multipart upload) go to the store and lose their
 	// answer.
 	lose atomic.Int32
+	// timeout is how many of the next writes of an object go to the store
+	// and answer 408, as a proxy that gave up waiting for the store does.
+	timeout atomic.Int32
 	// fail is how many of the next requests fail with 503.
 	fail atomic.Int32
+	// failWrite is how many of the next writes of an object (a PUT, the
+	// completion of a multipart upload) fail with 503, the store taking
+	// nothing.
+	failWrite atomic.Int32
+	// failPart is how many of the next parts of multipart uploads fail
+	// with 503.
+	failPart atomic.Int32
+	// step, if set, runs for each request to a store of S3, given its step:
+	// create, part, complete or abort of a multipart upload, or its method.
+	step atomic.Pointer[func(step string)]
 	// get, if set, runs before each GET of an object, given its key.
 	get atomic.Pointer[func(key string)]
 	// put, if set, runs before each PUT, given its key.
@@ -452,13 +466,18 @@ func (cnt *counter) takeFail() bool {
 	}
 }
 
-func (cnt *counter) takeLose() bool {
+func (cnt *counter) takeLose() bool { return take(&cnt.lose) }
+
+func (cnt *counter) takeTimeout() bool { return take(&cnt.timeout) }
+
+// take takes one off n when it is more than 0, and says whether it did.
+func take(n *atomic.Int32) bool {
 	for {
-		n := cnt.lose.Load()
-		if n <= 0 {
+		v := n.Load()
+		if v <= 0 {
 			return false
 		}
-		if cnt.lose.CompareAndSwap(n, n-1) {
+		if n.CompareAndSwap(v, v-1) {
 			return true
 		}
 	}
@@ -471,6 +490,12 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 	cnt := &counter{}
 	if cfg.mem != nil {
 		cfg.api = &countedStore{storeAPI: cfg.api, cnt: cnt}
+		cfg.mem.SetFault(func(r s3mem.Request) s3mem.Fault {
+			if r.Op == "UploadPart" && take(&cnt.failPart) {
+				return s3mem.Fault{Action: s3mem.Fail, Status: http.StatusServiceUnavailable, Code: "SlowDown"}
+			}
+			return s3mem.Fault{}
+		})
 		return cfg, cnt
 	}
 	u, err := url.Parse(cfg.URL)
@@ -496,7 +521,22 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 		req.Host = host
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if cnt.takeFail() {
+		q := req.URL.Query()
+		step := req.Method
+		switch {
+		case q.Has("uploads"):
+			step = "create"
+		case q.Has("partNumber"):
+			step = "part"
+		case req.Method == http.MethodPost && q.Has("uploadId"):
+			step = "complete"
+		case req.Method == http.MethodDelete && q.Has("uploadId"):
+			step = "abort"
+		}
+		if f := cnt.step.Load(); f != nil {
+			(*f)(step)
+		}
+		if cnt.takeFail() || step == "part" && take(&cnt.failPart) {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return
 		}
@@ -524,11 +564,23 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 				return
 			}
 		}
-		if req.Method == http.MethodPut && cnt.takeLose() {
+		// A write of an object: a PUT that is not a part, or the completion
+		// of a multipart upload.
+		write := step == http.MethodPut || step == "complete"
+		if write && take(&cnt.failWrite) {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		if write && cnt.takeLose() {
 			proxy.ServeHTTP(httptest.NewRecorder(), req)
 			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
 				conn.Close()
 			}
+			return
+		}
+		if write && cnt.takeTimeout() {
+			proxy.ServeHTTP(httptest.NewRecorder(), req)
+			http.Error(w, "timeout", http.StatusRequestTimeout)
 			return
 		}
 		if req.Method == http.MethodPut {
@@ -577,43 +629,51 @@ type countedStore struct {
 }
 
 // fault is what the counter does to a request of op on key: an error to
-// give before the store sees it, or lost to give no answer after.
-func (s *countedStore) fault(ctx context.Context, op, key string) (err error, lost bool) {
+// give before the store sees it, or after, an error to give once the store
+// took it.
+func (s *countedStore) fault(ctx context.Context, op, key string) (err, after error) {
 	cnt := s.cnt
 	cnt.n.Add(1)
 	if cnt.takeFail() {
-		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, false
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, nil
 	}
+	noAnswer := fmt.Errorf("counted: %s %s: %w", op, key, s3.ErrNoAnswer)
 	switch cnt.down.Load() {
 	case 1:
-		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, false
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, nil
 	case 2:
-		return fmt.Errorf("counted: %s %s: %w", op, key, s3.ErrNoAnswer), false
+		return noAnswer, nil
 	case 3:
 		if op == "PUT" {
-			return nil, true
+			return nil, noAnswer
 		}
 	}
+	if op == "PUT" && take(&cnt.failWrite) {
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, nil
+	}
 	if op == "PUT" && cnt.takeLose() {
-		return nil, true
+		return nil, noAnswer
+	}
+	if op == "PUT" && cnt.takeTimeout() {
+		return nil, &s3.Error{Op: op, Key: key, StatusCode: http.StatusRequestTimeout, Code: "RequestTimeout"}
 	}
 	if op == "PUT" {
 		cnt.puts.Store(key, true)
 		if f := cnt.put.Load(); f != nil {
 			if err := hook(ctx, *f, key); err != nil {
-				return err, false
+				return err, nil
 			}
 		}
 	}
 	if f := cnt.get.Load(); f != nil && op == "GET" {
 		if err := hook(ctx, *f, key); err != nil {
-			return err, false
+			return err, nil
 		}
 	}
 	if f := cnt.head.Load(); f != nil && op == "HEAD" && (*f)(key) {
-		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, false
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, nil
 	}
-	return nil, false
+	return nil, nil
 }
 
 // hook runs f on key, and gives up on it when ctx is done, as a client
@@ -633,13 +693,13 @@ func hook(ctx context.Context, f func(string), key string) error {
 }
 
 func (s *countedStore) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
-	err, lost := s.fault(ctx, "PUT", key)
+	err, after := s.fault(ctx, "PUT", key)
 	if err != nil {
 		return "", err
 	}
 	etag, err := s.storeAPI.PutObject(ctx, key, body, size, opt)
-	if lost {
-		return "", fmt.Errorf("counted: PUT %s: %w", key, s3.ErrNoAnswer)
+	if after != nil {
+		return "", after
 	}
 	return etag, err
 }
@@ -665,6 +725,13 @@ func (s *countedStore) Head(ctx context.Context, key string) (s3.Info, error) {
 	return s.storeAPI.Head(ctx, key)
 }
 
+func (s *countedStore) HeadOnce(ctx context.Context, key string) (s3.Info, error) {
+	if err, _ := s.fault(ctx, "HEAD", key); err != nil {
+		return s3.Info{}, err
+	}
+	return s.storeAPI.HeadOnce(ctx, key)
+}
+
 func (s *countedStore) Delete(ctx context.Context, key string) error {
 	if err, _ := s.fault(ctx, "DELETE", key); err != nil {
 		return err
@@ -679,16 +746,86 @@ func (s *countedStore) List(ctx context.Context, prefix, startAfter string) iter
 	return s.storeAPI.List(ctx, prefix, startAfter)
 }
 
-// l0Key is the key of the level 0 file of txid in the replica of cfg.
-func l0Key(t *testing.T, cfg config, txid uint64) string {
+func (s *countedStore) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) ([]byte, string, bool, error) {
+	if err, _ := s.fault(ctx, "GET", key); err != nil {
+		return nil, "", false, err
+	}
+	return s.storeAPI.GetObjectIfNoneMatch(ctx, key, etag, limit)
+}
+
+func (s *countedStore) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	err, after := s.fault(ctx, "PUT", key)
+	if err != nil {
+		return "", err
+	}
+	etag, err := s.storeAPI.PutBytes(ctx, key, b, opt)
+	if after != nil {
+		return "", after
+	}
+	return etag, err
+}
+
+func (s *countedStore) CreateMultipartUpload(ctx context.Context, key string, opt s3.PutOptions) (string, error) {
+	if err, _ := s.fault(ctx, "CreateMultipartUpload", key); err != nil {
+		return "", err
+	}
+	return s.storeAPI.CreateMultipartUpload(ctx, key, opt)
+}
+
+func (s *countedStore) UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error) {
+	if err, _ := s.fault(ctx, "UploadPart", key); err != nil {
+		return "", err
+	}
+	return s.storeAPI.UploadPart(ctx, key, uploadID, num, body, sum)
+}
+
+// CompleteMultipartUpload is the write of the object: a PUT to the
+// counter.
+func (s *countedStore) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error) {
+	err, after := s.fault(ctx, "PUT", key)
+	if err != nil {
+		return "", err
+	}
+	etag, err := s.storeAPI.CompleteMultipartUpload(ctx, key, uploadID, parts, ifNoneMatch)
+	if after != nil {
+		return "", after
+	}
+	return etag, err
+}
+
+func (s *countedStore) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	if err, _ := s.fault(ctx, "AbortMultipartUpload", key); err != nil {
+		return err
+	}
+	return s.storeAPI.AbortMultipartUpload(ctx, key, uploadID)
+}
+
+func (s *countedStore) GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error) {
+	if err, _ := s.fault(ctx, "GET", key); err != nil {
+		return s3.Range{}, err
+	}
+	return s.storeAPI.GetRange(ctx, key, off, n)
+}
+
+// logKey is the log key of the data object of txid that the head of the
+// replica of cfg names, or, past its end, of its tail: a tail of data
+// objects only, as one writer leaves it, one key a TXID.
+func logKey(t *testing.T, cfg config, txid uint64) string {
 	t.Helper()
-	suffix := fmt.Sprintf("/0/%016x.lsr", txid)
-	for _, k := range keys(t, cfg) {
-		if strings.HasSuffix(k, suffix) {
-			return k
+	h := head(t, cfg)
+	_, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range h.Runs {
+		if r.Has(txid) {
+			return history.Layout{Path: path, Replica: h.Replica}.Log(r.Lo + txid - r.TXID)
 		}
 	}
-	t.Fatalf("no level 0 file of TXID %d", txid)
+	if txid > h.End.TXID {
+		return history.Layout{Path: path, Replica: h.Replica}.Log(h.End.Seq + txid - h.End.TXID)
+	}
+	t.Fatalf("the head names no data object of TXID %d", txid)
 	return ""
 }
 
@@ -711,13 +848,6 @@ func otherProcess(t *testing.T, cfg config) {
 	if cfg.mem != nil {
 		t.Skip("another process needs a store it reaches: set MINIO or S3_TEST_ENDPOINT")
 	}
-}
-
-// takeOver is the option that takes the replica of cfg over as it is now,
-// with the token Start gives in its ErrOtherWriter.
-func takeOver(t *testing.T, cfg config) Option {
-	t.Helper()
-	return TakeOver(headcas.TakeOverToken(head(t, cfg)))
 }
 
 // copyDir copies the folder src to dst, as an image of a disk would. A

@@ -26,15 +26,16 @@ func (e *env) fenced(name string, o Outcome) history.Fenced {
 	return f
 }
 
-// token is the token of the ErrOtherWriter the machine name gets.
-func (e *env) token(name string, l Local) string {
+// refused checks that the machine name gets ErrOtherWriter, as it does
+// before a restore takes the replica over (TakeOver).
+func (e *env) refused(name string, l Local) bool {
 	e.t.Helper()
 	_, err := e.start(name, l, Options{})
 	var ow *OtherWriterError
 	if !errors.As(err, &ow) {
 		e.t.Fatalf("Start %s: %v, want ErrOtherWriter", name, err)
 	}
-	return ow.Token
+	return true
 }
 
 // giveUp is cfg with a Sleep that gives the start up the first time it
@@ -86,7 +87,7 @@ func TestCreateLostReplyThenOtherWriterAdvances(t *testing.T) {
 		if err := held[0].Release(); err != nil {
 			t.Fatal(err)
 		}
-		e.mustStart("a", local(1), Options{TakeOver: e.token("a", local(1))})
+		e.mustStart("a", local(1), Options{TakeOver: e.refused("a", local(1))})
 		return nil
 	}
 	var out Outcome
@@ -105,7 +106,7 @@ func TestCreateLostReplyThenOtherWriterAdvances(t *testing.T) {
 func TestStartFencedAfterOwnedBase(t *testing.T) {
 	e := newEnv(t)
 	e.mustStart("a", local(1), Options{})
-	token := e.token("b", local(1))
+	token := e.refused("b", local(1))
 	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
 	cfg, ctx := e.giveUp(e.config("b"))
 	var out Outcome
@@ -140,7 +141,7 @@ func TestStartFencedAfterOwnedBase(t *testing.T) {
 func TestFencedAfterEarlierTakeoverDropped(t *testing.T) {
 	e := newEnv(t)
 	e.mustStart("a", local(1), Options{})
-	token := e.token("b", local(1))
+	token := e.refused("b", local(1))
 	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
 	cfg, ctx := e.giveUp(e.config("b"))
 	if _, err := Start(ctx, cfg, local(1), Options{TakeOver: token}, e.create); err == nil {
@@ -166,14 +167,16 @@ func TestFencedAfterEarlierTakeoverDropped(t *testing.T) {
 	}
 }
 
-// A takeover whose write is refused because the writer it takes over
-// wrote meanwhile (412) changed nothing: its error says so.
+// A takeover whose write is refused each time because the writer it takes
+// over wrote meanwhile (412), until it gives up, changed nothing: its
+// error says so.
 func TestFencedTakeoverRefusedNotWritten(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
-	token := e.token("b", local(1))
+	token := e.refused("b", local(1))
 	cfg := e.config("b")
-	cfg.beforeSend = once(func() error { _, err := e.write(a, 2); return err })
+	end := uint64(1)
+	cfg.beforeSend = func([]byte) error { end++; _, err := e.write(a, end); return err }
 	var out Outcome
 	if _, err := e.startWith(cfg, local(1), Options{TakeOver: token, Outcome: &out}); !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start b: %v, want ErrOtherWriter", err)
@@ -183,13 +186,13 @@ func TestFencedTakeoverRefusedNotWritten(t *testing.T) {
 	}
 }
 
-// A takeover whose write got no answer and did nothing, while the writer
-// it takes over wrote a version of the same epoch: the head read after it
-// proves it can never land (design 6.6, the fourth way).
+// A takeover whose writes got no answer and did nothing, while the writer
+// it takes over wrote a version of the same epoch before each: the head
+// read after each proves it can never land (design 6.6, the fourth way).
 func TestFencedTakeoverOverwrittenBaseNotWritten(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
-	token := e.token("b", local(1))
+	token := e.refused("b", local(1))
 	e.store.SetFault(headWrites(func(r s3mem.Request) s3mem.Fault {
 		if r.IfMatch != "" && e.isTakeover(r.Body) {
 			return s3mem.Fault{Action: s3mem.Drop}
@@ -197,7 +200,8 @@ func TestFencedTakeoverOverwrittenBaseNotWritten(t *testing.T) {
 		return s3mem.Fault{}
 	}))
 	cfg, ctx := e.giveUp(e.config("b"))
-	cfg.beforeSend = once(func() error { _, err := e.write(a, 2); return err })
+	end := uint64(1)
+	cfg.beforeSend = func([]byte) error { end++; _, err := e.write(a, end); return err }
 	var out Outcome
 	if _, err := Start(ctx, cfg, local(1), Options{TakeOver: token, Outcome: &out}, e.create); !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start b: %v, want ErrOtherWriter", err)
@@ -254,7 +258,7 @@ func TestNoHeadListsBeforeCreate(t *testing.T) {
 		t.Fatalf("Start a: %v", err)
 	}
 	b := e.mustStart("b", local(1), Options{})
-	e.put(b.Layout().L0(b.Epoch(), 2), []byte("the level 0 file of TXID 2"))
+	e.put(b.Layout().Log(e.head().End.Seq+1), []byte("the data object of TXID 2"))
 	e.mustWrite(b, 2)
 	if err := e.store.Delete(context.Background(), testPath+"/head"); err != nil {
 		t.Fatal(err)

@@ -48,7 +48,7 @@ func withFiles(m Meta, runs []Run, files ...File) Meta {
 func TestPlan(t *testing.T) {
 	ex := example()
 	// The run of the example with its level 0 files up to 120 gone.
-	pushed := []Run{{Epoch: 1, Lo: 121, Hi: 200, Pre: st(120), Post: st(200)}}
+	pushed := []Run{txRun(1, 121, 200, st(120), st(200))}
 	cases := []struct {
 		name   string
 		m      Meta
@@ -68,7 +68,7 @@ func TestPlan(t *testing.T) {
 		{"leave the run where a file starts", withFiles(ex, nil, file(1, L1, 130, 180, 4)), 190,
 			"e1/9/1-1.0, e1/1/2-120.2, L0 e1 121..129, e1/1/130-180.4, L0 e1 181..190", false},
 		{"go back from a dead end", withFiles(ex,
-			[]Run{{Epoch: 1, Lo: 151, Hi: 200, Pre: st(150), Post: st(200)}},
+			[]Run{txRun(1, 151, 200, st(150), st(200))},
 			file(1, L2, 2, 130, 4), file(1, L1, 2, 100, 5), file(1, L1, 101, 150, 6)), 200,
 			"e1/9/1-1.0, e1/1/2-100.5, e1/1/101-150.6, L0 e1 151..200", true},
 		{"epochs", epochs(), 140, "e3/9/1-100.5, L0 e3 101..140", true},
@@ -136,15 +136,15 @@ func checkChain(t *testing.T, name string, m Meta, p Plan) {
 
 func TestPlanRefuses(t *testing.T) {
 	ex := example()
-	pushed := withFiles(ex, []Run{{Epoch: 1, Lo: 121, Hi: 200, Pre: st(120), Post: st(200)}})
-	split := withFiles(ex, []Run{{Epoch: 1, Lo: 121, Hi: 200, Pre: st(120), Post: st(200)}},
+	pushed := withFiles(ex, []Run{txRun(1, 121, 200, st(120), st(200))})
+	split := withFiles(ex, []Run{txRun(1, 121, 200, st(120), st(200))},
 		file(1, L1, 2, 60, 4), file(1, L2, 2, 120, 5), file(1, L1, 61, 120, 6))
 	split.Manifest.Files = slices.DeleteFunc(split.Manifest.Files, func(f File) bool { return f.N == 2 })
 	late := ex.clone()
 	late.Manifest.Files[0] = file(1, Snapshot, 1, 120, 7)
 	late.Head.Marks[0] = Mark{TXID: 120, State: st(120), Snapshot: true}
 	late.Manifest.Files = slices.DeleteFunc(late.Manifest.Files, func(f File) bool { return f.Level == L1 })
-	late.Head.Runs[0] = Run{Epoch: 1, Lo: 121, Hi: 200, Pre: st(120), Post: st(200)}
+	late.Head.Runs[0] = txRun(1, 121, 200, st(120), st(200))
 	seal(&split)
 	seal(&late)
 	cases := []struct {
@@ -211,12 +211,12 @@ func TestPlanFrom(t *testing.T) {
 
 func TestPlanTime(t *testing.T) {
 	ex := example()
-	pushed := withFiles(ex, []Run{{Epoch: 1, Lo: 121, Hi: 200, Pre: st(120), Post: st(200)}})
+	pushed := withFiles(ex, []Run{txRun(1, 121, 200, st(120), st(200))})
 	fine := withFiles(ex, nil, file(1, L1, 121, 180, 4), file(1, L2, 2, 180, 5))
 	// The time of the level 0 file of TXID t is t seconds, as file() gives
 	// the merged files.
 	var asked []uint64
-	l0 := func(epoch, txid uint64) (int64, error) {
+	l0 := func(epoch, _, txid uint64) (int64, error) {
 		asked = append(asked, txid)
 		return int64(txid) * 1000, nil
 	}
@@ -260,7 +260,7 @@ func TestPlanTime(t *testing.T) {
 		}
 	}
 	errNo := errors.New("no")
-	failing := func(epoch, txid uint64) (int64, error) { return 0, errNo }
+	failing := func(epoch, _, txid uint64) (int64, error) { return 0, errNo }
 	if _, err := ex.PlanTime(time.UnixMilli(150_500), failing); !errors.Is(err, errNo) {
 		t.Fatalf("the error of the time of a level 0 file: %v", err)
 	}
@@ -271,11 +271,11 @@ func TestPlanTime(t *testing.T) {
 func TestPlanTimeHugeRun(t *testing.T) {
 	m := example()
 	end := uint64(1)<<63 + 122
-	m.Head.Runs[0].Hi, m.Head.Runs[0].Post = end, st(end)
-	m.Head.End = Point{TXID: end, State: st(end), Time: math.MaxInt64}
+	m.Head.Runs[0] = m.Head.Runs[0].To(end, st(end))
+	m.Head.End = Point{Seq: end - 1, TXID: end, State: st(end), Time: math.MaxInt64}
 	seal(&m)
 	calls := 0
-	l0 := func(epoch, txid uint64) (int64, error) {
+	l0 := func(epoch, _, txid uint64) (int64, error) {
 		calls++
 		if txid > 1<<40 {
 			return math.MaxInt64, nil
@@ -301,8 +301,8 @@ func many(n int) Meta {
 		t := uint64(2 * k)
 		m.Manifest.Files = append(m.Manifest.Files, file(1, L1, t, t, uint64(k)))
 	}
-	m.Head.Runs[0].Hi, m.Head.Runs[0].Post = end, st(end)
-	m.Head.End = Point{TXID: end, State: st(end), Time: int64(end) * 1000}
+	m.Head.Runs[0] = m.Head.Runs[0].To(end, st(end))
+	m.Head.End = Point{Seq: end - 1, TXID: end, State: st(end), Time: int64(end) * 1000}
 	seal(&m)
 	return m
 }

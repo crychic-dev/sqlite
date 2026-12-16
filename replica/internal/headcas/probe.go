@@ -7,6 +7,7 @@ package headcas
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -31,9 +32,11 @@ const probeTries = 3
 const probeLeft = time.Hour
 
 // probe checks that the store keeps the conditional writes the head
-// needs (design 10.2), each step on a key of its own, the steps at once.
-// A step that fails gives ErrNoConditionalWrites with its name. A write of
-// a step that got no answer, or an answer that may pass (5xx), says
+// needs (design 10.2), that a GET with If-None-Match sees the last write
+// (P5) and that the store refuses a body that is not its SHA-256 (P3),
+// each step on a key of its own, the steps at once. A step that fails
+// gives ErrNoConditionalWrites, ErrStaleReads or ErrNoBodyHash with its
+// name. A write of a step that got no answer, or an answer that may pass (5xx), says
 // nothing of those rules: a store also closes connections that sat idle,
 // and a write sent on one as it closes gets no answer. The step then runs
 // again on a new key, where a write it sends cannot meet one of its own
@@ -66,6 +69,9 @@ func (s *starter) probe(ctx context.Context) error {
 		{history.ProbeMatchMissing, p.matchMissing},
 		{history.ProbeMatchRight, p.matchRight},
 		{history.ProbeMatchWrong, p.matchWrong},
+		{history.ProbeGetChanged, p.conditionalGet},
+		{history.ProbeHashPart, p.hashPart},
+		{history.ProbeHashPut, p.hashPut},
 	}
 	errs := make([]error, len(steps))
 	var wg sync.WaitGroup
@@ -104,10 +110,11 @@ func (s *starter) probe(ctx context.Context) error {
 }
 
 // mayPass says whether a step that failed with err may pass on a new key:
-// no answer or a 5xx, not a broken rule, and not a store that kept
-// answering 429 (ErrSlowDown).
+// no answer or a 5xx, not a rule the store broke, and not a store that
+// kept answering 429 (ErrSlowDown).
 func mayPass(err error) bool {
-	return s3.Retryable(err) && !errors.Is(err, ErrNoConditionalWrites) && !errors.Is(err, ErrSlowDown)
+	return s3.Retryable(err) && !errors.Is(err, ErrNoConditionalWrites) && !errors.Is(err, ErrStaleReads) &&
+		!errors.Is(err, ErrNoBodyHash) && !errors.Is(err, ErrSlowDown)
 }
 
 // cleanProbes deletes the objects of probes of this disk an hour old or
@@ -134,7 +141,10 @@ func (s *starter) cleanProbes(ctx context.Context, current history.ID) {
 	}
 }
 
-type prober struct{ c *Committer }
+// prober runs the steps of the probe.
+type prober struct {
+	c *Committer
+}
 
 // errBroken is a step whose answer breaks the rules.
 func broken(format string, args ...any) error {
@@ -246,4 +256,157 @@ func (p prober) matchWrong(ctx context.Context, key string) error {
 		return refused(err, "412 to If-Match of another ETag")
 	}
 	return nil
+}
+
+// probeRead is the most a step reads of an object of the probe.
+const probeRead = 1 << 10
+
+// conditionalGet (P5): a new key, read once (which fills a cache, if one
+// is in front), then written over with If-Match. A GET with If-None-Match
+// of the first ETag must give the object written, with its ETag. A 304,
+// the first ETag or bytes, or a 4xx is ErrStaleReads: a check of the head
+// would read an old one.
+func (p prober) conditionalGet(ctx context.Context, key string) error {
+	e1, err := p.created(ctx, key, false)
+	if err != nil {
+		return err
+	}
+	if _, _, err := p.c.cfg.Store.GetObject(ctx, key, probeRead); err != nil {
+		return stale(err, "a read of the object written")
+	}
+	e2, err := p.put(ctx, key, "2", s3.PutOptions{IfMatch: new(e1)})
+	if err != nil {
+		return refused(err, "a write with If-Match of the ETag of the object taken")
+	}
+	b, etag, modified, err := p.c.cfg.Store.GetObjectIfNoneMatch(ctx, key, e1, probeRead)
+	switch {
+	case err != nil:
+		return stale(err, "a GET with If-None-Match of the ETag before a write")
+	case !modified:
+		return fmt.Errorf("%w: a GET with If-None-Match of the ETag before a write answered 304", ErrStaleReads)
+	case etag != e2 || string(b) != "2":
+		return fmt.Errorf("%w: a GET with If-None-Match of the ETag before a write gave %q of ETag %s, the write made %s", ErrStaleReads, b, etag, e2)
+	}
+	return nil
+}
+
+// stale is the error of a read of the step of P5 that failed: one that
+// may pass (no answer, 5xx, 429) as it is, any other ErrStaleReads.
+func stale(err error, what string) error {
+	if s3.Retryable(err) || errors.Is(err, ErrSlowDown) || status(err) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w: %s: %w", ErrStaleReads, what, err)
+}
+
+// noHash is the error of a step of P3 that the store failed.
+func noHash(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrNoBodyHash}, args...)...)
+}
+
+// hashRefused says whether err is the store refusing a body for its
+// SHA-256: a 400. A 403 is not: it says the request was not let in.
+func hashRefused(err error) bool { return status(err) == http.StatusBadRequest }
+
+// slow sends a request of a step of P3 again after a 429, up to probeTries
+// times, probeGap apart.
+func (p prober) slow(ctx context.Context, send func() error) error {
+	for try := 0; ; try++ {
+		err := send()
+		if status(err) != http.StatusTooManyRequests {
+			return err
+		}
+		if try == probeTries {
+			return fmt.Errorf("%w: %w", ErrSlowDown, err)
+		}
+		if err := p.c.cfg.Sleep(ctx, probeGap); err != nil {
+			return err
+		}
+	}
+}
+
+// hashPart (P3, in parts): an upload with no condition, so that no 412
+// is taken for a refusal. A part signed with a wrong SHA-256 must be
+// refused with a 400, then the same part signed with its own taken, the
+// upload completed, and the object read back be the part. An answer that
+// may pass (no answer, 5xx, 429 past the tries) is given as it is.
+func (p prober) hashPart(ctx context.Context, key string) (err error) {
+	part := []byte(newID().String())
+	wrong := sha256.Sum256(append([]byte("not "), part...))
+	var id string
+	if err := p.slow(ctx, func() (err error) {
+		id, err = p.c.cfg.Store.CreateMultipartUpload(ctx, key, s3.PutOptions{})
+		return err
+	}); err != nil {
+		return passes(err, "a multipart upload begun")
+	}
+	defer func() {
+		if err != nil {
+			// Best effort: a lifecycle rule of the bucket drops what is left.
+			p.c.cfg.Store.AbortMultipartUpload(ctx, key, id)
+		}
+	}()
+	err = p.slow(ctx, func() error { _, err := p.c.cfg.Store.UploadPart(ctx, key, id, 1, part, wrong); return err })
+	switch {
+	case err == nil:
+		return noHash("a part signed with a wrong SHA-256 was taken")
+	case !hashRefused(err):
+		return passes(err, "400 to a part signed with a wrong SHA-256")
+	}
+	var etag string
+	if err := p.slow(ctx, func() (err error) {
+		etag, err = p.c.cfg.Store.UploadPart(ctx, key, id, 1, part, sha256.Sum256(part))
+		return err
+	}); err != nil {
+		return passes(err, "the part signed with its own SHA-256 taken")
+	}
+	if err := p.slow(ctx, func() error {
+		_, err := p.c.cfg.Store.CompleteMultipartUpload(ctx, key, id, []s3.Part{{PartNumber: 1, ETag: etag}}, false)
+		return err
+	}); err != nil {
+		return passes(err, "the upload completed")
+	}
+	b, _, err := p.c.cfg.Store.GetObject(ctx, key, probeRead)
+	switch {
+	case err != nil:
+		return passes(err, "the object of the upload read back")
+	case string(b) != string(part):
+		return noHash("the object of the upload is %q, its part was %q", b, part)
+	}
+	return nil
+}
+
+// hashPut (P3, one PUT): a PUT signed with a wrong SHA-256 must be
+// refused with a 400, and the key then have no object.
+func (p prober) hashPut(ctx context.Context, key string) error {
+	body := []byte(newID().String())
+	wrong := sha256.Sum256(append([]byte("not "), body...))
+	err := p.slow(ctx, func() error {
+		_, err := p.c.cfg.Store.PutBytes(ctx, key, body, s3.PutOptions{SHA256: &wrong, Once: true})
+		return err
+	})
+	switch {
+	case err == nil:
+		return noHash("a PUT signed with a wrong SHA-256 was taken")
+	case !hashRefused(err):
+		return passes(err, "400 to a PUT signed with a wrong SHA-256")
+	}
+	_, _, err = p.c.cfg.Store.GetObject(ctx, key, probeRead)
+	switch {
+	case err == nil:
+		return noHash("a PUT signed with a wrong SHA-256 was refused and made the object")
+	case !errors.Is(err, s3.ErrNotFound):
+		return passes(err, "no object after a PUT of a wrong SHA-256")
+	}
+	return nil
+}
+
+// passes is the error of a step of P3 that did not get what it wants: one
+// that may pass (no answer, 5xx, a 429 past the tries) as it is, any other
+// ErrNoBodyHash.
+func passes(err error, want string) error {
+	if errors.Is(err, ErrSlowDown) || s3.Retryable(err) || status(err) == 0 {
+		return err
+	}
+	return noHash("%s, got %w", want, err)
 }

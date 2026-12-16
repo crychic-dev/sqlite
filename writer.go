@@ -93,6 +93,16 @@ type writeLock struct {
 	// (conn.checkReplication). Both change with writeLocks and l.mu held.
 	replOn  bool
 	replGen atomic.Uint32
+	// staging says the staging folder of the file is there (its lock file,
+	// replhook.Staging), as the driver last looked: as a connection opens,
+	// before a checkpoint, and as replication ends in this process.
+	// keepWAL is replOn or staging: the connections of the file run no
+	// checkpoint, automatic or as they close, and refuse the PRAGMAs that
+	// would, so that the next replica.Start finds what a process that did
+	// not call it wrote in the WAL. Past the _wal_limit of a connection the
+	// WAL starts over all the same, unless replOn (restartWAL). Both change
+	// with writeLocks and l.mu held, with replGen.
+	staging, keepWAL bool
 	// attachRefs counts the references of attachments (ATTACH) among refs.
 	// Guarded by writeLocks.
 	attachRefs int

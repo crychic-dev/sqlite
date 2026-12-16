@@ -8,6 +8,7 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -447,5 +448,130 @@ func TestPutIfMatch(t *testing.T) {
 	}
 	if b, etag, err := c.GetObject(ctx, key, 100); err != nil || string(b) != "v2" || etag != e2 {
 		t.Errorf("after the refused Put: %q %s %v, want v2 %s", b, etag, err, e2)
+	}
+}
+
+// A GET with If-None-Match of the ETag the object has is a 304, and of an
+// older ETag the object written since.
+func TestGetIfNoneMatch(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	key := prefix + "head"
+	e1, err := c.PutObject(ctx, key, strings.NewReader("v1"), 2, PutOptions{IfNoneMatch: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, etag, modified, err := c.GetObjectIfNoneMatch(ctx, key, e1, 100)
+	if err != nil || modified || b != nil || etag != e1 {
+		t.Fatalf("the ETag it has: %q %s modified %v, %v", b, etag, modified, err)
+	}
+	e2, err := c.PutObject(ctx, key, strings.NewReader("v2"), 2, PutOptions{IfMatch: new(e1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, etag, modified, err = c.GetObjectIfNoneMatch(ctx, key, e1, 100)
+	if err != nil || !modified || string(b) != "v2" || etag != e2 {
+		t.Fatalf("an older ETag: %q %s modified %v, %v, want v2 %s", b, etag, modified, err, e2)
+	}
+	if _, _, _, err := c.GetObjectIfNoneMatch(ctx, prefix+"none", e1, 100); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a key with no object: %v, want ErrNotFound", err)
+	}
+}
+
+// PutBytes signs with the SHA-256 it is given: the store refuses bytes
+// that are not of it, and a multipart upload whose bytes are not of the
+// SHA-256 of the whole is aborted. Neither leaves an object.
+func TestPutBodyHash(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	b := []byte("0123456789")
+	sum := sha256.Sum256(b)
+	if _, err := c.PutBytes(ctx, prefix+"right", b, PutOptions{SHA256: &sum}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := get(t, c, prefix+"right", 0, -1); err != nil || !bytes.Equal(got, b) {
+		t.Fatalf("read back %q, %v", got, err)
+	}
+	wrong := sum
+	wrong[0] ^= 1
+	if _, err := c.PutBytes(ctx, prefix+"wrong", b, PutOptions{SHA256: &wrong}); err == nil {
+		t.Fatal("PutBytes of a wrong SHA-256: taken")
+	}
+	if _, err := get(t, c, prefix+"wrong", 0, -1); !errors.Is(err, ErrNotFound) {
+		t.Errorf("after a wrong SHA-256: %v, want ErrNotFound", err)
+	}
+	big := randomBytes(6 << 20)
+	whole := sha256.Sum256(big)
+	whole[0] ^= 1
+	c.partSize = 5 << 20
+	if err := c.Put(ctx, prefix+"parts", bytes.NewReader(big), int64(len(big)), PutOptions{SHA256: &whole}); !errors.Is(err, ErrBodyChanged) {
+		t.Fatalf("parts of another SHA-256: %v, want ErrBodyChanged", err)
+	}
+	if _, err := get(t, c, prefix+"parts", 0, -1); !errors.Is(err, ErrNotFound) {
+		t.Errorf("after parts of another SHA-256: %v, want ErrNotFound", err)
+	}
+	if n := uploads(t, c, prefix+"parts"); n != 0 {
+		t.Errorf("%d uploads left", n)
+	}
+}
+
+// The store checks the SHA-256 of each part: a part signed with a wrong
+// one is refused, the same part signed with its own is taken, and the
+// upload completes to the right bytes.
+func TestPartHashChecked(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	key := prefix + "probe"
+	id, err := c.CreateMultipartUpload(ctx, key, PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.AbortMultipartUpload(ctx, key, id)
+	part := []byte("0123456789")
+	wrong := sha256.Sum256([]byte("other"))
+	_, err = c.UploadPart(ctx, key, id, 1, part, wrong)
+	var e *Error
+	if !errors.As(err, &e) || e.StatusCode != http.StatusBadRequest {
+		t.Fatalf("a part of a wrong SHA-256: %v, want a 400", err)
+	}
+	t.Logf("a part of a wrong SHA-256: %v", err)
+	etag, err := c.UploadPart(ctx, key, id, 1, part, sha256.Sum256(part))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CompleteMultipartUpload(ctx, key, id, []Part{{1, etag}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := get(t, c, key, 0, -1); err != nil || !bytes.Equal(got, part) {
+		t.Errorf("read back %q, %v", got, err)
+	}
+}
+
+// GetRange reads a range of an object with the length of the whole and
+// its metadata. A range past the end is a 416, a key with no object
+// ErrNotFound.
+func TestGetRangeStore(t *testing.T) {
+	c, prefix := testStore(t)
+	ctx := context.Background()
+	key := prefix + "obj"
+	etag, err := c.PutObject(ctx, key, strings.NewReader("0123456789"), 10, PutOptions{Metadata: map[string]string{"sha256": "abc"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []struct {
+		off, n int64
+		want   string
+	}{{0, 4, "0123"}, {6, 4, "6789"}, {8, 100, "89"}, {0, 1 << 20, "0123456789"}} {
+		got, err := c.GetRange(ctx, key, r.off, r.n)
+		if err != nil || string(got.Body) != r.want || got.Size != 10 || got.ETag != etag || got.Metadata["sha256"] != "abc" {
+			t.Errorf("%d bytes from %d: %+v, %v", r.n, r.off, got, err)
+		}
+	}
+	var e *Error
+	if _, err := c.GetRange(ctx, key, 10, 4); !errors.As(err, &e) || e.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("a range past the end: %v", err)
+	}
+	if _, err := c.GetRange(ctx, prefix+"none", 0, 4); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a key with no object: %v, want ErrNotFound", err)
 	}
 }

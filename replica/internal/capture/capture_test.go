@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 )
@@ -52,6 +53,7 @@ func open(t *testing.T, name string, opt Options) *Capturer {
 // this process through the driver would keep Open from attaching it.
 func runOutside(t *testing.T, name string, queries ...string) {
 	t.Helper()
+	defer asOutsideProgram(t, name)()
 	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
 	if err != nil {
 		t.Fatal(err)
@@ -1059,7 +1061,8 @@ func TestSnapshot(t *testing.T) {
 	case err := <-errs:
 		t.Fatal(err)
 	}
-	snap, txid, err := c.Snapshot(context.Background())
+	s, err := c.Snapshot(context.Background())
+	snap, txid := s.Name, s.TXID
 	close(stop)
 	if werr := <-errs; werr != nil {
 		t.Fatal(werr)
@@ -1114,7 +1117,7 @@ func uploadAll(t *testing.T, c *Capturer, remote string) {
 			t.Fatal(err)
 		}
 	}
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	if n := c.Pending(); n != 0 {
@@ -1166,7 +1169,7 @@ func TestStagingLimit(t *testing.T) {
 	if n := noted(c, ErrStagingFull); stopped == 0 || n != 1 {
 		t.Fatalf("stopped at TXID %d, %d errors of a full staging", stopped, n)
 	}
-	if _, _, err := c.Snapshot(context.Background()); err == nil {
+	if _, err := c.Snapshot(context.Background()); err == nil {
 		t.Fatal("a snapshot while staging is stopped")
 	}
 	// S3 is back: what is staged goes up, then a full copy follows it.
@@ -1319,7 +1322,7 @@ func TestStagingLimitSyncDir(t *testing.T) {
 	db := openApp(t, name)
 	run(t, db, "CREATE TABLE t(x)")
 	step(t, c)
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	fail := errors.New("no sync")
@@ -1336,7 +1339,7 @@ func TestStagingLimitSyncDir(t *testing.T) {
 	if c.Durable() != c.TXID() {
 		t.Fatalf("durable TXID %d after stopping at %d", c.Durable(), c.TXID())
 	}
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	step(t, c)
@@ -1385,7 +1388,7 @@ func TestStagingLimitStep(t *testing.T) {
 			db := openApp(t, name)
 			run(t, db, "CREATE TABLE t(x)")
 			step(t, c)
-			if err := c.Done(c.Durable()); err != nil {
+			if err := done(c, c.Durable(), c.Durable()); err != nil {
 				t.Fatal(err)
 			}
 			insert := func(n int) {
@@ -1557,7 +1560,7 @@ func TestStagingLimitAtCommitSyncDir(t *testing.T) {
 	c := open(t, name, opt)
 	db := openApp(t, name)
 	run(t, db, "CREATE TABLE t(x)")
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	fail := errors.New("no sync")
@@ -1593,7 +1596,7 @@ func TestStagingLimitAddsNoSyncOnCommit(t *testing.T) {
 	c := open(t, name, opt)
 	db := openApp(t, name)
 	run(t, db, "CREATE TABLE t(x)")
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	// Staged, not uploaded: past the limit.
@@ -2114,7 +2117,9 @@ func TestStagingLimitReopen(t *testing.T) {
 		if err := c.Close(); err != nil && !errors.Is(err, ErrStagingFull) {
 			t.Fatal(err)
 		}
-		// The WAL starts over: the staged files cannot go on.
+		// The WAL starts over, as another program starts it over: the
+		// staged files cannot go on.
+		restore := asOutsideProgram(t, name)
 		raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
 		if err != nil {
 			t.Fatal(err)
@@ -2123,6 +2128,7 @@ func TestStagingLimitReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw.Close()
+		restore()
 	}
 	// The database is not where the staged files end: a full copy
 	// follows, and restores it.
@@ -2283,7 +2289,7 @@ func TestStagingStoppedFullCopyAfterRestart(t *testing.T) {
 	if err := c.Sync(context.Background()); err != nil && !errors.Is(err, ErrStagingFull) {
 		t.Fatal(err)
 	}
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	// Staged past the limit: staging stops at the next step.
@@ -2318,12 +2324,11 @@ func TestStagingStoppedFullCopyAfterRestart(t *testing.T) {
 	}
 }
 
-// Close that gives up on a write transaction leaves the WAL as it is: what
-// that transaction commits after replication ended can reach the database
-// file unstaged, as the last connection checkpoints as it closes, and a
-// start after finds that the database does not go on from the staged
-// files, and makes a full copy.
-func TestCloseBusyFullCopyAfterRestart(t *testing.T) {
+// Close that gives up on a write transaction leaves the WAL as it is, and
+// so does the last connection as it closes, while the staging folder is
+// there: what that transaction commits after replication ended stays in
+// the WAL, and a start after goes on from the staged files and stages it.
+func TestCloseBusyGoesOnAfterRestart(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
 	db := openApp(t, name)
@@ -2356,12 +2361,13 @@ func TestCloseBusyFullCopyAfterRestart(t *testing.T) {
 		return standalone(l)
 	}
 	c = open(t, copy, opt)
-	if seen.GoesOn {
-		t.Fatalf("Start took the database for one that goes on from the staged files: %+v", seen)
+	if !seen.GoesOn {
+		t.Fatal("Start found that the database does not go on from the staged files")
 	}
-	if c.FullCopies() != 1 {
-		t.Fatalf("%d full copies, want 1", c.FullCopies())
+	if c.FullCopies() != 0 {
+		t.Fatalf("%d full copies, want none", c.FullCopies())
 	}
+	sameAs(t, c, copy)
 }
 
 // The time in a staged file never goes back along the files: with a clock
@@ -2518,7 +2524,7 @@ func TestKeptDamagedStart(t *testing.T) {
 		step(t, c)
 	}
 	// All confirmed, all kept from first on.
-	if err := c.DoneKeeping(c.Durable(), first); err != nil {
+	if err := done(c, c.Durable(), first-1); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -2640,5 +2646,283 @@ func TestDamagedReportsGeneration(t *testing.T) {
 	}
 	if c.cutLost == nil || c.cutLost.Generation != 1 || c.cutLost.Replica != c.replica {
 		t.Fatalf("a cut after Damaged: %+v, want generation 1 of replica %x", c.cutLost, c.replica)
+	}
+}
+
+// A full copy read while a writer commits all along is a state the
+// database had: it is read in one read transaction. The copy restored
+// alone passes integrity_check and holds what one commit left: rows 1 to
+// 300+v, each of version v.
+func TestFullCopyIsSnapshot(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(i INTEGER PRIMARY KEY, v INTEGER, b BLOB)")
+	// The rows spread over some hundred pages, and each commit changes
+	// every one: version v of each row, and one row more.
+	run(t, db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 300) "+
+		"INSERT INTO t SELECT i, 0, printf('%0900d', i) FROM n")
+	step(t, c)
+	stop := make(chan struct{})
+	var commits atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		for v := 1; ; v++ {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := commitVersion(db, v); err != nil {
+				done <- err
+				return
+			}
+			commits.Add(1)
+		}
+	}()
+	for range 10 {
+		was := commits.Load()
+		c.mu.Lock()
+		err := c.fullCopy(errors.New("a full copy for the test"))
+		c.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commits.Load() == was {
+			t.Log("no commit during the copy")
+		}
+		files, err := c.StagedFiles()
+		if err != nil {
+			t.Fatal(err)
+		}
+		full := files[len(files)-1]
+		if !full.Header.Full {
+			t.Fatal("the last staged file is not a full copy")
+		}
+		checkCopy(t, full)
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d commits", commits.Load())
+	step(t, c)
+	sameAs(t, c, name)
+}
+
+// commitVersion sets every row of t to version v and adds row 300+v, in
+// one commit.
+func commitVersion(db *sql.DB, v int) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE t SET v = ?", v); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("INSERT INTO t VALUES (?, ?, printf('%0900d', ?))", 300+v, v, 300+v); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// checkCopy restores the full file f alone, and checks it is a database
+// the writer of TestFullCopyIsSnapshot left.
+func checkCopy(t *testing.T, f StagedFile) {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "copy.db")
+	o, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.Open(f.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	dec, err := lsr.NewDecoder(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		p, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.WriteAt(p.Data, int64(p.Pgno-1)*int64(f.Header.PageSize)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := o.Truncate(int64(f.Header.Pages) * int64(f.Header.PageSize)); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileState(t, o, f.Header.PageSize); got != f.Post {
+		t.Fatalf("TXID %d: the copy restores to %v, its header says %v", f.TXID(), got, f.Post)
+	}
+	o.Close()
+	conn, err := csqlite.Open(out, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, q := range []struct{ sql, want string }{
+		{"PRAGMA integrity_check", "ok"},
+		{"SELECT count(*) = max(i) AND min(i) = 1 AND count(DISTINCT v) = 1 AND max(i) = 300 + max(v) FROM t", "1"},
+		{"SELECT count(*) FROM t WHERE b != printf('%0900d', i)", "0"},
+	} {
+		s, _, err := conn.Prepare(q.sql)
+		if err != nil {
+			t.Fatalf("TXID %d: %s: %v", f.TXID(), q.sql, err)
+		}
+		row, err := s.Step()
+		var got string
+		if err == nil && row {
+			got, err = s.ColumnText(0)
+		}
+		s.Finalize()
+		if err != nil || got != q.want {
+			t.Fatalf("TXID %d: %s gives %q (%v), want %q", f.TXID(), q.sql, got, err, q.want)
+		}
+	}
+}
+
+// The folder aside a start or Damaged moves staged files into is made and
+// synced in the folder above it before the first file moves, and the files
+// moved are on disk, synced with the folders they left, before the move is
+// told (Options.OnMoved): a power loss never leaves a moved file under no
+// name. A move at the same time and for the same reason as one before
+// takes a folder of its own, never the one told before.
+func TestAsideEventDirNeverReused(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	fixed := time.UnixMilli(1_700_000_000_000)
+	opt.Now = func() time.Time { return fixed }
+	var mu sync.Mutex
+	var moves []Moved
+	var ops []string
+	opt.OnMoved = func(m Moved) {
+		mu.Lock()
+		moves = append(moves, m)
+		ops = append(ops, "told "+m.Dir)
+		mu.Unlock()
+	}
+	SetTrace(func(c Change) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch c.Kind {
+		case ChangeDirSync:
+			ops = append(ops, "sync "+c.Path)
+		case ChangeRename:
+			ops = append(ops, "move "+c.To)
+		}
+	})
+	defer SetTrace(nil)
+	// Every start moves every staged file aside, and copies the database
+	// whole.
+	asideAll := func(l Local) (Plan, error) {
+		last := l.Staged[len(l.Staged)-1]
+		p := Plan{How: Full, Replica: last.Header.Replica, At: Point{TXID: last.TXID(), State: last.Post}, Why: errors.New("a full copy for the test")}
+		for _, e := range l.Entries {
+			p.Aside = append(p.Aside, Aside{Name: e.Name, Why: "for the test"})
+		}
+		return p, nil
+	}
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	stageAndClose := func() {
+		run(t, db, "INSERT INTO t VALUES (1)")
+		step(t, c)
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stageAndClose()
+	opt.Start = asideAll
+	for range 2 {
+		c = open(t, name, opt)
+		stageAndClose()
+	}
+	c = open(t, name, opt)
+	for range 2 {
+		for range 3 {
+			run(t, db, "INSERT INTO t VALUES (2)")
+			step(t, c)
+		}
+		files, err := c.StagedFiles()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev := files[len(files)-3]
+		if err := c.Damaged(context.Background(), Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}, errors.New("damaged")); err != nil {
+			t.Fatalf("Damaged: %v", err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(moves) != 5 {
+		t.Fatalf("%d moves told, want 3 by starts and 2 by Damaged: %v", len(moves), moves)
+	}
+	aside, top := AsideDir(c.path), c.path+"-replica"
+	seen := map[string]bool{}
+	for _, m := range moves {
+		if seen[m.Dir] {
+			t.Errorf("the folder %s is told twice", m.Dir)
+		}
+		seen[m.Dir] = true
+		// The files told are still there.
+		for _, f := range m.Files {
+			if _, err := os.Stat(filepath.Join(m.Dir, f.Name)); err != nil {
+				t.Errorf("a file moved aside: %v", err)
+			}
+		}
+		first, last := -1, -1
+		for i, op := range ops {
+			if strings.HasPrefix(op, "move "+m.Dir+string(filepath.Separator)) {
+				if first < 0 {
+					first = i
+				}
+				last = i
+			}
+		}
+		told := slices.Index(ops, "told "+m.Dir)
+		if first < 0 || told < last {
+			t.Fatalf("%s: moves %d to %d, told at %d: %v", m.Dir, first, last, told, ops)
+		}
+		if !slices.Contains(ops[:first], "sync "+aside) {
+			t.Errorf("%s: no sync of %s before the first move", m.Dir, aside)
+		}
+		for _, d := range []string{m.Dir, top, c.dir} {
+			if !slices.Contains(ops[last:told], "sync "+d) {
+				t.Errorf("%s: no sync of %s between the last move and the move told: %v", m.Dir, d, ops[last:told])
+			}
+		}
+	}
+}
+
+// asOutsideProgram makes the connections of this process, until restore,
+// checkpoint the database name as a program outside the driver does while
+// no process replicates it, which does not look at the staging folder: its
+// lock file goes aside meanwhile, when no process holds it. While one does,
+// nothing changes.
+func asOutsideProgram(t testing.TB, name string) (restore func()) {
+	t.Helper()
+	lock := replhook.LockFile(name)
+	if _, err := os.Stat(lock); err != nil || replhook.Held(name) {
+		return func() {}
+	}
+	if err := os.Rename(lock, lock+".outside"); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Rename(lock+".outside", lock); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

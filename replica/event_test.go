@@ -174,9 +174,10 @@ func TestNoOutput(t *testing.T) {
 	other := filepath.Join(t.TempDir(), "app.db")
 	setUp(t, other)
 	odb := openApp(t, other)
-	// Started there with the token: a disk that is not the writer's gets
-	// ErrOtherWriter first.
-	if err := Start(context.Background(), odb, cfg.store(), append(cfg.options(), takeOver(t, cfg))...); !errors.Is(err, ErrDiverged) {
+	// Started there: a disk that is not the writer's gets ErrOtherWriter,
+	// with or without RestoreIfEmpty, which changes nothing for a database
+	// that holds data.
+	if err := Start(context.Background(), odb, cfg.store(), append(cfg.options(), RestoreIfEmpty())...); !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start of a database apart from the replica: %v", err)
 	}
 
@@ -213,7 +214,7 @@ func TestEventRestored(t *testing.T) {
 	var got events
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
-	startOn(t, db, cfg, OnEvent(got.add), AlwaysTakeOver())
+	startOn(t, db, cfg, OnEvent(got.add), RestoreIfEmpty())
 	ev := got.wait(t, EventRestored)
 	if ev.Point.TXID != uint64(txid) || ev.Path == "" {
 		t.Fatalf("Restored: %+v, want TXID %d", ev, txid)

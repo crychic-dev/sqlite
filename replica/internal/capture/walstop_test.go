@@ -75,7 +75,7 @@ func TestWALStopped(t *testing.T) {
 	run(t, db, "INSERT INTO t VALUES (2)")
 	step(t, c)
 	// The connection of snapshots stays open after one.
-	if _, _, err := c.Snapshot(ctx); err != nil {
+	if _, err := c.Snapshot(ctx); err != nil {
 		t.Fatal(err)
 	}
 	copies, last := c.FullCopies(), c.TXID()
@@ -305,6 +305,61 @@ func TestCutStagedAndUnstagedBothReported(t *testing.T) {
 	want := CutError{Staged: LossCut, From: Point{TXID: x}, To: Point{TXID: x}, Unstaged: LossCut}
 	if full.Cut == nil || full.Cut.Staged != want.Staged || full.Cut.From.TXID != x || full.Cut.To.TXID != x || full.Cut.Unstaged != want.Unstaged {
 		t.Fatalf("the cut told: %+v, want %+v", full.Cut, want)
+	}
+	sameAs(t, c, name)
+}
+
+// A cut whose Ftruncate returned an error may or may not have cut the WAL:
+// here the disk did cut it. Both columns of the report say maybe, the
+// staged one with the TXIDs it may have taken, and neither says cut.
+func TestCutFtruncateErrorTwoFields(t *testing.T) {
+	ctx := context.Background()
+	name := filepath.Join(realPath(t, t.TempDir()), "x.db")
+	c := open(t, name, testOptions(t))
+	db := openApp(t, "file:"+name+"?_pragma=synchronous(NORMAL)")
+	run(t, db, "CREATE TABLE t(x)")
+	if err := c.checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// X is staged, Y is committed after it and not staged.
+	run(t, db, "INSERT INTO t VALUES (1)")
+	step(t, c)
+	x := c.TXID()
+	run(t, db, "INSERT INTO t VALUES (2)")
+	// The sync of a checkpoint fails, and so does the Ftruncate of the
+	// cut, after the file was cut.
+	wal := name + "-wal"
+	var synced, cut atomic.Bool
+	vfs.SetFault(func(path string, op vfs.Op) int {
+		switch {
+		case path != wal:
+		case op == vfs.OpSync && !synced.Load():
+			synced.Store(true)
+			return vfs.IOErrFsync
+		case op == vfs.OpTruncate && !cut.Load():
+			cut.Store(true)
+			if err := os.Truncate(path, 0); err != nil {
+				t.Errorf("truncate %s: %v", path, err)
+			}
+			return vfs.IOErrTruncate
+		}
+		return vfs.OK
+	})
+	t.Cleanup(func() { vfs.SetFault(nil) })
+	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = raw.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+	raw.Close()
+	if err == nil || !cut.Load() {
+		t.Fatalf("checkpoint: %v, cut failed %v", err, cut.Load())
+	}
+	writesAgain(t, c, db, "INSERT INTO t VALUES (3)")
+	step(t, c)
+	full := fullCopyTold(t, c)
+	if full.Cut == nil || full.Cut.Staged != LossMaybe || full.Cut.From.TXID != x || full.Cut.To.TXID != x || full.Cut.Unstaged != LossMaybe {
+		t.Fatalf("the cut told: %+v, want TXID %d maybe cut, and commits not staged maybe", full.Cut, x)
 	}
 	sameAs(t, c, name)
 }

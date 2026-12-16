@@ -185,7 +185,14 @@ func TestOutage(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	// The retries back off: a second, two, four.
+	// The retries back off: a second, two, four. In 3s that is the first
+	// try that fails and those 1s and 3s after it. Each is one PUT and the
+	// HEAD that asks whether it landed, which the client of S3 sends once.
+	// Go's HTTP transport sends a HEAD again by itself when the connection
+	// it reused closes, as the store that answers nothing does in its
+	// second half (1.5s on), and at most one of the 3 tries falls in it:
+	// 2+2+3. One more is a request under way as the store went down, the
+	// check read of the last PUT that went through.
 	if requests > 8 {
 		t.Fatalf("%d requests in 3s of a store that is down", requests)
 	}
@@ -271,6 +278,9 @@ func TestOutage(t *testing.T) {
 	if s := r.Status(); s.Uploaded != s.Staged || s.Pending != 0 {
 		t.Fatalf("not caught up: %+v", s)
 	}
+	// What counted stays staged until a head names it, as the next merge
+	// into L1 writes one: write it now.
+	writeHeadNow(t, r)
 	check("back", 1)
 	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != r.Status().Uploaded || dump(t, out) != dump(t, name) {
@@ -475,13 +485,9 @@ func TestCloseStagingStopped(t *testing.T) {
 // the next New stages it as a full copy.
 func TestCloseStagingStoppedFails(t *testing.T) {
 	cfg, cnt, r, name := stopStaging(t, testConfig(t))
-	// The first upload of Close fails, with the tries the client of S3
-	// makes again.
-	if cfg.mem != nil {
-		cnt.fail.Store(1)
-	} else {
-		cnt.fail.Store(3)
-	}
+	// The first PUT of Close fails, and the HEAD that would tell whether
+	// it landed: each is sent once.
+	cnt.fail.Store(2)
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
 	}
@@ -498,11 +504,8 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 // uploaded.
 func TestStartReplacedFileStagingStopped(t *testing.T) {
 	cfg, cnt, r, name := stopStaging(t, testConfig(t))
-	if cfg.mem != nil {
-		cnt.fail.Store(1)
-	} else {
-		cnt.fail.Store(3)
-	}
+	// The first PUT of Close fails, and the HEAD after it.
+	cnt.fail.Store(2)
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
 	}
@@ -523,8 +526,8 @@ func TestStartReplacedFileStagingStopped(t *testing.T) {
 		t.Fatalf("%d full copies, want 1", r.c.FullCopies())
 	}
 	syncNow(t, r)
-	if after := head(t, cfg); after.End.TXID != before.End.TXID+1 {
-		t.Fatalf("the head went from TXID %d to %d, want the full copy right after", before.End.TXID, after.End.TXID)
+	if got := r.Status().Uploaded; got != before.End.TXID+1 {
+		t.Fatalf("the replica went from TXID %d to %d, want the full copy right after", before.End.TXID, got)
 	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)

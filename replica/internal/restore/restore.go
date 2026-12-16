@@ -9,12 +9,16 @@
 // there (Verify) and tells whether a local database is the latest state of
 // the replica, for RemoveLocal (design 6.11).
 //
-// A restore reads the head and the manifest it names, plans from those
-// alone with the planner of package history, and reads no other object
-// than those the plan takes: no LIST. It downloads the files of the plan
-// but the snapshot first, as those are the ones the writer deletes soonest,
-// then streams the snapshot into a temporary file beside the database it
-// is for and applies the rest one after the other. Each file is checked
+// A restore reads the head and the manifest it names, and, for the latest
+// state, a time or a TXID after the end of the head, the tail: the log
+// objects after the end, up to the first 404 (design 5.11). It plans from
+// those alone with the planner of package history, and reads no other
+// object than those the plan takes: no LIST. It downloads the data objects
+// of the log first, then reads the head: its floor must be below every log
+// key read, the 404 that ended the tail too, else it begins again from
+// that head. Then it downloads the files of the plan but the snapshot,
+// streams the snapshot into a temporary file beside the database it is
+// for and applies the rest one after the other. Each file is checked
 // against its key, the manifest and the state it applies to, and the
 // state after it is computed from the pages and held to the one its
 // trailer and the metadata say. The result is checked with PRAGMA
@@ -34,6 +38,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -43,6 +48,8 @@ type Store interface {
 	GetObject(ctx context.Context, key string, limit int64) (body []byte, etag string, err error)
 	Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error)
 	Head(ctx context.Context, key string) (s3.Info, error)
+	// GetRange reads the tail of the head: each log object by its ends.
+	GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error)
 	// List is for Verify, which lists the files of the replica once.
 	List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error]
 }
@@ -117,6 +124,21 @@ var (
 	ErrMissing = errors.New("restore: an object the head names is not in the store")
 )
 
+// Point is a state the restore reached: its TXID, the state, and the time
+// of the last file applied. It has no sequence number: a restore reaches
+// TXIDs before the floor of the head too, through merged files, and those
+// have none in the head.
+type Point struct {
+	TXID  uint64
+	State lsr.State
+	Time  int64
+}
+
+// At says p is the point a of the history.
+func (p Point) At(a history.Point) bool {
+	return p.TXID == a.TXID && p.State == a.State && p.Time == a.Time
+}
+
 // Result is a restored database: a file beside Config.Beside, synced and
 // closed, that the caller links or renames into place, or removes.
 type Result struct {
@@ -124,8 +146,9 @@ type Result struct {
 	Name string
 	// Point is the TXID it is the state of, the state, and the time of
 	// the last file applied.
-	Point history.Point
-	// Meta is the version of the head it was restored from.
+	Point Point
+	// Meta is the version of the head it was restored from, with the tail
+	// the restore read taken in.
 	Meta history.Meta
 	// read is the keys of the data files the restore read.
 	read map[string]bool

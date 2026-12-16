@@ -26,6 +26,8 @@ var (
 	ErrNotNext = errors.New("history: not the next version")
 	// ErrEndBack: the end went back, or changed without moving.
 	ErrEndBack = errors.New("history: the end went back")
+	// ErrFloorBack: the floor went back.
+	ErrFloorBack = errors.New("history: the floor went back")
 	// ErrStateChanged: a TXID whose state both versions say, or whose
 	// state the writer confirmed, is in another state.
 	ErrStateChanged = errors.New("history: a TXID changed its state")
@@ -33,9 +35,10 @@ var (
 	// not reach the end with the metadata alone, or the version names no
 	// snapshot.
 	ErrNotRestorable = errors.New("history: the version does not restore")
-	// ErrAppend: level 0 files were added other than at the end of the run
-	// of the epoch, or the files appended do not follow the end.
-	ErrAppend = errors.New("history: level 0 files added out of place")
+	// ErrAppend: log objects taken in other than after the end, onto the
+	// run of the epoch, or by the head one and two of a start, or that do
+	// not follow the history.
+	ErrAppend = errors.New("history: log objects taken in out of place")
 	// ErrNameMerged: a merged file named that is not of this epoch, does
 	// not start at a known state, or does not hold files the version
 	// before names.
@@ -118,8 +121,11 @@ type Rules struct {
 	// so the writer knows every key its epoch dropped, and a key of an
 	// older epoch is never new.
 	Dropped func(Key) bool
-	// Appended is the level 0 files next appends after the end of prev, in
-	// order, as the writer staged them: none when the end does not move.
+	// Appended is the log objects next takes in after the end of prev, one
+	// for each sequence number up to the end of next, in order: the data
+	// objects this epoch counted, the tail (a head one), or what S7 adopted
+	// and the fence of the epoch (a head two). None when the end does not
+	// move.
 	Appended []Appended
 }
 
@@ -170,7 +176,7 @@ func CheckNext(prev, next Meta, r Rules) error {
 		for _, k := range m.Head.Marks {
 			p.strong[k.TXID] = true
 		}
-		for _, f := range m.Manifest.Files {
+		for _, f := range m.Files() {
 			p.strong[f.Max] = true
 		}
 	}
@@ -178,7 +184,7 @@ func CheckNext(prev, next Meta, r Rules) error {
 		p.oldest = s[0].Max
 	}
 	for _, check := range []func() error{
-		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkAppended, p.checkRuns, p.checkManifest,
+		p.checkFollows, p.checkStates, p.checkEnd, p.checkEpoch, p.checkAppended, p.checkRuns, p.checkFloor, p.checkManifest,
 		p.checkFiles, p.checkRemovedFiles, p.checkMarks, p.checkRemovedL0,
 		func() error { return next.checkRestorable(p.endPlanner) },
 		func() error { return next.checkStranded(p.endPlanner) },
@@ -204,10 +210,10 @@ func CheckFirst(m Meta) error {
 	// The snapshot of TXID 1, the one file, and the empty run of epoch 1
 	// after it, which names no level 0 file.
 	s := h.End.State
-	files := m.Manifest.Files
+	files := m.Files()
 	if len(files) != 1 || files[0].Level != Snapshot || files[0].Epoch != 1 || files[0].Max != 1 ||
 		h.Manifest.Epoch != 1 ||
-		!slices.Equal(h.Runs, []Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}}) ||
+		!slices.Equal(h.Runs, []Run{NewRun(1, h.End)}) ||
 		!slices.Equal(h.Marks, []Mark{{TXID: 1, State: s, Snapshot: true}}) {
 		return fmt.Errorf("%w: the first version names more than the snapshot of TXID 1: runs %v, marks %v, files %d", ErrNotNext, h.Runs, h.Marks, len(files))
 	}
@@ -248,18 +254,32 @@ func (p *pair) checkStates() error {
 }
 
 // checkEnd: the end does not go back, and does not change where it
-// is.
+// is. It moves on by sequence number: over a fence, to the TXID and state
+// it follows.
 func (p *pair) checkEnd() error {
 	a, b := p.prev.Head.End, p.next.Head.End
-	if b.TXID < a.TXID || b.TXID == a.TXID && b != a {
+	if b.Seq < a.Seq || b.TXID < a.TXID || b.Seq == a.Seq && b != a {
 		return fmt.Errorf("%w: end %+v after %+v", ErrEndBack, b, a)
 	}
 	return nil
 }
 
-// checkEpoch: a new epoch only begins. It keeps the end and the
-// manifest, takes away the empty run of the epoch before, opens an empty
-// run after the end, and adds or extends a start mark at the end.
+// checkFloor: the floor does not go back. What it moves over, the data
+// that merged files hold or that is before the oldest snapshot, and fences,
+// which need nothing, checkRuns and checkRemovedL0 check.
+func (p *pair) checkFloor() error {
+	if a, b := p.prev.Head.Floor, p.next.Head.Floor; b < a {
+		return fmt.Errorf("%w: floor %d after %d", ErrFloorBack, b, a)
+	}
+	return nil
+}
+
+// checkEpoch: a new epoch only begins, with its head one (design 5.3 S6),
+// whose last run is open: it takes in the tail after the end
+// (Rules.Appended, take), takes away the open run of a start before that
+// stopped, opens its own run and changes nothing else: the floor, the
+// manifest and the marks but the full marks of the tail stay. An epoch
+// begins with no other write.
 func (p *pair) checkEpoch() error {
 	a, b := p.prev.Head, p.next.Head
 	if b.Epoch == a.Epoch {
@@ -268,23 +288,30 @@ func (p *pair) checkEpoch() error {
 	bad := func(what string) error {
 		return fmt.Errorf("%w: epoch %d after %d %s", ErrEpochChange, b.Epoch, a.Epoch, what)
 	}
-	if b.End != a.End {
-		return bad("moves the end")
-	}
-	if !sameRef(a.Manifest, b.Manifest) || !slices.Equal(p.prev.Manifest.Files, p.next.Manifest.Files) {
+	if !sameRef(a.Manifest, b.Manifest) || !slices.Equal(p.prev.Files(), p.next.Files()) {
 		return bad("changes the manifest")
 	}
-	runs := slices.DeleteFunc(slices.Clone(a.Runs), Run.Empty)
-	runs = append(runs, Run{Epoch: b.Epoch, Lo: a.End.TXID + 1, Hi: a.End.TXID, Pre: a.End.State, Post: a.End.State})
-	if !slices.Equal(runs, b.Runs) {
-		return bad("changes the runs")
+	if !b.Runs[len(b.Runs)-1].Open() {
+		return bad("does not open its run: an epoch begins with its head one")
 	}
-	marks, err := AddMark(a.Marks, Mark{TXID: a.End.TXID, State: a.End.State, Start: Span{From: a.Epoch, To: b.Epoch}})
+	x := a
+	if x.Runs[len(x.Runs)-1].Open() {
+		x.Runs = x.Runs[:len(x.Runs)-1]
+	}
+	x, err := take(x, p.rules.Appended)
 	if err != nil {
-		return bad(err.Error())
+		return err
 	}
-	if !slices.Equal(marks, b.Marks) {
-		return bad("does not add the start mark at the end and nothing else")
+	x.Runs = append(x.Runs, Run{Epoch: b.Epoch})
+	switch {
+	case b.End != x.End:
+		return bad(fmt.Sprintf("ends at %+v, the tail at %+v", b.End, x.End))
+	case b.Floor != a.Floor:
+		return bad("moves the floor")
+	case !slices.Equal(b.Runs, x.Runs):
+		return bad(fmt.Sprintf("has the runs %+v, the tail gives %+v", b.Runs, x.Runs))
+	case !slices.Equal(b.Marks, x.Marks):
+		return bad(fmt.Sprintf("has the marks %+v, the tail gives %+v", b.Marks, x.Marks))
 	}
 	return nil
 }
@@ -302,8 +329,8 @@ func sameRef(a, b *ManifestRef) bool {
 // empty or before the oldest snapshot.
 func (p *pair) checkRuns() error {
 	a, b := p.prev.Head, p.next.Head
-	if b.Epoch != a.Epoch {
-		return nil // checkEpoch
+	if b.Epoch != a.Epoch || a.Runs[len(a.Runs)-1].Open() {
+		return nil // checkEpoch, checkHeadTwo
 	}
 	before := map[uint64]Run{}
 	for _, r := range a.Runs {
@@ -315,24 +342,24 @@ func (p *pair) checkRuns() error {
 			return fmt.Errorf("%w: a run of epoch %d appears in epoch %d", ErrAppend, r.Epoch, b.Epoch)
 		}
 		delete(before, r.Epoch)
-		if r.Epoch != b.Epoch && (r.Hi != old.Hi || r.Post != old.Post) {
-			return fmt.Errorf("%w: the run of past epoch %d goes to %d, before to %d", ErrAppend, r.Epoch, r.Hi, old.Hi)
+		if r.Epoch != b.Epoch && (r.Last() != old.Last() || r.Post != old.Post) {
+			return fmt.Errorf("%w: the run of past epoch %d goes to %d, before to %d", ErrAppend, r.Epoch, r.Last(), old.Last())
 		}
-		if r.Hi < old.Hi {
-			return fmt.Errorf("%w: the run of epoch %d goes back to %d from %d", ErrAppend, r.Epoch, r.Hi, old.Hi)
+		if r.Last() < old.Last() {
+			return fmt.Errorf("%w: the run of epoch %d goes back to %d from %d", ErrAppend, r.Epoch, r.Last(), old.Last())
 		}
 		switch {
-		case r.Lo < old.Lo:
-			return fmt.Errorf("%w: the run of epoch %d from %d, before from %d", ErrRunPushed, r.Epoch, r.Lo, old.Lo)
-		case r.Lo > old.Lo && !p.strong[r.Lo-1]:
-			return fmt.Errorf("%w: the run of epoch %d pushed to %d, and no mark or merged file ends at %d", ErrRunPushed, r.Epoch, r.Lo, r.Lo-1)
-		case r.Lo > old.Lo && p.state(r.Lo-1) != r.Pre:
-			return fmt.Errorf("%w: the run of epoch %d from %d with pre %v, the state there is %v", ErrRunPushed, r.Epoch, r.Lo, r.Pre, p.state(r.Lo-1))
+		case r.First() < old.First():
+			return fmt.Errorf("%w: the run of epoch %d from %d, before from %d", ErrRunPushed, r.Epoch, r.First(), old.First())
+		case r.First() > old.First() && !p.strong[r.First()-1]:
+			return fmt.Errorf("%w: the run of epoch %d pushed to %d, and no mark or merged file ends at %d", ErrRunPushed, r.Epoch, r.First(), r.First()-1)
+		case r.First() > old.First() && p.state(r.First()-1) != r.Pre:
+			return fmt.Errorf("%w: the run of epoch %d from %d with pre %v, the state there is %v", ErrRunPushed, r.Epoch, r.First(), r.Pre, p.state(r.First()-1))
 		}
 	}
 	for _, r := range before {
-		if !p.strong[r.Hi] && r.Hi > p.oldest {
-			return fmt.Errorf("%w: the run of epoch %d to %d, which no mark or merged file ends at, after the oldest snapshot at %d", ErrRunRemoved, r.Epoch, r.Hi, p.oldest)
+		if !p.strong[r.Last()] && r.Last() > p.oldest {
+			return fmt.Errorf("%w: the run of epoch %d to %d, which no mark or merged file ends at, after the oldest snapshot at %d", ErrRunRemoved, r.Epoch, r.Last(), p.oldest)
 		}
 	}
 	return nil
@@ -348,9 +375,9 @@ func (p *pair) state(t uint64) lsr.State {
 
 // checkMarks: a mark goes only before the oldest snapshot, a kept mark
 // keeps its kinds (a start may grow its To), a full mark comes only with
-// the files appended, a start mark only with a new epoch (checkEpoch). The
-// snapshot kind follows the snapshots, which checkFiles and
-// checkRemovedFiles check.
+// the files appended, a start mark only with a new epoch (checkEpoch) or a
+// head two (checkHeadTwo). The snapshot kind follows the snapshots, which
+// checkFiles and checkRemovedFiles check.
 func (p *pair) checkMarks() error {
 	a, b := p.prev.Head, p.next.Head
 	after := map[uint64]Mark{}
@@ -376,7 +403,7 @@ func (p *pair) checkMarks() error {
 		if k.Full && !old.Full && (k.TXID < a.End.TXID || k.TXID >= b.End.TXID) {
 			return fmt.Errorf("%w: a full mark at %d, the files appended are %d to %d", ErrMarkAdded, k.TXID, a.End.TXID+1, b.End.TXID)
 		}
-		if k.Start != old.Start && b.Epoch == a.Epoch {
+		if k.Start != old.Start && b.Epoch == a.Epoch && !a.Runs[len(a.Runs)-1].Open() {
 			return fmt.Errorf("%w: start %v at %d in the same epoch %d", ErrMarkAdded, k.Start, k.TXID, b.Epoch)
 		}
 	}
@@ -409,10 +436,10 @@ func (p *pair) checkManifest() error {
 // a new file is of this epoch and holds what the version before names.
 func (p *pair) checkFiles() error {
 	before := map[Key]File{}
-	for _, f := range p.prev.Manifest.Files {
+	for _, f := range p.prev.Files() {
 		before[f.Key()] = f
 	}
-	for _, f := range p.next.Manifest.Files {
+	for _, f := range p.next.Files() {
 		old, ok := before[f.Key()]
 		if ok && old != f {
 			return fmt.Errorf("%w: %v is %+v, before %+v", ErrFileChanged, f.Key(), f, old)
@@ -513,12 +540,12 @@ func (p *pair) nameMerged(f File) error {
 // go otherwise.
 func (p *pair) checkRemovedFiles() error {
 	after := map[Key]bool{}
-	for _, f := range p.next.Manifest.Files {
+	for _, f := range p.next.Files() {
 		after[f.Key()] = true
 	}
 	now := p.rules.Now.UnixMilli()
 	snaps := p.prev.snapshots()
-	for _, f := range p.prev.Manifest.Files {
+	for _, f := range p.prev.Files() {
 		if after[f.Key()] {
 			continue
 		}
@@ -537,7 +564,7 @@ func (p *pair) checkRemovedFiles() error {
 		case f.Max <= p.oldest:
 		case f.Level == L1:
 			held := false
-			for _, g := range p.next.Manifest.Files {
+			for _, g := range p.next.Files() {
 				held = held || g.Level == L2 && g.Min <= f.Min && f.Max <= g.Max
 			}
 			if !held || f.Made > now-p.rules.L1Keep.Milliseconds() {
@@ -561,15 +588,15 @@ func (p *pair) checkRemovedL0() error {
 	}
 	line := p.rules.Now.Add(-p.rules.L0Keep).UnixMilli()
 	var holds []File
-	for _, f := range p.next.Manifest.Files {
+	for _, f := range p.next.Files() {
 		if f.Level != Snapshot && f.Made <= line {
 			holds = append(holds, f)
 		}
 	}
 	for _, r := range p.prev.Head.Runs {
-		lo, hi := r.Lo, r.Hi
+		lo, hi := r.First(), r.Last()
 		if n, ok := after[r.Epoch]; ok {
-			hi = min(hi, n.Lo-1)
+			hi = min(hi, n.First()-1)
 		}
 		lo = max(lo, p.oldest+1)
 		if t, ok := firstUnheld(lo, hi, holds); ok {
@@ -619,51 +646,65 @@ func (m Meta) checkRestorable(plan func() *planner) error {
 	return nil
 }
 
-// Appended is a level 0 file a version appends, as the writer staged it:
-// its header and the state after it.
+// Appended is a log object a version takes in after the end of the one
+// before, as the writer has it: a data object (Header, its header, and
+// Post, the state after it) or a fence (Fence).
 type Appended struct {
 	Header lsr.Header
 	Post   lsr.State
+	Fence  *Fence
 }
 
-// checkAppended checks the level 0 files next appends to prev, which the
-// writer gives in Rules.Appended: one file for each TXID after the end of prev up to the end
-// of next, each of this replica, each from the state the one before left,
-// the first from the end of prev, the last to the end of next at its time,
-// a full mark before each full file and no other, and each mark from the
-// end of prev to the end of next in the state the files give there.
+// checkAppended checks the log objects next takes in after the end of
+// prev, which the writer gives in Rules.Appended, one for each sequence
+// number from the end of prev to the end of next. In a version of the
+// epoch of prev whose run is closed they are data objects this epoch
+// counted (design 9.1 (a)): they follow the history one after the other
+// (take), the end of next is the last of them, a full one has a full mark
+// before it and no other one has, and each mark among them is in the
+// state they give there. None go on an open run (take). The head one of a
+// new epoch takes in the tail (checkEpoch).
 func (p *pair) checkAppended() error {
-	return checkAppended(p.prev.Head, p.next.Head, p.rules.Appended)
+	a, b := p.prev.Head, p.next.Head
+	if a.Epoch == b.Epoch && a.Runs[len(a.Runs)-1].Open() {
+		return checkHeadTwo(a, b, p.rules.Appended, func() bool {
+			return sameRef(a.Manifest, b.Manifest) && slices.Equal(p.prev.Files(), p.next.Files())
+		})
+	}
+	return checkAppended(a, b, p.rules.Appended)
 }
 
-func checkAppended(prev, next Head, files []Appended) error {
-	if next.End.TXID < prev.End.TXID || uint64(len(files)) != next.End.TXID-prev.End.TXID {
-		return fmt.Errorf("%w: %d files from %d to %d", ErrAppend, len(files), prev.End.TXID, next.End.TXID)
+func checkAppended(prev, next Head, objs []Appended) error {
+	if next.Epoch != prev.Epoch {
+		return nil // checkEpoch
+	}
+	for i, o := range objs {
+		if o.Fence != nil {
+			return fmt.Errorf("%w: a fence at sequence number %d in epoch %d, which began", ErrAppend, prev.End.Seq+1+uint64(i), next.Epoch)
+		}
+	}
+	x, err := take(prev, objs)
+	if err != nil {
+		return err
+	}
+	if x.End != next.End {
+		return fmt.Errorf("%w: %d log objects end at %+v, the end is %+v", ErrAppend, len(objs), x.End, next.End)
 	}
 	marks := map[uint64]Mark{}
 	for _, k := range next.Marks {
 		marks[k.TXID] = k
 	}
 	state := prev.End.State
-	for i, f := range files {
-		h := f.Header
-		t := prev.End.TXID + 1 + uint64(i)
+	for _, o := range objs {
+		h := o.Header
+		t := h.MinTXID
 		switch {
-		case h.Replica != next.Replica:
-			return fmt.Errorf("%w: file %d of replica %v", ErrAppend, t, ID(h.Replica))
-		case h.MinTXID != t || h.MaxTXID != t:
-			return fmt.Errorf("%w: file of TXIDs %d to %d, want %d", ErrAppend, h.MinTXID, h.MaxTXID, t)
-		case h.Pre != state:
-			return fmt.Errorf("%w: file %d from %v, the state before is %v", ErrAppend, t, h.Pre, state)
 		case h.Full != marks[t-1].Full:
 			return fmt.Errorf("%w: file %d full %v, with a full mark before it %v", ErrAppend, t, h.Full, marks[t-1].Full)
 		case marks[t-1] != (Mark{}) && marks[t-1].State != state:
 			return fmt.Errorf("%w: the mark at %d in state %v, the files give %v", ErrAppend, t-1, marks[t-1].State, state)
 		}
-		state = f.Post
-	}
-	if n := len(files); n > 0 && (state != next.End.State || files[n-1].Header.Time != next.End.Time) {
-		return fmt.Errorf("%w: the files end in %v at %d, the end is %v at %d", ErrAppend, state, files[n-1].Header.Time, next.End.State, next.End.Time)
+		state = o.Post
 	}
 	return nil
 }
@@ -689,21 +730,86 @@ func (m Meta) checkStranded(plan func() *planner) error {
 		}
 		return false
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Level != Snapshot && f.Max > oldest && !in(f.Min-1, f.Min-1) {
 			return fmt.Errorf("%w: %v starts at %d, which no restore reaches", ErrStranded, f.Key(), f.Min-1)
 		}
 	}
 	for _, r := range m.Head.Runs {
-		if r.Empty() || r.Hi <= oldest {
+		if r.Empty() || r.Last() <= oldest {
 			continue
 		}
 		// The first level 0 file after the oldest snapshot is reached from
 		// a node of the run before it.
-		first := max(r.Lo, oldest+1)
-		if !in(r.Lo-1, first-1) {
+		first := max(r.First(), oldest+1)
+		if !in(r.First()-1, first-1) {
 			return fmt.Errorf("%w: the level 0 file of TXID %d of epoch %d, which no restore reaches", ErrStranded, first, r.Epoch)
 		}
+	}
+	return nil
+}
+
+// checkHeadTwo checks the head two of a start (design 5.3 S9), over its head
+// one, prev, whose last run is open. It takes in what S7 adopted and its
+// own fence, the last object, which no other fence of its epoch or later
+// comes before (take): its run, of its epoch, closes on its fence, folded
+// with a run of fences alone before it. It adds or extends a start mark at
+// the TXID its fence follows: From is the To of a start mark already
+// there, or else the epoch of the last run of prev before its open one
+// that holds data (the first run when none does), before the objects.
+// Nothing else changes: the floor, the manifest, the marks but those of
+// the objects.
+func checkHeadTwo(prev, next Head, objs []Appended, files func() bool) error {
+	e := next.Epoch
+	bad := func(format string, args ...any) error {
+		return fmt.Errorf("%w: the head two of epoch %d %s", ErrEpochChange, e, fmt.Sprintf(format, args...))
+	}
+	n := len(objs)
+	if n == 0 || objs[n-1].Fence == nil || objs[n-1].Fence.Epoch != e {
+		return fmt.Errorf("%w: the head two of epoch %d does not end with a fence of its epoch", ErrAppend, e)
+	}
+	for i, o := range objs[:n-1] {
+		if o.Fence != nil && o.Fence.Epoch >= e {
+			return fmt.Errorf("%w: the head two of epoch %d takes in a fence of epoch %d at sequence number %d", ErrAppend, e, o.Fence.Epoch, prev.End.Seq+1+uint64(i))
+		}
+	}
+	x := prev
+	x.Runs = x.Runs[:len(x.Runs)-1]
+	if len(x.Runs) == 0 {
+		return bad("has no run before its own")
+	}
+	// From: the epoch of the last run before its own that holds data, or
+	// of the first run when none does. The starts of the runs after it
+	// wrote no data.
+	data := len(x.Runs) - 1
+	for data > 0 && x.Runs[data].Empty() {
+		data--
+	}
+	from := x.Runs[data].Epoch
+	x, err := take(x, objs)
+	if err != nil {
+		return err
+	}
+	// The run of its fence is of its epoch: the data after it is.
+	x.Runs[len(x.Runs)-1].Epoch = e
+	if i := slices.IndexFunc(x.Marks, func(k Mark) bool { return k.TXID == x.End.TXID && k.Start != (Span{}) }); i >= 0 {
+		from = x.Marks[i].Start.To
+	}
+	marks, err := AddMark(x.Marks, Mark{TXID: x.End.TXID, State: x.End.State, Start: Span{From: from, To: e}})
+	if err != nil {
+		return bad("%v", err)
+	}
+	switch {
+	case !files():
+		return bad("changes the manifest")
+	case next.End != x.End:
+		return bad("ends at %+v, its fence at %+v", next.End, x.End)
+	case next.Floor != prev.Floor:
+		return bad("moves the floor")
+	case !slices.Equal(next.Runs, x.Runs):
+		return bad("has the runs %+v, its objects give %+v", next.Runs, x.Runs)
+	case !slices.Equal(next.Marks, marks):
+		return bad("has the marks %+v, its objects and the start give %+v", next.Marks, marks)
 	}
 	return nil
 }

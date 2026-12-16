@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -56,6 +57,9 @@ type Builder struct {
 	dropped   map[history.Key]bool
 	lineage   history.ID
 	process   history.ID
+	// tail is the log objects put after the end of the head that no
+	// version names yet, as a writer's uploads before its next head write.
+	tail []history.Appended
 }
 
 func newID() history.ID {
@@ -88,7 +92,7 @@ func New(store Store, path string, first DB, now time.Time) (*Builder, error) {
 	m := history.Meta{
 		Head: history.Head{
 			Format: history.Format, Replica: b.layout.Replica, Version: 1, Epoch: 1, Writer: b.writer(),
-			Runs:     []history.Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s, Post: s}},
+			Runs:     []history.Run{history.NewRun(1, history.Point{TXID: 1, State: s})},
 			Marks:    []history.Mark{{TXID: 1, State: s, Snapshot: true}},
 			End:      history.Point{TXID: 1, State: s, Time: b.times[1]},
 			Manifest: &history.ManifestRef{Epoch: 1, N: b.n, SHA256: sum},
@@ -159,31 +163,31 @@ func (b *Builder) Advance(d time.Duration) { b.now = b.now.Add(d) }
 // Object is the bytes of an object the builder put at key.
 func (b *Builder) Object(key string) []byte { return b.objects[key] }
 
-// L0Key is the key of the level 0 file of TXID t the head names, and
+// LogKey is the log key of the data object of TXID t the head names, and
 // false when it names none.
-func (b *Builder) L0Key(t uint64) (string, bool) {
+func (b *Builder) LogKey(t uint64) (string, bool) {
 	for _, r := range b.meta.Head.Runs {
-		if r.Lo <= t && t <= r.Hi {
-			return b.layout.L0(r.Epoch, t), true
+		if r.Has(t) {
+			return b.layout.Log(r.Lo + t - r.TXID), true
 		}
 	}
 	return "", false
 }
 
 // Named is every key the head names but the head's own: the manifest, its
-// files, the level 0 files of the runs.
+// files, and the fences and data objects of the runs.
 func (b *Builder) Named() []string {
 	m := b.meta
 	var out []string
 	if r := m.Head.Manifest; r != nil {
 		out = append(out, b.layout.Manifest(r.Epoch, r.N))
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out = append(out, b.layout.Key(f.Key()))
 	}
 	for _, r := range m.Head.Runs {
-		for t := r.Lo; t <= r.Hi && t >= r.Lo; t++ {
-			out = append(out, b.layout.L0(r.Epoch, t))
+		for s := r.FLo; s <= r.Hi && !r.Open(); s++ {
+			out = append(out, b.layout.Log(s))
 		}
 	}
 	return out
@@ -276,10 +280,10 @@ func (b *Builder) publish(next history.Meta, files bool, appended []history.Appe
 	b.n = n
 	// The keys of this epoch the version takes off the lists.
 	kept := map[history.Key]bool{}
-	for _, f := range next.Manifest.Files {
+	for _, f := range next.Files() {
 		kept[f.Key()] = true
 	}
-	for _, f := range prev.Manifest.Files {
+	for _, f := range prev.Files() {
 		if f.Epoch == b.epoch && !kept[f.Key()] {
 			b.dropped[f.Key()] = true
 		}
@@ -308,10 +312,25 @@ func (b *Builder) CommitFull(db DB) error {
 func (b *Builder) commit(full bool, dbs []DB) error {
 	next := clone(b.meta)
 	h := &next.Head
+	// The version takes the tail in first, as the head write of a writer
+	// names the objects it uploaded before.
+	for _, a := range b.tail {
+		if a.Fence != nil {
+			return errors.New("testreplica: a commit over a tail that holds a fence")
+		}
+		if a.Header.Full {
+			marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Full: true})
+			if err != nil {
+				return err
+			}
+			h.Marks = marks
+		}
+		h.Append(a.Post, a.Header.Time)
+	}
 	end := h.End.TXID
 	prev := b.dbs[end]
 	now := b.now
-	var app []history.Appended
+	app := slices.Clone(b.tail)
 	var times []int64
 	for _, db := range dbs {
 		t := end + 1
@@ -336,25 +355,117 @@ func (b *Builder) commit(full bool, dbs []DB) error {
 		if err != nil {
 			return err
 		}
-		if err := b.put(b.layout.L0(b.epoch, t), raw); err != nil {
+		if err := b.putLog(h.End.Seq+1, raw); err != nil {
 			return err
 		}
 		app = append(app, history.Appended{Header: fh, Post: s.Post})
 		times = append(times, fh.Time)
-		run := &h.Runs[len(h.Runs)-1]
-		run.Hi, run.Post = t, s.Post
-		h.End = history.Point{TXID: t, State: s.Post, Time: fh.Time}
+		h.Append(s.Post, fh.Time)
 		end, prev = t, db
 	}
 	if err := b.publish(next, false, app); err != nil {
 		return err
 	}
 	b.now = now
+	for _, a := range b.tail {
+		b.confirmed[a.Header.MaxTXID] = a.Post
+	}
+	tail := len(b.tail)
+	b.tail = nil
 	for i, db := range dbs {
 		b.dbs = append(b.dbs, db.Clone())
 		b.times = append(b.times, times[i])
-		b.confirmed[app[i].Header.MaxTXID] = app[i].Post
+		b.confirmed[app[tail+i].Header.MaxTXID] = app[tail+i].Post
 	}
+	return nil
+}
+
+// Stage puts a data object for each of dbs, one TXID each, at the log
+// keys after the tail, and writes no version: a tail, as the uploads of a
+// writer before its next head write leave it. The next Commit takes it
+// in.
+func (b *Builder) Stage(dbs ...DB) error {
+	for _, db := range dbs {
+		if err := b.stage(false, db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StageFull is Stage of db as a full file, as a writer stages a full copy.
+func (b *Builder) StageFull(db DB) error { return b.stage(true, db) }
+
+// TailEnd is the sequence number of the last object of the log: of the
+// tail, or the end of the head.
+func (b *Builder) TailEnd() uint64 { return b.meta.Head.End.Seq + uint64(len(b.tail)) }
+
+// LastTXID is the TXID of the last state of the builder: of the tail, or
+// the end of the head.
+func (b *Builder) LastTXID() uint64 { return uint64(len(b.dbs) - 1) }
+
+func (b *Builder) stage(full bool, db DB) error {
+	t := b.LastTXID() + 1
+	prev := b.dbs[t-1]
+	if !full && db.PageSize != prev.PageSize {
+		return fmt.Errorf("testreplica: TXID %d of page size %d after %d: stage it full", t, db.PageSize, prev.PageSize)
+	}
+	now := b.now.Add(b.Step)
+	fh := lsr.Header{
+		Full: full, Replica: b.layout.Replica, MinTXID: t, MaxTXID: t, Pre: prev.State(),
+		Pages: db.N(), PageSize: db.PageSize, Time: now.UnixMilli(),
+	}
+	pages := Diff(prev, db)
+	if full {
+		pages = All(db)
+	}
+	raw, s, err := Encode(fh, db, pages, db.State().Sum)
+	if err != nil {
+		return err
+	}
+	if err := b.putLog(b.TailEnd()+1, raw); err != nil {
+		return err
+	}
+	b.now = now
+	b.tail = append(b.tail, history.Appended{Header: fh, Post: s.Post})
+	b.dbs = append(b.dbs, db.Clone())
+	b.times = append(b.times, fh.Time)
+	return nil
+}
+
+// StartDies is a start of the next epoch that stops after its fence: the
+// head one, which takes the tail in and opens the run of the epoch, and
+// the fence at the log key after it, and no head two. The fence is then
+// the tail. The builder writes nothing more after it.
+func (b *Builder) StartDies() error {
+	e := b.epoch + 1
+	one, err := b.meta.HeadOne(e, b.tail)
+	if err != nil {
+		return err
+	}
+	b.epoch, b.process = e, newID()
+	b.confirmed, b.dropped = map[uint64]lsr.State{}, map[history.Key]bool{}
+	if err := b.publish(one, false, b.tail); err != nil {
+		return err
+	}
+	b.tail = nil
+	return b.PutFence(e)
+}
+
+// PutFence puts a fence of epoch at the log key after the tail, after
+// the state the tail ends in, and writes no version.
+func (b *Builder) PutFence(epoch uint64) error {
+	t := b.LastTXID()
+	f := lsr.Fence{Replica: b.layout.Replica, Epoch: epoch, TXID: t, State: b.dbs[t].State(),
+		Lineage: b.lineage, Process: b.process, Nonce: newID()}
+	raw, err := lsr.EncodeFence(f)
+	if err != nil {
+		return err
+	}
+	if err := b.putLog(b.TailEnd()+1, raw); err != nil {
+		return err
+	}
+	b.tail = append(b.tail, history.Appended{Fence: &history.Fence{Replica: f.Replica, Epoch: epoch, TXID: t, State: f.State}})
 	return nil
 }
 
@@ -378,7 +489,7 @@ func (b *Builder) Merge(level int, min, max uint64) error {
 	switch level {
 	case history.L1:
 		for t := min; t <= max; t++ {
-			key, ok := b.L0Key(t)
+			key, ok := b.LogKey(t)
 			if !ok {
 				return fmt.Errorf("testreplica: the head names no level 0 file of TXID %d", t)
 			}
@@ -390,7 +501,7 @@ func (b *Builder) Merge(level int, min, max uint64) error {
 		}
 	case history.L2:
 		next := min
-		for _, f := range b.meta.Manifest.Files {
+		for _, f := range b.meta.Files() {
 			if f.Level == history.L1 && f.Min == next && f.Max <= max {
 				x, err := b.input(b.layout.Key(f.Key()))
 				if err != nil {
@@ -481,11 +592,11 @@ func (b *Builder) DropL0(epoch, lo uint64) error {
 	if i < 0 {
 		return fmt.Errorf("testreplica: no run of epoch %d", epoch)
 	}
-	r := &h.Runs[i]
-	r.Lo, r.Pre = lo, b.dbs[lo-1].State()
-	if r.Empty() && epoch != b.epoch {
+	h.Runs[i] = h.Runs[i].From(lo, b.dbs[lo-1].State())
+	if h.Runs[i].Empty() && epoch != b.epoch {
 		h.Runs = slices.Delete(h.Runs, i, i+1)
 	}
+	h.SetFloor()
 	return b.publish(next, false, nil)
 }
 
@@ -534,8 +645,8 @@ func (b *Builder) Retain(s uint64) error {
 	h.Marks = slices.DeleteFunc(h.Marks, func(m history.Mark) bool { return m.TXID < s })
 	var runs []history.Run
 	for _, r := range h.Runs {
-		if r.Lo <= s {
-			r.Lo, r.Pre = s+1, b.dbs[s].State()
+		if r.First() <= s {
+			r = r.From(s+1, b.dbs[s].State())
 		}
 		if r.Empty() && r.Epoch != b.epoch {
 			continue
@@ -543,30 +654,60 @@ func (b *Builder) Retain(s uint64) error {
 		runs = append(runs, r)
 	}
 	h.Runs = runs
+	h.SetFloor()
 	return b.publish(next, true, nil)
 }
 
-// NewEpoch begins the next epoch, as a writer that starts does: a start
-// mark at the end, and an empty run after it.
+// NewEpoch begins the next epoch, as a writer that starts does: the head
+// one, which opens the run of the epoch, the fence of the epoch at the log
+// key after the end, and the head two, which takes the fence in and adds
+// a start mark at the end.
 func (b *Builder) NewEpoch() error {
-	next := clone(b.meta)
-	h := &next.Head
 	e := b.epoch + 1
-	h.Runs = slices.DeleteFunc(h.Runs, history.Run.Empty)
-	s := h.End.State
-	h.Runs = append(h.Runs, history.Run{Epoch: e, Lo: h.End.TXID + 1, Hi: h.End.TXID, Pre: s, Post: s})
-	marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: s, Start: history.Span{From: b.epoch, To: e}})
+	one, err := b.meta.HeadOne(e, nil)
 	if err != nil {
 		return err
 	}
-	h.Marks = marks
 	old := *b
+	undo := func() {
+		b.epoch, b.process, b.confirmed, b.dropped = old.epoch, old.process, old.confirmed, old.dropped
+	}
 	b.epoch, b.process = e, newID()
 	b.confirmed, b.dropped = map[uint64]lsr.State{}, map[history.Key]bool{}
-	if err := b.publish(next, false, nil); err != nil {
-		b.epoch, b.process, b.confirmed, b.dropped = old.epoch, old.process, old.confirmed, old.dropped
+	if err := b.publish(one, false, []history.Appended{}); err != nil {
+		undo()
 		return err
 	}
+	// From here on, a failure leaves the head one, as a start that stopped
+	// after it does.
+	end := one.Head.End
+	f := lsr.Fence{Replica: b.layout.Replica, Epoch: e, TXID: end.TXID, State: end.State,
+		Lineage: b.lineage, Process: b.process, Nonce: newID()}
+	raw, err := lsr.EncodeFence(f)
+	if err != nil {
+		return err
+	}
+	if err := b.putLog(end.Seq+1, raw); err != nil {
+		return err
+	}
+	objs := []history.Appended{{Fence: &history.Fence{Replica: f.Replica, Epoch: e, TXID: end.TXID, State: end.State}}}
+	two, err := b.meta.HeadTwo(objs)
+	if err != nil {
+		return err
+	}
+	return b.publish(two, false, objs)
+}
+
+// putLog puts raw at the log key seq, with the SHA-256 of raw in its
+// metadata, as a writer puts a log object.
+func (b *Builder) putLog(seq uint64, raw []byte) error {
+	key := b.layout.Log(seq)
+	sum := sha256.Sum256(raw)
+	opt := s3.PutOptions{IfNoneMatch: true, Metadata: map[string]string{"sha256": hex.EncodeToString(sum[:])}}
+	if _, err := b.store.PutObject(context.Background(), key, bytes.NewReader(raw), int64(len(raw)), opt); err != nil {
+		return err
+	}
+	b.objects[key] = raw
 	return nil
 }
 

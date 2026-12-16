@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -37,6 +38,19 @@ func stageDir(name string) string { return capture.StageDir(name) }
 // stagedName is the path of the staged file of txid of the database name.
 func stagedName(name string, txid uint64) string {
 	return filepath.Join(stageDir(name), capture.FileName(txid, txid))
+}
+
+// stagedOrKept is the staged file of txid of the database name, under its
+// kept name when it has that one: a file a head names that a merge reads.
+func stagedOrKept(t *testing.T, name string, txid uint64) string {
+	t.Helper()
+	f := stagedName(name, txid)
+	if _, err := os.Stat(f); errors.Is(err, os.ErrNotExist) {
+		return capture.KeptName(f)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return f
 }
 
 // asideFiles are the files in the folders aside of the database name, by
@@ -299,13 +313,14 @@ func TestFillKeepsUnprovenStaged(t *testing.T) {
 	r := newReplica(t, name, cfg)
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
+	writeHeadNow(t, r)
 	end := r.Status().Uploaded
 	cnt.down.Store(1) // what follows stays staged
 	run(t, r.db, "INSERT INTO t VALUES (2)")
 	failClose(t, cnt, r)
 	// A file of another branch at the end, and the file after the end
 	// never uploaded.
-	if err := os.Rename(stagedName(name, end), stagedName(name, end)+".x"); err != nil {
+	if err := os.Rename(stagedOrKept(t, name, end), stagedName(name, end)+".x"); err != nil {
 		t.Fatal(err)
 	}
 	branch(t, stagedName(name, end)+".x", stagedName(name, end))
@@ -314,7 +329,7 @@ func TestFillKeepsUnprovenStaged(t *testing.T) {
 		os.Remove(name + suffix)
 	}
 	before := head(t, cfg).End.TXID
-	r = newReplica(t, name, cfg)
+	r = newReplica(t, name, cfg.with(RestoreIfEmpty()))
 	if r.Status().Restores != 1 {
 		t.Fatalf("%d restores", r.Status().Restores)
 	}
@@ -400,6 +415,7 @@ func TestStartCorruptLastStagedFullCopy(t *testing.T) {
 			r := newReplica(t, name, cfg)
 			run(t, r.db, "INSERT INTO t VALUES (1)")
 			syncNow(t, r)
+			writeHeadNow(t, r)
 			end := r.Status().Uploaded
 			cnt.down.Store(1) // what follows stays staged
 			run(t, r.db, "INSERT INTO t VALUES (2)")
@@ -414,7 +430,7 @@ func TestStartCorruptLastStagedFullCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.noT {
-				if err := os.Remove(stagedName(name, end)); err != nil {
+				if err := os.Remove(stagedOrKept(t, name, end)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -600,6 +616,7 @@ func TestStagingLost(t *testing.T) {
 	r := newReplica(t, name, cfg)
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
+	writeHeadNow(t, r)
 	end := r.Status().Uploaded
 	cnt.down.Store(1) // what follows stays staged
 	run(t, r.db, "INSERT INTO t VALUES (2)")
@@ -722,10 +739,11 @@ func TestCreateKeepsForeignStaged(t *testing.T) {
 // A disk with files staged for another replica starts a new one at an
 // empty path, and another machine makes its replica there first: the head
 // of this one is refused (412), and the disk, empty, takes the other
-// replica over (AlwaysTakeOver). Its staging folder was not touched before
+// replica over (RestoreIfEmpty). Its staging folder was not touched before
 // the head of its replica was confirmed, so what the start decides holds
 // to the files there: the old file goes aside once, as of another replica,
-// and no file of the replica that was never made is left (item 21).
+// and the first file of the replica that was never made goes aside too,
+// never removed: it may be the only copy of the database (item 21).
 func TestCreateRaceKeepsStage(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -742,7 +760,7 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 	}
 
 	to := moved(t, cfg, "race")
-	toA, cnt := countingStore(t, to.with(AlwaysTakeOver()))
+	toA, cnt := countingStore(t, to.with(RestoreIfEmpty()))
 	var once sync.Once
 	cnt.put.Store(new(func(key string) {
 		if strings.Contains(key, "/e/") {
@@ -776,7 +794,7 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 		}
 		return h.Replica
 	}
-	var aside int
+	var aside, unmade int
 	err = filepath.WalkDir(capture.AsideDir(name), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -785,8 +803,10 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(b, old) {
-			t.Errorf("aside: %s, of replica %x, not the file staged before", path, replicaOf(path))
+		if r := replicaOf(path); !bytes.Equal(b, old) && (r == first || r == other) {
+			t.Errorf("aside: %s, of replica %x, not the file staged before", path, r)
+		} else if !bytes.Equal(b, old) {
+			unmade++
 		}
 		aside++
 		return nil
@@ -794,8 +814,8 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if aside != 1 {
-		t.Errorf("%d files aside, want the one staged before", aside)
+	if aside != 2 || unmade != 1 {
+		t.Errorf("%d files aside, %d of the replica never made, want the one staged before and the first of the replica never made", aside, unmade)
 	}
 	list, err := os.ReadDir(stageDir(name))
 	if err != nil {
@@ -845,8 +865,8 @@ func TestStartKeptFilesHeads(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, run := range h.Runs {
-				if run.Lo <= txid && txid <= run.Hi {
-					staged[layout.L0(run.Epoch, txid)] = filepath.Base(file)
+				if run.Has(txid) {
+					staged[layout.Log(run.Lo+txid-run.TXID)] = filepath.Base(file)
 				}
 			}
 		}
@@ -946,4 +966,90 @@ func TestNewReplicaDamagedOldStaged(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A staging folder removed while the database file was checkpointed to
+// the end of the replica, and its WAL still holds the frames of that end
+// and of a commit after it: the file of the end is gone, and with it what
+// says where in the WAL the end is. Nothing proves the database goes on
+// from the end, and it goes after it as a full copy, not as the frames of
+// the WAL from its start.
+func TestNoProofWithoutFileAtT(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	// A reader of the end keeps the WAL from starting over: the
+	// checkpoint of Close copies it into the database file, and the
+	// commit after goes on in the same WAL.
+	reader, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := beginRead(reader); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := head(t, cfg).End.TXID; got != end {
+		t.Fatalf("the end is TXID %d, want %d", got, end)
+	}
+	before := walFrames(t, name)
+	outside(t, name, "INSERT INTO t VALUES (3)")
+	after := walFrames(t, name)
+	keep := saveDB(t, name)
+	if err := reader.Exec("ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	reader.Close()
+	keep()
+	if before == 0 || after <= before {
+		t.Fatalf("the WAL holds %d frames, then %d after the commit: want the frames of the end, and more", before, after)
+	}
+	at, _ := restoreTo(t, cfg, restoreAt{TXID: end})
+	if a, b := readFile(t, at), readFile(t, name); !bytes.Equal(a, b) {
+		t.Fatalf("the database file (%d bytes) is not the end of the replica (%d bytes)", len(b), len(a))
+	}
+	if err := os.RemoveAll(stageDir(name)); err != nil {
+		t.Fatal(err)
+	}
+
+	var got events
+	r = newReplica(t, name, cfg.with(OnEvent(got.add)))
+	if n := r.c.FullCopies(); n != 1 {
+		t.Errorf("%d full copies, want 1: events %v", n, got.String())
+	}
+	syncNow(t, r)
+	if s := r.Status().Uploaded; s != end+1 {
+		t.Errorf("uploaded to TXID %d, want the full copy at %d", s, end+1)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
+}
+
+// walFrames is the number of frames in the WAL of the database name.
+func walFrames(t *testing.T, name string) int64 {
+	t.Helper()
+	st, err := os.Stat(name + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return (st.Size() - 32) / (4096 + 24)
+}
+
+// readFile is the content of the file name.
+func readFile(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

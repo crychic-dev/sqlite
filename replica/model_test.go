@@ -39,10 +39,18 @@ import (
 // remove it, clone their disk, and have twins write the head under them.
 // Their requests are held and land later, or land and lose their answer.
 // After each step the store and the restores are checked against the
-// guarantees (design 3): every version of the head the store took follows
-// the one before (I1, R1, I5), what the head names is there (I3), every
-// start mark restores (I6), a Sync that returned nil restores (I2), and a
-// restore gives a state some machine staged, the same each time (I4, I1).
+// guarantees that show from outside: every version of the head the store
+// took was written over the one before and follows it, its lists taking in
+// a prefix of the log after its end and restoring from each snapshot (I1,
+// I3, I9). The log above the floor is a chain with no gap, and the objects
+// after the end of the head are bounded (I2, I14). What the head names is
+// there (I7), a key is deleted only the grace after a version took it off
+// the lists (I6), every start mark restores (I10), a Sync that returned
+// nil restores (I5), a restore gives a state some machine staged, the same
+// each time (I1, I8), and at the end the replica restores to the database
+// of the machine that writes it (I12). The others are about the code and
+// not what it leaves (I4, I11, I13, I15, I17), or about the staging folder
+// of each disk (I16), and have tests of their own.
 //
 // The normal run takes a few seeds. REPLICA_MODEL_SEEDS runs that many
 // seeds of longer runs, from the clock, as the weekly workflow does, and
@@ -129,8 +137,10 @@ type machine struct {
 	id   int
 	disk string // the database, as the last process left it, "" for none yet
 	live *incarnation
-	// The tokens of the last ErrOtherWriter and ErrDiverged of Start.
-	token, accept string
+	// otherWriter and needsRestore say the last Start of the machine
+	// failed with ErrOtherWriter or ErrNeedsRestore: the next one runs
+	// Restore first, most of the time.
+	otherWriter, needsRestore bool
 	// dumps is what the database held at each TXID it staged.
 	dumps map[uint64]string
 }
@@ -311,8 +321,10 @@ func (m *model) liveMachines() []*machine {
 	return out
 }
 
-// start starts a process on a copy of the disk of mc, with the tokens of
-// the last errors of its Start, most of the time.
+// start starts a process on a copy of the disk of mc, after the exit the
+// last error of its Start names, most of the time: Restore with TakeOver
+// after ErrOtherWriter, keeping the database of the disk half of those
+// times (design 6.9), and Restore after ErrNeedsRestore.
 func (m *model) start(mc *machine) {
 	t := m.t
 	name := m.newPath()
@@ -324,36 +336,72 @@ func (m *model) start(mc *machine) {
 	cfg := m.cfg
 	cfg.api = api
 	cfg.OnError = m.onError
+	switch {
+	case mc.otherWriter && m.coin(0.8):
+		m.restore(mc, name, cfg, true, m.coin(0.5))
+	case mc.needsRestore && m.coin(0.8):
+		m.restore(mc, name, cfg, false, false)
+	}
 	var opts []Option
-	if mc.token != "" && m.coin(0.8) {
-		opts = append(opts, TakeOver(mc.token))
-	}
-	if mc.accept != "" && m.coin(0.8) {
-		opts = append(opts, AcceptLocal(mc.accept))
-	}
 	if m.coin(0.1) {
-		opts = append(opts, AlwaysTakeOver())
+		opts = append(opts, RestoreIfEmpty())
 	}
 	r, err := startReplica(m.ctx, name, cfg.with(opts...))
 	if err != nil {
 		var ow *OtherWriterError
-		var dv *DivergedError
-		switch {
-		case errors.As(err, &ow):
-			mc.token = ow.Token
-			if ow.Fork != nil {
-				m.checkFork(mc, *ow.Fork)
-			}
-		case errors.As(err, &dv):
-			mc.accept = dv.Token
+		mc.otherWriter, mc.needsRestore = errors.As(err, &ow), errors.Is(err, ErrNeedsRestore)
+		if ow != nil && ow.Fork != nil {
+			m.checkFork(mc, *ow.Fork)
 		}
 		m.checkErr("Start", err)
 		t.Logf("machine %d: Start: %v", mc.id, err)
 		return
 	}
-	mc.token, mc.accept = "", ""
+	mc.otherWriter, mc.needsRestore = false, false
 	mc.live = &incarnation{r: r, api: api, name: name}
 	m.note(mc)
+}
+
+// restore runs Restore on the disk of mc at name, as a person does after
+// the error of a Start: it moves the database aside, restores the latest
+// state, with takeOver when another machine wrote the replica last, and
+// with keep puts the database of the disk back over it, which the next
+// Start uploads as a full copy. When Restore fails, the database of the
+// disk goes back as it was.
+func (m *model) restore(mc *machine, name string, cfg config, takeOver, keep bool) {
+	t := m.t
+	files := []string{"", "-wal", "-shm"}
+	move := func(from, to string) {
+		for _, s := range files {
+			if err := os.Rename(from+s, to+s); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+	}
+	mine := name + ".mine"
+	move(name, mine)
+	var opts []RestoreOption
+	if takeOver {
+		opts = append(opts, TakeOver())
+	}
+	p, err := Restore(m.ctx, name, cfg.store(), opts...)
+	if err != nil {
+		m.checkErr("Restore", err)
+		t.Logf("machine %d: Restore: %v", mc.id, err)
+		keep = true
+	} else {
+		t.Logf("machine %d: Restore (take over %v, keep %v) at TXID %d", mc.id, takeOver, keep, p.TXID)
+		// The TXIDs after the end of the replica are given out again.
+		mc.dumps = map[uint64]string{}
+	}
+	if keep {
+		for _, s := range files {
+			if err := os.Remove(name + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		move(mine, name)
+	}
 }
 
 // write writes to the database of mc: it fails with ErrStopped once
@@ -375,7 +423,7 @@ func (m *model) write(mc *machine) {
 }
 
 // sync syncs mc: nil only while replication goes on, and then the state of
-// the database restores at the TXID staged (I2).
+// the database restores at the TXID staged (I5).
 func (m *model) sync(mc *machine) {
 	inc := mc.live
 	stopped := inc.r.stopped.Load() != nil
@@ -527,7 +575,7 @@ func (m *model) removeLocal(mc *machine) {
 		m.checkFork(mc, *rm.Fork)
 	}
 	mc.dumps = map[uint64]string{}
-	mc.token, mc.accept = "", ""
+	mc.otherWriter, mc.needsRestore = false, false
 }
 
 // finish lands every request held, has each machine that runs sync, and
@@ -730,7 +778,7 @@ func (m *model) checkStore() {
 				t.Fatalf("version %d of the head written over %q, not over the version before (R1)", i, v.IfMatch)
 			}
 			if err := history.CheckNext(m.prev, meta, m.rules(meta, v.Time)); err != nil {
-				t.Fatalf("version %d of the head after the one before (I1, I5): %v\nbefore: %+v\nafter: %+v", i, err, m.prev.Head, meta.Head)
+				t.Fatalf("version %d of the head after the one before (I1, I3, I9): %v\nbefore: %+v\nafter: %+v", i, err, m.prev.Head, meta.Head)
 			}
 			for _, k := range modelNamedFiles(m.prev) {
 				if !slices.Contains(modelNamedFiles(meta), k) {
@@ -740,16 +788,17 @@ func (m *model) checkStore() {
 		}
 		m.prev = meta
 	}
-	// I3: what the head names is there.
+	// I7: what the head names is there.
 	now := meta(t, m.cfg)
 	for k := range named(t, m.cfg, now) {
 		if _, _, ok := m.mem.Object(k); !ok {
-			t.Fatalf("%s, which the head names, is not in the store (I3)", k)
+			t.Fatalf("%s, which the head names, is not in the store (I7)", k)
 		}
 	}
-	// I6: each start mark after the oldest snapshot restores.
+	m.checkLog(now)
+	// I10: each start mark after the oldest snapshot restores.
 	oldest := uint64(0)
-	for _, f := range now.Manifest.Files {
+	for _, f := range now.Files() {
 		if f.Level == history.Snapshot && (oldest == 0 || f.Max < oldest) {
 			oldest = f.Max
 		}
@@ -757,28 +806,150 @@ func (m *model) checkStore() {
 	for _, k := range now.Head.Marks {
 		if k.Start != (history.Span{}) && k.TXID >= oldest {
 			if _, err := now.Plan(k.TXID); err != nil {
-				t.Fatalf("the start mark at TXID %d does not restore (I6): %v", k.TXID, err)
+				t.Fatalf("the start mark at TXID %d does not restore (I10): %v", k.TXID, err)
 			}
 		}
 	}
 }
 
-// metaOf is version i of the head, raw, with its manifest.
-func (m *model) metaOf(i int, raw []byte) history.Meta {
+// checkLog checks the log of the replica the head names (I2, I7, I14):
+// above the floor its objects are there one a sequence number, with none
+// after the first one missing, and each goes on from the one before: a
+// data object holds the next TXID, applies to the state before it (a full
+// one to any), and was staged no earlier, and a fence follows the state
+// before it, in an epoch no lower. The objects after the end the head
+// names are no more than a writer counts before it writes the head, with
+// the fences of the takeovers that take them in.
+func (m *model) checkLog(now history.Meta) {
+	t := m.t
+	t.Helper()
+	h := now.Head
+	l := history.Layout{Path: m.path, Replica: h.Replica}
+	last := h.Floor
+	for _, k := range m.mem.Keys() {
+		if !strings.HasPrefix(k, l.Logs()) {
+			continue
+		}
+		key, err := l.Parse(k)
+		if err != nil {
+			t.Fatalf("%s, under the log: %v", k, err)
+		}
+		last = max(last, key.Seq)
+	}
+	var (
+		known bool
+		txid  uint64
+		state lsr.State
+		at    int64
+		epoch uint64
+	)
+	for seq := h.Floor + 1; seq <= last; seq++ {
+		body, _, ok := m.mem.Object(l.Log(seq))
+		if !ok {
+			t.Fatalf("the log object at %d is missing, and the one at %d is there (I2)", seq, last)
+		}
+		if f, err := lsr.DecodeFence(body); err == nil {
+			if known && (f.TXID != txid || f.State != state || f.Epoch < epoch) {
+				t.Fatalf("the fence at %d follows TXID %d %v of epoch %d, after TXID %d %v of epoch %d (I2)", seq, f.TXID, f.State, f.Epoch, txid, state, epoch)
+			}
+			known, txid, state, epoch = true, f.TXID, f.State, f.Epoch
+			continue
+		}
+		hdr, post, err := lsr.ReadEnds(bytes.NewReader(body), int64(len(body)))
+		if err != nil {
+			t.Fatalf("the log object at %d: %v", seq, err)
+		}
+		if known && (hdr.MinTXID != txid+1 || !hdr.Full && hdr.Pre != state || hdr.Time < at) {
+			t.Fatalf("the log object at %d holds TXID %d from %v at %d, after TXID %d %v at %d (I2)", seq, hdr.MinTXID, hdr.Pre, hdr.Time, txid, state, at)
+		}
+		known, txid, state, at = true, hdr.MaxTXID, post, hdr.Time
+	}
+	if n := last - max(h.End.Seq, h.Floor); n > uint64(tailCap+64) {
+		t.Fatalf("%d log objects after the end of the head, at %d (I14)", n, h.End.Seq)
+	}
+}
+
+// checkDelete checks a delete of key, a process of the model sends it,
+// against the versions of the head the store took (I6): a log object is
+// deleted once the floor of a version passed it, and any other key once
+// a version no longer named it, the grace after that version, and never
+// while the head names it. A key no version named, an orphan, is not
+// checked. It runs on the goroutines of the replicator: what it finds is
+// a bug the next step reports.
+func (m *model) checkDelete(key string) {
+	grace := defaultSchedule(m.cfg.Retention).grace
+	now := m.clock.Now()
+	var off time.Time // when the version that took key off was written
+	named, live := false, false
+	for i, v := range m.mem.Versions(m.path + "/head") {
+		h, err := history.DecodeHead(v.Body)
+		if err != nil {
+			m.bug(fmt.Errorf("version %d of the head: %w", i, err))
+			return
+		}
+		l := history.Layout{Path: m.path, Replica: h.Replica}
+		k, err := l.Parse(key)
+		if err != nil {
+			live = false // of another replica
+			continue
+		}
+		if k.Kind == history.KeyLog {
+			live = k.Seq > h.Floor
+		} else {
+			meta, err := m.metaAt(i, v.Body)
+			if err != nil {
+				m.bug(err)
+				return
+			}
+			live = slices.Contains(modelNamedFiles(meta), k)
+		}
+		switch {
+		case live:
+			named, off = true, time.Time{}
+		case (named || k.Kind == history.KeyLog) && off.IsZero():
+			named, off = true, v.Time
+		}
+	}
+	switch {
+	case live:
+		m.bug(fmt.Errorf("%s deleted while the head names it (I6)", key))
+	case named && now.Before(off.Add(grace)):
+		m.bug(fmt.Errorf("%s deleted at %v, %v after a version took it off the lists, before the grace of %v (I6)", key, now, now.Sub(off), grace))
+	}
+}
+
+// metaAt is version i of the head, raw, with its manifest, or an error.
+func (m *model) metaAt(i int, raw []byte) (history.Meta, error) {
 	h, err := history.DecodeHead(raw)
 	if err != nil {
-		m.t.Fatalf("version %d of the head: %v", i, err)
+		return history.Meta{}, fmt.Errorf("version %d of the head: %w", i, err)
 	}
 	meta := history.Meta{Head: h}
 	if r := h.Manifest; r != nil {
 		l := history.Layout{Path: m.path, Replica: h.Replica}
 		vs := m.mem.Versions(l.Manifest(r.Epoch, r.N))
 		if len(vs) == 0 {
-			m.t.Fatalf("version %d of the head names the manifest %s, never written", i, l.Manifest(r.Epoch, r.N))
+			return meta, fmt.Errorf("version %d of the head names the manifest %s, never written", i, l.Manifest(r.Epoch, r.N))
 		}
 		if meta.Manifest, err = history.DecodeManifest(vs[0].Body, r.SHA256); err != nil {
-			m.t.Fatalf("version %d of the head: %v", i, err)
+			return meta, fmt.Errorf("version %d of the head: %w", i, err)
 		}
+	}
+	return meta, nil
+}
+
+// bug notes err, which noteAll reports.
+func (m *model) bug(err error) {
+	m.mu.Lock()
+	m.bugs = append(m.bugs, err)
+	m.mu.Unlock()
+}
+
+// metaOf is version i of the head, raw, with its manifest.
+func (m *model) metaOf(i int, raw []byte) history.Meta {
+	meta, err := m.metaAt(i, raw)
+	if err != nil {
+		m.t.Fatal(err)
 	}
 	return meta
 }
@@ -790,20 +961,33 @@ func (m *model) metaOf(i int, raw []byte) history.Meta {
 func (m *model) rules(next history.Meta, now time.Time) history.Rules {
 	h := next.Head
 	l := history.Layout{Path: m.path, Replica: h.Replica}
-	ends := func(t uint64) (lsr.Header, lsr.State, bool) {
-		vs := m.mem.Versions(l.L0(h.Epoch, t))
+	// ends reads the data object at seq, which holds TXID t.
+	ends := func(seq, t uint64) (lsr.Header, lsr.State, bool) {
+		vs := m.mem.Versions(l.Log(seq))
 		if len(vs) == 0 {
 			return lsr.Header{}, lsr.State{}, false
 		}
 		hdr, post, err := lsr.ReadEnds(bytes.NewReader(vs[0].Body), int64(len(vs[0].Body)))
-		if err != nil {
-			m.t.Fatalf("the level 0 file of TXID %d of epoch %d: %v", t, h.Epoch, err)
+		if err != nil || hdr.MinTXID != t {
+			m.t.Fatalf("the data object of TXID %d at %d: %+v %v", t, seq, hdr, err)
 		}
 		return hdr, post, true
 	}
+	// Each sequence number the version appends holds a fence, or else the
+	// data object of the next TXID.
 	var appended []history.Appended
-	for t := m.prev.Head.End.TXID + 1; t <= h.End.TXID; t++ {
-		hdr, post, ok := ends(t)
+	t := m.prev.Head.End.TXID
+	for seq := m.prev.Head.End.Seq + 1; seq <= h.End.Seq; seq++ {
+		vs := m.mem.Versions(l.Log(seq))
+		if len(vs) == 0 {
+			m.t.Fatalf("version %d of the head appends sequence number %d, never written (I3)", h.Version, seq)
+		}
+		if f, err := lsr.DecodeFence(vs[0].Body); err == nil {
+			appended = append(appended, history.Appended{Fence: &history.Fence{Replica: f.Replica, Epoch: f.Epoch, TXID: f.TXID, State: f.State}})
+			continue
+		}
+		t++
+		hdr, post, ok := ends(seq, t)
 		if !ok {
 			m.t.Fatalf("version %d of the head appends TXID %d of epoch %d, never written (I3)", h.Version, t, h.Epoch)
 		}
@@ -814,8 +998,20 @@ func (m *model) rules(next history.Meta, now time.Time) history.Rules {
 	r.Appended = appended
 	r.Dropped = func(k history.Key) bool { return m.gone[k] }
 	r.Confirmed = func(t uint64) (lsr.State, bool) {
-		_, post, ok := ends(t)
-		return post, ok
+		// The data objects of this epoch go on one a sequence number from
+		// its run, also before the TXIDs the run still names.
+		for _, run := range h.Runs {
+			if run.Open() || run.Epoch != h.Epoch || t > run.Last() || run.Lo+t <= run.TXID {
+				continue
+			}
+			vs := m.mem.Versions(l.Log(run.Lo + t - run.TXID))
+			if len(vs) == 0 {
+				return lsr.State{}, false
+			}
+			hdr, post, err := lsr.ReadEnds(bytes.NewReader(vs[0].Body), int64(len(vs[0].Body)))
+			return post, err == nil && hdr.MinTXID == t && hdr.MaxTXID == t
+		}
+		return lsr.State{}, false
 	}
 	return r
 }
@@ -836,7 +1032,7 @@ func (m *model) checkRestores() {
 // restoreAt restores the state at txid, the latest for 0, and gives it:
 // false when the replica no longer restores to that TXID (a merged file
 // holds it, or it is before the oldest snapshot). A state is one a
-// machine staged (I4), and the same each time (I1).
+// machine staged (I8), and the same each time (I1).
 func (m *model) restoreAt(txid uint64) (string, bool) {
 	t := m.t
 	t.Helper()
@@ -851,7 +1047,7 @@ func (m *model) restoreAt(txid uint64) (string, bool) {
 		return "", false
 	}
 	if err != nil {
-		t.Fatalf("restore at TXID %d (I4, I5): %v", txid, err)
+		t.Fatalf("restore at TXID %d (I8, I5): %v", txid, err)
 	}
 	got := dump(t, out)
 	os.Remove(out)
@@ -861,7 +1057,7 @@ func (m *model) restoreAt(txid uint64) (string, bool) {
 	}
 	m.seen[key] = got
 	if ds := m.staged[key]; len(ds) > 0 && !ds[got] {
-		t.Fatalf("TXID %d restores a state no machine staged there (I4):\n%s", p.TXID, got)
+		t.Fatalf("TXID %d restores a state no machine staged there (I8):\n%s", p.TXID, got)
 	}
 	return got, true
 }
@@ -872,7 +1068,7 @@ func modelNamedFiles(m history.Meta) []history.Key {
 	if r := m.Head.Manifest; r != nil {
 		out = append(out, history.Key{Kind: history.KeyManifest, Epoch: r.Epoch, N: r.N})
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out = append(out, f.Key())
 	}
 	return out
@@ -1007,6 +1203,10 @@ func (a *modelAPI) Head(ctx context.Context, key string) (s3.Info, error) {
 	return a.mem.Head(ctx, key)
 }
 
+func (a *modelAPI) HeadOnce(ctx context.Context, key string) (s3.Info, error) {
+	return a.Head(ctx, key)
+}
+
 func (a *modelAPI) List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error] {
 	if a.isDead() {
 		return func(yield func(s3.Object, error) bool) { yield(s3.Object{}, noAnswer("LIST", prefix)) }
@@ -1018,5 +1218,77 @@ func (a *modelAPI) Delete(ctx context.Context, key string) error {
 	if a.isDead() {
 		return noAnswer("DELETE", key)
 	}
+	a.m.checkDelete(key)
 	return a.mem.Delete(ctx, key)
+}
+
+func (a *modelAPI) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) ([]byte, string, bool, error) {
+	if a.isDead() {
+		return nil, "", false, noAnswer("GET", key)
+	}
+	return a.mem.GetObjectIfNoneMatch(ctx, key, etag, limit)
+}
+
+// PutBytes may be held or lose its answer as PutObject.
+func (a *modelAPI) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	a.mu.Lock()
+	dead, hold, lose := a.dead, a.hold, a.lose
+	a.mu.Unlock()
+	if dead {
+		return "", noAnswer("PUT", key)
+	}
+	a.m.mu.Lock()
+	x := a.m.faults.Float64()
+	a.m.mu.Unlock()
+	switch {
+	case x < hold:
+		b := slices.Clone(b)
+		a.m.mu.Lock()
+		a.m.held = append(a.m.held, func() {
+			a.mem.PutBytes(context.Background(), key, b, opt)
+		})
+		a.m.mu.Unlock()
+		return "", noAnswer("PUT", key)
+	case x < hold+lose:
+		if _, err := a.mem.PutBytes(ctx, key, b, opt); err != nil {
+			return "", err
+		}
+		return "", noAnswer("PUT", key)
+	}
+	return a.mem.PutBytes(ctx, key, b, opt)
+}
+
+func (a *modelAPI) CreateMultipartUpload(ctx context.Context, key string, opt s3.PutOptions) (string, error) {
+	if a.isDead() {
+		return "", noAnswer("CreateMultipartUpload", key)
+	}
+	return a.mem.CreateMultipartUpload(ctx, key, opt)
+}
+
+func (a *modelAPI) UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error) {
+	if a.isDead() {
+		return "", noAnswer("UploadPart", key)
+	}
+	return a.mem.UploadPart(ctx, key, uploadID, num, body, sum)
+}
+
+func (a *modelAPI) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error) {
+	if a.isDead() {
+		return "", noAnswer("CompleteMultipartUpload", key)
+	}
+	return a.mem.CompleteMultipartUpload(ctx, key, uploadID, parts, ifNoneMatch)
+}
+
+func (a *modelAPI) AbortMultipartUpload(ctx context.Context, key, uploadID string) error {
+	if a.isDead() {
+		return noAnswer("AbortMultipartUpload", key)
+	}
+	return a.mem.AbortMultipartUpload(ctx, key, uploadID)
+}
+
+func (a *modelAPI) GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error) {
+	if a.isDead() {
+		return s3.Range{}, noAnswer("GET", key)
+	}
+	return a.mem.GetRange(ctx, key, off, n)
 }

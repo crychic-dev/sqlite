@@ -154,7 +154,8 @@ type Connector struct {
 	// write puts the database in WAL mode as it opens.
 	wal bool
 	// walLimit is _wal_limit: the length in bytes past which the driver
-	// starts the WAL over, 0 for never (wallimit.go).
+	// starts the WAL over, 0 for never but while the staging folder keeps the
+	// WAL (wallimit.go).
 	walLimit int64
 	opts     options // what Register and NewConnector gave
 	// key is the same for connectors that open a file the same way: group
@@ -303,10 +304,11 @@ func (c *Connector) setUp(conn *conn) (alone bool, err error) {
 		}
 		cc.SetWakeTables(queueTables{conn.wl})
 		// Another process may replicate the file: the connection then
-		// writes as its replicator needs.
+		// writes as its replicator needs. Or its staging folder is there:
+		// the connection leaves the WAL for the next replica.Start.
 		conn.wl.probe(path)
 		conn.wl.mu.Lock()
-		attached, conn.replGen = conn.wl.replOn, conn.wl.replGen.Load()
+		attached, conn.replGen = conn.wl.keepWAL, conn.wl.replGen.Load()
 		conn.wl.mu.Unlock()
 		cc.SetBusy(conn.busyWait, conn.noteLock)
 		cc.SetSleep(conn.sleepRead)

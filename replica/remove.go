@@ -76,8 +76,8 @@ type Removal struct {
 // killed, goes on into the same folder the next time RemoveLocal runs.
 //
 // The staging folder goes with the database, and with it what this
-// machine knew of the replica: the next Start fails with ErrOtherWriter,
-// whose token (TakeOver) restores the replica into the database.
+// machine knew of the replica: to start here again, run Restore with
+// TakeOver, or Start with RestoreIfEmpty.
 //
 // opts may hold DriverOptions, for the check of the restore. At and AtTXID
 // are refused: the latest state is the one compared.
@@ -91,6 +91,9 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	}
 	if o.n > 0 {
 		return Removal{}, errors.New("replica: RemoveLocal compares the latest state: At and AtTXID are refused")
+	}
+	if o.takeOver {
+		return Removal{}, errors.New("replica: RemoveLocal never takes the replica over: TakeOver is for Restore")
 	}
 	if name, err = resolvedName(name); err != nil {
 		return Removal{}, err

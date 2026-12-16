@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,8 +80,15 @@ const maxMergeInputs = 256
 // maintenance is what the work on the replica keeps, under busy.
 type maintenance struct {
 	// queue is the files uploaded and not named yet, which the next
-	// version names when it can.
-	queue []history.File
+	// version names when it can, and numbering the numbering of the TXIDs
+	// (capture.Capturer.Numbering) each snapshot among them was read in.
+	queue     []history.File
+	numbering map[history.Key]int
+	// times is when each TXID this run counted was staged, for the
+	// snapshots to compare with, from pinned on while a snapshot is read
+	// and until it is queued (pinned 0 for none).
+	times  map[uint64]int64
+	pinned uint64
 	// built is the manifest of the last version with maintenance not
 	// confirmed, for the next try of the same lists.
 	built *builtManifest
@@ -94,9 +102,6 @@ type maintenance struct {
 	// wakeOnEnd says the work on the replica waits for the end to move:
 	// the next commit wakes it (wakeMaint).
 	wakeOnEnd bool
-	// reading is the first TXID of the staged files a merge into L1 reads,
-	// 0 when none does: they stay on disk (keepFrom). Set under busy.
-	reading uint64
 }
 
 type deletion struct {
@@ -187,6 +192,7 @@ func (r *replicator) held(ctx context.Context, f func() error) error {
 type maintView struct {
 	base    history.Meta
 	queued  int
+	tail    int // objects counted that the head does not name
 	off     bool
 	deletes []deletion // due
 	sweep   bool
@@ -204,10 +210,12 @@ func (r *replicator) view(ctx context.Context, now time.Time, arm bool) (v maint
 		if arm {
 			base := r.com.Base()
 			snaps := base.Snapshots()
-			m.wakeOnEnd = base.MergeStart(history.L1) >= base.Head.End.TXID ||
+			// With objects in the tail, the pass is due with the merge into
+			// L1 that takes them in (nextDue).
+			m.wakeOnEnd = len(r.tail) == 0 && base.MergeStart(history.L1) >= base.Head.End.TXID ||
 				len(snaps) > 0 && r.c.Durable() <= snaps[len(snaps)-1].Max
 		}
-		v = maintView{base: cloneMeta(r.com.Base()), queued: len(m.queue), off: m.off != nil, pending: map[string]bool{}}
+		v = maintView{base: cloneMeta(r.com.Base()), queued: len(m.queue), tail: len(r.tail), off: m.off != nil, pending: map[string]bool{}}
 		for _, d := range m.deletes {
 			v.pending[d.key] = true
 			if !now.Before(d.due) {
@@ -254,14 +262,8 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 		errs = append(errs, r.sweepOrphans(ctx, now))
 	}
 	if v.queued == 0 && !v.off {
-		files, err := r.make(ctx, v.base, now)
-		if len(files) > 0 {
-			errs = append(errs, r.held(ctx, func() error {
-				r.maint.queue = append(r.maint.queue, files...)
-				return nil
-			}))
-		}
-		errs = append(errs, err)
+		files, numbering, err := r.make(ctx, v.base, now)
+		errs = append(errs, r.queueMade(ctx, files, numbering), err)
 	}
 	if err := errors.Join(errs...); errors.Is(err, headcas.ErrTakenOver) {
 		return time.Time{}, r.held(ctx, func() error { return r.halt(err) })
@@ -272,15 +274,32 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 	// files are left to the uploads, which back off on their own while
 	// the store is down.
 	errs = append(errs, r.held(ctx, func() error {
-		if !r.maintDue() && !r.snapshotWaits() {
+		if !r.maintDue() && !r.snapshotWaits() && !r.tailDue() {
 			return nil
 		}
-		return r.uploadAll(ctx, true)
+		return r.uploadAll(ctx, headIfMaint)
 	}))
 	if err := errors.Join(errs...); err != nil {
 		return time.Time{}, err
 	}
 	return r.nextDue(ctx, r.sched.now())
+}
+
+// queueMade puts the files make uploaded in the queue, the numbering of
+// the snapshot with it, and lets go of the times the snapshot held while
+// it was read (pinned), in one hold: a version written in between would
+// forget the time of its TXID, and the snapshot could never be named.
+func (r *replicator) queueMade(ctx context.Context, files []history.File, numbering int) error {
+	return r.held(context.WithoutCancel(ctx), func() error {
+		r.maint.pinned = 0
+		r.maint.queue = append(r.maint.queue, files...)
+		for _, f := range files {
+			if f.Level == history.Snapshot {
+				r.maint.numbering[f.Key()] = numbering
+			}
+		}
+		return nil
+	})
 }
 
 // make runs the merges and the snapshot due at now on base, and gives the
@@ -289,25 +308,25 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 // before the failure, so that a merge the store keeps refusing does not
 // hold back the snapshots. With nothing up, the store may be down, and
 // the snapshot, a read of the whole database, waits for the next pass.
-func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time) ([]history.File, error) {
+func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time) (_ []history.File, numbering int, _ error) {
 	var out []history.File
 	if err := r.cleanMerged(base); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	mergeErr := r.mergesDue(ctx, base, now, &out)
 	if mergeErr != nil && len(out) == 0 {
-		return out, mergeErr
+		return out, 0, mergeErr
 	}
 	if due, ok := r.snapshotDue(base); ok && !now.Before(due) {
-		f, err := r.snapshot(ctx, base)
+		f, n, err := r.snapshot(ctx, base)
 		if err != nil {
-			return out, errors.Join(mergeErr, err)
+			return out, 0, errors.Join(mergeErr, err)
 		}
 		if f.Max > 0 {
-			out = append(out, f)
+			out, numbering = append(out, f), n
 		}
 	}
-	return out, mergeErr
+	return out, numbering, mergeErr
 }
 
 // mergesDue runs the merges due at now on base, adding each file it
@@ -347,6 +366,10 @@ func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, err
 		// or by the next pass.
 		next = earliest(next, now)
 	}
+	if v.tail > 0 {
+		// The head takes in the tail with the next merge into L1.
+		next = earliest(next, r.mergeDue(v.base, history.L1))
+	}
 	for _, level := range []int{history.L1, history.L2} {
 		if ms, err := v.base.Merges(level, nil); err == nil && len(ms) > 0 {
 			next = earliest(next, r.mergeDue(v.base, level))
@@ -354,9 +377,6 @@ func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, err
 	}
 	if due, ok := r.snapshotDue(v.base); ok {
 		next = earliest(next, due)
-	}
-	if at, ok := v.base.TrimAt(r.sched.rules(now)); ok {
-		next = earliest(next, at)
 	}
 	return next, nil
 }
@@ -370,7 +390,7 @@ func (r *replicator) mergeDue(base history.Meta, level int) time.Time {
 		every = r.sched.l2
 	}
 	var made int64
-	for _, f := range base.Manifest.Files {
+	for _, f := range base.Files() {
 		if f.Level == level {
 			made = max(made, f.Made)
 		}
@@ -425,14 +445,8 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 		if err != nil {
 			return history.File{}, err
 		}
-		if sums != nil {
-			defer r.held(context.WithoutCancel(ctx), func() error {
-				r.maint.reading = 0
-				return nil
-			})
-		}
 		for t := m.Min; t <= m.Max; t++ {
-			in := input{key: layout.L0(m.Epoch, t)}
+			in := input{key: layout.Log(m.Lo + t - m.Min)}
 			if sum, ok := sums[t]; ok {
 				staged := filepath.Join(capture.StageDir(r.name), capture.FileName(t, t))
 				in.sum, in.local = &sum, []string{capture.KeptName(staged), staged}
@@ -526,8 +540,10 @@ type input struct {
 
 // readStaged gives the SHA-256 of the level 0 files of m, a merge into L1,
 // that the merge reads from their staged files: those of this epoch whose
-// upload a confirmed version names, by the SHA-256 of their upload. They
-// stay on disk until the merge clears reading (keepFrom). nil for none.
+// upload a confirmed version names, by the SHA-256 of their upload. The
+// staging folder keeps them until a confirmed head names the merged file
+// that holds them, the newest 64 MiB of them (capture.Options.MergeKeep):
+// one it removed first is downloaded (fetch). nil for none.
 func (r *replicator) readStaged(ctx context.Context, m history.Merge, epoch uint64) (map[uint64]history.Digest, error) {
 	if m.Epoch != epoch {
 		return nil, nil
@@ -535,15 +551,12 @@ func (r *replicator) readStaged(ctx context.Context, m history.Merge, epoch uint
 	var sums map[uint64]history.Digest
 	err := r.held(ctx, func() error {
 		for t := m.Min; t <= m.Max; t++ {
-			if c, ok := r.confirmed[t]; ok {
+			if c, ok := r.confirmedL0s[t]; ok {
 				if sums == nil {
 					sums = map[uint64]history.Digest{}
 				}
 				sums[t] = c.sum
 			}
-		}
-		if sums != nil {
-			r.maint.reading = m.Min
 		}
 		return nil
 	})
@@ -627,7 +640,7 @@ func (r *replicator) cleanMerged(base history.Meta) error {
 	}
 	var wanted []history.File
 	start := base.MergeStart(history.L2)
-	for _, f := range base.Manifest.Files {
+	for _, f := range base.Files() {
 		if f.Level == history.L1 && f.Min > start {
 			wanted = append(wanted, f)
 		}
@@ -699,39 +712,92 @@ func (r *replicator) download(ctx context.Context, key, name string) (history.Di
 // snapshot takes a snapshot of the database and uploads it, when it holds
 // more than the newest snapshot base names: the full file of TXIDs 1 to
 // the last staged, read from the database. It is not named yet. A zero
-// File is no snapshot.
-func (r *replicator) snapshot(ctx context.Context, base history.Meta) (history.File, error) {
-	name, txid, err := r.c.Snapshot(ctx)
-	if err != nil {
-		return history.File{}, err
+// File is no snapshot. It gives the numbering of the TXIDs it was read in.
+// From the start of its read the times of the TXIDs from the last one
+// counted on stay (snapshotIn), until queueMade queues what it made.
+func (r *replicator) snapshot(ctx context.Context, base history.Meta) (history.File, int, error) {
+	if err := r.held(ctx, func() error { r.maint.pinned = r.last.TXID; return nil }); err != nil {
+		return history.File{}, 0, err
 	}
+	snap, err := r.c.Snapshot(ctx)
+	if err != nil {
+		return history.File{}, 0, err
+	}
+	name, txid := snap.Name, snap.TXID
 	defer os.Remove(name)
 	snaps := base.Snapshots()
 	if txid <= snaps[len(snaps)-1].Max {
-		return history.File{}, nil
+		return history.File{}, 0, nil
 	}
 	f, err := os.Open(name)
 	if err != nil {
-		return history.File{}, err
+		return history.File{}, 0, err
 	}
 	st, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return history.File{}, err
+		return history.File{}, 0, err
 	}
 	h, post, err := lsr.ReadEnds(f, st.Size())
 	f.Close()
 	if err != nil {
-		return history.File{}, err
+		return history.File{}, 0, err
 	}
 	layout, epoch := r.com.Layout(), r.com.Epoch()
 	n := r.n.Add(1)
 	digest, err := r.putFile(ctx, layout.File(epoch, history.Snapshot, 1, txid, n), capture.StagedFile{Header: h, Post: post, Size: st.Size(), Name: name})
 	if err != nil {
-		return history.File{}, err
+		return history.File{}, 0, err
 	}
 	return history.File{Epoch: epoch, Level: history.Snapshot, Min: 1, Max: txid, N: n, Full: true, Pre: h.Pre, Post: post,
-		Time: h.Time, Made: r.sched.now().UnixMilli(), Size: st.Size(), SHA256: digest}, nil
+		Time: h.Time, Made: r.sched.now().UnixMilli(), Size: st.Size(), SHA256: digest}, snap.Numbering, nil
+}
+
+// snapshotIn is how the queued snapshot f compares with the history of
+// base at its TXID: the numbering it was read in against the one now, and
+// its state and time against those of the history there. The time is the
+// one this run staged the TXID at, else the end of base or an object of
+// the tail: unknown elsewhere. Under busy.
+func (r *replicator) snapshotIn(base history.Meta, f history.File, stateAt func(uint64) (lsr.State, bool)) history.SnapshotIn {
+	n, ok := r.maint.numbering[f.Key()]
+	in := history.SnapshotIn{SameGeneration: ok && n == r.c.Numbering(), Compared: history.ComparedEqual}
+	at, known := r.maint.times[f.Max]
+	if !known && base.Head.End.TXID == f.Max {
+		at, known = base.Head.End.Time, true
+	}
+	for _, o := range r.tail {
+		if !known && o.Header.MinTXID == f.Max {
+			at, known = o.Header.Time, true
+		}
+	}
+	switch s, ok := stateAt(f.Max); {
+	case !ok || s != f.Post:
+		in.Compared = history.ComparedUnequal
+	case !known:
+		in.Compared = history.ComparedUnknown
+	case at != f.Time:
+		in.Compared = history.ComparedUnequal
+	}
+	return in
+}
+
+// forgetTimes drops the times no snapshot compares with any more: those
+// before every queued snapshot, the one being read, and the last TXID
+// counted, which a snapshot read next may be of. Under busy.
+func (r *replicator) forgetTimes() {
+	low := r.last.TXID
+	if r.maint.pinned != 0 {
+		low = min(low, r.maint.pinned)
+	}
+	queued := map[history.Key]bool{}
+	for _, f := range r.maint.queue {
+		if f.Level == history.Snapshot {
+			low = min(low, f.Max)
+			queued[f.Key()] = true
+		}
+	}
+	maps.DeleteFunc(r.maint.times, func(t uint64, _ int64) bool { return t < low })
+	maps.DeleteFunc(r.maint.numbering, func(k history.Key, _ int) bool { return !queued[k] })
 }
 
 // deleteDue deletes the keys of ds, due, and takes those it deleted off
@@ -755,8 +821,8 @@ func (r *replicator) deleteDue(ctx context.Context, ds []deletion) error {
 	return errors.Join(errs...)
 }
 
-// sweepOrphans deletes the objects of the epochs before this one that no
-// version names (design 6.9 (ii)): those of a writer that stopped before
+// sweepOrphans deletes the objects of the epochs before this one, and the
+// log keys at or below the floor, that no version names (design 6.9 (ii)): those of a writer that stopped before
 // it named them or before it deleted them, and those a late PUT made
 // again. Only keys that parse as keys of this replica go. A key a version
 // took off the lists less than the grace ago is in the table of deletes,
@@ -765,8 +831,10 @@ func (r *replicator) sweepOrphans(ctx context.Context, now time.Time) error {
 	layout, epoch := r.com.Layout(), r.com.Epoch()
 	var named map[string]bool
 	var pending map[string]bool
+	var floor uint64
 	err := r.held(ctx, func() error {
-		named = namedKeys(layout, r.com.Base())
+		base := r.com.Base()
+		named, floor = namedKeys(layout, base), base.Head.Floor
 		pending = map[string]bool{}
 		for _, d := range r.maint.deletes {
 			pending[d.key] = true
@@ -793,6 +861,25 @@ func (r *replicator) sweepOrphans(ctx context.Context, now time.Time) error {
 		}
 		errs = append(errs, r.client.Delete(ctx, o.Key))
 	}
+	// The log keys at or below the floor that the head does not name: no
+	// reader reads them (I15). A key above the floor is the history or its
+	// tail, and stays.
+	for o, err := range r.client.List(ctx, layout.Logs(), "") {
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		k, err := layout.Parse(o.Key)
+		if err == nil && k.Seq > floor {
+			// In the order of the keys, of 16 hex digits: none after it is
+			// at or below the floor.
+			break
+		}
+		if err != nil || named[o.Key] || pending[o.Key] {
+			continue
+		}
+		errs = append(errs, r.client.Delete(ctx, o.Key))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
@@ -803,45 +890,69 @@ func (r *replicator) sweepOrphans(ctx context.Context, now time.Time) error {
 }
 
 // namedKeys is the keys m names: its manifest, the files of the manifest
-// and the level 0 files of its runs.
+// and the log objects of its runs.
 func namedKeys(l history.Layout, m history.Meta) map[string]bool {
 	out := map[string]bool{}
 	if ref := m.Head.Manifest; ref != nil {
 		out[l.Manifest(ref.Epoch, ref.N)] = true
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out[l.Key(f.Key())] = true
 	}
 	for _, run := range m.Head.Runs {
-		for t := run.Lo; t <= run.Hi; t++ {
-			out[l.L0(run.Epoch, t)] = true
+		for s := run.FLo; s <= run.Hi && !run.Open(); s++ {
+			out[l.Log(s)] = true
 		}
 	}
 	return out
 }
 
+// trim is n.Trim with the chain start O, the last staged file whose name
+// is synced (capture.Capturer.Durable): a start proves its staged file of
+// O by the object the head names for it, so the floor stays before that
+// object. A version whose floor moves passes only log objects that no
+// file of the staging folder holds any more (capture.Capturer.Passing):
+// the floor stops before the first one still held. The floor does not
+// move when the folder cannot say.
+func (r *replicator) trim(n history.Meta, rules history.Rules) (history.Meta, bool) {
+	floor := func(m history.Meta) uint64 { return m.Head.Runs[0].First() - 1 }
+	trimmed, cut := n.Trim(rules, r.c.Durable())
+	if !cut || floor(trimmed) <= floor(n) {
+		return trimmed, cut
+	}
+	held, err := r.c.Passing(floor(n), floor(trimmed))
+	if err != nil {
+		r.report(fmt.Errorf("replica: the floor stays at TXID %d: %w", floor(n), err))
+		held = floor(n) + 1
+	}
+	if held != 0 {
+		trimmed, cut = n.Trim(rules, held)
+	}
+	return trimmed, cut
+}
+
 // maintChange is next with the work on the replica due: the files of the
 // queue it can name, and what is due to come off the lists at r.wall. It
-// says whether that changed anything, and gives the files of the queue
-// that can never be named. Under busy.
-func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, []history.File) {
+// says whether that changed anything, and whether it names a file, and
+// gives the files of the queue that can never be named. Under busy.
+func (r *replicator) maintChange(base, next history.Meta) (n history.Meta, changed, names bool, void []history.File) {
 	if r.maint.off != nil {
-		return next, false, nil
+		return next, false, false, nil
 	}
 	rules := r.sched.rules(r.wall)
 	if len(r.maint.queue) == 0 {
 		// Most versions: nothing to name, and nothing due to come off the
 		// lists by TrimAt, which Trim never runs ahead of.
-		if at, ok := next.TrimAt(rules); !ok || rules.Now.Before(at) {
-			return next, false, nil
+		if at, ok := next.TrimAt(rules, r.c.Durable()); !ok || rules.Now.Before(at) {
+			return next, false, false, nil
 		}
 	}
-	n := cloneMeta(next)
+	n = cloneMeta(next)
 	h := &n.Head
 	snaps := base.Snapshots()
 	oldest := snaps[0].Max
 	named := map[history.Key]bool{}
-	for _, f := range base.Manifest.Files {
+	for _, f := range base.Files() {
 		named[f.Key()] = true
 	}
 	// stateAt is the state at txid as base says it, or as this epoch
@@ -852,8 +963,8 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 		}
 		return r.confirmedState(txid)
 	}
-	var void []history.File
 	added := false
+	files := slices.Clone(n.Files())
 	for _, f := range r.maint.queue {
 		if named[f.Key()] {
 			continue
@@ -867,7 +978,10 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 				// Named in a version after the one that holds its TXID.
 				continue
 			}
-			if s, ok := stateAt(f.Max); !ok || s != f.Post {
+			// Of the numbering of now, and of the state and the time the
+			// history has at its TXID: a restore by time picks it for
+			// that time.
+			if name, err := history.Decide(r.snapshotIn(base, f, stateAt)); err != nil || !name {
 				void = append(void, f)
 				continue
 			}
@@ -886,54 +1000,84 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 				continue
 			}
 		}
-		n.Manifest.Files = append(n.Manifest.Files, f)
+		files = append(files, f)
 		added = true
 	}
-	trimmed, cut := n.Trim(rules)
+	n = n.WithFiles(files)
+	trimmed, cut := r.trim(n, rules)
 	if !added && !cut {
-		return next, false, void
+		return next, false, false, void
 	}
 	if r.opt.maintHook != nil {
 		r.opt.maintHook(&trimmed)
 	}
-	return trimmed, true, void
+	return trimmed, true, added, void
 }
 
-// withMaintenance is next with the work on the replica due, and the
-// manifest it names uploaded when its files changed. It says whether the
-// work changed next. Under busy.
+// maxDelta is the most entries the delta of the head (Recent and Gone)
+// holds: past it, the version names a new manifest with all its files.
+// Tests change it.
+var maxDelta = 64
+
+// withMaintenance is next with the work on the replica due. A file named
+// or taken off the lists goes into the delta of the head (Recent, Gone),
+// and the version names a new manifest, which it uploads, only when the
+// delta grows past maxDelta, or the version names an L2 or takes a
+// snapshot off: a manifest a few times an hour, not one each minute. It
+// says whether the work changed next. Under busy.
 func (r *replicator) withMaintenance(ctx context.Context, base, next history.Meta) (history.Meta, bool, error) {
-	n, changed, void := r.maintChange(base, next)
+	n, changed, _, void := r.maintChange(base, next)
 	r.voidQueued(void)
+	r.forgetTimes()
 	if !changed {
 		return next, false, nil
 	}
-	if slices.Equal(n.Manifest.Files, base.Manifest.Files) {
+	if !rebases(base, n) {
 		return n, true, nil
 	}
-	files := slices.Clone(n.Manifest.Files)
+	files := slices.Clone(n.Files())
 	slices.SortFunc(files, compareKeys)
 	if b := r.maint.built; b != nil && slices.Equal(b.files, files) {
 		n.Manifest, n.Head.Manifest = b.man, &b.ref
+		n.Head.Recent, n.Head.Gone = nil, nil
 		return n, true, nil
 	}
 	layout, epoch := r.com.Layout(), r.com.Epoch()
-	raw, sum, err := history.EncodeManifest(history.Manifest{Format: history.Format, Replica: base.Head.Replica, Files: files})
+	rebased, raw, err := n.Rebase(epoch, r.n.Add(1))
 	if err != nil {
 		return history.Meta{}, false, fmt.Errorf("%w: %w", headcas.ErrCheck, err)
 	}
-	man, err := history.DecodeManifest(raw, sum)
-	if err != nil {
-		return history.Meta{}, false, fmt.Errorf("%w: %w", headcas.ErrCheck, err)
-	}
-	k := history.Key{Kind: history.KeyManifest, Epoch: epoch, N: r.n.Add(1)}
-	if err := r.putOnce(ctx, layout.Key(k), raw); err != nil {
+	ref := *rebased.Head.Manifest
+	if err := r.putOnce(ctx, layout.Manifest(ref.Epoch, ref.N), raw); err != nil {
 		return history.Meta{}, false, err
 	}
-	ref := history.ManifestRef{Epoch: epoch, N: k.N, SHA256: sum}
-	r.maint.built = &builtManifest{files: files, ref: ref, man: man}
-	n.Manifest, n.Head.Manifest = man, &ref
-	return n, true, nil
+	r.maint.built = &builtManifest{files: files, ref: ref, man: rebased.Manifest}
+	return rebased, true, nil
+}
+
+// rebases says the version n after base names a new manifest: its delta
+// holds more than maxDelta entries, it names an L2, or it takes a snapshot
+// off the lists.
+func rebases(base, n history.Meta) bool {
+	if len(n.Head.Recent)+len(n.Head.Gone) > maxDelta {
+		return true
+	}
+	before, after := map[history.Key]bool{}, map[history.Key]bool{}
+	for _, f := range base.Files() {
+		before[f.Key()] = true
+	}
+	for _, f := range n.Files() {
+		after[f.Key()] = true
+		if f.Level == history.L2 && !before[f.Key()] {
+			return true
+		}
+	}
+	for _, f := range base.Files() {
+		if f.Level == history.Snapshot && !after[f.Key()] {
+			return true
+		}
+	}
+	return false
 }
 
 // compareKeys orders files by key, for the comparison of two lists.
@@ -995,7 +1139,7 @@ func (r *replicator) maintConfirmed(conf headcas.Confirmed) {
 	layout := r.com.Layout()
 	due := r.sched.now().Add(r.sched.grace)
 	named := map[history.Key]bool{}
-	for _, f := range conf.Meta.Manifest.Files {
+	for _, f := range conf.Meta.Files() {
 		named[f.Key()] = true
 	}
 	m.queue = slices.DeleteFunc(m.queue, func(f history.File) bool { return named[f.Key()] })
@@ -1013,13 +1157,18 @@ func (r *replicator) maintConfirmed(conf headcas.Confirmed) {
 }
 
 // maintDue says whether a version is due for the work on the replica
-// alone: files of the queue it can name, or something due to come off the
-// lists. Under busy.
+// alone: files of the queue it can name. What is due to come off the lists
+// wakes no version of its own: it goes with the next version written, on a
+// database that changes the one that names the next merge into L1. The
+// files of the queue that can never be named leave it here, with no
+// version: none named them, and a database that does not write would
+// keep them, and the work they hold back, until it does. Under busy.
 func (r *replicator) maintDue() bool {
 	r.wall = r.sched.now()
 	base := r.com.Base()
-	_, changed, _ := r.maintChange(base, base)
-	return changed
+	_, _, names, void := r.maintChange(base, base)
+	r.voidQueued(void)
+	return names
 }
 
 // snapshotWaits says whether the queue holds a snapshot of a TXID after

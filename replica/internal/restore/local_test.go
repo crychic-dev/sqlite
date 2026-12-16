@@ -179,7 +179,7 @@ func TestCheckLocal(t *testing.T) {
 	})
 	t.Run("replica damaged", func(t *testing.T) {
 		e := build(t)
-		key, _ := e.b.L0Key(4)
+		key, _ := e.b.LogKey(4)
 		raw := append([]byte(nil), e.b.Object(key)...)
 		raw[len(raw)-1] ^= 1
 		must(t, e.b.Replace(key, raw))

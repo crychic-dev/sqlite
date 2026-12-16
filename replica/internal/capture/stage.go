@@ -8,6 +8,7 @@ package capture
 import (
 	"bufio"
 	"cmp"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -40,9 +41,9 @@ func NewDir(path string) string { return filepath.Join(path+"-replica", "new") }
 // FileName is the name of the staged file of TXIDs min to max.
 func FileName(min, max uint64) string { return fmt.Sprintf("%016x-%016x.lsr", min, max) }
 
-// KeptName is the name a staged file takes once its upload is confirmed,
-// when it stays only for a merge to read (DoneKeeping). Nothing that
-// lists the staged files reads it, and the next start removes it.
+// KeptName is the name a staged file counted (Count) takes once a confirmed
+// head names it, while a merge reads it (maintain): nothing uploads it
+// again. The next start compares it with the replica.
 func KeptName(name string) string { return name + keptSuffix }
 
 const keptSuffix = ".kept"
@@ -576,4 +577,74 @@ func readHeader(name string) (lsr.Header, error) {
 		return lsr.Header{}, fmt.Errorf("the staged file %s: %w", name, err)
 	}
 	return h, nil
+}
+
+// A ChainStart is the object the history names for TXID TXID of the
+// replica Replica, which leaves the database in Post, and whose bytes have
+// the SHA-256 SHA256.
+type ChainStart struct {
+	Replica [16]byte
+	TXID    uint64
+	Post    lsr.State
+	SHA256  [sha256.Size]byte
+}
+
+// PutChainStart puts the bytes of body into the staging folder of the
+// database path as the staged file of want, for the next Open to go on
+// from (Restore). It makes the folder when it is not there. The file is
+// written to a temporary name and synced, and checked whole: it must be a
+// staged file of want.Replica of TXID want.TXID alone, that leaves the
+// database in want.Post, whose bytes have want.SHA256. confirm runs then,
+// and says whether the bytes are still those the history names. The file
+// takes its name, never over a file there, and the folder is synced. It
+// gives false, and puts nothing in place, when a check or confirm says no,
+// or a file has the name.
+func PutChainStart(path string, body io.Reader, want ChainStart, confirm func() (bool, error)) (bool, error) {
+	dir := StageDir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false, err
+	}
+	if err := syncUp(path); err != nil {
+		return false, err
+	}
+	name := filepath.Join(dir, FileName(want.TXID, want.TXID))
+	tmp := name + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return false, err
+	}
+	_, err = io.Copy(writer(f), body)
+	if err == nil {
+		err = syncFile(f)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	ok := false
+	if err == nil {
+		ok, err = func() (bool, error) {
+			sf, sum, bad, err := checkStaged(tmp)
+			if err != nil || bad != nil {
+				return false, err
+			}
+			h := sf.Header
+			if h.Replica != want.Replica || h.MinTXID != want.TXID || h.MaxTXID != want.TXID || sf.Post != want.Post || sum != want.SHA256 {
+				return false, nil
+			}
+			t := time.UnixMilli(h.Time)
+			if err := os.Chtimes(tmp, t, t); err != nil {
+				return false, err
+			}
+			return confirm()
+		}()
+	}
+	if err == nil && ok {
+		if err = place(tmp, name); errors.Is(err, fs.ErrExist) {
+			ok, err = false, nil
+		}
+	}
+	if err != nil || !ok {
+		return false, errors.Join(err, remove(tmp))
+	}
+	return true, syncDir(dir)
 }

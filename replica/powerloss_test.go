@@ -261,7 +261,26 @@ func (s *plAPI) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	s.l.add(plEntry{kind: plPut, obj: obj})
 	return s.send(ctx, func(ctx context.Context) (string, error) {
 		return s.storeAPI.PutObject(ctx, key, bytes.NewReader(b), size, opt)
-	}, func(err error) {
+	}, s.putDone(obj))
+}
+
+// PutBytes is followed as PutObject.
+func (s *plAPI) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	rel, ok := s.follow("PUT", key)
+	if !ok {
+		return s.storeAPI.PutBytes(ctx, key, b, opt)
+	}
+	b = bytes.Clone(b)
+	obj := &plObject{key: rel, body: b, meta: maps.Clone(opt.Metadata)}
+	s.l.add(plEntry{kind: plPut, obj: obj})
+	return s.send(ctx, func(ctx context.Context) (string, error) {
+		return s.storeAPI.PutBytes(ctx, key, b, opt)
+	}, s.putDone(obj))
+}
+
+// putDone writes down the outcome of the PUT of obj.
+func (s *plAPI) putDone(obj *plObject) func(error) {
+	return func(err error) {
 		switch {
 		case err == nil:
 			s.l.add(plEntry{kind: plPutDone, obj: obj})
@@ -270,7 +289,7 @@ func (s *plAPI) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 		default:
 			s.l.add(plEntry{kind: plPutFail, obj: obj})
 		}
-	})
+	}
 }
 
 func (s *plAPI) Delete(ctx context.Context, key string) error {

@@ -54,12 +54,14 @@ func TestLatest(t *testing.T) {
 	e.commits(g, 10)
 	must(t, e.b.Merge(history.L1, 2, 6))
 	res := e.restore(Latest(), 10)
-	if res.Point != e.b.Meta().Head.End {
+	if !res.Point.At(e.b.Meta().Head.End) {
 		t.Errorf("point %+v, the end is %+v", res.Point, e.b.Meta().Head.End)
 	}
 	// The merged file, not the level 0 files it holds.
 	l := e.b.Layout()
-	if f := e.b.Meta().Manifest.Files[1]; !res.read[l.Key(f.Key())] || res.read[l.L0(1, 3)] || !res.read[l.L0(1, 7)] {
+	k3, _ := e.b.LogKey(3)
+	k7, _ := e.b.LogKey(7)
+	if f := e.b.Meta().Manifest.Files[1]; !res.read[l.Key(f.Key())] || res.read[k3] || !res.read[k7] {
 		t.Errorf("read %v", res.read)
 	}
 	if len(e.left()) != 1 {
@@ -112,6 +114,9 @@ func TestAtTime(t *testing.T) {
 	must(t, e.b.Merge(history.L2, 2, 7))
 	must(t, e.b.Merge(history.L1, 8, 10))
 	must(t, e.b.DropL0(1, 11))
+	// A tail no version names yet: its times are in the headers the read
+	// of the tail gives.
+	must(t, e.b.Stage(g.exec(insert(14, 1000)), g.exec(insert(15, 1050)), g.exec(insert(16, 1100))))
 	at := func(txid uint64, d time.Duration) Target { return At(time.UnixMilli(e.b.Time(txid)).Add(d)) }
 	for _, tc := range []struct {
 		name   string
@@ -121,7 +126,11 @@ func TestAtTime(t *testing.T) {
 		{"level 0, at the time", at(12, 0), 12},
 		{"level 0, after", at(12, 500*time.Millisecond), 12},
 		{"level 0, just before", at(12, -time.Millisecond), 11},
-		{"after the end", at(13, time.Hour), 13},
+		{"the end of the head", at(13, 0), 13},
+		{"the tail, at the time", at(15, 0), 15},
+		{"the tail, just before", at(15, -time.Millisecond), 14},
+		{"the tail, its first", at(14, 0), 14},
+		{"after the end", at(16, time.Hour), 16},
 		{"level 1, inside", at(9, 0), 7},
 		{"level 1, its end", at(10, 0), 10},
 		{"level 1 under level 2", at(5, 0), 4},
@@ -235,7 +244,7 @@ func rejectEnv(t *testing.T) *env {
 
 func TestRejects(t *testing.T) {
 	type damage func(e *env) error
-	l0 := func(e *env, txid uint64) string { k, _ := e.b.L0Key(txid); return k }
+	l0 := func(e *env, txid uint64) string { k, _ := e.b.LogKey(txid); return k }
 	l1 := func(e *env) (string, history.File) {
 		f := e.b.Meta().Manifest.Files[1]
 		return e.b.Layout().Key(f.Key()), f
@@ -339,7 +348,7 @@ func TestGone(t *testing.T) {
 		var once sync.Once
 		var hookErr error
 		h.onGet = func(key string) error {
-			if !strings.Contains(key, "/0/") {
+			if !strings.Contains(key, "/log/") {
 				return nil
 			}
 			once.Do(func() {
@@ -363,7 +372,7 @@ func TestGone(t *testing.T) {
 		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12)))
 		h := &hooked{Store: e.store}
 		e.cfg.Store = h
-		gone, _ := e.b.L0Key(3)
+		gone, _ := e.b.LogKey(3)
 		h.onGet = func(key string) error {
 			if key == gone {
 				return notFound("GET", key)
@@ -373,6 +382,10 @@ func TestGone(t *testing.T) {
 		_, err := Restore(context.Background(), e.cfg, Latest())
 		if !errors.Is(err, s3.ErrNotFound) {
 			t.Fatalf("restore with a file gone: %v", err)
+		}
+		// The head names the file all along.
+		if strings.Contains(err.Error(), "no longer named") {
+			t.Errorf("the error says the head no longer named a file: %v", err)
 		}
 		if e.attempts != 1+maxAgain {
 			t.Errorf("%d attempts, want %d", e.attempts, 1+maxAgain)
@@ -401,7 +414,7 @@ func TestFill(t *testing.T) {
 	// Another writer took over and deleted what this one confirmed.
 	h := &hooked{Store: e.store}
 	e.cfg.Store = h
-	gone, _ := e.b.L0Key(3)
+	gone, _ := e.b.LogKey(3)
 	h.onGet = func(key string) error {
 		if key == gone {
 			return notFound("GET", key)
@@ -499,7 +512,7 @@ func TestTwinLatePut(t *testing.T) {
 		d := syn(512, 3, 0)
 		e := newEnv(t, d).synthetic()
 		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12), with(d, 5, 13), with(d, 4, 14), with(d, 1, 15), with(d, 2, 16)))
-		key, _ := e.b.L0Key(4)
+		key, _ := e.b.LogKey(4)
 		twin := twinFile(e, 4, 4, with(e.b.DB(3), 2, 999))
 		h := &hooked{Store: e.store}
 		e.cfg.Store = h

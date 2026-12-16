@@ -97,10 +97,19 @@ func panicked(p any) any {
 // checkpoint does before it copies a frame: with ok false the lock is
 // refused, and the checkpoint fails with SQLITE_BUSY having copied
 // nothing. done, when not nil, runs once the connection lets the lock go.
-// It is the one place every checkpoint of the process passes: automatic,
-// PRAGMA wal_checkpoint, the C API, through an attached database. Package
-// sqlite sets it before any file opens.
-var CheckpointGuard func(name string) (done func(), ok bool)
+// permitted says the File of the connection holds a permit
+// (PermitCheckpoint), which no other File of the database shares. It is the
+// one place every checkpoint of the process passes: automatic, PRAGMA
+// wal_checkpoint, the C API, through an attached database. Package sqlite
+// sets it before any file opens.
+var CheckpointGuard func(name string, permitted bool) (done func(), ok bool)
+
+// PermitCheckpoint gives the File a permit, or takes it back: until then
+// CheckpointGuard is asked with permitted true for its checkpoints. It is
+// kept in memory only, on this File: no other connection of the database,
+// in this process or another, has it. Only the goroutine that runs the C of
+// the File's connection may call it.
+func (f *File) PermitCheckpoint(on bool) { f.permit = on }
 
 // ShmLock locks or unlocks n slots of the wal-index from offset, as the
 // xShmLock of os_unix and os_win (shmLock), asks CheckpointGuard first for
@@ -146,7 +155,7 @@ func (f *File) ShmLock(offset, n, flags int) int {
 	if flags&ShmExclusive == 0 || CheckpointGuard == nil {
 		return f.shmLock(offset, n, flags)
 	}
-	done, ok := CheckpointGuard(f.path)
+	done, ok := CheckpointGuard(f.path, f.permit)
 	if !ok {
 		return Busy
 	}

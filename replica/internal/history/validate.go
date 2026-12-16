@@ -7,6 +7,7 @@ package history
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"unicode/utf8"
 
@@ -44,6 +45,8 @@ func (h Head) Validate() error {
 		return invalid("end at TXID 0")
 	case !validState(h.End.State):
 		return invalid("end in state %v", h.End.State)
+	case h.Floor > h.End.Seq:
+		return invalid("floor at sequence number %d past the end at %d", h.Floor, h.End.Seq)
 	}
 	if err := h.validRuns(); err != nil {
 		return err
@@ -54,40 +57,106 @@ func (h Head) Validate() error {
 	if r := h.Manifest; r != nil && (r.Epoch < 1 || r.Epoch > h.Epoch) {
 		return invalid("manifest of epoch %d in a head of epoch %d", r.Epoch, h.Epoch)
 	}
+	return h.validDelta()
+}
+
+// validDelta checks Recent and Gone on their own: in order, once each, of
+// files, none in both, and only after a manifest.
+func (h Head) validDelta() error {
+	if h.Manifest == nil && (len(h.Recent) > 0 || len(h.Gone) > 0) {
+		return invalid("a delta of files and no manifest")
+	}
+	for i, f := range h.Recent {
+		if err := f.validate(); err != nil {
+			return err
+		}
+		if f.Epoch > h.Epoch {
+			return invalid("recent file %v in a head of epoch %d", f.Key(), h.Epoch)
+		}
+		if i > 0 && compareFiles(h.Recent[i-1], f) >= 0 {
+			return invalid("recent file %v after %v", f.Key(), h.Recent[i-1].Key())
+		}
+	}
+	for i, k := range h.Gone {
+		if k.Kind != KeyFile {
+			return invalid("gone key %v not of a file", k)
+		}
+		if i > 0 && compareKeys(h.Gone[i-1], k) >= 0 {
+			return invalid("gone key %v after %v", k, h.Gone[i-1])
+		}
+		if _, ok := slices.BinarySearchFunc(h.Recent, k, func(f File, k Key) int { return compareKeys(f.Key(), k) }); ok {
+			return invalid("file %v both recent and gone", k)
+		}
+	}
 	return nil
 }
 
+// validRuns: the closed runs cover the sequence numbers after the floor up
+// to the end, one after the other, each its fences then its data objects,
+// and their TXIDs go on from one to the next up to the end. The open run
+// can only be the last, of the epoch of the head.
 func (h Head) validRuns() error {
 	if len(h.Runs) == 0 {
 		return invalid("no run")
 	}
-	for i, r := range h.Runs {
+	closed := h.Runs
+	if last := h.Runs[len(h.Runs)-1]; last.Open() {
+		if last != (Run{Epoch: last.Epoch}) {
+			return invalid("open run of epoch %d with numbers or states %+v", last.Epoch, last)
+		}
+		if last.Epoch != h.Epoch {
+			return invalid("open run of epoch %d in a head of epoch %d", last.Epoch, h.Epoch)
+		}
+		closed = h.Runs[:len(h.Runs)-1]
+	}
+	if len(closed) == 0 {
+		if h.Floor != h.End.Seq {
+			return invalid("no closed run, the floor at %d and the end at %d", h.Floor, h.End.Seq)
+		}
+		return nil
+	}
+	seq := h.Floor // the sequence number before the next run
+	for i, r := range closed {
 		switch {
 		case r.Epoch < 1:
 			return invalid("run of epoch 0")
-		case r.Lo < 1 || r.Lo-1 > r.Hi: // not r.Hi+1, which wraps at the largest TXID
-			return invalid("run %d to %d", r.Lo, r.Hi)
+		case r.Open():
+			return invalid("open run of epoch %d before the last", r.Epoch)
+		case r.FLo != seq+1:
+			return invalid("run of epoch %d from sequence number %d after %d", r.Epoch, r.FLo, seq)
+		case r.FHi+1 < r.FLo || r.Lo != r.FHi+1:
+			return invalid("run of epoch %d with fences %d to %d and data from %d", r.Epoch, r.FLo, r.FHi, r.Lo)
+		case r.Lo-1 > r.Hi: // not r.Hi+1, which wraps at the largest sequence number
+			return invalid("run of epoch %d with data %d to %d", r.Epoch, r.Lo, r.Hi)
+		case r.TXID < 1 || r.Hi-r.Lo >= -r.TXID && r.Hi >= r.Lo: // the last TXID wraps
+			return invalid("run of epoch %d from TXID %d over %d data objects", r.Epoch, r.TXID, r.Hi-r.Lo+1)
 		case !validState(r.Pre) || !validState(r.Post):
 			return invalid("run of epoch %d in states %v and %v", r.Epoch, r.Pre, r.Post)
 		case r.Empty() && r.Pre != r.Post:
 			return invalid("empty run of epoch %d from %v to %v", r.Epoch, r.Pre, r.Post)
+		case i < len(closed)-1 && r.Empty():
+			return invalid("empty run of past epoch %d", r.Epoch)
+		case i > 0 && r.FHi < r.FLo:
+			// An epoch begins with its fence. Only the first run may
+			// have none: epoch 1 of a new replica, or a run the floor
+			// passed the fences of.
+			return invalid("run of epoch %d with no fence after the run of epoch %d", r.Epoch, closed[i-1].Epoch)
 		}
 		if i > 0 {
-			p := h.Runs[i-1]
-			if r.Epoch <= p.Epoch || r.Lo <= p.Hi {
-				return invalid("run of epoch %d from %d after run of epoch %d to %d", r.Epoch, r.Lo, p.Epoch, p.Hi)
+			p := closed[i-1]
+			if r.Epoch <= p.Epoch || r.First() != p.Last()+1 {
+				return invalid("run of epoch %d from TXID %d after run of epoch %d to %d", r.Epoch, r.First(), p.Epoch, p.Last())
 			}
 		}
-		if i < len(h.Runs)-1 && r.Empty() {
-			return invalid("empty run of past epoch %d", r.Epoch)
-		}
+		seq = r.Hi
 	}
-	last := h.Runs[len(h.Runs)-1]
+	last := closed[len(closed)-1]
 	switch {
-	case last.Epoch != h.Epoch:
+	case len(closed) == len(h.Runs) && last.Epoch != h.Epoch:
 		return invalid("last run of epoch %d in a head of epoch %d", last.Epoch, h.Epoch)
-	case last.Hi != h.End.TXID || last.Post != h.End.State:
-		return invalid("run of the epoch ends at %d in %v, the head at %d in %v", last.Hi, last.Post, h.End.TXID, h.End.State)
+	case last.Hi != h.End.Seq || last.Last() != h.End.TXID || last.Post != h.End.State:
+		return invalid("the runs end at sequence number %d, TXID %d in %v, the head at %d, %d in %v",
+			last.Hi, last.Last(), last.Post, h.End.Seq, h.End.TXID, h.End.State)
 	}
 	return nil
 }
@@ -182,12 +251,25 @@ func (m Meta) validate() (map[uint64]lsr.State, error) {
 			return nil, invalid("manifest of replica %v in replica %v", m.Manifest.Replica, h.Replica)
 		}
 	}
+	// The delta goes with its manifest: a file gone is one of it, a recent
+	// one is not.
+	for _, k := range h.Gone {
+		if _, ok := slices.BinarySearchFunc(m.Manifest.Files, k, func(f File, k Key) int { return compareKeys(f.Key(), k) }); !ok {
+			return nil, invalid("gone file %v not in the manifest", k)
+		}
+	}
+	for _, f := range h.Recent {
+		if _, ok := slices.BinarySearchFunc(m.Manifest.Files, f, compareFiles); ok {
+			return nil, invalid("recent file %v already in the manifest", f.Key())
+		}
+	}
+	files := m.Files()
 	marks := map[uint64]Mark{}
 	for _, k := range h.Marks {
 		marks[k.TXID] = k
 	}
 	snapshots := map[uint64]bool{}
-	for _, f := range m.Manifest.Files {
+	for _, f := range files {
 		k := f.Key()
 		if f.Epoch > h.Epoch {
 			return nil, invalid("file %v in a head of epoch %d", k, h.Epoch)
@@ -236,38 +318,69 @@ func (m Meta) validate() (map[uint64]lsr.State, error) {
 	return known, nil
 }
 
-// known is the TXIDs whose state the metadata says, and the state. Two
-// different states at one TXID are an error. TXID 0 is left out: the pre of
-// a snapshot is the empty database of its own page size, and snapshots
-// after a full file that changed the page size do not agree on it, while
-// no restore stops at TXID 0.
+// known is the TXIDs whose state the metadata says, and the state: those
+// the head pins, and the state before and after each file. Two different
+// states at one TXID are an error.
 func (m Meta) known() (map[uint64]lsr.State, error) {
-	h := m.Head
-	k := map[uint64]lsr.State{}
-	var err error
-	// what says where the state comes from, for the error only: fmt would
-	// allocate for each TXID.
-	add := func(txid uint64, s lsr.State, what string, args ...any) {
-		if err != nil || txid == 0 {
-			return
-		}
-		if old, ok := k[txid]; ok && old != s {
-			err = invalid("TXID %d in state %v and, by %s, %v", txid, old, fmt.Sprintf(what, args...), s)
-			return
-		}
-		k[txid] = s
+	p := pins{k: map[uint64]lsr.State{}}
+	m.Head.pin(&p)
+	for _, f := range m.Files() {
+		p.add(f.Min-1, f.Pre, "the pre of file %v", f.Key())
+		p.add(f.Max, f.Post, "the post of file %v", f.Key())
 	}
-	add(h.End.TXID, h.End.State, "the end")
+	return p.k, p.err
+}
+
+// Pinned is the states the history of h and its tail t pin, by TXID
+// (design 4.4): the end of h, the state before and after each run, each
+// mark, and the state after each data object of t. Two different states
+// at one TXID are an error. t is the tail CheckTail gave for h.
+func (h Head) Pinned(t Tail) (map[uint64]lsr.State, error) {
+	p := pins{k: map[uint64]lsr.State{}}
+	h.pin(&p)
+	for _, o := range t.Objects {
+		if !o.Fence {
+			p.add(o.TXID, o.Post, "the data object at sequence number %d of the tail", o.Seq)
+		}
+	}
+	return p.k, p.err
+}
+
+// pin adds the states h pins: its end, the state before and after each
+// run, and each mark.
+func (h Head) pin(p *pins) {
+	p.add(h.End.TXID, h.End.State, "the end")
 	for _, r := range h.Runs {
-		add(r.Lo-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
-		add(r.Hi, r.Post, "the post of the run of epoch %d", r.Epoch)
+		if r.Open() {
+			continue
+		}
+		p.add(r.First()-1, r.Pre, "the pre of the run of epoch %d", r.Epoch)
+		p.add(r.Last(), r.Post, "the post of the run of epoch %d", r.Epoch)
 	}
 	for _, x := range h.Marks {
-		add(x.TXID, x.State, "a mark")
+		p.add(x.TXID, x.State, "a mark")
 	}
-	for _, f := range m.Manifest.Files {
-		add(f.Min-1, f.Pre, "the pre of file %v", f.Key())
-		add(f.Max, f.Post, "the post of file %v", f.Key())
+}
+
+// pins is states by TXID, and the error of the first TXID given two
+// different states. TXID 0 is left out: the pre of a snapshot is the empty
+// database of its own page size, and snapshots after a full file that
+// changed the page size do not agree on it, while no restore stops at
+// TXID 0.
+type pins struct {
+	k   map[uint64]lsr.State
+	err error
+}
+
+// add adds s at txid. what says where the state comes from, for the error
+// only: fmt would allocate for each TXID.
+func (p *pins) add(txid uint64, s lsr.State, what string, args ...any) {
+	if p.err != nil || txid == 0 {
+		return
 	}
-	return k, err
+	if old, ok := p.k[txid]; ok && old != s {
+		p.err = invalid("TXID %d in state %v and, by %s, %v", txid, old, fmt.Sprintf(what, args...), s)
+		return
+	}
+	p.k[txid] = s
 }

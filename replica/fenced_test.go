@@ -75,7 +75,7 @@ func TestFencedPreviousAttemptStillPending(t *testing.T) {
 	}
 	base := headcas.Base{Version: h.Version, SHA256: sha256.Sum256(raw)}
 	h.Version, h.Epoch, h.Prev = h.Version+1, h.Epoch+1, base.SHA256
-	h.Runs = append(h.Runs, history.Run{Epoch: h.Epoch, Lo: h.End.TXID + 1, Hi: h.End.TXID, Pre: h.End.State, Post: h.End.State})
+	h.Runs = append(h.Runs, history.Run{Epoch: h.Epoch})
 	attempt, err := history.EncodeHead(h)
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +90,7 @@ func TestFencedPreviousAttemptStillPending(t *testing.T) {
 	}
 	// A third machine took the replica over: the write of the other one
 	// may have landed before it, and been written over.
-	newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg.with(takeOver(t, cfg)))
+	newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg.with(RestoreIfEmpty()))
 	_, err = New(context.Background(), other, cfg)
 	if !errors.As(err, &ow) || !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start of another machine with a write pending: %v, want ErrOtherWriter", err)
@@ -218,7 +218,7 @@ func TestFailedStartLeavesOnlyLock(t *testing.T) {
 	}
 	// The replica of machine a, which machine b, with a database of its
 	// own, is refused.
-	replicaOfA := func(t *testing.T, cfg config) {
+	replicaOfA := func(t *testing.T, cfg config) string {
 		t.Helper()
 		name := filepath.Join(t.TempDir(), "app.db")
 		a := newReplica(t, name, cfg)
@@ -227,6 +227,7 @@ func TestFailedStartLeavesOnlyLock(t *testing.T) {
 		if err := a.Close(); err != nil {
 			t.Fatal(err)
 		}
+		return name
 	}
 	diskOfB := func(t *testing.T) (string, *sql.DB) {
 		t.Helper()
@@ -246,15 +247,33 @@ func TestFailedStartLeavesOnlyLock(t *testing.T) {
 			return err
 		}, func(err error) bool { return errors.Is(err, ErrOtherWriter) })
 	})
-	t.Run("diverged", func(t *testing.T) {
+	t.Run("other writer, RestoreIfEmpty", func(t *testing.T) {
 		cfg := testConfig(t)
 		replicaOfA(t, cfg)
 		name, db := diskOfB(t)
-		cfg = cfg.with(takeOver(t, cfg))
+		cfg = cfg.with(RestoreIfEmpty())
 		check(t, cfg, name, func() error {
 			_, err := start(ctx, db, cfg.store(), cfg.options())
 			return err
-		}, func(err error) bool { return errors.Is(err, ErrDiverged) })
+		}, func(err error) bool { return errors.Is(err, ErrOtherWriter) })
+	})
+	// The disk of a, whose database was lost: an empty one over the replica
+	// a wrote.
+	t.Run("needs restore", func(t *testing.T) {
+		cfg := testConfig(t)
+		name := replicaOfA(t, cfg)
+		for _, f := range []string{name, name + "-wal", name + "-shm"} {
+			if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		db := openDB(t, name)
+		// The program read it: SQLite made it, and its WAL.
+		run(t, db, "PRAGMA journal_mode=WAL", "SELECT count(*) FROM sqlite_schema")
+		check(t, cfg, name, func() error {
+			_, err := start(ctx, db, cfg.store(), cfg.options())
+			return err
+		}, func(err error) bool { return errors.Is(err, ErrNeedsRestore) })
 	})
 	// b wrote a replica of its own at another path before: its staging
 	// folder holds files of it.
@@ -285,15 +304,15 @@ func TestFailedStartLeavesOnlyLock(t *testing.T) {
 			return err
 		}, func(err error) bool { return errors.Is(err, ErrOtherWriter) })
 	})
-	t.Run("diverged, staged before", func(t *testing.T) {
+	t.Run("other writer, staged before, RestoreIfEmpty", func(t *testing.T) {
 		cfg := testConfig(t)
 		replicaOfA(t, cfg)
 		name, db := stagedOfB(t, cfg)
-		cfg = cfg.with(takeOver(t, cfg))
+		cfg = cfg.with(RestoreIfEmpty())
 		check(t, cfg, name, func() error {
 			_, err := start(ctx, db, cfg.store(), cfg.options())
 			return err
-		}, func(err error) bool { return errors.Is(err, ErrDiverged) })
+		}, func(err error) bool { return errors.Is(err, ErrOtherWriter) })
 	})
 	t.Run("page size", func(t *testing.T) {
 		cfg := testConfig(t)
@@ -311,7 +330,7 @@ func TestFailedStartLeavesOnlyLock(t *testing.T) {
 		if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil {
 			t.Fatal(err)
 		}
-		cfg = cfg.with(AlwaysTakeOver())
+		cfg = cfg.with(RestoreIfEmpty())
 		check(t, cfg, name, func() error {
 			_, err := start(ctx, db, cfg.store(), cfg.options())
 			return err
@@ -331,10 +350,10 @@ func TestFencedRetryAfterTakeover(t *testing.T) {
 	syncNow(t, a)
 
 	cfgB, cnt := countingStore(t, cfg)
-	cfgB = cfgB.with(takeOver(t, cfg))
+	cfgB = cfgB.with(RestoreIfEmpty())
 	name := filepath.Join(t.TempDir(), "x.db")
-	// The store goes down once the write of the head is sent: the fill of
-	// the empty database fails after it.
+	// The store goes down once the head one is sent: the start sends its
+	// fence as often as any request of a start, and fails.
 	down := func(key string) {
 		if strings.HasSuffix(key, "/head") {
 			cnt.down.Store(1)
@@ -381,7 +400,7 @@ func TestFencedAfterFollow(t *testing.T) {
 	syncNow(t, a)
 
 	cfgB, cnt := countingStore(t, cfg)
-	cfgB = cfgB.with(takeOver(t, cfg))
+	cfgB = cfgB.with(RestoreIfEmpty())
 	name := filepath.Join(t.TempDir(), "x.db")
 	// Another process holds the lock of the staging as b starts.
 	lk, err := capture.TryLockStaging(name)

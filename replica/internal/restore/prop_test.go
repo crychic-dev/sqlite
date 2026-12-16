@@ -98,16 +98,16 @@ func history1(t *testing.T, seed uint64) {
 			}
 			// From a TXID of known state: the start of the run, after a
 			// mark or a merged file.
-			starts := []uint64{run.Lo}
+			starts := []uint64{run.First()}
 			for _, k := range m.Head.Marks {
 				starts = append(starts, k.TXID+1)
 			}
 			for _, f := range m.Manifest.Files {
 				starts = append(starts, f.Max+1)
 			}
-			starts = slices.DeleteFunc(starts, func(s uint64) bool { return s < run.Lo || s > run.Hi })
+			starts = slices.DeleteFunc(starts, func(s uint64) bool { return s < run.First() || s > run.Last() })
 			lo := starts[r.IntN(len(starts))]
-			hi := min(run.Hi, lo+uint64(r.IntN(5)))
+			hi := min(run.Last(), lo+uint64(r.IntN(5)))
 			note(fmt.Sprintf("L1 %d-%d", lo, hi), b.Merge(history.L1, lo, hi))
 		case k == 10 || k == 11:
 			var l1 []history.File
@@ -133,11 +133,13 @@ func history1(t *testing.T, seed uint64) {
 		case k == 13:
 			note("epoch", b.NewEpoch())
 		case k == 14:
-			// Level 0 files a merged file holds go.
+			// Level 0 files a merged file holds go, from the start of the
+			// first run, as maintenance takes them: the runs stay one after
+			// the other.
 			m := b.Meta()
-			run := m.Head.Runs[r.IntN(len(m.Head.Runs))]
+			run := m.Head.Runs[0]
 			for _, f := range m.Manifest.Files {
-				if f.Level != history.Snapshot && run.Lo <= f.Max && f.Max <= run.Hi && r.IntN(2) == 0 {
+				if f.Level != history.Snapshot && run.Has(f.Max) && r.IntN(2) == 0 {
 					note(fmt.Sprintf("drop L0 of %d to %d", run.Epoch, f.Max), b.DropL0(run.Epoch, f.Max+1))
 					break
 				}
@@ -198,7 +200,7 @@ func history1(t *testing.T, seed uint64) {
 			}
 		}
 	}
-	if res := try(Latest(), false); res == nil || res.Point != b.Meta().Head.End {
+	if res := try(Latest(), false); res == nil || !res.Point.At(b.Meta().Head.End) {
 		t.Fatalf("the latest state did not restore to the end (history %v)", did)
 	}
 	first, last := b.Time(1), b.Time(b.End())

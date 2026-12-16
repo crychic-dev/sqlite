@@ -18,11 +18,11 @@
 //
 // Start reads the head and decides: a restart of this disk (the head is
 // the version the state file recorded, or one of the writes it recorded),
-// a take over by a token or AlwaysTakeOver, or ErrOtherWriter. It then
-// checks the local database reaches the end of the head (ErrDiverged
-// otherwise, unless a token accepts it), probes the store, and writes a
-// version with a new epoch. With no head at the path, it makes a new
-// replica, or sends again the write that makes one it recorded.
+// a take over (a restore that takes it over, or an empty database to
+// restore into), or ErrOtherWriter. It then asks the caller how the local
+// database goes on, probes the store, and writes a version with a new
+// epoch. With no head at the path, it makes a new replica, or sends again
+// the write that makes one it recorded.
 //
 // Nothing here uploads data or reads the database: the caller gives what
 // the start needs to know of the database (Local) and a function that
@@ -32,16 +32,15 @@ package headcas
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
-	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -53,6 +52,13 @@ type Store interface {
 	Head(ctx context.Context, key string) (s3.Info, error)
 	List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error]
 	Delete(ctx context.Context, key string) error
+	GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) (body []byte, newETag string, modified bool, err error)
+	PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error)
+	CreateMultipartUpload(ctx context.Context, key string, opt s3.PutOptions) (string, error)
+	UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error)
+	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error)
+	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
+	GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error)
 }
 
 // Config is what a writer of the head is.
@@ -149,17 +155,14 @@ const (
 
 var (
 	// ErrOtherWriter: the head was written by a writer this disk is not,
-	// and no token or AlwaysTakeOver let this one take over. Nothing was
-	// written to the bucket.
-	ErrOtherWriter = errors.New("headcas: another writer writes this replica")
-	// ErrDiverged: the local database does not reach the end of the
-	// replica, and no token accepted it. Nothing was written to the
+	// or the tail after a head of this disk holds data it does not have,
+	// and nothing let this one take over. Nothing was written to the
 	// bucket.
-	ErrDiverged = errors.New("headcas: the database and the replica went different ways")
-	// ErrAcceptEmpty: AcceptLocal with an empty database. An empty database
-	// is restored from the replica, never put after it as its latest
-	// state.
-	ErrAcceptEmpty = errors.New("headcas: AcceptLocal with an empty database: an empty database is restored from the replica, start without the token to restore it")
+	ErrOtherWriter = errors.New("headcas: another writer writes this replica")
+	// ErrNoHead: a restore found no head at the path, and no object only a
+	// replica with a head puts. Restore never makes one. Nothing was
+	// written to the bucket.
+	ErrNoHead = errors.New("headcas: there is no head at the path")
 	// ErrHeadMissing: the head is gone from a path that had a replica.
 	ErrHeadMissing = errors.New("headcas: the head of the replica is missing")
 	// ErrTakenOver: another writer wrote the head over a version this
@@ -169,9 +172,22 @@ var (
 	// found by the probe or by two 412 answers to a write over the ETag
 	// the head still has. The writer stops.
 	ErrNoConditionalWrites = errors.New("headcas: the store does not keep conditional writes")
+	// ErrStaleReads: the probe read an object with If-None-Match of the
+	// ETag it had before a write, and the store did not give the object
+	// written: a cache in front of it, or a store that does not answer
+	// conditional reads. A check of the head would read an old one.
+	ErrStaleReads = errors.New("headcas: a conditional read of the store gave an old version")
+	// ErrNoBodyHash: the probe sent a body signed with a wrong SHA-256 and
+	// the store took it, or did not refuse it for its hash: it does not
+	// check the bytes of a large upload against their SHA-256.
+	ErrNoBodyHash = errors.New("headcas: the store does not check the SHA-256 of a body")
 	// ErrSlowDown: the probe got 429 at a step four times in a row. The
 	// store limits the rate, which passes: start again later.
 	ErrSlowDown = errors.New("headcas: the store is limiting the rate of requests")
+	// ErrBroken: the tail of the head does not follow it, and the head
+	// read again is the same: the replica is broken. Nothing was written
+	// to the bucket.
+	ErrBroken = errors.New("headcas: the replica is broken: its log does not follow its head")
 	// ErrNotConfirmed: the write is not confirmed. It did not land, or
 	// the head could not be read to tell. Write again, over the same base:
 	// a write that landed after all is then confirmed by its bytes.
@@ -189,21 +205,28 @@ var errNoETag = errors.New("headcas: no ETag in the answer about the head")
 // OtherWriterError is ErrOtherWriter with what it knows of the writer of
 // the head.
 type OtherWriterError struct {
-	// Token takes over this version of the head (Options.TakeOver).
-	Token   string
 	Replica history.ID
 	Version uint64
 	Host    string
 	PID     int64
-	End     history.Point
+	// End is where the data of the replica ends: the last data object of
+	// the tail of the head, or else the end of the head.
+	End history.Point
+	// Unheld, when not 0, is the TXID of a data object after the end of a
+	// head this disk wrote whose bytes are on no file of this disk (table
+	// two, row 7, on this disk's head).
+	Unheld uint64
 	// Fork is where this disk's history leaves the replica, when this
 	// disk wrote the replica before. Nil otherwise.
 	Fork *Fork
 }
 
 func (e *OtherWriterError) Error() string {
-	s := fmt.Sprintf("%v: version %d of replica %v, written by %s pid %d, ends at TXID %d; to take it over, start with the token %s",
-		ErrOtherWriter, e.Version, e.Replica, e.Host, e.PID, e.End.TXID, e.Token)
+	s := fmt.Sprintf("%v: version %d of replica %v, written by %s pid %d, ends at TXID %d",
+		ErrOtherWriter, e.Version, e.Replica, e.Host, e.PID, e.End.TXID)
+	if e.Unheld != 0 {
+		s += fmt.Sprintf("; this machine wrote the head, but the write of TXID %d after it is on no file of its disk: another machine started from an image of this disk put it, or a takeover took in the last writes of the writer before, or the staging folder here was lost or damaged", e.Unheld)
+	}
 	if e.Fork != nil {
 		s += "; this machine wrote it until " + e.Fork.String()
 	}
@@ -211,28 +234,6 @@ func (e *OtherWriterError) Error() string {
 }
 
 func (e *OtherWriterError) Unwrap() error { return ErrOtherWriter }
-
-// DivergedError is ErrDiverged with where each side is.
-type DivergedError struct {
-	// Token accepts the local database as it is (Options.AcceptLocal).
-	// An empty database has none: it is restored, never accepted.
-	Token      string
-	Local      uint64 // the last TXID of the local database
-	LocalTime  int64
-	LocalState lsr.State
-	End        history.Point // of the replica
-}
-
-func (e *DivergedError) Error() string {
-	if e.Token == "" {
-		return fmt.Sprintf("%v: the database is empty and its staged files do not follow the replica at TXID %d; an empty database is restored from the replica: remove the database with its staging folder and start again to restore it",
-			ErrDiverged, e.End.TXID)
-	}
-	return fmt.Sprintf("%v: the database is at TXID %d (time %d), the replica at TXID %d (time %d); to put the database after the replica, start with the token %s",
-		ErrDiverged, e.Local, e.LocalTime, e.End.TXID, e.End.Time, e.Token)
-}
-
-func (e *DivergedError) Unwrap() error { return ErrDiverged }
 
 // HeadMissingError is ErrHeadMissing at start, with what the path holds.
 type HeadMissingError struct {
@@ -270,8 +271,8 @@ func (e *TakenOverError) Unwrap() error { return ErrTakenOver }
 type Fork struct {
 	TXID uint64
 	// LowerBound: the replica marks no place where the writer's history
-	// leaves it at or before TXID, the end of the last version the writer
-	// confirmed. A twin of the same epoch, cloned with its memory, may
+	// leaves it at or before TXID, the local point of the writer: the last
+	// state its disk shows its database held, of the replica A twin of the same epoch, cloned with its memory, may
 	// have written the versions after it: in the replica, and the fork
 	// may be later.
 	LowerBound bool
@@ -280,10 +281,16 @@ type Fork struct {
 	// after it: which cannot be told.
 	BeforeOldest bool
 	Oldest       uint64
+	// Unknown: the writer's disk has no local point of the replica, its
+	// database never held a state of it as far as the disk shows: there is
+	// no fork point, and TXID is 0.
+	Unknown bool
 }
 
 func (f Fork) String() string {
 	switch {
+	case f.Unknown:
+		return "unknown: the database of this machine never held a state of the replica"
 	case f.BeforeOldest:
 		return fmt.Sprintf("TXID %d or later, before the oldest snapshot, at %d, or after it: which cannot be told", f.TXID, f.Oldest)
 	case f.LowerBound:
@@ -293,21 +300,20 @@ func (f Fork) String() string {
 }
 
 // ForkOf is the fork of a writer of epoch, read from the head h of a
-// writer after it (history.Decide, table four). end is the end of the last
-// version the writer confirmed, and sent are the versions it sent after
-// that one whose outcome it does not know.
+// writer after it (history.Decide, table four). local is the local point L
+// of the writer: the last TXID of the replica its disk shows its database
+// held (the first state of a new replica, the state a start went on from
+// or a fill copied in, the last object counted), 0 for none. A version of
+// the head the writer wrote or sent does not move it: a takeover names the
+// objects of the writer before.
 //
-// The local point L is end, or the end of a version of sent at which the
-// start mark that ended epoch is: each level 0 file a version of the
-// writer names past end, the writer uploaded to a key of its epoch with
-// If-None-Match, so a version of epoch that ends there names the writer's
-// own files, whoever wrote it, and the replica holds them. The mark is at
-// the end of the last version of epoch: it is the fork when it is not after
+// With no L the fork is not known. The mark that ended epoch is at the end
+// of the last version of epoch: it is the fork when it is not after
 // L. Anywhere else it can be at the end of a twin, cloned with its memory,
 // that went its own way after L, and so can a head of epoch, with no mark
 // yet: the fork is L, as a lower bound. When L is before the oldest
 // snapshot, the fork may be before it or after it.
-func ForkOf(h history.Head, epoch, end uint64, sent []history.Head) (Fork, error) {
+func ForkOf(h history.Head, epoch, local uint64) (Fork, error) {
 	var oldest uint64
 	for _, m := range h.Marks {
 		if m.Snapshot {
@@ -315,16 +321,11 @@ func ForkOf(h history.Head, epoch, end uint64, sent []history.Head) (Fork, error
 			break
 		}
 	}
-	local, at := end, uint64(0)
-	in := history.ForkIn{Local: true, Mark: history.ForkMarkNone}
+	var at uint64
+	in := history.ForkIn{Local: local > 0, Mark: history.ForkMarkNone}
 	for _, m := range h.Marks {
 		if s := m.Start; s == (history.Span{}) || epoch < s.From || epoch >= s.To {
 			continue
-		}
-		if m.TXID > local && slices.ContainsFunc(sent, func(v history.Head) bool {
-			return v.Epoch == epoch && v.End.TXID == m.TXID && v.End.State == m.State
-		}) {
-			local = m.TXID
 		}
 		at, in.Mark = m.TXID, history.ForkMarkAfter
 		if m.TXID <= local {
@@ -338,6 +339,8 @@ func ForkOf(h history.Head, epoch, end uint64, sent []history.Head) (Fork, error
 		return Fork{}, err
 	}
 	switch kind {
+	case history.ForkUnknownNoLocal:
+		return Fork{Unknown: true}, nil
 	case history.ForkExact:
 		return Fork{TXID: at}, nil
 	case history.ForkLowerBound:
@@ -345,31 +348,12 @@ func ForkOf(h history.Head, epoch, end uint64, sent []history.Head) (Fork, error
 	case history.ForkUnknownBeforeOld:
 		return Fork{TXID: local, LowerBound: true, BeforeOldest: true, Oldest: oldest}, nil
 	}
-	return Fork{}, fmt.Errorf("headcas: the fork of a writer with a local point is %v", kind)
+	return Fork{}, fmt.Errorf("headcas: the fork of a writer is %v", kind)
 }
 
 // Fork is the fork of this disk, from what its state file says, read
-// from the head h of a writer after it, of the replica of s.
+// from the head h of a writer after it, of the replica of s: End is its
+// local point.
 func (s State) Fork(h history.Head) (Fork, error) {
-	var sent []history.Head
-	for _, raw := range s.Attempts {
-		// A write recorded that does not decode proves nothing: without
-		// it the fork is at worst a lower bound.
-		if v, err := history.DecodeHead(raw); err == nil {
-			sent = append(sent, v)
-		}
-	}
-	return ForkOf(h, s.Epoch, s.End, sent)
-}
-
-// TakeOverToken is the token that takes over the version h of the head:
-// its replica, version and lineage.
-func TakeOverToken(h history.Head) string {
-	return fmt.Sprintf("takeover.%v.%016x.%v", h.Replica, h.Version, h.Writer.Lineage)
-}
-
-// AcceptToken is the token that accepts a local database in state s
-// after the version h of the head.
-func AcceptToken(h history.Head, s lsr.State) string {
-	return fmt.Sprintf("accept.%v.%016x.%v.%08x.%08x", h.Replica, h.Version, s.Sum, s.Pages, s.PageSize)
+	return ForkOf(h, s.Epoch, s.End)
 }

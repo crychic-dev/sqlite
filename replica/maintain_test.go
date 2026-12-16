@@ -66,7 +66,8 @@ func maintainNow(t *testing.T, r *testReplica) {
 }
 
 // meta is the version of the head of the replica of cfg, with its
-// manifest.
+// manifest. The files it names are its Files: those of the manifest and
+// of the delta of the head.
 func meta(t *testing.T, cfg config) history.Meta {
 	t.Helper()
 	h := head(t, cfg)
@@ -100,12 +101,12 @@ func named(t *testing.T, cfg config, m history.Meta) map[string]bool {
 	if r := m.Head.Manifest; r != nil {
 		out[l.Manifest(r.Epoch, r.N)] = true
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out[l.Key(f.Key())] = true
 	}
 	for _, r := range m.Head.Runs {
-		for x := r.Lo; x <= r.Hi; x++ {
-			out[l.L0(r.Epoch, x)] = true
+		for s := r.FLo; s <= r.Hi && !r.Open(); s++ {
+			out[l.Log(s)] = true
 		}
 	}
 	return out
@@ -118,7 +119,7 @@ func endSpanOnly(t *testing.T, m history.Meta) {
 	t.Helper()
 	end := m.Head.End.TXID
 	var from uint64
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Max < end {
 			from = max(from, f.Max+1)
 		}
@@ -127,8 +128,8 @@ func endSpanOnly(t *testing.T, m history.Meta) {
 		if r.Empty() {
 			continue
 		}
-		if r.Lo != from || r.Hi != end {
-			t.Fatalf("the run %d to %d, want %d to %d (runs %v)", r.Lo, r.Hi, from, end, m.Head.Runs)
+		if r.First() != from || r.Last() != end {
+			t.Fatalf("the run %d to %d, want %d to %d (runs %v)", r.First(), r.Last(), from, end, m.Head.Runs)
 		}
 	}
 }
@@ -136,12 +137,12 @@ func endSpanOnly(t *testing.T, m history.Meta) {
 // levels counts the files of m by level, level 0 included.
 func levels(m history.Meta) map[int]int {
 	out := map[int]int{}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out[f.Level]++
 	}
 	for _, r := range m.Head.Runs {
 		if !r.Empty() {
-			out[0] += int(r.Hi - r.Lo + 1)
+			out[0] += int(r.Last() - r.First() + 1)
 		}
 	}
 	return out
@@ -263,7 +264,7 @@ func TestMaintain(t *testing.T) {
 	if lv[1] < 30 || lv[2] < 1 || lv[0] > 100 {
 		t.Fatalf("files by level %v", lv)
 	}
-	if v.Head.Runs[len(v.Head.Runs)-1].Lo < 50 {
+	if v.Head.Runs[len(v.Head.Runs)-1].First() < 50 {
 		t.Fatalf("the level 0 files of the first minutes are still named: %v", v.Head.Runs)
 	}
 	m.checkDeletes()
@@ -276,7 +277,7 @@ func TestMaintain(t *testing.T) {
 			m.restores(txid)
 		}
 	}
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level == history.L1 && f.Max%5 == 0 {
 			m.restores(f.Max)
 		}
@@ -359,7 +360,7 @@ func TestRetention(t *testing.T) {
 		m.commit(i, 20*time.Minute)
 		v := meta(t, m.cfg)
 		var snaps []history.File
-		for _, f := range v.Manifest.Files {
+		for _, f := range v.Files() {
 			if f.Level == history.Snapshot {
 				snaps = append(snaps, f)
 				made[f.Key().String()] = true
@@ -388,13 +389,15 @@ func TestRetention(t *testing.T) {
 				m.restores(txid)
 			}
 		}
-		if lv := levels(v); lv[0] > 3 {
+		// The merges into L1 read what the head named before them, which
+		// takes in the commits with the work: one more level 0 file.
+		if lv := levels(v); lv[0] > 4 {
 			t.Fatalf("pass %d: %d level 0 files", i, lv[0])
 		}
 	}
 	v := meta(t, m.cfg)
 	kept := 0
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level == history.Snapshot {
 			kept++
 		}
@@ -428,9 +431,9 @@ func TestIdleRestartSnapshot(t *testing.T) {
 	m.clock.Add(25 * time.Hour)
 	m.maintain()
 	v := meta(t, m.cfg)
-	i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot && f.Max == end })
-	if i < 0 || v.Manifest.Files[i].Epoch != 2 {
-		t.Fatalf("no snapshot of TXID %d of epoch 2: %v", end, v.Manifest.Files)
+	i := slices.IndexFunc(v.Files(), func(f history.File) bool { return f.Level == history.Snapshot && f.Max == end })
+	if i < 0 || v.Files()[i].Epoch != 2 {
+		t.Fatalf("no snapshot of TXID %d of epoch 2: %v", end, v.Files())
 	}
 	if v.Head.End.TXID != end {
 		t.Fatalf("the end moved to %d with no write", v.Head.End.TXID)
@@ -562,6 +565,43 @@ func TestCrashBeforeDelete(t *testing.T) {
 	sameAs(t, m.cfg, m.name)
 }
 
+// The sweep of the log deletes below the floor: a key at or below it that no
+// version names goes, a key after the end of the head stays, as the tail
+// does that the uploader put and no version names yet.
+func TestSweepLogBelowFloor(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 120 {
+		m.commit(i, 20*time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	v := meta(t, m.cfg)
+	if v.Head.Floor == 0 {
+		t.Fatal("the floor is 0")
+	}
+	c, path, err := m.cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := history.Layout{Path: path, Replica: v.Head.Replica}
+	below, after := l.Log(v.Head.Floor), l.Log(v.Head.End.Seq+100)
+	for _, k := range []string{below, after} {
+		if _, err := c.PutObject(context.Background(), k, bytes.NewReader([]byte("x")), 1, s3.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.clock.Add(11 * time.Minute)
+	m.maintain()
+	if _, err := c.Head(context.Background(), below); !errors.Is(err, s3.ErrNotFound) {
+		t.Fatalf("the key at the floor is there after the sweep: %v", err)
+	}
+	if _, err := c.Head(context.Background(), after); err != nil {
+		t.Fatalf("the key after the end: %v", err)
+	}
+}
+
 // A PUT of a level 0 file held back lands after its key was merged, taken
 // off the lists and deleted: the key is never named again, and the sweep
 // of the next process deletes it.
@@ -575,7 +615,7 @@ func TestLatePutRecreates(t *testing.T) {
 	var hold atomic.Bool
 	hold.Store(true)
 	cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
-		if q.Op == "PUT" && strings.Contains(q.Key, "/0/") && hold.CompareAndSwap(true, false) {
+		if q.Op == "PUT" && strings.Contains(q.Key, "/log/") && hold.CompareAndSwap(true, false) {
 			return s3mem.Fault{Action: s3mem.Late}
 		}
 		return s3mem.Fault{}
@@ -634,6 +674,9 @@ func TestTakeoverDuringMerge(t *testing.T) {
 	for i := range 10 {
 		m.commit(i, 5*time.Second)
 	}
+	// The head takes the commits in, for the next merge to read.
+	m.clock.Add(time.Minute)
+	m.maintain()
 	other := filepath.Join(t.TempDir(), "x.db")
 	var b *testReplica
 	var mergedKey string
@@ -645,7 +688,7 @@ func TestTakeoverDuringMerge(t *testing.T) {
 		once.Do(func() {
 			mergedKey = key
 			var err error
-			b, err = New(context.Background(), other, m.cfg.with(takeOver(t, m.cfg)))
+			b, err = New(context.Background(), other, m.cfg.with(RestoreIfEmpty()))
 			if err != nil {
 				t.Error(err)
 			}
@@ -708,7 +751,7 @@ func TestMaintainCheckFails(t *testing.T) {
 	cfg.maintHook = func(m *history.Meta) {
 		if bug {
 			// Every snapshot taken away: the version does not restore.
-			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot })
+			*m = m.WithFiles(slices.DeleteFunc(slices.Clone(m.Files()), func(f history.File) bool { return f.Level == history.Snapshot }))
 			m.Head.Marks = slices.DeleteFunc(m.Head.Marks, func(k history.Mark) bool { return k.Snapshot })
 		}
 	}
@@ -746,13 +789,17 @@ func TestLatePassKeepsWayIntoRun(t *testing.T) {
 	m := newMaintained(t, cfg)
 	start := m.clock.Now()
 	to := func(d time.Duration) { m.clock.Add(start.Add(d).Sub(m.clock.Now())) }
-	m.commit(0, time.Minute+time.Second) // the first L1
+	m.commit(0, time.Minute+time.Second) // the head takes it in
+	m.clock.Add(time.Minute)
+	m.maintain() // the first L1
 	to(40 * time.Minute)
 	m.maintain() // its level 0 files leave the run
 	m.commit(1, time.Minute)
+	m.clock.Add(time.Minute)
+	m.maintain() // the second L1
 	v := meta(t, m.cfg)
 	run := v.Head.Runs[len(v.Head.Runs)-1]
-	if lv := levels(v); lv[history.L1] != 2 || run.Lo != run.Hi {
+	if lv := levels(v); lv[history.L1] != 2 || run.First() != run.Last() {
 		t.Fatalf("files by level %v, runs %v", lv, v.Head.Runs)
 	}
 	to(61 * time.Minute)
@@ -831,15 +878,21 @@ func TestIdle(t *testing.T) {
 	}
 	// Retention keeps one snapshot before the end: the newest snapshot is
 	// of the end, whose level 0 file stays named, and the files after the
-	// floor need one before them.
-	snaps := 0
-	for _, f := range v.Manifest.Files {
-		if f.Level == history.Snapshot && f.Max < v.Head.End.TXID {
-			snaps++
+	// floor need one before them. What came due after the last version
+	// written stays named on an idle database, until the next version a
+	// write brings: the lists, as that version would take them, hold one.
+	snapsBefore := func(m history.Meta) int {
+		n := 0
+		for _, f := range m.Files() {
+			if f.Level == history.Snapshot && f.Max < m.Head.End.TXID {
+				n++
+			}
 		}
+		return n
 	}
-	if snaps != 1 {
-		t.Fatalf("%d snapshots before the end %d kept", snaps, v.Head.End.TXID)
+	trimmed, _ := v.Trim(r.sched.rules(r.sched.now()), r.c.Durable())
+	if n, kept := snapsBefore(trimmed), snapsBefore(v); n != 1 || kept < n {
+		t.Fatalf("%d snapshots before the end %d kept, %d once what is due comes off", kept, v.Head.End.TXID, n)
 	}
 	deleted := 0
 	cnt.puts.Range(func(k, _ any) bool {
@@ -886,13 +939,16 @@ func TestDeletesFail(t *testing.T) {
 	if failed == 0 {
 		t.Fatal("no delete failed")
 	}
-	// Idle: the pass that merges names the merged file itself.
-	m.clock.Add(time.Minute)
-	if _, err := m.r.maintain(context.Background()); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
-		t.Fatalf("the pass with the deletes due: %v", err)
+	// Idle: the first pass takes the last commits into the head, the
+	// second merges them and names the merged file itself.
+	for range 2 {
+		m.clock.Add(time.Minute)
+		if _, err := m.r.maintain(context.Background()); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+			t.Fatalf("the pass with the deletes due: %v", err)
+		}
 	}
 	v := meta(t, m.cfg)
-	if i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.L1 && f.Max == v.Head.End.TXID }); i < 0 {
+	if i := slices.IndexFunc(v.Files(), func(f history.File) bool { return f.Level == history.L1 && f.Max == v.Head.End.TXID }); i < 0 {
 		t.Fatalf("no L1 file ends at %d", v.Head.End.TXID)
 	}
 	lv := levels(meta(t, m.cfg))
@@ -937,6 +993,9 @@ func TestTwinNamesUnconfirmedManifest(t *testing.T) {
 	if cfg.mem == nil {
 		t.Skip("holds a request in the store in memory")
 	}
+	// Each version with maintenance names a manifest of its own.
+	maxDelta = 0
+	defer func() { maxDelta = 64 }()
 	ctx := context.Background()
 	m := newMaintained(t, cfg)
 	for i := range 3 {
@@ -954,8 +1013,11 @@ func TestTwinNamesUnconfirmedManifest(t *testing.T) {
 	if err := m.r.c.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.r.upload(ctx); !errors.Is(err, headcas.ErrNotConfirmed) {
-		t.Fatalf("the round whose write of the head is held: %v", err)
+	if err := m.r.upload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.r.held(ctx, func() error { return m.r.writeHead(ctx) }); !errors.Is(err, headcas.ErrNotConfirmed) {
+		t.Fatalf("the write of the head that is held: %v", err)
 	}
 	held := cfg.mem.Held()
 	if len(held) != 1 {
@@ -1062,17 +1124,17 @@ func TestSnapshotTime(t *testing.T) {
 	// The next TXID, before the next merge.
 	m.commit(13, time.Second)
 	v := meta(t, m.cfg)
-	if v.Head.End.TXID != txid+1 {
-		t.Fatalf("the replica ends at %d, not %d", v.Head.End.TXID, txid+1)
+	if got := m.r.Status().Uploaded; got != txid+1 {
+		t.Fatalf("the replica ends at %d, not %d", got, txid+1)
 	}
-	i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot && f.Max == txid })
+	i := slices.IndexFunc(v.Files(), func(f history.File) bool { return f.Level == history.Snapshot && f.Max == txid })
 	if i < 0 {
-		t.Fatalf("no snapshot of TXID %d: %v", txid, v.Manifest.Files)
+		t.Fatalf("no snapshot of TXID %d: %v", txid, v.Files())
 	}
-	if slices.ContainsFunc(v.Manifest.Files, func(f history.File) bool { return f.Level != history.Snapshot && f.Max >= txid }) {
+	if slices.ContainsFunc(v.Files(), func(f history.File) bool { return f.Level != history.Snapshot && f.Max >= txid }) {
 		t.Fatalf("a merged file ends at TXID %d or after", txid)
 	}
-	if f := v.Manifest.Files[i]; f.Time != staged.UnixMilli() {
+	if f := v.Files()[i]; f.Time != staged.UnixMilli() {
 		t.Errorf("the snapshot of TXID %d has the time %v after it was staged", txid, time.UnixMilli(f.Time).Sub(staged))
 	}
 	out, got := restoreTo(t, m.cfg, restoreAt{At: staged.Add(time.Second)})
@@ -1177,7 +1239,7 @@ func TestMergesReadLocal(t *testing.T) {
 	mu.Lock()
 	for k := range gets {
 		switch {
-		case strings.Contains(k, "/0/"):
+		case strings.Contains(k, "/log/"):
 			l0 = append(l0, k)
 		case strings.Contains(k, "/1/"):
 			l1 = append(l1, k)
@@ -1195,7 +1257,7 @@ func TestMergesReadLocal(t *testing.T) {
 	if n := files(mergedDir(m.name)); n > 60 {
 		t.Fatalf("%d merged files kept", n)
 	}
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level == history.L1 && f.Max%3 == 0 {
 			m.restores(f.Max)
 		}
@@ -1386,7 +1448,7 @@ func TestSnapshotAfterRenumber(t *testing.T) {
 		t.Fatalf("%d full copies, want the one in place of the damaged file", s.FullCopies)
 	}
 	v := meta(t, m.cfg)
-	for _, f := range v.Manifest.Files {
+	for _, f := range v.Files() {
 		if f.Level != history.Snapshot {
 			continue
 		}

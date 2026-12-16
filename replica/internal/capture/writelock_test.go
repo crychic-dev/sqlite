@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/liustack/sqlite/internal/testrecord"
 )
 
 // A write transaction that keeps the driver's write lock holds off neither
@@ -129,7 +131,7 @@ func TestSnapshotBesideLongStep(t *testing.T) {
 	}
 	snapped := make(chan error, 1)
 	go func() {
-		_, _, err := c.Snapshot(context.Background())
+		_, err := c.Snapshot(context.Background())
 		snapped <- err
 	}()
 	// The Snapshot waits for the write lock, then a step holds the capturer.
@@ -161,7 +163,13 @@ func TestSnapshotBesideLongStep(t *testing.T) {
 
 // Writers whose WAL is long wait for a long step once, not at each commit.
 func TestWritersWaitOnceForStep(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "x.db")
+	dir := t.TempDir()
+	// Each commit syncs the WAL (synchronous=FULL), which a busy disk can
+	// hold for seconds: the bound is on the time the disk did not hold.
+	var rec testrecord.Record
+	rec.IO(t, dir)
+	rec.Beat(t)
+	name := filepath.Join(dir, "x.db")
 	opt := testOptions(t)
 	opt.CheckpointFrames = 4
 	c := open(t, name, opt)
@@ -170,11 +178,51 @@ func TestWritersWaitOnceForStep(t *testing.T) {
 	c.mu.Lock()
 	t.Cleanup(sync.OnceFunc(c.mu.Unlock))
 	start := time.Now()
-	for range 30 {
+	for i := range 30 {
+		from := time.Now()
 		run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
+		if to := time.Now(); to.Sub(from) >= stepWait/2 {
+			rec.Add(from, to, "commit %d took %s", i, testrecord.MS(to.Sub(from)))
+		}
 	}
-	if d := time.Since(start); d > time.Second {
-		t.Fatalf("30 commits beside a long step took %v", d)
+	end := time.Now()
+	// A wait at each commit would take 30 stepWaits, one wait takes one.
+	if d, io := end.Sub(start), rec.IODuring(start, end); d-io > 10*stepWait {
+		t.Fatalf("30 commits beside a long step took %v, %v of it in calls on the files over 5ms:\n%s", d, io, rec.During(start, end))
+	}
+}
+
+// A writer whose WAL is long waits for a step again once a step ended,
+// after one waited in vain for the step before: the writers checkpoint
+// the WAL, which a step leaves to them while one holds the write lock.
+func TestWritersWaitAgainAfterStep(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	opt.CheckpointFrames = 4
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	// waits gives how many of 30 commits beside a step that holds the
+	// capturer waited for it, up to stepWait.
+	waits := func() int {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		n := 0
+		for range 30 {
+			start := time.Now()
+			run(t, db, "INSERT INTO t VALUES (randomblob(3000))")
+			if time.Since(start) >= stepWait/2 {
+				n++
+			}
+		}
+		return n
+	}
+	if n := waits(); n == 0 {
+		t.Fatal("no writer waited for the step")
+	}
+	step(t, c)
+	if n := waits(); n == 0 {
+		t.Fatal("no writer waited for the step after the one before ended")
 	}
 }
 

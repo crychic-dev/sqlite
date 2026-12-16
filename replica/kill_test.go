@@ -203,6 +203,13 @@ func (s timedStore) PutObject(ctx context.Context, key string, body io.ReaderAt,
 	return etag, err
 }
 
+func (s timedStore) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	start := time.Now()
+	etag, err := s.storeAPI.PutBytes(ctx, key, b, opt)
+	s.took(start, "PUT", key, err)
+	return etag, err
+}
+
 func (s timedStore) GetObject(ctx context.Context, key string, limit int64) ([]byte, string, error) {
 	start := time.Now()
 	b, etag, err := s.storeAPI.GetObject(ctx, key, limit)

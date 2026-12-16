@@ -81,7 +81,7 @@ func TestMerges(t *testing.T) {
 	// A TXID after the files merged that no run holds is a bug of the
 	// version.
 	m = example()
-	m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 150, st(149)
+	m.Head.Runs[0] = m.Head.Runs[0].From(150, st(149))
 	if _, err := m.Merges(L1, nil); err == nil {
 		t.Error("merges from 121 with the run from 150")
 	}
@@ -113,7 +113,7 @@ func TestTrim(t *testing.T) {
 		}, nil},
 		// The L1 to 120 was made long ago: its level 0 files go.
 		{"level 0", example, func(m *Meta) {
-			m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 121, st(120)
+			m.Head.Runs[0] = m.Head.Runs[0].From(121, st(120))
 		}},
 		// An L1 that holds the whole run up to the end: the level 0 file
 		// of the end stays named, so the run does not go past the L1.
@@ -122,7 +122,7 @@ func TestTrim(t *testing.T) {
 			addFiles(&m, file(1, L1, 121, 200, 4))
 			return m
 		}, func(m *Meta) {
-			m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 121, st(120)
+			m.Head.Runs[0] = m.Head.Runs[0].From(121, st(120))
 		}},
 		// The L1 files under an L2 go together once the youngest is a day
 		// old.
@@ -136,7 +136,7 @@ func TestTrim(t *testing.T) {
 		{"retention", wideMeta, func(m *Meta) {
 			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Max < 180 || f.Max == 180 && f.Level != Snapshot })
 			m.Head.Marks = slices.DeleteFunc(m.Head.Marks, func(k Mark) bool { return k.TXID < 180 })
-			m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 181, st(180)
+			m.Head.Runs[0] = m.Head.Runs[0].From(181, st(180))
 		}},
 		{"retention young", func() Meta {
 			m := wideMeta()
@@ -151,7 +151,7 @@ func TestTrim(t *testing.T) {
 			// 1 goes, with the runs, files and marks before 100.
 			m.Manifest.Files = slices.DeleteFunc(m.Manifest.Files, func(f File) bool { return f.Max < 100 || f.Max == 100 && f.Level != Snapshot })
 			m.Head.Marks = slices.DeleteFunc(m.Head.Marks, func(k Mark) bool { return k.TXID < 100 })
-			m.Head.Runs = []Run{{Epoch: 3, Lo: 101, Hi: 140, Pre: st(100), Post: st(140)}}
+			m.Head.Runs = []Run{m.Head.Runs[2].From(101, st(100))}
 		}},
 	}
 	for _, c := range cases {
@@ -160,7 +160,7 @@ func TestTrim(t *testing.T) {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		r := testRules()
-		got, changed := prev.Trim(r)
+		got, changed := prev.Trim(r, prev.Head.End.TXID)
 		want := prev.clone()
 		if c.want != nil {
 			c.want(&want)
@@ -168,7 +168,7 @@ func TestTrim(t *testing.T) {
 		if changed != (c.want != nil) {
 			t.Errorf("%s: changed %v", c.name, changed)
 		}
-		if !slices.Equal(got.Head.Runs, want.Head.Runs) || !slices.Equal(got.Head.Marks, want.Head.Marks) || !slices.Equal(got.Manifest.Files, want.Manifest.Files) {
+		if !slices.Equal(got.Head.Runs, want.Head.Runs) || !slices.Equal(got.Head.Marks, want.Head.Marks) || !slices.Equal(got.Files(), want.Manifest.Files) {
 			t.Errorf("%s:\n got runs %v marks %v files %v\nwant runs %v marks %v files %v", c.name,
 				got.Head.Runs, got.Head.Marks, keysOf(got), want.Head.Runs, want.Head.Marks, keysOf(want))
 			continue
@@ -177,7 +177,7 @@ func TestTrim(t *testing.T) {
 			continue
 		}
 		next := nextOf(t, prev)
-		next.Head.Runs, next.Head.Marks, next.Manifest.Files = got.Head.Runs, got.Head.Marks, got.Manifest.Files
+		next.Head.Runs, next.Head.Marks, next.Manifest.Files = got.Head.Runs, got.Head.Marks, got.Files()
 		rename(&next)
 		seal(&next)
 		if err := CheckNext(prev, next, r); err != nil {
@@ -188,7 +188,7 @@ func TestTrim(t *testing.T) {
 
 func keysOf(m Meta) []string {
 	var out []string
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		out = append(out, f.Key().String())
 	}
 	return out
@@ -200,27 +200,27 @@ func TestTrimAt(t *testing.T) {
 	m := example()
 	m.Manifest.Files[1].Made = testNow.Add(-10 * time.Minute).UnixMilli()
 	seal(&m)
-	at, ok := m.TrimAt(r)
+	at, ok := m.TrimAt(r, m.Head.End.TXID)
 	if want := testNow.Add(20 * time.Minute); !ok || !at.Equal(want) {
 		t.Fatalf("level 0 under an L1 of 10 minutes: %v %v, want %v", at, ok, want)
 	}
 	m.Manifest.Files[1].Made = 1000
 	seal(&m)
-	if at, ok := m.TrimAt(r); !ok || at.After(testNow) {
+	if at, ok := m.TrimAt(r, m.Head.End.TXID); !ok || at.After(testNow) {
 		t.Fatalf("level 0 under an old L1: %v %v", at, ok)
 	}
 	// Nothing to take: no time.
 	m = example()
 	m.Manifest.Files = m.Manifest.Files[:1]
-	m.Head.Runs[0].Lo, m.Head.Runs[0].Pre = 2, st(1)
+	m.Head.Runs[0] = m.Head.Runs[0].From(2, st(1))
 	seal(&m)
-	if at, ok := m.TrimAt(r); ok {
+	if at, ok := m.TrimAt(r, m.Head.End.TXID); ok {
 		t.Fatalf("nothing to take, at %v", at)
 	}
 	// The L1 under an L2: a day after the youngest.
 	young := testNow.Add(-23 * time.Hour).UnixMilli()
 	m = layered(1000, young, 1000)
-	if at, ok := m.TrimAt(r); !ok || !at.Equal(time.UnixMilli(young).Add(24*time.Hour)) {
+	if at, ok := m.TrimAt(r, m.Head.End.TXID); !ok || !at.Equal(time.UnixMilli(young).Add(24*time.Hour)) {
 		t.Fatalf("L1 under an L2: %v %v", at, ok)
 	}
 }
@@ -248,9 +248,9 @@ func newSim(t testing.TB, seed uint64) *sim {
 		Time: now.UnixMilli(), Made: now.UnixMilli(), Size: 1, SHA256: Digest{1}}
 	m := Meta{
 		Head: Head{Format: Format, Replica: testReplica, Version: 1, Epoch: 1, Writer: testWriter,
-			Runs:  []Run{{Epoch: 1, Lo: 2, Hi: 1, Pre: s0, Post: s0}},
+			Runs:  []Run{txRun(1, 2, 1, s0, s0)},
 			Marks: []Mark{{TXID: 1, State: s0, Snapshot: true}},
-			End:   Point{TXID: 1, State: s0, Time: now.UnixMilli()}, Manifest: &ManifestRef{Epoch: 1, N: 2}},
+			End:   Point{Seq: 1 - 1, TXID: 1, State: s0, Time: now.UnixMilli()}, Manifest: &ManifestRef{Epoch: 1, N: 2}},
 		Manifest: Manifest{Format: Format, Replica: testReplica, Files: []File{snap}},
 	}
 	seal(&m)
@@ -292,7 +292,7 @@ func (s *sim) write(next Meta, app []Appended) {
 		s.t.Fatalf("at %v: %v", s.now, err)
 	}
 	for _, k := range removedOf(prev, next) {
-		if k.Epoch == next.Head.Epoch && k.Kind != KeyL0 {
+		if k.Epoch == next.Head.Epoch && k.Kind != KeyLog {
 			s.dropped[k] = true
 		}
 	}
@@ -336,9 +336,7 @@ func (s *sim) commit(k int, full bool) {
 		f := l0(t, isFull)
 		f.Header.Time = s.times[t]
 		app = append(app, f)
-		h.End = Point{TXID: t, State: st(t), Time: s.times[t]}
-		r := &h.Runs[len(h.Runs)-1]
-		r.Hi, r.Post = t, st(t)
+		h.Append(st(t), s.times[t])
 	}
 	s.write(next, app)
 	for _, a := range app {
@@ -388,12 +386,17 @@ func (s *sim) snapshot() {
 	s.write(next, nil)
 }
 
-// trim takes off the lists what is due. TrimAt must say it is due when it
-// is: a writer that sees nothing due by TrimAt does not trim.
-func (s *sim) trim() {
+// trim takes off the lists what is due, the chain start at the end.
+func (s *sim) trim() { s.trimFrom(s.m.Head.End.TXID) }
+
+// trimFrom takes off the lists what is due, the chain start O at origin.
+// TrimAt must say it is due when it is: a writer that sees nothing due by
+// TrimAt does not trim.
+func (s *sim) trimFrom(origin uint64) {
 	r := s.rules(nil)
-	next, changed := s.m.Trim(r)
-	if at, ok := s.m.TrimAt(r); changed && (!ok || r.Now.Before(at)) {
+	next, changed := s.m.Trim(r, origin)
+	next = flat(next)
+	if at, ok := s.m.TrimAt(r, origin); changed && (!ok || r.Now.Before(at)) {
 		s.t.Fatalf("at %v: Trim takes something, TrimAt says %v %v", r.Now, at, ok)
 	}
 	if changed {
@@ -401,20 +404,23 @@ func (s *sim) trim() {
 	}
 }
 
-// restart begins a new epoch, as a writer that starts again does.
+// restart begins a new epoch, as a writer that starts again does: the head
+// one, the fence after the end, and the head two that takes it in.
 func (s *sim) restart() {
-	next := s.m.clone()
-	h := &next.Head
-	h.Epoch++
-	h.Runs = slices.DeleteFunc(h.Runs, Run.Empty)
-	h.Runs = append(h.Runs, Run{Epoch: h.Epoch, Lo: h.End.TXID + 1, Hi: h.End.TXID, Pre: h.End.State, Post: h.End.State})
-	marks, err := AddMark(h.Marks, Mark{TXID: h.End.TXID, State: h.End.State, Start: Span{From: h.Epoch - 1, To: h.Epoch}})
+	e := s.m.Head.Epoch + 1
+	one, err := s.m.HeadOne(e, nil)
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	h.Marks = marks
 	s.confirmed, s.dropped = map[uint64]bool{}, map[Key]bool{}
-	s.write(next, nil)
+	s.write(one, []Appended{})
+	end := s.m.Head.End
+	f := []Appended{{Fence: &Fence{Replica: testReplica, Epoch: e, TXID: end.TXID, State: end.State}}}
+	two, err := s.m.HeadTwo(f)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	s.write(two, f)
 }
 
 // check: every TXID staged in the last 30 minutes restores, and the end of
@@ -511,7 +517,7 @@ func TestTrimLateKeepsWayIntoRun(t *testing.T) {
 	s.commit(1, false) // 5, the end: its level 0 file stays named
 	s.now = s.now.Add(31 * time.Minute)
 	s.trim()
-	if lo := s.m.Head.Runs[0].Lo; lo != 5 {
+	if lo := s.m.Head.Runs[0].First(); lo != 5 {
 		t.Fatalf("the run starts at %d, want 5", lo)
 	}
 	s.commit(3, false) // 6 to 8
@@ -522,8 +528,8 @@ func TestTrimLateKeepsWayIntoRun(t *testing.T) {
 	s.now = s.now.Add(25 * time.Hour)
 	s.trim()
 	s.check()
-	if r := s.m.Head.Runs[0]; r.Lo != 9 {
-		t.Fatalf("the run starts at %d after the trim, want 9", r.Lo)
+	if r := s.m.Head.Runs[0]; r.First() != 9 {
+		t.Fatalf("the run starts at %d after the trim, want 9", r.First())
 	}
 	s.trim()
 	s.check()
@@ -550,7 +556,7 @@ func TestTrimIdleKeepsWayToEnd(t *testing.T) {
 		s.trim()
 		s.check()
 	}
-	if lo := s.m.Head.Runs[0].Lo; lo != 5 {
+	if lo := s.m.Head.Runs[0].First(); lo != 5 {
 		t.Fatalf("the run starts at %d, want 5: %v", lo, keysOf(s.m))
 	}
 	if _, err := s.m.Plan(7); err != nil {
@@ -592,4 +598,35 @@ func TestTrimRetentionKeepsLatest(t *testing.T) {
 	if _, err := s.m.Plan(1); !errors.Is(err, ErrBeforeSnapshot) {
 		t.Fatalf("TXID 1 after retention: %v", err)
 	}
+}
+
+// flat is m with the files it names in its manifest, and no delta: the
+// sims name a new manifest whenever the files change.
+func flat(m Meta) Meta {
+	m.Manifest.Files = slices.Clone(m.Files())
+	m.Head.Recent, m.Head.Gone = nil, nil
+	return m
+}
+
+// The floor stops at the end of a merged file, never inside one: with an
+// L1 of 5 to 10 and the chain start O at 10, whose log object stays named,
+// it stays at 4, and the version passes the checks. Once O moves on, it
+// goes to 10.
+func TestFloorAtMergeEnd(t *testing.T) {
+	s := newSim(t, 0)
+	s.commit(3, false) // 2 to 4
+	s.merge(L1)
+	s.commit(6, false) // 5 to 10
+	s.merge(L1)
+	s.now = s.now.Add(31 * time.Minute)
+	s.trimFrom(10)
+	if lo := s.m.Head.Runs[0].First(); lo != 5 {
+		t.Fatalf("the run starts at %d with O at 10, want 5", lo)
+	}
+	s.commit(1, false) // 11
+	s.trimFrom(11)
+	if lo := s.m.Head.Runs[0].First(); lo != 11 {
+		t.Fatalf("the run starts at %d with O at 11, want 11", lo)
+	}
+	s.check()
 }

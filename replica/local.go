@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/liustack/sqlite/replica/internal/capture"
@@ -44,11 +45,15 @@ type startVerdict struct {
 	// are removed, by base name.
 	aside []capture.Aside
 	drop  []string
-	// unproven are the files left as they are because the store did not
-	// answer for the object they are compared with, by base name.
-	unproven []string
+	// counted is the chain start, when it is the file of the end of the
+	// replica: the staged files this run counts from the start.
+	counted []capture.Counted
 	// why is the reason of a full copy.
 	why error
+	// newFate is what becomes of the first file of a new replica a start
+	// left in capture.NewDir (capture.Local.New), newWhy why it goes aside.
+	newFate capture.NewFate
+	newWhy  string
 }
 
 // namedSum gives the SHA-256 of the object the history of m names for
@@ -68,6 +73,29 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 	end := m.Head.End
 	replica := [16]byte(m.Head.Replica)
 	own := func(e capture.Entry) bool { return e.Err == nil && e.File.Header.Replica == replica }
+
+	// The first file of a new replica, left outside the staging folder by
+	// a start that ended once its head was made: when the head ends at it,
+	// it is taken as in the staging folder, where the start then puts it,
+	// unless the same bytes are there. Otherwise it goes aside.
+	if n := l.New; n != nil {
+		v.newWhy = "the first file of a new replica the head does not end at"
+		first := slices.IndexFunc(l.Entries, func(e capture.Entry) bool { return own(e) && e.File.Min() == 1 && e.File.TXID() == 1 })
+		switch {
+		case takeOver || !own(*n) || n.File.Min() != 1 || n.File.TXID() != 1 || end.TXID != 1 || n.File.Post != end.State:
+		case first >= 0 && l.Entries[first].SHA256 == n.SHA256:
+			v.newFate = capture.NewDrop
+		case first >= 0:
+			v.newWhy = "the first file of the replica, other bytes than the one staged"
+		default:
+			// A file of its name in the staging folder is not of the
+			// replica (or first would be it): the start moves it aside
+			// before it puts the first file there (capture.NewStage).
+			v.newFate = capture.NewStage
+			others := slices.DeleteFunc(slices.Clone(l.Entries), func(e capture.Entry) bool { return e.Name == n.Name })
+			l.Entries = append([]capture.Entry{*n}, others...)
+		}
+	}
 
 	// The chain: staged files of the replica (kept ones aside), each from
 	// the one before, the first from T.
@@ -169,6 +197,10 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 			start = atEnd.Name
 		}
 	}
+	if atEnd != nil && start == atEnd.Name {
+		f := atEnd.File
+		v.counted = []capture.Counted{{TXID: f.TXID(), SHA256: atEnd.SHA256, Size: f.Size, Kept: atEnd.Kept}}
+	}
 	for _, e := range l.Entries {
 		kind := history.StagedRest
 		why := "not of this database"
@@ -202,16 +234,17 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 			v.aside = append(v.aside, capture.Aside{Name: e.Name, Why: why})
 		case history.FateDelete:
 			v.drop = append(v.drop, e.Name)
-		case history.FateKeep:
-			if unproven[e.Name] {
-				v.unproven = append(v.unproven, e.Name)
-			}
 		}
 	}
 	if v.next == history.NextFullCopy {
 		switch {
 		case g == nil:
 			v.why = fmt.Errorf("no staged file leads from TXID %d of the replica to the database, and the database is not that state", end.TXID)
+		case g.File.Header.FrameTo > 0 && g.File.Header.WALSalt != l.WALSalt:
+			// While the staging folder is there, the driver checkpoints
+			// in a process that does not replicate only to start the WAL
+			// over past its _wal_limit.
+			v.why = fmt.Errorf("the WAL started over since the staged file of TXID %d, and the database file is not that state: a checkpoint copied frames that were not staged, most likely of a program that did not call Start, such as a migration that wrote past its _wal_limit, or the database file was replaced", g.File.TXID())
 		default:
 			v.why = fmt.Errorf("the database does not go on from the staged file of TXID %d, and is not the state of TXID %d (the WAL started over, lost frames, or the database file was changed)", g.File.TXID(), end.TXID)
 		}
@@ -258,7 +291,7 @@ func storeNamedSum(client storeAPI, path string) namedSum {
 
 func namedSumOf(ctx context.Context, client storeAPI, path string, m history.Meta, txid uint64) (history.Digest, bool, error) {
 	if txid == 1 {
-		for _, f := range m.Manifest.Files {
+		for _, f := range m.Files() {
 			if f.Level == history.Snapshot && f.Min == 1 && f.Max == 1 {
 				return f.SHA256, true, nil
 			}
@@ -266,11 +299,11 @@ func namedSumOf(ctx context.Context, client storeAPI, path string, m history.Met
 		return history.Digest{}, false, nil
 	}
 	for _, run := range m.Head.Runs {
-		if run.Lo > txid || txid > run.Hi {
+		if !run.Has(txid) {
 			continue
 		}
 		layout := history.Layout{Path: path, Replica: m.Head.Replica}
-		info, err := client.Head(ctx, layout.L0(run.Epoch, txid))
+		info, err := client.Head(ctx, layout.Log(run.Lo+txid-run.TXID))
 		if errors.Is(err, s3.ErrNotFound) {
 			return history.Digest{}, false, nil
 		} else if err != nil {

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
-	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 	"github.com/liustack/sqlite/replica/internal/s3mem"
 )
@@ -269,7 +268,7 @@ func TestWriteTwins(t *testing.T) {
 	e.mustWrite(a, 4)
 	b := cloneCommitter(t, e, a, "b")
 	e.mustWrite(a, 5)
-	_, err := e.write(b, 6)
+	_, err := e.writeUncounted(b, 6)
 	var to *TakenOverError
 	if !errors.As(err, &to) || !to.Fork.LowerBound || to.Fork.TXID != 4 {
 		t.Fatalf("the twin: %v %+v", err, to)
@@ -345,7 +344,7 @@ func TestWriteRaceTakeOver(t *testing.T) {
 		if !errors.As(err, &ow) {
 			t.Fatalf("Start b: %v", err)
 		}
-		s, err := e.start("b", local(0), Options{TakeOver: ow.Token})
+		s, err := e.start("b", local(0), Options{TakeOver: true})
 		if err == nil {
 			b = s.Committer
 		} else if !errors.Is(err, ErrOtherWriter) {
@@ -421,7 +420,7 @@ func TestWriteStopsAfterTakenOver(t *testing.T) {
 	if _, err := e.start("b", local(1), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	e.mustStart("b", local(1), Options{TakeOver: ow.Token})
+	e.mustStart("b", local(1), Options{TakeOver: true})
 	if _, err := e.write(a, 2); !errors.Is(err, ErrTakenOver) {
 		t.Fatal(err)
 	}
@@ -438,35 +437,34 @@ func TestFork(t *testing.T) {
 		{TXID: 20, State: st(20), Start: history.Span{From: 2, To: 4}},
 		{TXID: 30, State: st(30), Start: history.Span{From: 4, To: 5}},
 	}}
-	sent := func(epoch, end uint64, s lsr.State) []history.Head {
-		return []history.Head{{Epoch: epoch, End: history.Point{TXID: end, State: s}}}
-	}
 	for _, tc := range []struct {
-		epoch, end uint64
-		sent       []history.Head
-		want       Fork
+		epoch, local uint64
+		want         Fork
 	}{
-		// The mark at the end the writer confirmed, or at the end of a
-		// version it sent: exact.
-		{2, 20, nil, Fork{TXID: 20}},
-		{3, 20, nil, Fork{TXID: 20}},
-		{4, 25, sent(4, 30, st(30)), Fork{TXID: 30}},
-		{3, 15, append(sent(3, 17, st(17)), sent(3, 20, st(20))...), Fork{TXID: 20}},
-		// The mark after them: a lower bound.
-		{2, 15, nil, Fork{TXID: 15, LowerBound: true}},
-		{4, 25, sent(4, 28, st(28)), Fork{TXID: 25, LowerBound: true}},
-		{4, 25, sent(4, 30, elsewhere(30)), Fork{TXID: 25, LowerBound: true}},
-		{4, 25, sent(3, 30, st(30)), Fork{TXID: 25, LowerBound: true}},
-		{2, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
+		// The mark at the local point, or before it: exact.
+		{2, 20, Fork{TXID: 20}},
+		{3, 20, Fork{TXID: 20}},
+		{4, 30, Fork{TXID: 30}},
+		{4, 31, Fork{TXID: 30}},
+		// The mark after it: a lower bound. A version the writer sent
+		// that ends at the mark does not move the local point: a takeover
+		// names the objects of the writer before.
+		{2, 15, Fork{TXID: 15, LowerBound: true}},
+		{4, 25, Fork{TXID: 25, LowerBound: true}},
+		{2, 8, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
 		// No mark yet: a twin of the same epoch.
-		{5, 33, nil, Fork{TXID: 33, LowerBound: true}},
-		{5, 33, sent(5, 35, st(35)), Fork{TXID: 33, LowerBound: true}},
-		{5, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
+		{5, 33, Fork{TXID: 33, LowerBound: true}},
+		{5, 8, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
 		// The mark gone with retention.
-		{1, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
+		{1, 8, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
+		// No local point: the database of the disk never held a state of
+		// the replica (table four, row 1), whatever the marks say.
+		{2, 0, Fork{Unknown: true}},
+		{4, 0, Fork{Unknown: true}},
+		{5, 0, Fork{Unknown: true}},
 	} {
-		if got, err := ForkOf(h, tc.epoch, tc.end, tc.sent); err != nil || got != tc.want {
-			t.Errorf("epoch %d end %d sent %v: %+v %v, want %+v", tc.epoch, tc.end, tc.sent, got, err, tc.want)
+		if got, err := ForkOf(h, tc.epoch, tc.local); err != nil || got != tc.want {
+			t.Errorf("epoch %d local %d: %+v %v, want %+v", tc.epoch, tc.local, got, err, tc.want)
 		}
 	}
 }
@@ -488,7 +486,7 @@ func TestForkLowerBoundBeforeOldestUnknown(t *testing.T) {
 		5, // no mark yet: a twin of the same epoch writes it now
 		1, // the mark gone with retention
 	} {
-		got, err := ForkOf(h, epoch, 8, nil)
+		got, err := ForkOf(h, epoch, 8)
 		if err != nil || got != want {
 			t.Errorf("epoch %d, end 8: %+v %v, want %+v", epoch, got, err, want)
 		}
@@ -632,6 +630,14 @@ func (s *noETag) GetObject(ctx context.Context, key string, limit int64) ([]byte
 	return b, etag, err
 }
 
+func (s *noETag) GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) ([]byte, string, bool, error) {
+	b, now, modified, err := s.Store.GetObjectIfNoneMatch(ctx, key, etag, limit)
+	if s.get && key == testPath+"/head" {
+		now = ""
+	}
+	return b, now, modified, err
+}
+
 // The answer to the write that makes the head has no ETag: the writer
 // reads the head for it, and its next write still goes over the ETag of
 // its base. Another writer took over meanwhile: the write is refused, and
@@ -654,7 +660,7 @@ func TestWriteNoETag(t *testing.T) {
 	if _, err := e.start("b", local(1), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	b := e.mustStart("b", local(1), Options{TakeOver: ow.Token})
+	b := e.mustStart("b", local(1), Options{TakeOver: true})
 	e.mustWrite(b, 4)
 	if _, err := e.write(a, 2); !errors.Is(err, ErrTakenOver) {
 		t.Fatalf("a: %v", err)
@@ -737,8 +743,8 @@ func TestWriteTwinsThenTakeOver(t *testing.T) {
 	if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	e.mustStart("c", local(7), Options{TakeOver: ow.Token})
-	_, err := e.write(b, 5)
+	e.mustStart("c", local(7), Options{TakeOver: true})
+	_, err := e.writeUncounted(b, 5)
 	var to *TakenOverError
 	if !errors.As(err, &to) || to.Fork != (Fork{TXID: 4, LowerBound: true}) {
 		t.Fatalf("the twin: %v %+v", err, to)
@@ -776,7 +782,7 @@ func TestForkWriteLandedUnseen(t *testing.T) {
 	if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	c := e.mustStart("c", local(7), Options{TakeOver: ow.Token})
+	c := e.mustStart("c", local(7), Options{TakeOver: true})
 	e.mustWrite(c, 8)
 	_, err := e.write(a, 9)
 	var to *TakenOverError
@@ -816,7 +822,7 @@ func TestForkRestartLosesEpoch(t *testing.T) {
 		if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
 			return err
 		}
-		_, err := e.start("c", local(7), Options{TakeOver: ow.Token})
+		_, err := e.start("c", local(7), Options{TakeOver: true})
 		return err
 	})
 	_, err := e.startWith(cfg, local(7), Options{})
@@ -825,6 +831,57 @@ func TestForkRestartLosesEpoch(t *testing.T) {
 		t.Fatalf("Start of a: %v %+v", err, ow)
 	}
 	e.check()
+}
+
+// A disk that wrote the replica up to 10 was taken over, then took it back
+// to fill an empty database in its place, and stopped before the fill was
+// copied in. Another machine took over after it. The database of the disk
+// never held a state of the replica since its takeover: the local point of
+// the epoch before is not its own, and the fork is unknown (table four,
+// row 1), not 10 or later.
+func TestForkTakeOverClearsLocal(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 10)
+	var ow *OtherWriterError
+	if _, err := e.start("b", local(10), Options{}); !errors.As(err, &ow) {
+		t.Fatal(err)
+	}
+	e.mustStart("b", local(10), Options{TakeOver: true})
+	// No HeldAt: the fill never got copied in.
+	s, err := Start(context.Background(), e.config("a"), local(0), Options{RestoreIfEmpty: true}, e.create)
+	if err != nil || !s.TookOver || s.Mode != Fill {
+		t.Fatalf("the takeover to fill: %v %+v", err, s)
+	}
+	e.noteConfirmed(s.Committer.baseRaw)
+	e.mustStart("c", local(10), Options{TakeOver: true})
+	_, err = e.start("a", local(0), Options{})
+	if !errors.As(err, &ow) || ow.Fork == nil || *ow.Fork != (Fork{Unknown: true}) {
+		t.Fatalf("Start of a: %v %+v", err, ow)
+	}
+	e.check()
+}
+
+// The work on the replica reads the fork of the writer (an upload that
+// finds another object at its key) while the uploads count objects
+// (HeldAt): both may run at once.
+func TestForkWhileHeldAt(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	h := a.Base().Head
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range uint64(1000) {
+			a.HeldAt(i)
+		}
+	}()
+	for range 1000 {
+		if _, err := a.Fork(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-done
 }
 
 // A write confirmed settles every write over its base: the state file
@@ -844,5 +901,28 @@ func TestAttemptsDroppedAfterLaterConfirm(t *testing.T) {
 	}
 	if s.Base == nil || s.Base.Version != c.Base().Head.Version || s.End != 2 {
 		t.Fatalf("the state file: base %+v end %d, want version %d end 2", s.Base, s.End, c.Base().Head.Version)
+	}
+}
+
+// A version that keeps the manifest takes files off by its delta: a file
+// of the manifest it puts in Gone, and one the version before named in
+// Recent that it drops. Both are removed, the file it still names is not.
+func TestRemovedKeysDelta(t *testing.T) {
+	file := func(lo, hi uint64) history.File {
+		return history.File{Epoch: 1, Level: history.L1, Min: lo, Max: hi, N: hi}
+	}
+	a, b, c := file(2, 4), file(5, 7), file(8, 9)
+	base := history.Meta{Head: history.Head{Manifest: &history.ManifestRef{Epoch: 1, N: 1}},
+		Manifest: history.Manifest{Files: []history.File{a, b}}}
+	prev := base.WithFiles([]history.File{a, b, c})
+	next := base.WithFiles([]history.File{a})
+	if len(prev.Head.Recent) != 1 || len(next.Head.Gone) != 1 {
+		t.Fatalf("the delta before %v, after %v", prev.Head.Recent, next.Head.Gone)
+	}
+	got := removedKeys(prev, next)
+	want := []history.Key{b.Key(), c.Key()}
+	slices.SortFunc(got, func(x, y history.Key) int { return int(x.Min) - int(y.Min) })
+	if !slices.Equal(got, want) {
+		t.Fatalf("removed %v, want %v", got, want)
 	}
 }

@@ -66,13 +66,15 @@ const (
 	StepL0                       // the level 0 files of a run, one TXID after another
 )
 
-// Step is a step of a restore: a file of the manifest, or the level 0
-// files of the TXIDs From to To of a run.
+// Step is a step of a restore: a file of the manifest, or the data
+// objects of the TXIDs From to To of a run, at the sequence numbers Lo to
+// Hi.
 type Step struct {
 	Kind     StepKind
 	File     File   // for StepFile
 	Epoch    uint64 // of the run, for StepL0
 	From, To uint64 // the TXIDs the step applies
+	Lo, Hi   uint64 // the sequence numbers, for StepL0
 	Pre      lsr.State
 	// Post is the state after the step when PostKnown. It is not known only
 	// for the last step, when it stops at a target whose state the
@@ -85,6 +87,33 @@ type Step struct {
 type Plan struct {
 	Target uint64
 	Steps  []Step
+}
+
+// Fetch is an object a restore reads: a data object of the log, at Seq,
+// of the run of Epoch, holding TXID, or a file of the manifest.
+type Fetch struct {
+	Log              bool
+	Seq, Epoch, TXID uint64
+	File             File
+}
+
+// Fetches are the objects p reads: the data objects of the log first, by
+// sequence number, then the files of its steps in their order. The log
+// goes first (design 5.11 step 5): the floor can take its keys away, and
+// one read of the head after them all proves that none was taken away
+// and made again before it was read.
+func (p Plan) Fetches() []Fetch {
+	var logs, files []Fetch
+	for _, s := range p.Steps {
+		if s.Kind == StepFile {
+			files = append(files, Fetch{File: s.File})
+			continue
+		}
+		for t := s.From; t <= s.To; t++ {
+			logs = append(logs, Fetch{Log: true, Seq: s.Lo + t - s.From, Epoch: s.Epoch, TXID: t})
+		}
+	}
+	return append(logs, files...)
 }
 
 // planner finds a plan from what a version names, and nothing else.
@@ -144,7 +173,7 @@ func (m Meta) plannerOf(known map[uint64]lsr.State, target uint64) *planner {
 		p.at[t] = i
 		p.state[i], p.known[i] = known[t]
 	}
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Level != Snapshot && f.Max <= target {
 			p.starts[f.Min] = append(p.starts[f.Min], f)
 		}
@@ -187,12 +216,12 @@ func (p *planner) run(i int) (Run, int, bool) {
 		return Run{}, 0, false
 	}
 	// The first run that ends after c.
-	k := sort.Search(len(p.runs), func(k int) bool { return p.runs[k].Hi > c })
-	if k == len(p.runs) || p.runs[k].Lo-1 > c {
+	k := sort.Search(len(p.runs), func(k int) bool { return p.runs[k].Last() > c })
+	if k == len(p.runs) || p.runs[k].First()-1 > c {
 		return Run{}, 0, false
 	}
 	r := p.runs[k]
-	last := sort.Search(len(p.nodes), func(j int) bool { return p.nodes[j] > min(r.Hi, p.target) }) - 1
+	last := sort.Search(len(p.nodes), func(j int) bool { return p.nodes[j] > min(r.Last(), p.target) }) - 1
 	return r, last, true
 }
 
@@ -254,7 +283,8 @@ func (p *planner) steps(i int) []Step {
 				x = p.lastOK[last]
 			}
 		}
-		out = append(out, Step{Kind: StepL0, Epoch: r.Epoch, From: c + 1, To: p.nodes[x], Pre: s, Post: p.state[x], PostKnown: p.known[x]})
+		out = append(out, Step{Kind: StepL0, Epoch: r.Epoch, From: c + 1, To: p.nodes[x], Lo: r.Lo + c + 1 - r.TXID, Hi: r.Lo + p.nodes[x] - r.TXID,
+			Pre: s, Post: p.state[x], PostKnown: p.known[x]})
 		i = x
 	}
 	return out
@@ -263,7 +293,7 @@ func (p *planner) steps(i int) []Step {
 // snapshots are the snapshots of m, oldest first.
 func (m Meta) snapshots() []File {
 	var out []File
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Level == Snapshot {
 			out = append(out, f)
 		}
@@ -280,7 +310,7 @@ func (m Meta) PlanFrom(s File, target uint64) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	if s.Level != Snapshot || !slices.Contains(m.Manifest.Files, s) {
+	if s.Level != Snapshot || !slices.Contains(m.Files(), s) {
 		return Plan{}, invalid("snapshot %v is not named", s.Key())
 	}
 	return p.from(s)
@@ -353,7 +383,7 @@ func (p *planner) reach() ([]bool, uint64) {
 			}
 		}
 		if r, _, ok := p.run(i); ok {
-			until = max(until, min(r.Hi, p.target))
+			until = max(until, min(r.Last(), p.target))
 			best = max(best, until)
 		}
 	}
@@ -368,15 +398,16 @@ func (p *planner) nearest() uint64 {
 }
 
 // PlanTime plans a restore of the last TXID staged by the time t, from the
-// metadata and the times of level 0 files, which only their headers hold:
-// l0Time gives the time of the level 0 file of a TXID of a run, and is
-// called only for the TXIDs between the last file of the manifest staged
-// by t and the first one after. Times are those the writer staged at, in
+// metadata and the times of data objects, which only their headers hold:
+// l0Time gives the time of the data object of a TXID of a run, at its
+// sequence number, and is called only for the TXIDs between the last file
+// of the manifest staged by t and the first one after, and not for those
+// of the tail of a reader's metadata, whose times it has (WithTail). Times are those the writer staged at, in
 // milliseconds, not when SQLite committed. The writer never stamps a file
 // before the one before it (it holds the time when its clock went back),
 // so between two files of the manifest it searches the times of the level
 // 0 files by halves, and gives the last TXID staged by t.
-func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, error)) (Plan, error) {
+func (m Meta) PlanTime(t time.Time, l0Time func(epoch, seq, txid uint64) (int64, error)) (Plan, error) {
 	if err := m.Validate(); err != nil {
 		return Plan{}, err
 	}
@@ -387,7 +418,7 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 	}
 	// The last file staged by t, and the first after it.
 	var lo uint64
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Time <= at {
 			lo = max(lo, f.Max)
 		}
@@ -400,32 +431,32 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 		return Plan{}, &BeforeSnapshotError{Oldest: oldest}
 	}
 	hi := h.End.TXID
-	for _, f := range m.Manifest.Files {
+	for _, f := range m.Files() {
 		if f.Time > at && f.Max > lo {
 			hi = min(hi, f.Max)
 		}
 	}
 	// The level 0 files of the TXIDs after lo and before hi, as one list.
 	type part struct {
-		epoch    uint64
+		run      Run
 		from, to uint64
 	}
 	var parts []part
 	var n uint64
 	for _, r := range h.Runs {
-		from, to := max(r.Lo, lo+1), min(r.Hi, hi-1)
+		from, to := max(r.First(), lo+1), min(r.Last(), hi-1)
 		if from <= to {
-			parts = append(parts, part{r.Epoch, from, to})
+			parts = append(parts, part{r, from, to})
 			n += to - from + 1
 		}
 	}
-	at2 := func(i uint64) (uint64, uint64) {
+	at2 := func(i uint64) (Run, uint64) {
 		for _, p := range parts {
 			if k := p.to - p.from + 1; i >= k {
 				i -= k
 				continue
 			}
-			return p.epoch, p.from + i
+			return p.run, p.from + i
 		}
 		panic("history: past the level 0 files")
 	}
@@ -434,10 +465,13 @@ func (m Meta) PlanTime(t time.Time, l0Time func(epoch, txid uint64) (int64, erro
 	first, end := uint64(0), n
 	for first < end {
 		mid := first + (end-first)/2
-		e, txid := at2(mid)
-		ms, err := l0Time(e, txid)
-		if err != nil {
-			return Plan{}, err
+		r, txid := at2(mid)
+		ms, ok := m.times[txid]
+		if !ok {
+			var err error
+			if ms, err = l0Time(r.Epoch, r.Lo+txid-r.TXID, txid); err != nil {
+				return Plan{}, err
+			}
 		}
 		if ms > at {
 			end = mid

@@ -51,6 +51,8 @@ func writeHistory(t *testing.T, cfg config) (string, []histPoint) {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
+	// The head names it all.
+	writeHeadNow(t, r)
 	return name, points
 }
 

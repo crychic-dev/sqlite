@@ -17,34 +17,40 @@
 //	}
 //
 // Call Start right after opening the database, before the program writes
-// to it. On a machine where the database is new, Start restores the
-// replica into it first. Each commit reaches the store about a second later,
-// writes never wait for it, and db.Close uploads what is left.
+// to it. Each commit reaches the store about a second later, writes never
+// wait for it, and db.Close uploads what is left. To bring the replica to a
+// new machine, run Restore there before the program starts.
 //
 // # One writer per replica
 //
 // The replica has one object that is written over, its head
 // (<path>/head), and only with a conditional write: the version it names
 // is the whole history of the replica. A restore only ever gives a state
-// some version of the head named, and Sync returns nil only once a version
-// that names the commits before it is written and confirmed.
+// some version of the head named, or one of the log after its end that
+// follows it, and Sync returns nil only once each object that holds the
+// commits before it was put at its key of the log and a read of the head
+// after it found the head still this machine's.
 //
 // One machine writes a replica. Start on another machine fails with
 // ErrOtherWriter and writes nothing. To move the replica to another
-// machine, stop the old one, then start the new one with the token of that
-// error (TakeOver). A machine taken over while it runs stops: Sync and the
-// writes to the database in that process fail with ErrStopped, reads go on.
+// machine, stop the old one, then run Restore with TakeOver on the new one
+// before its program starts. A machine taken over while it runs stops:
+// Sync and the writes to the database in that process fail with
+// ErrStopped, reads go on.
 // On one machine, the process that holds the lock of the staging folder
 // beside the database uploads, and the others that call Start write with
 // no checkpoint of their own, make no request to the store, and take over
 // when it stops.
 //
-// The replica is laid out as <path>/head, and the files and manifests of
-// each epoch (each process that wrote it) under <path>/<replica>/e/.
+// The replica is laid out as <path>/head, the log under
+// <path>/<replica>/log/ (one object for each sequence number, shared by
+// every writer), and the merged files, snapshots and manifests of each
+// epoch (each start of a writer) under <path>/<replica>/e/.
 package replica
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -55,6 +61,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -106,8 +113,16 @@ type storeAPI interface {
 	GetObject(ctx context.Context, key string, limit int64) (body []byte, etag string, err error)
 	Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error)
 	Head(ctx context.Context, key string) (s3.Info, error)
+	HeadOnce(ctx context.Context, key string) (s3.Info, error)
 	List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error]
 	Delete(ctx context.Context, key string) error
+	GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) (body []byte, newETag string, modified bool, err error)
+	PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error)
+	CreateMultipartUpload(ctx context.Context, key string, opt s3.PutOptions) (string, error)
+	UploadPart(ctx context.Context, key, uploadID string, num int, body []byte, sum [sha256.Size]byte) (string, error)
+	CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error)
+	AbortMultipartUpload(ctx context.Context, key, uploadID string) error
+	GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error)
 }
 
 // An Option changes how Start replicates.
@@ -118,9 +133,7 @@ type options struct {
 	retention      time.Duration
 	stagingLimit   int64
 	onEvent        func(Event)
-	takeOver       string
-	acceptLocal    string
-	alwaysTakeOver bool
+	restoreIfEmpty bool
 
 	checkpointFrames uint32              // set by tests: capture.Options.CheckpointFrames
 	manual           bool                // set by tests: nothing runs in the background, only Sync and Close upload
@@ -153,29 +166,24 @@ func Retention(d time.Duration) Option { return func(o *options) { o.retention =
 // one database more. Default 1 GiB.
 func StagingLimit(bytes int64) Option { return func(o *options) { o.stagingLimit = bytes } }
 
-// TakeOver takes the replica over from the machine that writes it, with
-// the token of the *OtherWriterError Start gave: Start goes on from the
-// latest state of the replica, and that machine stops the next time it
-// writes to the replica (ErrTakenOver). The token holds for the version of
-// the head it came with, and is void once the head is written again, such
-// as by that machine while it runs: stop it first. Read the token from a
-// flag or a variable set for one start, never from the configuration.
-func TakeOver(token string) Option { return func(o *options) { o.takeOver = token } }
-
-// AcceptLocal puts the database as it is after the end of the replica,
-// with the token of the *DivergedError Start gave: the replica keeps every
-// state up to its end, and the database becomes its latest. The token
-// holds for the version of the head and the state of the database it came
-// with. Start may take both TakeOver and AcceptLocal.
-func AcceptLocal(token string) Option { return func(o *options) { o.acceptLocal = token } }
-
-// AlwaysTakeOver takes the replica over with no token at each Start that
-// finds the database empty: for a machine with no disk that lasts, which
-// restores the replica each time it starts. It changes nothing when the
-// database holds data. Use it only where the platform runs one instance at
-// a time and stops the old one before it starts a new one: an old instance
-// still running is taken over, and its last writes are not in the replica.
-func AlwaysTakeOver() Option { return func(o *options) { o.alwaysTakeOver = true } }
+// RestoreIfEmpty restores the replica into the database when the database
+// is empty and the replica holds data: for a machine with no disk that
+// lasts, which starts from the replica each time. When another machine
+// wrote the replica last, Start takes the replica over from it: that
+// machine stops the next time it uploads (ErrTakenOver). What it uploads
+// after this Start wrote the head never counts, and what it uploaded
+// before stays in the replica. Use it only
+// where the platform runs one instance at a time and stops the old one
+// before it starts a new one. What this disk staged before is moved
+// aside, never uploaded: it came from a database that is no longer here.
+//
+// A database is empty when no table, index or view was ever made in it.
+// A database that is the latest state of the replica is not restored
+// again: Start goes on from it, with this option, or on the disk that
+// made the replica. A database Restore put in place goes on from what
+// Restore put there, with or without this option. The option changes
+// nothing for a database that holds data.
+func RestoreIfEmpty() Option { return func(o *options) { o.restoreIfEmpty = true } }
 
 // A Point is a state of the database in the replica.
 type Point struct {
@@ -197,8 +205,9 @@ type State struct {
 	// database: os.Getpid() when it is this one, 0 when none does now.
 	// Another process uploads what this one writes, and Sync waits for it.
 	Replicator int
-	// Latest is the end of the last version of the head this machine
-	// wrote and confirmed: the newest state in the replica.
+	// Latest is the last commit this machine uploaded whose upload counted
+	// (a read of the head after it found the head still its own): the
+	// newest state in the replica.
 	Latest Point
 	// Replica is the ID of the replica, Epoch the epoch this process
 	// writes it in, Lineage the ID of the staging folder of this machine,
@@ -262,6 +271,12 @@ type replicator struct {
 	dropFill   bool            // the mark of a copy into the database is done with once start succeeds
 	verdict    startVerdict    // what the start does with the database and its staging folder
 	newReplica *headcas.NewReplica
+	// startMode is how the start went on (headcas.Started.Mode).
+	startMode headcas.Mode
+
+	// asideAtStart is the folder a takeover moved staged files into before
+	// its head one, for the error of a start that fails after it.
+	asideAtStart string
 
 	closeOnce sync.Once
 	closeErr  error
@@ -275,13 +290,23 @@ type replicator struct {
 	// busy holds a value while the replicator writes to the replica: one
 	// round of the commit path at a time.
 	busy chan struct{}
-	// Under busy: the level 0 files this epoch uploaded, by TXID, as they
-	// were checked and uploaded (their header and the state after them),
-	// and the state after those a confirmed version named.
-	uploaded  map[uint64]uploadedL0
-	confirmed map[uint64]confirmedL0
-	// confirmedLow is the lowest TXID confirmed may hold.
+	// Under busy: the last object counted, at the end of the
+	// head or of the tail, the objects counted that no confirmed version
+	// names (the tail), in order, and the object made last whose check
+	// read did not count it yet, nil for none. sending is the PUT of a
+	// data object whose outcome is not known yet, nil for none: it goes
+	// again, with the same bytes, before anything else. confirmedL0s holds
+	// the state after the data objects of this epoch a confirmed version
+	// named, and the SHA-256 of what went up, by TXID, from confirmedLow.
+	last         history.Point
+	tail         []tailObject
+	made         *tailObject
+	sending      *sending
+	confirmedL0s map[uint64]confirmedL0
 	confirmedLow uint64
+	// headErr is the error of the last write of the head that failed, while
+	// no write of it landed since: Status says it though the uploads go on.
+	headErr error
 	// n counts the objects of this epoch with a number in their key
 	// (manifests, merged files, snapshots).
 	n atomic.Uint64
@@ -376,20 +401,28 @@ func (n *node) holder() *replicator {
 //
 // Start reads the head of the replica and decides whether this machine
 // writes it. It does when it wrote the head last (a restart), when the
-// path is empty (a new replica, from the database), or when an option
-// says so: TakeOver with a token, AlwaysTakeOver for an empty database.
-// Otherwise it fails with ErrOtherWriter and writes nothing to the store.
-// It then checks the database against the end of the replica: an empty
-// database (no page but the first, nothing in sqlite_schema, and no change
-// of its schema ever made) gets the latest state of the replica, checked
-// as RestoreFile checks it. A database that holds data goes on when its
-// staged files and the WAL prove it is where the replica ends or goes on
-// from there, and goes after the end as a full copy otherwise. Staged
-// files it neither uploads nor finds in the replica are moved aside, never
-// removed (EventMovedAside). On a takeover, a database that does not go on
-// from the end fails with ErrDiverged (AcceptLocal takes it as it is). Before it writes
-// to the store, it checks that the store keeps conditional writes, and
-// fails with ErrNoConditionalWrites when not.
+// path is empty (a new replica, from the database), or with
+// RestoreIfEmpty on an empty database. The database on the disk is the
+// truth: it goes on when its staged files and the WAL prove it is where
+// the replica ends or goes on from there. When Start cannot prove that (a
+// database put back or copied in, a migration that restarted the WAL, a
+// power loss under synchronous=NORMAL, a lost staging folder), it uploads
+// the whole database as the newest state of the replica and says why
+// (EventFullCopy). The states before it stay in the replica. Staged files
+// it neither uploads nor finds in the replica are moved aside, never
+// removed (EventMovedAside).
+//
+// Start stops mainly when another machine wrote the replica last
+// (ErrOtherWriter: run Restore with TakeOver), or when the database is
+// empty (no page but the first, nothing in sqlite_schema, and no change of
+// its schema ever made) and the replica holds data (ErrNeedsRestore: run
+// Restore, or Start with RestoreIfEmpty). Its other stops are rare, and
+// each error says the way out: an empty database whose page size is not
+// the replica's, a database with two names, a staging folder it cannot
+// read, a replica whose head is gone, a store that does not keep
+// conditional writes (ErrNoConditionalWrites), which it checks before it
+// writes. When it stops it has moved nothing on the disk and written
+// nothing in the store but its probe.
 //
 // On one machine one process uploads at a time: the one that holds the
 // lock of the staging folder beside the database. When another process
@@ -407,6 +440,9 @@ func (n *node) holder() *replicator {
 // attached the file (ATTACH) is not seen. The database must be in WAL mode.
 // Start also fails for a database whose writes stopped in this process
 // (ErrStopped): only a new process starts it again.
+//
+// A Start can also fail after it began to create a replica or to take one
+// over. That is not a refusal: its error says what it wrote in the store.
 //
 // Every error of Start is a *StartError, whose Fenced says whether this
 // machine changed the head of the replica: HeadNotWritten when it never
@@ -481,7 +517,7 @@ func startOutcome(ctx context.Context, db *sql.DB, store Store, opts []Option, n
 	if n, err := links(name, file); err != nil {
 		return nil, err
 	} else if n > 1 {
-		return nil, fmt.Errorf("replica: %s has %d names (hard links): a replicated database has one, remove the others", name, n)
+		return nil, twoNames(name, file, n)
 	}
 	running.Lock()
 	for _, n := range running.dbs {
@@ -555,6 +591,9 @@ func (n *node) begin(ctx context.Context) error {
 	case err == nil:
 		r := n.starting()
 		if err := r.open(ctx, lk); err != nil {
+			if d := r.asideAtStart; d != "" {
+				err = fmt.Errorf("%w (the staged files that were not of the database this machine took over are in %s, and stay there)", err, d)
+			}
 			return err
 		}
 		n.mu.Lock()
@@ -587,8 +626,9 @@ func errWrittenBefore(name string) error {
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
 	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
-		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]uploadedL0{}, confirmed: map[uint64]confirmedL0{},
-		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{})}
+		done: make(chan struct{}), busy: make(chan struct{}, 1), confirmedL0s: map[uint64]confirmedL0{},
+		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{}),
+		maint: maintenance{numbering: map[history.Key]int{}, times: map[uint64]int64{}}}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
 	}
@@ -642,9 +682,10 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 	switch {
 	case errors.Is(err, replhook.ErrWritten):
 		return errWrittenBefore(r.name)
-	case errors.Is(err, capture.ErrNotEmpty):
-		// Written to while the replica was restored for it.
-		return &DivergedError{Path: r.name, URL: r.store.URL, End: point(r.com.Base().Head.End), Written: true}
+	case errors.Is(err, capture.ErrNotEmpty), errors.Is(err, capture.ErrChanged):
+		// Written to, or checkpointed, while the replica was restored for
+		// it.
+		return fmt.Errorf("replica: %s changed while %s was restored for it (a program wrote to it, or checkpointed it): the restore was not copied over it. To have the database of the replica, stop the programs that open %s, move it with its -wal and -shm aside, and start again. Started again as it is, a database that holds data becomes the newest state of the replica, as a full copy: %w", r.name, r.store.URL, r.name, err)
 	case errors.As(err, &pse):
 		return pageSizeError(r.name, pse.Fill, pse.Database)
 	case err != nil:
@@ -659,6 +700,16 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 	}
 	if r.dropFill {
 		if err := capture.DropFill(r.name); err != nil {
+			return fail(err)
+		}
+	}
+	// A fill copied the end of the head in, or the database went on from
+	// it unless capture made a full copy of it instead: the local point of
+	// a fork, in the state file before anything is uploaded. A full copy
+	// after a fill, for a commit of another process, follows a database
+	// that held the end. A full copy moves it once it counts.
+	if r.startMode == headcas.Fill || r.startMode == headcas.Resume && r.c.FullCopies() == 0 {
+		if err := r.com.HeldAtStart(r.last.TXID); err != nil {
 			return fail(err)
 		}
 	}
@@ -901,8 +952,9 @@ func find(ctx context.Context, db *sql.DB) (*node, error) {
 }
 
 // Sync stages what db committed up to now and uploads it. Once it returns
-// nil, a version of the head this machine wrote and confirmed holds every
-// commit made before the call: no restore of the replica ever gives a
+// nil, every commit made before the call is in the replica: the object
+// that holds it went up, and a read of the head after it found the head
+// still this machine's, so no restore of the replica ever gives a
 // state without them. Use it before answering a request whose write must
 // not be lost with the machine.
 //
@@ -1174,9 +1226,10 @@ func (r *replicator) Status() State {
 	return s
 }
 
-// Sync stages what was committed up to now and has it in a version of
-// the head confirmed. When staging stopped at StagingLimit, it uploads what
-// is staged first, so that staging goes on. Close ends it.
+// Sync stages what was committed up to now and has it counted: each
+// object that holds it went up and a read of the head after found the
+// head still this writer's. When staging stopped at StagingLimit, it
+// uploads what is staged first, so that staging goes on. Close ends it.
 func (r *replicator) Sync(ctx context.Context) error {
 	return r.syncSince(ctx, capture.CutSeq())
 }
@@ -1282,7 +1335,13 @@ func (r *replicator) closeNow() error {
 	// A process that starts now waits for the lock (readyState), not for
 	// this one.
 	r.writeState(phaseClosed)
-	uerr := r.uploadAll(ctx, false)
+	uerr := r.uploadAll(ctx, headIfFull)
+	if uerr == nil && len(r.tail) > 0 {
+		// The head takes in the last objects counted, so that the next start
+		// reads no tail. They count already: a write that fails is no
+		// error of Close.
+		r.writeHead(ctx)
+	}
 	if st := r.stopped.Load(); st != nil {
 		r.setStatus(func(s *State) { s.Phase = PhaseClosed })
 		r.writeState(phaseClosed)
@@ -1352,11 +1411,15 @@ func (s Store) open() (storeAPI, string, error) {
 // of the head it sent and did not hear the outcome of.
 func headState(name string) string { return filepath.Join(name+"-replica", "head.json") }
 
-// setLatest sets the status from m, the last version of the head this
+// setLatest sets the status from p, the last object counted.
+func (r *replicator) setLatest(p history.Point) {
+	r.setStatus(func(s *State) { s.Latest = point(p) })
+}
+
+// setHead sets the status from m, the last version of the head this
 // process confirmed.
-func (r *replicator) setLatest(m history.Meta) {
+func (r *replicator) setHead(m history.Meta) {
 	r.setStatus(func(s *State) {
-		s.Latest = point(m.Head.End)
 		s.Replica = m.Head.Replica.String()
 		s.Epoch = m.Head.Epoch
 		s.Version = m.Head.Version
@@ -1373,4 +1436,32 @@ func lossOf(l capture.Loss) Loss {
 		return MaybeLost
 	}
 	return NotLost
+}
+
+// twoNames is the error of Start on the database name, whose file fi has n
+// names (hard links): it lists the other names in the folder of name. A
+// Restore killed after it linked the database to its name leaves the file
+// of the restore under its temporary name there.
+func twoNames(name string, fi os.FileInfo, n uint64) error {
+	var others []string
+	dir := filepath.Dir(name)
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			p := filepath.Join(dir, e.Name())
+			if p == name || !e.Type().IsRegular() {
+				continue
+			}
+			if o, err := os.Lstat(p); err == nil && os.SameFile(o, fi) {
+				others = append(others, p)
+			}
+		}
+	}
+	where := "in other folders"
+	if len(others) > 0 {
+		where = strings.Join(others, ", ")
+		if len(others) < int(n)-1 {
+			where += ", and others in other folders"
+		}
+	}
+	return fmt.Errorf("replica: %s has %d names (hard links): a replicated database has one. Remove the others: %s (a Restore killed as it put the database in place leaves the file of the restore under a name ending in .restoring)", name, n, where)
 }

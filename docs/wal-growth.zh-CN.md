@@ -6,7 +6,7 @@ read_when:
   - 被问到驱动能不能让 WAL 保持小
   - 要选 journal_size_limit 或 _wal_limit
 audience: users
-translatedFrom: 2b4ebe12eda1
+translatedFrom: dc3e656d3017
 ---
 
 # SQLite 的 -wal 文件越涨越大：原因和让它变小的办法
@@ -34,7 +34,7 @@ WAL 模式下，SQLite 先把每次改动写进数据库旁边的 `-wal` 文件�
 3. **能用单条语句读就用单条语句。** 读事务里的每条语句都占着同一个读者槽。在 Apple M4 上，60 个 goroutine 用单条语句读，旁边 4 个写者，让 WAL 从头写的 8 次尝试一次都没被挡住。
 4. **不要用 `_txlock=deferred` 打开。** 按驱动开始事务的方式，一个要写的事务会先等到写锁再读，64 个这样的事务排队时不占读者槽。在 linux/amd64 上，这样 WAL 停在 4 MiB，用 deferred 事务时到了 208 MiB。
 5. **用 `journal_size_limit` 把磁盘空间还回来。** DSN 里加 `_pragma=journal_size_limit(67108864)`，WAL 从头开始写之后的第一次提交会把文件截到 64 MiB，这次提交需要更多时就截到它需要的大小。在那个开着查询不关的测试里，上限设成 4 MiB，查询关掉、写入继续之后，文件是 4 MiB，不设上限时是 598 MiB。
-6. **`_wal_limit` 设小一些，会更早开始尝试。** 尝试期间写者要陪着等：最多 100 ms 等读者，然后是拷回数据库和刷盘。所以 `busy_timeout` 要比这大得多（驱动默认 5 秒）。一个在等锁的写，要等正在跑的检查点、排在它前面的写，以及这些写带来的检查点。用 `sqlite.Stats()` 里的 `WAL.CheckpointTime` 除以 `WAL.Checkpoints`，就知道一次检查点要多久，`busy_timeout` 要远大于几次检查点加起来的时间。`_wal_limit=0` 关掉这些尝试。
+6. **`_wal_limit` 设小一些，会更早开始尝试。** 尝试期间写者要陪着等：最多 100 ms 等读者，然后是拷回数据库和刷盘。所以 `busy_timeout` 要比这大得多（驱动默认 5 秒）。一个在等锁的写，要等正在跑的检查点、排在它前面的写，以及这些写带来的检查点。用 `sqlite.Stats()` 里的 `WAL.CheckpointTime` 除以 `WAL.Checkpoints`，就知道一次检查点要多久，`busy_timeout` 要远大于几次检查点加起来的时间。`_wal_limit=0` 关掉这些尝试，只有一种情况例外：副本的暂存目录在，又没有进程在复制这个库，这时上限按 64 MiB 算（见 [replication.zh-CN.md](replication.zh-CN.md#同一台机器上的几个进程)）。
 7. **盯着 `-wal` 文件的大小。** 看它在程序写的时候是不是一直变大，而不是看它有没有变小：不设 `journal_size_limit` 时它从来不会变小。一直涨过 `_wal_limit` 的话，通常是有一个读没有结束。
 
 开了复制的数据库，检查点由它的复制器来做，默认每 4000 帧一次，WAL 超过 `_wal_limit` 时同样会等读者。你的程序发 `PRAGMA wal_checkpoint` 会被拒绝（见 [replication.zh-CN.md](replication.zh-CN.md)）。
