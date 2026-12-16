@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/liustack/sqlite/replica/internal/s3mem"
 )
 
 // localCaveat is the words of each fork point that say the database of the
@@ -22,7 +24,7 @@ const localCaveat = "the database of this machine may be before it"
 // Each fork point says that the local database may be before it, and that
 // a diff against the replica may hold changes backward.
 func TestForkReportCarriesLocalCaveat(t *testing.T) {
-	for _, f := range []ForkPoint{{TXID: 7}, {TXID: 7, LowerBound: true}, {TXID: 2, LowerBound: true, BeforeOldest: true, Oldest: 3}} {
+	for _, f := range []ForkPoint{{TXID: 7}, {TXID: 7, LowerBound: true}, {TXID: 2, LowerBound: true, BeforeOldest: true, Oldest: 3}, {Unknown: true}} {
 		s := f.String()
 		if !strings.Contains(s, localCaveat) || !strings.Contains(s, "backward") {
 			t.Errorf("%#v: %q, with no word of the local database", f, s)
@@ -191,5 +193,65 @@ func TestForkDuringUncountedAccept(t *testing.T) {
 	}
 	if f := to.Fork; f.TXID != end || f.LowerBound || f.BeforeOldest {
 		t.Fatalf("fork point %v, want the end before the full copy, TXID %d", f, end)
+	}
+}
+
+// A new disk took the replica over to fill its empty database and stopped
+// before the restore was copied in: its database never held a state of
+// the replica. Another machine took over after it. The next Start on the
+// disk fails with ErrOtherWriter, and its fork point does not name a TXID
+// of the replica as where this machine's history leaves it: the disk has
+// no local point of the replica.
+func TestForkNewDisk(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("fails requests of the store in memory")
+	}
+	ctx := context.Background()
+	a := newReplica(t, filepath.Join(t.TempDir(), "a.db"), cfg)
+	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)")
+	syncNow(t, a)
+	writeHeadNow(t, a)
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	end := head(t, cfg).End.TXID
+
+	// The objects fail once the head one of the takeover was sent.
+	var sent atomic.Bool
+	cfg.mem.SetFault(func(r s3mem.Request) s3mem.Fault {
+		if r.Op == "PUT" && strings.HasSuffix(r.Key, "/head") {
+			sent.Store(true)
+		}
+		if sent.Load() && r.Op == "GET" && strings.Contains(r.Key, "/log/") {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 500, Code: "InternalError"}
+		}
+		return s3mem.Fault{}
+	})
+	name := filepath.Join(t.TempDir(), "b.db")
+	db := openApp(t, name)
+	if _, err := start(ctx, db, cfg.store(), append(cfg.options(), RestoreIfEmpty())); err == nil {
+		t.Fatal("Start filled the database with the objects of the replica failing")
+	}
+	cfg.mem.SetFault(nil)
+	if h := head(t, cfg); h.Writer.PID == 0 || h.Epoch < 2 {
+		t.Fatalf("the head after the fill that failed: %+v, want the head one of the takeover", h)
+	}
+	db.Close()
+
+	if _, err := Restore(ctx, filepath.Join(t.TempDir(), "c.db"), cfg.store(), TakeOver()); err != nil {
+		t.Fatal(err)
+	}
+	db = openApp(t, name)
+	_, err := start(ctx, db, cfg.store(), cfg.options())
+	var ow *OtherWriterError
+	if !errors.As(err, &ow) {
+		t.Fatalf("Start after the takeover: %v, want ErrOtherWriter", err)
+	}
+	if f := ow.Fork; f == nil || !f.Unknown || f.TXID != 0 || f.LowerBound || f.BeforeOldest {
+		t.Fatalf("fork point %v of a disk whose database never held a state of the replica (end %d), want unknown", f, end)
+	}
+	if !strings.Contains(err.Error(), localCaveat) {
+		t.Errorf("the error does not say the database may be before the fork point: %v", err)
 	}
 }
