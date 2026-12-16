@@ -638,6 +638,41 @@ func TestSnapshotTimeUnknownVoid(t *testing.T) {
 	}
 }
 
+// A queued file that can never be named leaves the queue on a database
+// that no longer writes: no version is needed for that, since none named
+// it. The work it held back goes on: the next pass takes a snapshot in
+// its place, and names it.
+func TestVoidLeavesQueueIdle(t *testing.T) {
+	m, snap := queuedSnapshot(t)
+	run(t, m.r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, m.r)
+	m.dumps[m.r.Status().Uploaded] = dump(t, m.name)
+	m.held(func() { delete(m.r.maint.times, snap.Max) })
+	m.maintain()
+	// Idle from here.
+	before := head(t, m.cfg).Version
+	m.clock.Add(time.Minute)
+	m.maintain()
+	m.held(func() {
+		if slices.Contains(m.r.maint.queue, snap) {
+			t.Fatalf("the snapshot of TXID %d, never to be named, stays queued on an idle database", snap.Max)
+		}
+	})
+	for range 3 {
+		m.clock.Add(time.Minute)
+		m.maintain()
+	}
+	if m.namesFile(snap) {
+		t.Fatalf("the snapshot of TXID %d is named", snap.Max)
+	}
+	v := meta(t, m.cfg)
+	snaps := v.Snapshots()
+	if newest := snaps[len(snaps)-1]; newest.Max != v.Head.End.TXID {
+		t.Fatalf("the newest snapshot is of TXID %d, the end at %d (versions %d to %d)", newest.Max, v.Head.End.TXID, before, v.Head.Version)
+	}
+	m.restores(v.Head.End.TXID)
+}
+
 // inStore says which of ks the store of cfg holds.
 func inStore(t *testing.T, cfg config, ks []string) map[string]bool {
 	t.Helper()

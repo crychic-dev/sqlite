@@ -1154,12 +1154,15 @@ func (r *replicator) maintConfirmed(conf headcas.Confirmed) {
 // maintDue says whether a version is due for the work on the replica
 // alone: files of the queue it can name. What is due to come off the lists
 // wakes no version of its own: it goes with the next version written, on a
-// database that changes the one that names the next merge into L1. Under
-// busy.
+// database that changes the one that names the next merge into L1. The
+// files of the queue that can never be named leave it here, with no
+// version: none named them, and a database that does not write would
+// keep them, and the work they hold back, until it does. Under busy.
 func (r *replicator) maintDue() bool {
 	r.wall = r.sched.now()
 	base := r.com.Base()
-	_, _, names, _ := r.maintChange(base, base)
+	_, _, names, void := r.maintChange(base, base)
+	r.voidQueued(void)
 	return names
 }
 
