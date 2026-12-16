@@ -722,6 +722,14 @@ func TestOnce(t *testing.T) {
 	if !Retryable(err) || n.Load() != 1 {
 		t.Errorf("PutObject with Once: sent %d times, %v", n.Load(), err)
 	}
+	n.Store(0)
+	if _, err := c.HeadOnce(context.Background(), "k"); !Retryable(err) || n.Load() != 1 {
+		t.Errorf("HeadOnce: sent %d times, %v", n.Load(), err)
+	}
+	n.Store(0)
+	if _, err := c.Head(context.Background(), "k"); !Retryable(err) || n.Load() != tries {
+		t.Errorf("Head: sent %d times, %v", n.Load(), err)
+	}
 }
 
 // GetObject reads the whole object and its ETag, and refuses one larger

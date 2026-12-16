@@ -632,10 +632,21 @@ type Info struct {
 // ErrNotFound: a HEAD answer has no body to say NoSuchKey, so a missing
 // bucket reads the same.
 func (c *Client) Head(ctx context.Context, key string) (Info, error) {
+	return c.head(ctx, key, false)
+}
+
+// HeadOnce is Head sent one time, never again after an error: for a
+// caller that sends a write once, reads the key after it to tell what
+// became of it, and sends the two again itself.
+func (c *Client) HeadOnce(ctx context.Context, key string) (Info, error) {
+	return c.head(ctx, key, true)
+}
+
+func (c *Client) head(ctx context.Context, key string, once bool) (Info, error) {
 	if err := checkKey(key); err != nil {
 		return Info{}, err
 	}
-	resp, err := c.do(ctx, request{op: "HEAD", method: http.MethodHead, key: key})
+	resp, err := c.do(ctx, request{op: "HEAD", method: http.MethodHead, key: key, once: once})
 	if err != nil {
 		var e *Error
 		if errors.As(err, &e) && e.StatusCode == http.StatusNotFound && e.Code == "" {

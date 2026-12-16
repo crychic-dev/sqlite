@@ -1072,6 +1072,10 @@ func (a *modelAPI) Head(ctx context.Context, key string) (s3.Info, error) {
 	return a.mem.Head(ctx, key)
 }
 
+func (a *modelAPI) HeadOnce(ctx context.Context, key string) (s3.Info, error) {
+	return a.Head(ctx, key)
+}
+
 func (a *modelAPI) List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error] {
 	if a.isDead() {
 		return func(yield func(s3.Object, error) bool) { yield(s3.Object{}, noAnswer("LIST", prefix)) }

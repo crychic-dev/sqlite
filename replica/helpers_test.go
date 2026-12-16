@@ -665,6 +665,13 @@ func (s *countedStore) Head(ctx context.Context, key string) (s3.Info, error) {
 	return s.storeAPI.Head(ctx, key)
 }
 
+func (s *countedStore) HeadOnce(ctx context.Context, key string) (s3.Info, error) {
+	if err, _ := s.fault(ctx, "HEAD", key); err != nil {
+		return s3.Info{}, err
+	}
+	return s.storeAPI.HeadOnce(ctx, key)
+}
+
 func (s *countedStore) Delete(ctx context.Context, key string) error {
 	if err, _ := s.fault(ctx, "DELETE", key); err != nil {
 		return err

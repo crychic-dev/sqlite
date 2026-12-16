@@ -581,6 +581,11 @@ func (s *Store) Head(ctx context.Context, key string) (s3.Info, error) {
 	return s3.Info{Size: int64(len(o.body)), LastModified: o.modified, ETag: o.etag, Metadata: maps.Clone(o.meta)}, nil
 }
 
+// HeadOnce is Head: the store in memory sends no request again.
+func (s *Store) HeadOnce(ctx context.Context, key string) (s3.Info, error) {
+	return s.Head(ctx, key)
+}
+
 // Delete removes the object, if there is one.
 func (s *Store) Delete(ctx context.Context, key string) error {
 	f, err := s.enter(ctx, Request{Op: "DELETE", Key: key})

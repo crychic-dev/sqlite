@@ -117,6 +117,11 @@ func (s *recStore) Head(ctx context.Context, key string) (s3.Info, error) {
 	return s.storeAPI.Head(ctx, key)
 }
 
+func (s *recStore) HeadOnce(ctx context.Context, key string) (s3.Info, error) {
+	s.note("HEAD", key)
+	return s.storeAPI.HeadOnce(ctx, key)
+}
+
 func (s *recStore) GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error) {
 	s.note("GET", key)
 	return s.storeAPI.GetRange(ctx, key, off, n)
@@ -518,12 +523,10 @@ func TestPutLostAnswerSameSeq(t *testing.T) {
 				t.Fatalf("Latest is TXID %d, want %d", got, before+1)
 			}
 			// The PUT whose answer is lost, and the one that fails, are not
-			// counted: one that landed is not sent again. A client of S3
-			// sends a PUT with no answer again by itself, and gets 412.
+			// counted. Each goes once to the store, and the HEAD after it
+			// tells: one that landed is not sent again, and one that failed
+			// goes once more.
 			want := map[bool]int64{true: 0, false: 1}[landed]
-			if landed && cfg.mem == nil {
-				want = 1
-			}
 			if puts.Load() != want {
 				t.Fatalf("%d more PUTs of the log, want %d", puts.Load(), want)
 			}

@@ -185,9 +185,15 @@ func TestOutage(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	// The retries back off: a second, two, four. Each try is a PUT and the
-	// HEAD that asks whether it landed.
-	if requests > 16 {
+	// The retries back off: a second, two, four. In 3s that is the first
+	// try that fails and those 1s and 3s after it. Each is one PUT and the
+	// HEAD that asks whether it landed, which the client of S3 sends once.
+	// Go's HTTP transport sends a HEAD again by itself when the connection
+	// it reused closes, as the store that answers nothing does in its
+	// second half (1.5s on), and at most one of the 3 tries falls in it:
+	// 2+2+3. One more is a request under way as the store went down, the
+	// check read of the last PUT that went through.
+	if requests > 8 {
 		t.Fatalf("%d requests in 3s of a store that is down", requests)
 	}
 	if stops.Load() == 0 {
@@ -480,12 +486,8 @@ func TestCloseStagingStopped(t *testing.T) {
 func TestCloseStagingStoppedFails(t *testing.T) {
 	cfg, cnt, r, name := stopStaging(t, testConfig(t))
 	// The first PUT of Close fails, and the HEAD that would tell whether
-	// it landed, with the tries the client of S3 makes again.
-	if cfg.mem != nil {
-		cnt.fail.Store(2)
-	} else {
-		cnt.fail.Store(6)
-	}
+	// it landed: each is sent once.
+	cnt.fail.Store(2)
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
 	}
@@ -502,11 +504,8 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 // uploaded.
 func TestStartReplacedFileStagingStopped(t *testing.T) {
 	cfg, cnt, r, name := stopStaging(t, testConfig(t))
-	if cfg.mem != nil {
-		cnt.fail.Store(2)
-	} else {
-		cnt.fail.Store(6)
-	}
+	// The first PUT of Close fails, and the HEAD after it.
+	cnt.fail.Store(2)
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
 	}

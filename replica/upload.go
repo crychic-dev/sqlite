@@ -614,17 +614,20 @@ const sendTries = 3
 // there after a send with no outcome gets the same bytes again after a
 // wait. When the HEAD fails, or the key stays empty, the outcome is still
 // not known: send gives the error, and the next round sends again. A
-// refused send made nothing, and goes again in the next round.
+// refused send made nothing, and goes again in the next round. The client
+// of the store sends the PUT and the HEAD once each (Once): send is what
+// sends them again, a HEAD between two PUTs, and waits before a PUT after
+// a 429.
 func (r *replicator) send(ctx context.Context) error {
 	s := r.sending
 	key := r.com.Layout().Log(s.seq)
 	sum := [sha256.Size]byte(s.sum)
 	digest := hex.EncodeToString(sum[:])
-	opt := s3.PutOptions{IfNoneMatch: true, SHA256: &sum, Metadata: map[string]string{metaSHA256: digest}}
+	opt := s3.PutOptions{IfNoneMatch: true, Once: true, SHA256: &sum, Metadata: map[string]string{metaSHA256: digest}}
 	for try := 1; ; try++ {
 		err := r.sendOnce(ctx, key, s, opt)
 		var se *s3.Error
-		// A multipart upload whose completion lost its answer, sent again.
+		// A multipart upload the store no longer knows as it completes it.
 		lost := errors.As(err, &se) && se.StatusCode == http.StatusNotFound && se.Code == "NoSuchUpload"
 		switch {
 		case err == nil:
@@ -642,7 +645,7 @@ func (r *replicator) send(ctx context.Context) error {
 		default:
 			return err
 		}
-		info, herr := r.client.Head(ctx, key)
+		info, herr := r.client.HeadOnce(ctx, key)
 		switch {
 		case herr == nil && info.Metadata[metaSHA256] == digest:
 			r.made, r.sending = &s.tailObject, nil

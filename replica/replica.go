@@ -112,6 +112,7 @@ type storeAPI interface {
 	GetObject(ctx context.Context, key string, limit int64) (body []byte, etag string, err error)
 	Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, error)
 	Head(ctx context.Context, key string) (s3.Info, error)
+	HeadOnce(ctx context.Context, key string) (s3.Info, error)
 	List(ctx context.Context, prefix, startAfter string) iter.Seq2[s3.Object, error]
 	Delete(ctx context.Context, key string) error
 	GetObjectIfNoneMatch(ctx context.Context, key, etag string, limit int64) (body []byte, newETag string, modified bool, err error)
