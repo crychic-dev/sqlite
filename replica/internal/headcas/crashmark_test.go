@@ -43,7 +43,7 @@ func TestStartCrashAfterFenceMark(t *testing.T) {
 		if span != (history.Span{From: epoch, To: h.Epoch}) {
 			t.Fatalf("end %d: start mark %+v at the end, want from epoch %d to %d (marks %+v, runs %+v)", end, span, epoch, h.Epoch, h.Marks, h.Runs)
 		}
-		f, err := ForkOf(h, epoch, end, nil)
+		f, err := ForkOf(h, epoch, end)
 		if err != nil || f.LowerBound || f.TXID != end {
 			t.Fatalf("end %d: fork of epoch %d: %v %v, want TXID %d exactly", end, epoch, f, err, end)
 		}

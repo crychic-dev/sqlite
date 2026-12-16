@@ -131,7 +131,7 @@ func (f ForkPoint) String() string {
 const forkCaveat = "the database of this machine may be before it, after a power loss under synchronous=NORMAL, a failed sync or a database put in its place, and a diff of it against the replica may hold changes backward: do not write such a diff back as it is"
 
 func forkPoint(f headcas.Fork) ForkPoint {
-	return ForkPoint{TXID: f.TXID, LowerBound: f.LowerBound, BeforeOldest: f.BeforeOldest, Oldest: f.Oldest}
+	return ForkPoint{TXID: f.TXID, LowerBound: f.LowerBound, BeforeOldest: f.BeforeOldest, Oldest: f.Oldest, Unknown: f.Unknown}
 }
 
 // An OtherWriterError is the error of Start and Restore when another

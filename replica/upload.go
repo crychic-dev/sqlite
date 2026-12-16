@@ -310,7 +310,7 @@ func (r *replicator) check(ctx context.Context) error {
 	r.made = nil
 	r.tail = append(r.tail, o)
 	r.last = history.Point{Seq: o.seq, TXID: o.Header.MinTXID, State: o.Post, Time: o.Header.Time}
-	r.com.Counted(r.last.TXID)
+	r.com.HeldAt(r.last.TXID)
 	r.maint.times[r.last.TXID] = o.Header.Time
 	if err := r.c.Count(capture.Counted{TXID: r.last.TXID, SHA256: o.sum, Size: o.Size}); err != nil {
 		r.report(err)
@@ -848,9 +848,7 @@ func (r *replicator) takenOverAt(ctx context.Context, key string) error {
 	if derr != nil {
 		return err
 	}
-	// The writes of the head sent and not settled are the commit path's,
-	// not read here: without them the fork is at worst a lower bound.
-	f, ferr := headcas.ForkOf(h, r.com.Epoch(), r.countedEnd(), nil)
+	f, ferr := r.com.Fork(h)
 	if ferr != nil {
 		return fmt.Errorf("%w, and the fork point: %w", err, ferr)
 	}

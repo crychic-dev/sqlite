@@ -591,9 +591,11 @@ func (s *starter) created(etag string) (*Started, []byte, string, error) {
 	// as its own by.
 	h := c.pending[0].meta.Head
 	c.st.URL, c.st.Replica, c.st.Creating = c.cfg.URL, h.Replica, nil
+	// The database held the first state of the new replica: the local
+	// point of a fork.
+	c.st.End = h.End.TXID
 	c.confirm(0, etag)
 	s.out.Confirmed = true
-	c.st.Epoch, c.st.End = 1, h.End.TXID
 	c.st.Base, c.st.Attempts = &Base{Version: 1, SHA256: sha256.Sum256(c.baseRaw), Owned: true}, nil
 	if err := SaveState(c.cfg.StateFile, c.st); err != nil {
 		return nil, nil, "", err
@@ -728,9 +730,11 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		c.st.URL, c.st.Replica, c.st.Epoch, c.st.End = c.cfg.URL, h.Replica, 0, 0
 	} else if landed {
 		// The head is a write a process of this disk sent: confirmed now,
-		// and the state file gets its end with the next write. It settles
-		// every write over the base before it (design 4.5).
-		c.st.Epoch, c.st.End = h.Epoch, h.End.TXID
+		// and the state file gets its epoch with the next write. It settles
+		// every write over the base before it (design 4.5). The local
+		// point stays the one recorded: a takeover names the objects of
+		// the writer before.
+		c.st.Epoch = h.Epoch
 		c.st.Attempts = nil
 	}
 	if landed {

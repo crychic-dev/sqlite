@@ -33,11 +33,6 @@ func st(t uint64) lsr.State {
 	return lsr.State{Sum: lsr.Hash{Hi: 7, Lo: t}, Pages: uint32(t%50) + 1, PageSize: 4096}
 }
 
-// elsewhere is a made up state no TXID of the replica is in.
-func elsewhere(t uint64) lsr.State {
-	return lsr.State{Sum: lsr.Hash{Hi: 9, Lo: t}, Pages: 1, PageSize: 4096}
-}
-
 // env is a store, a clock, and the disks of machines.
 type env struct {
 	t     *testing.T
@@ -166,6 +161,11 @@ func (e *env) startWith(cfg Config, l Local, opt Options) (*Started, error) {
 	s, err := Start(context.Background(), cfg, l, opt, e.create)
 	if err == nil && s.Committer != nil {
 		e.noteConfirmed(s.Committer.baseRaw)
+		// As the replicator: the database went on from the end of the
+		// head, or a fill copied it in.
+		if s.Mode == Resume || s.Mode == Fill {
+			s.Committer.HeldAt(s.Committer.Base().Head.End.TXID)
+		}
 	}
 	return s, err
 }
@@ -226,6 +226,14 @@ func stConfirmed(end uint64) func(uint64) (lsr.State, bool) {
 // write writes the version that appends up to end, and notes it when
 // confirmed.
 func (e *env) write(c *Committer, end uint64) (Confirmed, error) {
+	// As the replicator: the objects a version appends counted before it.
+	c.HeldAt(end)
+	return e.writeUncounted(c, end)
+}
+
+// writeUncounted is write for a twin whose objects are not counted: the
+// keys of their sequence numbers hold the objects of the other twin.
+func (e *env) writeUncounted(c *Committer, end uint64) (Confirmed, error) {
 	got, err := c.Write(context.Background(), appended(c, end))
 	if err == nil {
 		e.noteConfirmed(c.baseRaw)

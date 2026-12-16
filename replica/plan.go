@@ -148,7 +148,7 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	if err != nil {
 		return capture.Plan{}, publicErr(err, r.name, r.store.URL)
 	}
-	r.com, r.newReplica = started.Committer, started.NewReplica
+	r.com, r.newReplica, r.startMode = started.Committer, started.NewReplica, started.Mode
 	base := r.com.Base()
 	r.setHead(base)
 	r.last = base.Head.End

@@ -271,6 +271,8 @@ type replicator struct {
 	dropFill   bool            // the mark of a copy into the database is done with once start succeeds
 	verdict    startVerdict    // what the start does with the database and its staging folder
 	newReplica *headcas.NewReplica
+	// startMode is how the start went on (headcas.Started.Mode).
+	startMode headcas.Mode
 
 	// asideAtStart is the folder a takeover moved staged files into before
 	// its head one, for the error of a start that fails after it.
@@ -700,6 +702,12 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 		if err := capture.DropFill(r.name); err != nil {
 			return fail(err)
 		}
+	}
+	// The database went on from the end of the head, or a fill copied it
+	// in, unless capture made a full copy of it instead: the local point
+	// of a fork. A full copy moves it once it counts.
+	if (r.startMode == headcas.Resume || r.startMode == headcas.Fill) && r.c.FullCopies() == 0 {
+		r.com.HeldAt(r.last.TXID)
 	}
 	// sqlite.Stats reports Status while the file is attached.
 	if err := replhook.SetStats(r.name, r.stats); err != nil {
