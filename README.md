@@ -47,21 +47,21 @@ The pure Go drivers paid for that in speed. modernc translates SQLite's C into G
 Time per operation, lower is better, the median of 6 runs. The best of a row is in bold when its 95% confidence interval overlaps no other driver's. WAL, `synchronous=NORMAL`, the same settings checked on every driver.
 
 <!-- bench:readme-linux-amd64 -->
-**linux/amd64** (AMD EPYC 7B13, Go 1.27.4, commit `3c2a8c7`):
+**linux/amd64** (AMD EPYC 7B13, Go 1.27.4, commit `e6b1daf`):
 
 | Workload | liustack/sqlite | [mattn](https://github.com/mattn/go-sqlite3) (cgo) | [modernc](https://gitlab.com/cznic/sqlite) | [ncruces](https://github.com/ncruces/go-sqlite3) |
 | :-- | --: | --: | --: | --: |
-| Insert one row | 23.1 µs | **22.8 µs** | 25.9 µs | 23.8 µs |
-| Insert 1000 rows in a transaction | **1.45 ms** | 1.60 ms | 2.15 ms | 1.81 ms |
-| Read one row by key | **3.77 µs** | 7.30 µs | 9.21 µs | 7.00 µs |
-| Read 100k rows | **33.1 ms** | 77.2 ms | 74.1 ms | 54.1 ms |
-| Join and group | 2.81 ms | 2.83 ms | 4.83 ms | 4.74 ms |
-| Find a user with 400 comments | **460 µs** | 862 µs | 1.09 ms | 817 µs |
-| Read 100 rows of 200 KB text | 8.91 ms | 8.16 ms | 9.05 ms | 9.04 ms |
-| Read by key, 4 threads | **1.68 µs** | 2.54 µs | 3.82 µs | 2.63 µs |
-| Insert, 8 goroutines at once | **10.5 µs** | 21.4 µs | 26.2 µs | 23.6 µs |
-| Insert, 64 goroutines at once | **3.57 µs** | 22.4 µs | 30.3 µs | 28.8 µs |
-| Insert, 64 goroutines, `synchronous=FULL` | **26.3 µs** | 4.33 ms | 6.44 ms | 1.33 ms |
+| Insert one row | 23.0 µs | 22.8 µs | 25.9 µs | 23.5 µs |
+| Insert 1000 rows in a transaction | **1.40 ms** | 1.59 ms | 2.12 ms | 1.81 ms |
+| Read one row by key | **3.78 µs** | 7.32 µs | 9.39 µs | 7.03 µs |
+| Read 100k rows | **34.5 ms** | 80.3 ms | 80.2 ms | 54.0 ms |
+| Join and group | 2.84 ms | 2.82 ms | 4.90 ms | 4.71 ms |
+| Find a user with 400 comments | **480 µs** | 869 µs | 1.10 ms | 820 µs |
+| Read 100 rows of 200 KB text | 9.00 ms | **8.02 ms** | 9.16 ms | 9.10 ms |
+| Read by key, 4 threads | **1.32 µs** | 2.05 µs | 3.61 µs | 2.10 µs |
+| Insert, 8 goroutines at once | **9.93 µs** | 21.8 µs | 25.3 µs | 23.1 µs |
+| Insert, 64 goroutines at once | **3.33 µs** | 22.3 µs | 29.7 µs | 27.7 µs |
+| Insert, 64 goroutines, `synchronous=FULL` | **26.9 µs** | 3.99 ms | 9.44 ms | 1.35 ms |
 <!-- /bench:readme-linux-amd64 -->
 
 <!-- bench:readme-darwin-arm64 -->
@@ -84,21 +84,21 @@ Time per operation, lower is better, the median of 6 runs. The best of a row is 
 Against SQLite in C on the same machine: SQLite(C) is a C program calling SQLite itself, liustack/sqlite(direct) calls the driver without `database/sql`, and the two `database/sql` columns read and write as a program would. Many writers at once go faster because the driver merges their commits into one.
 
 <!-- bench:readme-through-linux-amd64 -->
-**linux/amd64** (AMD EPYC 7B13, Go 1.27.4, commit `3c2a8c7`):
+**linux/amd64** (AMD EPYC 7B13, Go 1.27.4, commit `e6b1daf`):
 
 **Throughput.** Reads or writes done per second by all threads together, on a file of 100k rows in WAL mode, higher is better:
 
 | Benchmark | SQLite(C) | liustack/sqlite(direct) | liustack/sqlite(database/sql) | mattn(database/sql) |
 | :-- | --: | --: | --: | --: |
-| 1 thread, each reads one row by key | 195k reads/s ±1% | **381k reads/s** ±3% | 290k reads/s ±2% | 104k reads/s ±2% |
-| 8 threads, each reads one row by key | 1177k reads/s ±6% | **1310k reads/s** ±5% | 1006k reads/s ±4% | 447k reads/s ±6% |
-| 64 threads, each reads one row by key | 1072k reads/s ±6% | **1327k reads/s** ±4% | 945k reads/s ±4% | 438k reads/s ±7% |
-| 1 thread, each reads one row by key, whole file in cache | 245k reads/s ±2% | **763k reads/s** ±6% | 487k reads/s ±6% | 117k reads/s ±3% |
-| 8 threads, each reads one row by key, whole file in cache | 1526k reads/s ±13% | **2463k reads/s** ±5% | 1501k reads/s ±7% | 466k reads/s ±9% |
-| 64 threads, each reads one row by key, whole file in cache | 1351k reads/s ±9% | **2153k reads/s** ±4% | 1286k reads/s ±5% | 328k reads/s ±6% |
-| 8 threads read as above while 8 others write | 1008k reads/s ±8% | 1015k reads/s ±7% | 657k reads/s ±3% | 167k reads/s ±2% |
-| 8 threads, each inserts one row, while 8 others read | 2399 writes/s ±25% | 19134 writes/s ±23% | **27809 writes/s** ±8% | 15404 writes/s ±5% |
-| 64 threads, each inserts one row, `synchronous=FULL` | 863 writes/s ±3% | 59579 writes/s ±2% | 58820 writes/s ±4% | 886 writes/s ±7% |
+| 1 thread, each reads one row by key | 194k reads/s ±1% | **389k reads/s** ±1% | 298k reads/s ±1% | 107k reads/s ±1% |
+| 8 threads, each reads one row by key | 1294k reads/s ±11% | 1341k reads/s ±5% | 1060k reads/s ±10% | 492k reads/s ±8% |
+| 64 threads, each reads one row by key | 1117k reads/s ±10% | **1368k reads/s** ±6% | 980k reads/s ±4% | 495k reads/s ±7% |
+| 1 thread, each reads one row by key, whole file in cache | 246k reads/s ±2% | **828k reads/s** ±4% | 523k reads/s ±3% | 122k reads/s ±1% |
+| 8 threads, each reads one row by key, whole file in cache | 1776k reads/s ±1% | **2536k reads/s** ±6% | 1463k reads/s ±15% | 530k reads/s ±7% |
+| 64 threads, each reads one row by key, whole file in cache | 1496k reads/s ±10% | **2239k reads/s** ±8% | 1431k reads/s ±12% | 370k reads/s ±5% |
+| 8 threads read as above while 8 others write | 1243k reads/s ±11% | 1135k reads/s ±8% | 714k reads/s ±10% | 176k reads/s ±4% |
+| 8 threads, each inserts one row, while 8 others read | 2290 writes/s ±23% | 16661 writes/s ±10% | **29007 writes/s** ±10% | 16224 writes/s ±6% |
+| 64 threads, each inserts one row, `synchronous=FULL` | 886 writes/s ±6% | 59754 writes/s ±2% | 59569 writes/s ±3% | 905 writes/s ±8% |
 
 <!-- /bench:readme-through-linux-amd64 -->
 
@@ -146,17 +146,17 @@ The driver puts the file in WAL mode, where readers and the writer do not wait f
 When it can still come, and what to do then: [database is locked](docs/database-is-locked.md).
 
 <!-- bench:readme-contention-linux-amd64 -->
-**linux/amd64** (AMD EPYC 7B13, Go 1.27.4, commit `3c2a8c7`):
+**linux/amd64** (AMD EPYC 7B13, Go 1.27.4, commit `e6b1daf`):
 
 **The slowest write** (a transaction, or an autocommit statement), and how many writes got `database is locked`, in 30 s of each:
 
 | Workload | liustack/sqlite | [mattn](https://github.com/mattn/go-sqlite3) (cgo) | [modernc](https://gitlab.com/cznic/sqlite) | [ncruces](https://github.com/ncruces/go-sqlite3) |
 | :-- | --: | --: | --: | --: |
-| Insert one row, 64 goroutines at once | 20.8 ms | 4.13 s | 2.83 s | 91.4 ms |
-| Transactions, 64 goroutines, `_txlock=immediate` | 18.8 ms | 4.83 s | 4.53 s | 157 ms |
-| Transactions, 64 goroutines, immediate, 2 ms of work in each | 163 ms | 5.01 s, 80 locked | 5.01 s, 132 locked | 1.79 s |
-| Transactions, 64 goroutines, immediate, `synchronous=FULL` | 93.9 ms | 5.01 s, 251 locked | 5.01 s, 235 locked | 3.49 s |
-| Transactions, 256 goroutines, immediate, 1 ms of work in each | 321 ms | 5.01 s, 254 locked | 5.01 s, 208 locked | 4.14 s, 1 locked |
+| Insert one row, 64 goroutines at once | 12.9 ms | 4.87 s | 2.93 s | 86.0 ms |
+| Transactions, 64 goroutines, `_txlock=immediate` | 19.0 ms | 4.83 s | 4.03 s | 152 ms |
+| Transactions, 64 goroutines, immediate, 2 ms of work in each | 157 ms | 5.01 s, 74 locked | 5.02 s, 29 locked | 1.90 s |
+| Transactions, 64 goroutines, immediate, `synchronous=FULL` | 93.9 ms | 5.01 s, 243 locked | 5.01 s, 259 locked | 4.30 s |
+| Transactions, 256 goroutines, immediate, 1 ms of work in each | 313 ms | 5.01 s, 245 locked | 5.08 s, 213 locked | 4.35 s |
 
 <!-- /bench:readme-contention-linux-amd64 -->
 
