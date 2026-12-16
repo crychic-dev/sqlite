@@ -872,7 +872,14 @@ func TestFenceDeletedWithFloor(t *testing.T) {
 	if !inStore(t, m.cfg, []string{key})[key] {
 		t.Fatalf("the fence %s is gone as the floor passes it", key)
 	}
-	for range 33 {
+	for range 27 {
+		m.commit(i, 20*time.Second)
+		i++
+	}
+	if !inStore(t, m.cfg, []string{key})[key] {
+		t.Fatalf("the fence %s is gone 9 minutes after the floor passed it", key)
+	}
+	for range 6 {
 		m.commit(i, 20*time.Second)
 		i++
 	}
