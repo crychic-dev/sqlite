@@ -104,7 +104,7 @@ Storage comes on top. R2 keeps 10 GB free, S3 bills about $0.023 per GB a month,
 The table above is the usual most for small writes, not a hard limit. These cost more:
 
 - A WAL that grows by more than about 16 MB between two uploads: each 16 MB is an upload of its own.
-- A change of more than 64 MiB: it goes up in parts, three requests or more.
+- A change of more than 64 MiB: it goes up in parts, four requests or more.
 - Calls of `replica.Sync`: each one that finds new commits uploads them at once, an upload of its own.
 - Merges that cannot use the files still on the disk, after a restart for example: they download each upload once more, a read for each upload. With the default that is up to about 5.2 million reads a month in all, still free on R2 and about $1 more on S3.
 - Other databases or other use of R2 in the same account: the free requests of R2 are for the account, not for one bucket.

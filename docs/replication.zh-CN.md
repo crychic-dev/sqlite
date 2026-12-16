@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrNeedsRestore、ErrTakenOver、ErrHeadMissing、ErrBroken 或 ErrStopped
   - 看坏发布之前的数据，把库退回到更早的状态，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 910d34f4ca75
+translatedFrom: 3cce95c7f33c
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -104,7 +104,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 上表是小写入通常最多的花费，不是硬上限。下面这些会更贵：
 
 - 两次上传之间 WAL 长了超过约 16 MB：每 16 MB 单独算一次上传。
-- 一次改动超过 64 MiB：分块上传，要三个或更多请求。
+- 一次改动超过 64 MiB：分块上传，要四个或更多请求。
 - 调用 `replica.Sync`：每次调用遇到新的提交，就马上把它们传上去，单独算一次上传。
 - 合并用不上还在盘上的文件时，比如重启之后：每次上传要再下载一遍，每次上传多一次读。按默认设置，每月一共最多约 520 万次读，在 R2 上仍然免费，在 S3 上多约 1 美元。
 - 同一个账户里还有别的库，或者 R2 的别的用途：R2 的免费请求按账户算，不按桶算。
