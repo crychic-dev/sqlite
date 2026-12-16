@@ -24,6 +24,7 @@ import (
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/s3"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
 )
 
 // The head names what maintenance makes by a delta over the manifest it
@@ -529,4 +530,108 @@ func TestMergeLocalDamaged(t *testing.T) {
 	}
 	m.restores(txid)
 	sameAs(t, m.cfg, m.name)
+}
+
+// queuedSnapshot takes a snapshot of a TXID staged and not uploaded yet,
+// as the hourly one comes due, and gives the maintained database and the
+// snapshot, which waits in the queue for a version that holds its TXID:
+// the store refuses the uploads of the pass that took it.
+func queuedSnapshot(t *testing.T) (*maintained, history.File) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("refuses requests in the store in memory")
+	}
+	cfg.Retention = time.Hour
+	var refuse atomic.Bool
+	cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
+		if refuse.Load() && q.Op == "PUT" && strings.Contains(q.Key, "/log/") {
+			return s3mem.Fault{Action: s3mem.Fail, Status: 503}
+		}
+		return s3mem.Fault{}
+	})
+	m := newMaintained(t, cfg)
+	for i := range 11 {
+		m.commit(i, 5*time.Minute)
+	}
+	m.clock.Add(4*time.Minute + 30*time.Second)
+	m.commit(11, 10*time.Second)
+	run(t, m.r.db, "INSERT INTO t VALUES (1)")
+	if err := m.r.c.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	txid := m.r.c.Durable()
+	m.dumps[txid] = dump(t, m.name)
+	m.clock.Add(40 * time.Second)
+	refuse.Store(true)
+	if _, err := m.r.maintain(context.Background()); err == nil {
+		t.Fatal("the pass went through with its uploads refused")
+	}
+	refuse.Store(false)
+	var snap history.File
+	m.held(func() {
+		for _, f := range m.r.maint.queue {
+			if f.Level == history.Snapshot {
+				snap = f
+			}
+		}
+	})
+	if snap.Max != txid {
+		t.Fatalf("the snapshot queued is of TXID %d, want %d", snap.Max, txid)
+	}
+	return m, snap
+}
+
+// held runs f under busy.
+func (m *maintained) held(f func()) {
+	m.t.Helper()
+	if err := m.r.held(context.Background(), func() error { f(); return nil }); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+// named says whether the head of m names the file f.
+func (m *maintained) namesFile(f history.File) bool {
+	return slices.ContainsFunc(meta(m.t, m.cfg).Files(), func(g history.File) bool { return g.Key() == f.Key() })
+}
+
+// A snapshot read before Damaged gave its TXIDs out again is of the
+// numbering before: it is never named, whatever it compares with, and the
+// next one is.
+func TestSnapshotVoidAfterRenumber(t *testing.T) {
+	m, snap := queuedSnapshot(t)
+	m.held(func() { m.r.maint.numbering[snap.Key()]-- })
+	m.commit(12, time.Minute)
+	m.commit(13, time.Minute)
+	if m.namesFile(snap) {
+		t.Fatalf("the snapshot of TXID %d of another numbering is named", snap.Max)
+	}
+	m.held(func() {
+		if slices.Contains(m.r.maint.queue, snap) {
+			t.Fatal("the snapshot of another numbering stays queued")
+		}
+	})
+	// The same, of this numbering, is named.
+	m, snap = queuedSnapshot(t)
+	m.commit(12, time.Minute)
+	if !m.namesFile(snap) {
+		t.Fatalf("the snapshot of TXID %d is not named", snap.Max)
+	}
+	m.restores(snap.Max)
+}
+
+// A snapshot whose TXID has no time this run knows, nor the end of the
+// head or the tail, may not be of the time the history has there: it is
+// never named.
+func TestSnapshotTimeUnknownVoid(t *testing.T) {
+	m, snap := queuedSnapshot(t)
+	run(t, m.r.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, m.r)
+	m.held(func() { delete(m.r.maint.times, snap.Max) })
+	m.maintain()
+	if end := head(t, m.cfg).End.TXID; end <= snap.Max {
+		t.Fatalf("the head ends at %d, the snapshot is of %d", end, snap.Max)
+	}
+	if m.namesFile(snap) {
+		t.Fatalf("the snapshot of TXID %d, whose time is not known, is named", snap.Max)
+	}
 }

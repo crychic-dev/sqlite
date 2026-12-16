@@ -129,7 +129,7 @@ func TestSnapshotBesideLongStep(t *testing.T) {
 	}
 	snapped := make(chan error, 1)
 	go func() {
-		_, _, err := c.Snapshot(context.Background())
+		_, err := c.Snapshot(context.Background())
 		snapped <- err
 	}()
 	// The Snapshot waits for the write lock, then a step holds the capturer.

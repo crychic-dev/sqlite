@@ -437,6 +437,8 @@ type Capturer struct {
 	// numbering is the times Damaged gave the TXIDs after a damaged file
 	// out again (CutError.Generation).
 	numbering int
+	// numberingNow is numbering, for Numbering.
+	numberingNow atomic.Int64
 	// ends is where each TXID staged from the WAL generation endsGen
 	// ends in it, in order, so that a cut tells which commits it took. A
 	// generation holds at most a few thousand commits unless a read keeps
@@ -2864,6 +2866,10 @@ func (c *Capturer) setDurable(txid uint64) {
 	}
 }
 
+// Numbering is how many times Damaged gave the TXIDs after a damaged file
+// out again: a TXID of another numbering may be of another state.
+func (c *Capturer) Numbering() int { return int(c.numberingNow.Load()) }
+
 // Durable is the last TXID staged whose name is synced: a crash keeps the
 // files up to it.
 func (c *Capturer) Durable() uint64 { return c.durable.Load() }
@@ -3343,6 +3349,7 @@ func (c *Capturer) damaged(at Point, why error) error {
 			cut.To = Point{TXID: at.TXID, Time: at.Time}
 		}
 		c.numbering++
+		c.numberingNow.Store(int64(c.numbering))
 	})
 	return errors.Join(err, syncErr)
 }

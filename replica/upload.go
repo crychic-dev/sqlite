@@ -311,6 +311,7 @@ func (r *replicator) check(ctx context.Context) error {
 	r.tail = append(r.tail, o)
 	r.last = history.Point{Seq: o.seq, TXID: o.Header.MinTXID, State: o.Post, Time: o.Header.Time}
 	r.com.Counted(r.last.TXID)
+	r.maint.times[r.last.TXID] = o.Header.Time
 	if err := r.c.Count(capture.Counted{TXID: r.last.TXID, SHA256: o.sum, Size: o.Size}); err != nil {
 		r.report(err)
 	}

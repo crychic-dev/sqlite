@@ -624,7 +624,8 @@ func errWrittenBefore(name string) error {
 func (n *node) newReplicator() *replicator {
 	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
 		done: make(chan struct{}), busy: make(chan struct{}, 1), confirmedL0s: map[uint64]confirmedL0{},
-		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{})}
+		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{}),
+		maint: maintenance{numbering: map[history.Key]int{}, times: map[uint64]int64{}}}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
 	}

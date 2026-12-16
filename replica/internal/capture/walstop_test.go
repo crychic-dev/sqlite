@@ -75,7 +75,7 @@ func TestWALStopped(t *testing.T) {
 	run(t, db, "INSERT INTO t VALUES (2)")
 	step(t, c)
 	// The connection of snapshots stays open after one.
-	if _, _, err := c.Snapshot(ctx); err != nil {
+	if _, err := c.Snapshot(ctx); err != nil {
 		t.Fatal(err)
 	}
 	copies, last := c.FullCopies(), c.TXID()

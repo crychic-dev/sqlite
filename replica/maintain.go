@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,8 +80,15 @@ const maxMergeInputs = 256
 // maintenance is what the work on the replica keeps, under busy.
 type maintenance struct {
 	// queue is the files uploaded and not named yet, which the next
-	// version names when it can.
-	queue []history.File
+	// version names when it can, and numbering the numbering of the TXIDs
+	// (capture.Capturer.Numbering) each snapshot among them was read in.
+	queue     []history.File
+	numbering map[history.Key]int
+	// times is when each TXID this run counted was staged, for the
+	// snapshots to compare with, from pinned on while a snapshot is read
+	// (pinned 0 for none).
+	times  map[uint64]int64
+	pinned uint64
 	// built is the manifest of the last version with maintenance not
 	// confirmed, for the next try of the same lists.
 	built *builtManifest
@@ -254,10 +262,15 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 		errs = append(errs, r.sweepOrphans(ctx, now))
 	}
 	if v.queued == 0 && !v.off {
-		files, err := r.make(ctx, v.base, now)
+		files, numbering, err := r.make(ctx, v.base, now)
 		if len(files) > 0 {
 			errs = append(errs, r.held(ctx, func() error {
 				r.maint.queue = append(r.maint.queue, files...)
+				for _, f := range files {
+					if f.Level == history.Snapshot {
+						r.maint.numbering[f.Key()] = numbering
+					}
+				}
 				return nil
 			}))
 		}
@@ -289,25 +302,25 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 // before the failure, so that a merge the store keeps refusing does not
 // hold back the snapshots. With nothing up, the store may be down, and
 // the snapshot, a read of the whole database, waits for the next pass.
-func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time) ([]history.File, error) {
+func (r *replicator) make(ctx context.Context, base history.Meta, now time.Time) (_ []history.File, numbering int, _ error) {
 	var out []history.File
 	if err := r.cleanMerged(base); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	mergeErr := r.mergesDue(ctx, base, now, &out)
 	if mergeErr != nil && len(out) == 0 {
-		return out, mergeErr
+		return out, 0, mergeErr
 	}
 	if due, ok := r.snapshotDue(base); ok && !now.Before(due) {
-		f, err := r.snapshot(ctx, base)
+		f, n, err := r.snapshot(ctx, base)
 		if err != nil {
-			return out, errors.Join(mergeErr, err)
+			return out, 0, errors.Join(mergeErr, err)
 		}
 		if f.Max > 0 {
-			out = append(out, f)
+			out, numbering = append(out, f), n
 		}
 	}
-	return out, mergeErr
+	return out, numbering, mergeErr
 }
 
 // mergesDue runs the merges due at now on base, adding each file it
@@ -693,39 +706,93 @@ func (r *replicator) download(ctx context.Context, key, name string) (history.Di
 // snapshot takes a snapshot of the database and uploads it, when it holds
 // more than the newest snapshot base names: the full file of TXIDs 1 to
 // the last staged, read from the database. It is not named yet. A zero
-// File is no snapshot.
-func (r *replicator) snapshot(ctx context.Context, base history.Meta) (history.File, error) {
-	name, txid, err := r.c.Snapshot(ctx)
-	if err != nil {
-		return history.File{}, err
+// File is no snapshot. It gives the numbering of the TXIDs it was read in.
+// While it reads, the times of the TXIDs from the last one counted on
+// stay (snapshotIn).
+func (r *replicator) snapshot(ctx context.Context, base history.Meta) (history.File, int, error) {
+	if err := r.held(ctx, func() error { r.maint.pinned = r.last.TXID; return nil }); err != nil {
+		return history.File{}, 0, err
 	}
+	defer r.held(context.WithoutCancel(ctx), func() error { r.maint.pinned = 0; return nil })
+	snap, err := r.c.Snapshot(ctx)
+	if err != nil {
+		return history.File{}, 0, err
+	}
+	name, txid := snap.Name, snap.TXID
 	defer os.Remove(name)
 	snaps := base.Snapshots()
 	if txid <= snaps[len(snaps)-1].Max {
-		return history.File{}, nil
+		return history.File{}, 0, nil
 	}
 	f, err := os.Open(name)
 	if err != nil {
-		return history.File{}, err
+		return history.File{}, 0, err
 	}
 	st, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return history.File{}, err
+		return history.File{}, 0, err
 	}
 	h, post, err := lsr.ReadEnds(f, st.Size())
 	f.Close()
 	if err != nil {
-		return history.File{}, err
+		return history.File{}, 0, err
 	}
 	layout, epoch := r.com.Layout(), r.com.Epoch()
 	n := r.n.Add(1)
 	digest, err := r.putFile(ctx, layout.File(epoch, history.Snapshot, 1, txid, n), capture.StagedFile{Header: h, Post: post, Size: st.Size(), Name: name})
 	if err != nil {
-		return history.File{}, err
+		return history.File{}, 0, err
 	}
 	return history.File{Epoch: epoch, Level: history.Snapshot, Min: 1, Max: txid, N: n, Full: true, Pre: h.Pre, Post: post,
-		Time: h.Time, Made: r.sched.now().UnixMilli(), Size: st.Size(), SHA256: digest}, nil
+		Time: h.Time, Made: r.sched.now().UnixMilli(), Size: st.Size(), SHA256: digest}, snap.Numbering, nil
+}
+
+// snapshotIn is how the queued snapshot f compares with the history of
+// base at its TXID: the numbering it was read in against the one now, and
+// its state and time against those of the history there. The time is the
+// one this run staged the TXID at, else the end of base or an object of
+// the tail: unknown elsewhere. Under busy.
+func (r *replicator) snapshotIn(base history.Meta, f history.File, stateAt func(uint64) (lsr.State, bool)) history.SnapshotIn {
+	n, ok := r.maint.numbering[f.Key()]
+	in := history.SnapshotIn{SameGeneration: ok && n == r.c.Numbering(), Compared: history.ComparedEqual}
+	at, known := r.maint.times[f.Max]
+	if !known && base.Head.End.TXID == f.Max {
+		at, known = base.Head.End.Time, true
+	}
+	for _, o := range r.tail {
+		if !known && o.Header.MinTXID == f.Max {
+			at, known = o.Header.Time, true
+		}
+	}
+	switch s, ok := stateAt(f.Max); {
+	case !ok || s != f.Post:
+		in.Compared = history.ComparedUnequal
+	case !known:
+		in.Compared = history.ComparedUnknown
+	case at != f.Time:
+		in.Compared = history.ComparedUnequal
+	}
+	return in
+}
+
+// forgetTimes drops the times no snapshot compares with any more: those
+// before every queued snapshot, the one being read, and the last TXID
+// counted, which a snapshot read next may be of. Under busy.
+func (r *replicator) forgetTimes() {
+	low := r.last.TXID
+	if r.maint.pinned != 0 {
+		low = min(low, r.maint.pinned)
+	}
+	queued := map[history.Key]bool{}
+	for _, f := range r.maint.queue {
+		if f.Level == history.Snapshot {
+			low = min(low, f.Max)
+			queued[f.Key()] = true
+		}
+	}
+	maps.DeleteFunc(r.maint.times, func(t uint64, _ int64) bool { return t < low })
+	maps.DeleteFunc(r.maint.numbering, func(k history.Key, _ int) bool { return !queued[k] })
 }
 
 // deleteDue deletes the keys of ds, due, and takes those it deleted off
@@ -906,7 +973,10 @@ func (r *replicator) maintChange(base, next history.Meta) (n history.Meta, chang
 				// Named in a version after the one that holds its TXID.
 				continue
 			}
-			if s, ok := stateAt(f.Max); !ok || s != f.Post {
+			// Of the numbering of now, and of the state and the time the
+			// history has at its TXID: a restore by time picks it for
+			// that time.
+			if name, err := history.Decide(r.snapshotIn(base, f, stateAt)); err != nil || !name {
 				void = append(void, f)
 				continue
 			}
@@ -953,6 +1023,7 @@ var maxDelta = 64
 func (r *replicator) withMaintenance(ctx context.Context, base, next history.Meta) (history.Meta, bool, error) {
 	n, changed, _, void := r.maintChange(base, next)
 	r.voidQueued(void)
+	r.forgetTimes()
 	if !changed {
 		return next, false, nil
 	}

@@ -1059,7 +1059,8 @@ func TestSnapshot(t *testing.T) {
 	case err := <-errs:
 		t.Fatal(err)
 	}
-	snap, txid, err := c.Snapshot(context.Background())
+	s, err := c.Snapshot(context.Background())
+	snap, txid := s.Name, s.TXID
 	close(stop)
 	if werr := <-errs; werr != nil {
 		t.Fatal(werr)
@@ -1166,7 +1167,7 @@ func TestStagingLimit(t *testing.T) {
 	if n := noted(c, ErrStagingFull); stopped == 0 || n != 1 {
 		t.Fatalf("stopped at TXID %d, %d errors of a full staging", stopped, n)
 	}
-	if _, _, err := c.Snapshot(context.Background()); err == nil {
+	if _, err := c.Snapshot(context.Background()); err == nil {
 		t.Fatal("a snapshot while staging is stopped")
 	}
 	// S3 is back: what is staged goes up, then a full copy follows it.
