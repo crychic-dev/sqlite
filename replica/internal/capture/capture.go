@@ -1648,7 +1648,7 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 		}
 	}
 	// What the cut took of each kind of commit, as far as it can be told.
-	// The cut is recorded only once its Ftruncate returned with no error.
+	// A cut whose Ftruncate returned an error may have taken them or not.
 	tookStaged, tookUnstaged := history.TookNone, history.TookNone
 	var end uint32 // the last frame staged of the generation cut
 	switch {
@@ -1676,11 +1676,11 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 			tookUnstaged = history.TookUnknown
 		}
 	}
-	staged, err := lossOf(tookStaged)
+	staged, err := lossOf(tookStaged, cut.Failed)
 	if err != nil {
 		return err
 	}
-	unstaged, err := lossOf(tookUnstaged)
+	unstaged, err := lossOf(tookUnstaged, cut.Failed)
 	if err != nil {
 		return err
 	}
@@ -1721,8 +1721,8 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 
 // lossOf is how one column of the report of a cut tells what it took
 // (table six).
-func lossOf(took history.Took) (Loss, error) {
-	l, err := history.Decide(history.LossIn{Took: took})
+func lossOf(took history.Took, failed bool) (Loss, error) {
+	l, err := history.Decide(history.LossIn{Took: took, Failed: failed})
 	if err != nil {
 		return LossNone, err
 	}

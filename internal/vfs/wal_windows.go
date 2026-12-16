@@ -20,6 +20,7 @@ type WALCut struct {
 	Index    bool
 	MaxFrame uint32
 	Partial  bool
+	Failed   bool
 	Seq      uint64
 }
 
