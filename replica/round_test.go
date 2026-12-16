@@ -258,7 +258,7 @@ func TestUncheckedOnlyRechecks(t *testing.T) {
 // head is written, and a restore reads it all. db.Close writes the head
 // once the store takes it.
 func TestHeadFailsTailGrows(t *testing.T) {
-	defer setTail(t, 4)()
+	defer setTail(t, 4, 1<<20)()
 	cfg, s := recordingStore(t, testConfig(t))
 	cfg.manual = true
 	name := filepath.Join(t.TempDir(), "x.db")
@@ -413,13 +413,13 @@ func TestDamagedResumesAtCounted(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
-// setTail sets the length of the tail at which the commit path writes the
-// head, and gives what puts it back.
-func setTail(t *testing.T, write int) func() {
+// setTail sets the lengths of the tail at which the commit path writes the
+// head and at which it stops uploading, and gives what puts them back.
+func setTail(t *testing.T, write, limit int) func() {
 	t.Helper()
-	w := tailWrite
-	tailWrite = write
-	return func() { tailWrite = w }
+	w, l := tailWrite, tailCap
+	tailWrite, tailCap = write, limit
+	return func() { tailWrite, tailCap = w, l }
 }
 
 // writeHeadNow has r write the head, which takes in the objects counted.
@@ -429,4 +429,46 @@ func writeHeadNow(t *testing.T, r *testReplica) {
 	if err := r.held(ctx, func() error { return r.writeHead(ctx) }); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// At tailCap objects the head does not name, nothing more goes up: the
+// commit path writes the head again and again, and only once a write lands
+// does the next object go.
+func TestTailCap(t *testing.T) {
+	defer setTail(t, 2, 4)()
+	cfg, s := recordingStore(t, testConfig(t))
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	s.set(nil, func() error { return down503("PUT") })
+	run(t, r.db, "CREATE TABLE t(x)")
+	for i := range 4 {
+		run(t, r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		syncNow(t, r)
+	}
+	if n := len(r.tail); n != 4 {
+		t.Fatalf("the tail holds %d objects, want 4", n)
+	}
+	capped := r.Status().Uploaded
+	run(t, r.db, "INSERT INTO t VALUES (99)")
+	s.take()
+	if err := r.Sync(context.Background()); err == nil {
+		t.Fatal("Sync returned nil past the cap with every write of the head refused")
+	}
+	reqs := s.take()
+	if slices.Contains(reqs, "PUT log") {
+		t.Fatalf("an object went up past the cap: %q", reqs)
+	}
+	if !slices.Contains(reqs, "PUT head") {
+		t.Fatalf("no write of the head at the cap: %q", reqs)
+	}
+	if got := r.Status().Uploaded; got != capped {
+		t.Fatalf("Latest moved from TXID %d to %d past the cap", capped, got)
+	}
+	s.set(nil, nil)
+	syncNow(t, r)
+	if h := head(t, cfg); h.End.TXID < capped {
+		t.Fatalf("the head ends at TXID %d, the cap was reached at %d", h.End.TXID, capped)
+	}
+	sameAs(t, cfg, name)
 }

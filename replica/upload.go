@@ -33,8 +33,12 @@ const metaSHA256 = "sha256"
 // The lengths of the tail of the head, the objects this writer counted
 // that no confirmed version names yet. At each multiple of tailWrite the
 // commit path writes the head, which takes them in: a failed write is
-// told, and the uploads go on. Tests change it.
-var tailWrite = 256
+// told, and the uploads go on. At tailCap it uploads nothing more until a
+// write of the head lands. Tests change them.
+var (
+	tailWrite = 256
+	tailCap   = 4096
+)
 
 // notConfirmedTries is how many uploads in a row that ended with
 // ErrNotConfirmed (the check read, or a write of the head the tail needs,
@@ -43,6 +47,10 @@ const notConfirmedTries = 4
 
 // errClosed is the error of an upload after Close.
 var errClosed = errors.New("replica: closed")
+
+// errTailFull is the error of an upload that stopped at tailCap objects
+// the head does not name, until a write of the head lands.
+var errTailFull = errors.New("replica: the head names none of the last objects uploaded, and uploads wait for a write of it")
 
 // run uploads the staged files as the capturer stages them, until ctx is
 // done. A failed round is tried again later, longer after each failure up
@@ -191,7 +199,9 @@ func (r *replicator) tailDue() bool {
 
 // round is the commit path: the object made last is checked,
 // then each staged file after the last object counted, up to TXID to, is
-// put at the next log key and checked, one after the other.
+// put at the next log key and checked, one after the other. At tailCap
+// objects the head does not name, nothing more goes up until a write of
+// the head lands.
 func (r *replicator) round(ctx context.Context, to uint64) error {
 	if r.made != nil {
 		if err := r.check(ctx); err != nil {
@@ -199,6 +209,14 @@ func (r *replicator) round(ctx context.Context, to uint64) error {
 		}
 	}
 	for t := r.last.TXID + 1; t <= to; t++ {
+		if len(r.tail) >= tailCap {
+			if err := r.writeHead(ctx); err != nil {
+				return err
+			}
+			if len(r.tail) >= tailCap {
+				return errTailFull
+			}
+		}
 		f, err := capture.ReadStaged(r.name, t)
 		switch {
 		case errors.Is(err, lsr.ErrCorrupt):
