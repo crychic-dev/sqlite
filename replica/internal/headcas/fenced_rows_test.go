@@ -8,6 +8,7 @@ package headcas
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -229,6 +230,62 @@ func TestTakeoverLandedThenOverwritten(t *testing.T) {
 		t.Fatalf("Start of b: %v, want ErrOtherWriter", err)
 	}
 	if f := e.fenced("b", *out); f != history.FencedMaybe {
+		t.Fatalf("Fenced %v, want %v", f, history.FencedMaybe)
+	}
+	e.check()
+}
+
+// A machine made from an image of a disk has the state file of the
+// original, which holds a maintenance write of the head that got no answer
+// and landed once the image was taken. The original writes on in the same
+// epoch, and the takeover by the image finds the head moved on before each
+// of its head ones: it stops with ErrOtherWriter. A later version of the
+// same epoch does not prove that the maintenance write never landed: it
+// did, and Fenced says the image may have written.
+func TestFencedImageMaintenanceLanded(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 2)
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
+	if _, err := e.write(a, 2); !errors.Is(err, ErrNotConfirmed) {
+		t.Fatalf("the maintenance write: %v, want ErrNotConfirmed", err)
+	}
+	e.store.SetFault(nil)
+	raw, err := os.ReadFile(e.stateFile("a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.stateFile("b"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	held := e.store.Held()
+	if len(held) != 1 {
+		t.Fatalf("%d writes held, want the maintenance write", len(held))
+	}
+	if err := held[0].Release(); err != nil {
+		t.Fatal(err)
+	}
+	// The original learns that its write landed, and writes two versions.
+	if _, err := e.write(a, 3); err != nil {
+		t.Fatal(err)
+	}
+	end := uint64(2)
+	for range 2 {
+		end++
+		e.mustWrite(a, end)
+	}
+	cfg := e.config("b")
+	moves := map[int]func(){}
+	for i := 1; i <= 4; i++ {
+		moves[i] = func() { end++; e.mustWrite(a, end) }
+	}
+	sent := headOnes(&cfg, moves)
+	out := new(Outcome)
+	_, err = e.startWith(cfg, local(0), Options{TakeOver: true, Restore: true, Outcome: out})
+	if !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start of the image: %v after %d head ones, want ErrOtherWriter", err, *sent)
+	}
+	if f := e.fencedNow("b", out); f != history.FencedMaybe {
 		t.Fatalf("Fenced %v, want %v", f, history.FencedMaybe)
 	}
 	e.check()
