@@ -416,9 +416,13 @@ type counter struct {
 	// nothing, 3 applies each PUT and answers nothing, and lets the other
 	// requests through.
 	down atomic.Int32
-	// lose is how many of the next PUTs go to the store and lose their
+	// lose is how many of the next writes of an object (a PUT, the
+	// completion of a multipart upload) go to the store and lose their
 	// answer.
 	lose atomic.Int32
+	// timeout is how many of the next writes of an object go to the store
+	// and answer 408, as a proxy that gave up waiting for the store does.
+	timeout atomic.Int32
 	// fail is how many of the next requests fail with 503.
 	fail atomic.Int32
 	// get, if set, runs before each GET of an object, given its key.
@@ -452,13 +456,18 @@ func (cnt *counter) takeFail() bool {
 	}
 }
 
-func (cnt *counter) takeLose() bool {
+func (cnt *counter) takeLose() bool { return take(&cnt.lose) }
+
+func (cnt *counter) takeTimeout() bool { return take(&cnt.timeout) }
+
+// take takes one off n when it is more than 0, and says whether it did.
+func take(n *atomic.Int32) bool {
 	for {
-		n := cnt.lose.Load()
-		if n <= 0 {
+		v := n.Load()
+		if v <= 0 {
 			return false
 		}
-		if cnt.lose.CompareAndSwap(n, n-1) {
+		if n.CompareAndSwap(v, v-1) {
 			return true
 		}
 	}
@@ -524,11 +533,20 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 				return
 			}
 		}
-		if req.Method == http.MethodPut && cnt.takeLose() {
+		// A write of an object: a PUT that is not a part, or the completion
+		// of a multipart upload.
+		q := req.URL.Query()
+		write := req.Method == http.MethodPut && !q.Has("partNumber") || req.Method == http.MethodPost && q.Has("uploadId")
+		if write && cnt.takeLose() {
 			proxy.ServeHTTP(httptest.NewRecorder(), req)
 			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
 				conn.Close()
 			}
+			return
+		}
+		if write && cnt.takeTimeout() {
+			proxy.ServeHTTP(httptest.NewRecorder(), req)
+			http.Error(w, "timeout", http.StatusRequestTimeout)
 			return
 		}
 		if req.Method == http.MethodPut {
@@ -577,43 +595,48 @@ type countedStore struct {
 }
 
 // fault is what the counter does to a request of op on key: an error to
-// give before the store sees it, or lost to give no answer after.
-func (s *countedStore) fault(ctx context.Context, op, key string) (err error, lost bool) {
+// give before the store sees it, or after, an error to give once the store
+// took it.
+func (s *countedStore) fault(ctx context.Context, op, key string) (err, after error) {
 	cnt := s.cnt
 	cnt.n.Add(1)
 	if cnt.takeFail() {
-		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, false
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, nil
 	}
+	noAnswer := fmt.Errorf("counted: %s %s: %w", op, key, s3.ErrNoAnswer)
 	switch cnt.down.Load() {
 	case 1:
-		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, false
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, nil
 	case 2:
-		return fmt.Errorf("counted: %s %s: %w", op, key, s3.ErrNoAnswer), false
+		return noAnswer, nil
 	case 3:
 		if op == "PUT" {
-			return nil, true
+			return nil, noAnswer
 		}
 	}
 	if op == "PUT" && cnt.takeLose() {
-		return nil, true
+		return nil, noAnswer
+	}
+	if op == "PUT" && cnt.takeTimeout() {
+		return nil, &s3.Error{Op: op, Key: key, StatusCode: http.StatusRequestTimeout, Code: "RequestTimeout"}
 	}
 	if op == "PUT" {
 		cnt.puts.Store(key, true)
 		if f := cnt.put.Load(); f != nil {
 			if err := hook(ctx, *f, key); err != nil {
-				return err, false
+				return err, nil
 			}
 		}
 	}
 	if f := cnt.get.Load(); f != nil && op == "GET" {
 		if err := hook(ctx, *f, key); err != nil {
-			return err, false
+			return err, nil
 		}
 	}
 	if f := cnt.head.Load(); f != nil && op == "HEAD" && (*f)(key) {
-		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, false
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, nil
 	}
-	return nil, false
+	return nil, nil
 }
 
 // hook runs f on key, and gives up on it when ctx is done, as a client
@@ -633,13 +656,13 @@ func hook(ctx context.Context, f func(string), key string) error {
 }
 
 func (s *countedStore) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
-	err, lost := s.fault(ctx, "PUT", key)
+	err, after := s.fault(ctx, "PUT", key)
 	if err != nil {
 		return "", err
 	}
 	etag, err := s.storeAPI.PutObject(ctx, key, body, size, opt)
-	if lost {
-		return "", fmt.Errorf("counted: PUT %s: %w", key, s3.ErrNoAnswer)
+	if after != nil {
+		return "", after
 	}
 	return etag, err
 }
@@ -694,13 +717,13 @@ func (s *countedStore) GetObjectIfNoneMatch(ctx context.Context, key, etag strin
 }
 
 func (s *countedStore) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
-	err, lost := s.fault(ctx, "PUT", key)
+	err, after := s.fault(ctx, "PUT", key)
 	if err != nil {
 		return "", err
 	}
 	etag, err := s.storeAPI.PutBytes(ctx, key, b, opt)
-	if lost {
-		return "", fmt.Errorf("counted: PUT %s: %w", key, s3.ErrNoAnswer)
+	if after != nil {
+		return "", after
 	}
 	return etag, err
 }
@@ -722,13 +745,13 @@ func (s *countedStore) UploadPart(ctx context.Context, key, uploadID string, num
 // CompleteMultipartUpload is the write of the object: a PUT to the
 // counter.
 func (s *countedStore) CompleteMultipartUpload(ctx context.Context, key, uploadID string, parts []s3.Part, ifNoneMatch bool) (string, error) {
-	err, lost := s.fault(ctx, "PUT", key)
+	err, after := s.fault(ctx, "PUT", key)
 	if err != nil {
 		return "", err
 	}
 	etag, err := s.storeAPI.CompleteMultipartUpload(ctx, key, uploadID, parts, ifNoneMatch)
-	if lost {
-		return "", fmt.Errorf("counted: PUT %s: %w", key, s3.ErrNoAnswer)
+	if after != nil {
+		return "", after
 	}
 	return etag, err
 }

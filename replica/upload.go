@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"slices"
@@ -568,7 +569,9 @@ func checkStaged(file io.ReaderAt, size int64, f capture.StagedFile) (*fileSums,
 type sending struct {
 	tailObject
 	body []byte // nil for a file that goes in parts
-	sent bool   // a send went out whose outcome is not known
+	// sent says that a send went out that may have made the object: any
+	// that failed after its request went, whatever the answer.
+	sent bool
 }
 
 // putLog makes the data object of the staged file f at the log key seq
@@ -614,10 +617,16 @@ const sendTries = 3
 // there after a send with no outcome gets the same bytes again after a
 // wait. When the HEAD fails, or the key stays empty, the outcome is still
 // not known: send gives the error, and the next round sends again. A
-// refused send made nothing, and goes again in the next round. The client
-// of the store sends the PUT and the HEAD once each (Once): send is what
-// sends them again, a HEAD between two PUTs, and waits before a PUT after
-// a 429.
+// refused send goes again in the next round too. The client of the store
+// sends the PUT and the HEAD once each (Once): send is what sends them
+// again, a HEAD between two PUTs, and waits before a PUT after a 429.
+//
+// A file that goes in parts is read again at each send. Found changed, cut
+// short or gone (s3.ErrBodyChanged), before anything went at this key, it
+// is damaged (errDamaged): it is staged again. After a send that may have
+// made the object, the HEAD tells: its own SHA-256 there is made, and
+// nothing there stops replication, as the bytes that send went with are no
+// longer on the disk to send again.
 func (r *replicator) send(ctx context.Context) error {
 	s := r.sending
 	key := r.com.Layout().Log(s.seq)
@@ -625,23 +634,20 @@ func (r *replicator) send(ctx context.Context) error {
 	digest := hex.EncodeToString(sum[:])
 	opt := s3.PutOptions{IfNoneMatch: true, Once: true, SHA256: &sum, Metadata: map[string]string{metaSHA256: digest}}
 	for try := 1; ; try++ {
-		err := r.sendOnce(ctx, key, s, opt)
+		went, err := r.sendOnce(ctx, key, s, opt)
+		s.sent = s.sent || went
 		var se *s3.Error
 		// A multipart upload the store no longer knows as it completes it.
 		lost := errors.As(err, &se) && se.StatusCode == http.StatusNotFound && se.Code == "NoSuchUpload"
+		changed := errors.Is(err, s3.ErrBodyChanged)
 		switch {
 		case err == nil:
 			r.made, r.sending = &s.tailObject, nil
 			return nil
-		case errors.Is(err, s3.ErrBodyChanged) && !s.sent:
-			// Nothing went: the file changed after its check.
+		case changed && !s.sent:
 			r.sending = nil
 			return fmt.Errorf("%w: %s: %w", errDamaged, s.Name, err)
-		case errors.Is(err, s3.ErrBodyChanged):
-			return r.halt(fmt.Errorf("replica: the upload of sequence number %d has an outcome not known, and the staged file %s it sends again changed on the local disk: %w", s.seq, s.Name, err))
-		case errors.Is(err, s3.ErrPreconditionFailed):
-		case s3.Retryable(err), lost, ctx.Err() != nil:
-			s.sent = true
+		case changed, errors.Is(err, s3.ErrPreconditionFailed), s3.Retryable(err), lost, ctx.Err() != nil:
 		default:
 			return err
 		}
@@ -656,6 +662,8 @@ func (r *replicator) send(ctx context.Context) error {
 			return r.halt(r.takenOverAt(ctx, key))
 		case !errors.Is(herr, s3.ErrNotFound):
 			return fmt.Errorf("%w, and reading %s: %w", err, key, herr)
+		case changed:
+			return r.halt(fmt.Errorf("replica: the upload of sequence number %d has an outcome not known, and the staged file %s it sends again changed on the local disk: %w", s.seq, s.Name, err))
 		case try >= sendTries:
 			return err
 		}
@@ -670,19 +678,40 @@ func (r *replicator) send(ctx context.Context) error {
 }
 
 // sendOnce sends the bytes of s once: from memory, or the file read again
-// in parts.
-func (r *replicator) sendOnce(ctx context.Context, key string, s *sending, opt s3.PutOptions) error {
+// in parts. went says whether a request that may make the object went
+// out: not when the file could not be opened, nor when it is gone, cut
+// short or changed (s3.ErrBodyChanged), which the parts find before the
+// request that completes the upload.
+func (r *replicator) sendOnce(ctx context.Context, key string, s *sending, opt s3.PutOptions) (went bool, err error) {
 	if s.body != nil {
 		_, err := r.client.PutBytes(ctx, key, s.body, opt)
-		return err
+		return true, err
 	}
 	file, err := os.Open(s.Name)
-	if err != nil {
-		return err
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, fmt.Errorf("%w: the staged file %s is gone", s3.ErrBodyChanged, s.Name)
+	case err != nil:
+		return false, err
 	}
 	defer file.Close()
-	_, err = r.client.PutObject(ctx, key, file, s.Size, opt)
-	return err
+	_, err = r.client.PutObject(ctx, key, stagedBody{file, s.Size}, s.Size, opt)
+	return !errors.Is(err, s3.ErrBodyChanged), err
+}
+
+// stagedBody is a staged file of size bytes sent in parts: a read that
+// finds it shorter is s3.ErrBodyChanged, as for bytes that changed.
+type stagedBody struct {
+	file *os.File
+	size int64
+}
+
+func (b stagedBody) ReadAt(p []byte, off int64) (int, error) {
+	n, err := b.file.ReadAt(p, off)
+	if n < len(p) && errors.Is(err, io.EOF) {
+		err = fmt.Errorf("%w: the staged file %s is shorter than the %d bytes staged", s3.ErrBodyChanged, b.file.Name(), b.size)
+	}
+	return n, err
 }
 
 // sleep waits d, or until ctx is done.

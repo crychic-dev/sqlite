@@ -544,42 +544,181 @@ func TestPutLostAnswerSameSeq(t *testing.T) {
 
 // A staged file damaged on the local disk while its PUT has an outcome not
 // known is not staged again: the PUT goes again at the same key with the
-// bytes it sent, it counts, and the replica holds the commit as it was.
+// bytes it sent, or the HEAD finds them there, it counts, and the replica
+// holds the commit as it was. That is so whether the PUT that landed got no
+// answer and the HEAD after it failed, or got a 408 (a proxy that gave up
+// waiting), and for a file that goes in parts, read again at each send,
+// too.
 func TestDamagedSkipsPendingSeq(t *testing.T) {
-	cfg, cnt := countingStore(t, testConfig(t))
-	cfg.manual = true
-	name := filepath.Join(t.TempDir(), "x.db")
-	r := newReplica(t, name, cfg)
-	run(t, r.db, "CREATE TABLE t(x)")
-	syncNow(t, r)
-	// The PUT lands and its answer is lost, and the HEAD that would tell
-	// it fails.
-	headDown := func(key string) bool { return strings.Contains(key, "/log/") }
-	cnt.head.Store(&headDown)
-	cnt.lose.Store(1)
-	run(t, r.db, "INSERT INTO t VALUES (1)")
-	want := dump(t, name)
-	if err := r.Sync(context.Background()); err == nil {
-		t.Fatal("Sync returned nil with the outcome of its PUT not known")
+	for _, big := range []bool{false, true} {
+		for _, answer := range []string{"none", "408"} {
+			t.Run(fmt.Sprintf("big=%v/answer=%s", big, answer), func(t *testing.T) {
+				cfg, cnt := countingStore(t, testConfig(t))
+				cfg.manual = true
+				name := filepath.Join(t.TempDir(), "x.db")
+				r := newReplica(t, name, cfg)
+				run(t, r.db, "CREATE TABLE t(x)")
+				syncNow(t, r)
+				if answer == "none" {
+					// The PUT lands and its answer is lost, and the HEAD that
+					// would tell it fails.
+					headDown := func(key string) bool { return strings.Contains(key, "/log/") }
+					cnt.head.Store(&headDown)
+					cnt.lose.Store(1)
+				} else {
+					cnt.timeout.Store(1)
+				}
+				row := "1"
+				if big {
+					row = "randomblob(70 << 20)"
+				}
+				run(t, r.db, "INSERT INTO t VALUES ("+row+")")
+				want := dump(t, name)
+				if err := r.Sync(context.Background()); err == nil {
+					t.Fatal("Sync returned nil with the outcome of its PUT not known")
+				}
+				cnt.head.Store(nil)
+				txid := r.Status().Staged
+				staged := filepath.Join(capture.StageDir(name), capture.FileName(txid, txid))
+				f, err := capture.ReadStaged(name, txid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if parts := f.Size > s3.PartSize(f.Size); parts != big {
+					t.Fatalf("the staged file of %d bytes goes in parts: %v", f.Size, parts)
+				}
+				damage(t, staged)
+				syncNow(t, r)
+				if got := r.Status(); got.Uploaded != txid || got.FullCopies != 0 {
+					t.Fatalf("Latest TXID %d, %d full copies: want TXID %d as it went up", got.Uploaded, got.FullCopies, txid)
+				}
+				out, got := rebuild(t, cfg)
+				if got != txid || dump(t, out) != want {
+					t.Fatalf("the replica restores TXID %d, not the commit as it went up", got)
+				}
+			})
+		}
 	}
-	cnt.head.Store(nil)
-	txid := r.Status().Staged
-	staged := filepath.Join(capture.StageDir(name), capture.FileName(txid, txid))
-	b, err := os.ReadFile(staged)
+}
+
+// damage flips a byte of the staged file name, past its header.
+func damage(t *testing.T, name string) {
+	t.Helper()
+	f, err := os.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b[lsr.HeaderSize+1] ^= 0xff
-	if err := os.WriteFile(staged, b, 0o644); err != nil {
+	defer f.Close()
+	b := make([]byte, 1)
+	if _, err := f.ReadAt(b, lsr.HeaderSize+1); err != nil {
 		t.Fatal(err)
 	}
-	syncNow(t, r)
-	if got := r.Status(); got.Uploaded != txid || got.FullCopies != 0 {
-		t.Fatalf("Latest TXID %d, %d full copies: want TXID %d as it went up", got.Uploaded, got.FullCopies, txid)
+	b[0] ^= 0xff
+	if _, err := f.WriteAt(b, lsr.HeaderSize+1); err != nil {
+		t.Fatal(err)
 	}
-	out, got := rebuild(t, cfg)
-	if got != txid || dump(t, out) != want {
-		t.Fatalf("the replica restores TXID %d, not the commit as it went up", got)
+}
+
+// A file that goes in parts is read again at each send. Cut short before
+// anything went at its key, it is damaged: a full copy takes its place and
+// counts. Cut short or gone after a send whose PUT landed with its answer
+// lost and the HEAD after it failed, the HEAD of the next send finds the
+// object, which counts as it went up. Gone after a send that made nothing,
+// it cannot be sent again: replication stops, and not as taken over.
+func TestBigStagedFileChanged(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before string // what the first send does: cut, landed or failed
+		change string // what happens to the file after it: cut or gone
+	}{
+		{"cut before any send", "cut", ""},
+		{"cut after a send that landed", "landed", "cut"},
+		{"gone after a send that landed", "landed", "gone"},
+		{"gone after a send that failed", "failed", "gone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, cnt := countingStore(t, testConfig(t))
+			cfg.manual = true
+			name := filepath.Join(t.TempDir(), "x.db")
+			r := newReplica(t, name, cfg)
+			run(t, r.db, "CREATE TABLE t(x)")
+			syncNow(t, r)
+			run(t, r.db, "INSERT INTO t VALUES (randomblob(70 << 20))")
+			if err := r.c.Sync(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := dump(t, name)
+			txid := r.Status().Staged
+			staged := filepath.Join(capture.StageDir(name), capture.FileName(txid, txid))
+			change := func(how string) {
+				t.Helper()
+				var err error
+				if how == "cut" {
+					err = os.Truncate(staged, 70<<20)
+				} else {
+					err = os.Remove(staged)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			headDown := func(key string) bool { return strings.Contains(key, "/log/") }
+			switch tc.before {
+			case "cut":
+				// As the parts are read for the first send.
+				var once sync.Once
+				cut := func(key string) {
+					if strings.Contains(key, "/log/") {
+						once.Do(func() { change("cut") })
+					}
+				}
+				cnt.put.Store(&cut)
+			case "landed":
+				cnt.head.Store(&headDown)
+				cnt.lose.Store(1)
+			case "failed":
+				cnt.head.Store(&headDown)
+				cnt.down.Store(1)
+			}
+			if tc.before != "cut" {
+				if err := r.Sync(context.Background()); err == nil {
+					t.Fatal("Sync returned nil with the outcome of its PUT not known")
+				}
+				cnt.head.Store(nil)
+				cnt.down.Store(0)
+				change(tc.change)
+			}
+			err := r.Sync(context.Background())
+			cnt.put.Store(nil)
+			st := r.Status()
+			switch tc.before {
+			case "cut":
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.Uploaded != txid || st.FullCopies != 1 {
+					t.Fatalf("Latest TXID %d, %d full copies: want the full copy at TXID %d", st.Uploaded, st.FullCopies, txid)
+				}
+				sameAs(t, cfg, name)
+			case "landed":
+				if err != nil {
+					t.Fatal(err)
+				}
+				if st.Uploaded != txid || st.FullCopies != 0 {
+					t.Fatalf("Latest TXID %d, %d full copies: want TXID %d as it went up", st.Uploaded, st.FullCopies, txid)
+				}
+				if out, got := rebuild(t, cfg); got != txid || dump(t, out) != want {
+					t.Fatalf("the replica restores TXID %d, not the commit as it went up", got)
+				}
+			case "failed":
+				if !errors.Is(err, ErrStopped) || errors.Is(err, ErrTakenOver) || st.Phase != PhaseStopped {
+					t.Fatalf("Sync with the file gone and nothing at its key: %v (phase %v), want a stop that is not a takeover", err, st.Phase)
+				}
+				if st.Uploaded != txid-1 {
+					t.Fatalf("Latest is TXID %d, want %d", st.Uploaded, txid-1)
+				}
+			}
+		})
 	}
 }
 
