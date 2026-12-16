@@ -425,6 +425,16 @@ type counter struct {
 	timeout atomic.Int32
 	// fail is how many of the next requests fail with 503.
 	fail atomic.Int32
+	// failWrite is how many of the next writes of an object (a PUT, the
+	// completion of a multipart upload) fail with 503, the store taking
+	// nothing.
+	failWrite atomic.Int32
+	// failPart is how many of the next parts of multipart uploads fail
+	// with 503.
+	failPart atomic.Int32
+	// step, if set, runs for each request to a store of S3, given its step:
+	// create, part, complete or abort of a multipart upload, or its method.
+	step atomic.Pointer[func(step string)]
 	// get, if set, runs before each GET of an object, given its key.
 	get atomic.Pointer[func(key string)]
 	// put, if set, runs before each PUT, given its key.
@@ -480,6 +490,12 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 	cnt := &counter{}
 	if cfg.mem != nil {
 		cfg.api = &countedStore{storeAPI: cfg.api, cnt: cnt}
+		cfg.mem.SetFault(func(r s3mem.Request) s3mem.Fault {
+			if r.Op == "UploadPart" && take(&cnt.failPart) {
+				return s3mem.Fault{Action: s3mem.Fail, Status: http.StatusServiceUnavailable, Code: "SlowDown"}
+			}
+			return s3mem.Fault{}
+		})
 		return cfg, cnt
 	}
 	u, err := url.Parse(cfg.URL)
@@ -505,7 +521,22 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 		req.Host = host
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if cnt.takeFail() {
+		q := req.URL.Query()
+		step := req.Method
+		switch {
+		case q.Has("uploads"):
+			step = "create"
+		case q.Has("partNumber"):
+			step = "part"
+		case req.Method == http.MethodPost && q.Has("uploadId"):
+			step = "complete"
+		case req.Method == http.MethodDelete && q.Has("uploadId"):
+			step = "abort"
+		}
+		if f := cnt.step.Load(); f != nil {
+			(*f)(step)
+		}
+		if cnt.takeFail() || step == "part" && take(&cnt.failPart) {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return
 		}
@@ -535,8 +566,11 @@ func countingStore(t *testing.T, cfg config) (config, *counter) {
 		}
 		// A write of an object: a PUT that is not a part, or the completion
 		// of a multipart upload.
-		q := req.URL.Query()
-		write := req.Method == http.MethodPut && !q.Has("partNumber") || req.Method == http.MethodPost && q.Has("uploadId")
+		write := step == http.MethodPut || step == "complete"
+		if write && take(&cnt.failWrite) {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
 		if write && cnt.takeLose() {
 			proxy.ServeHTTP(httptest.NewRecorder(), req)
 			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
@@ -613,6 +647,9 @@ func (s *countedStore) fault(ctx context.Context, op, key string) (err, after er
 		if op == "PUT" {
 			return nil, noAnswer
 		}
+	}
+	if op == "PUT" && take(&cnt.failWrite) {
+		return &s3.Error{Op: op, Key: key, StatusCode: http.StatusServiceUnavailable, Code: "SlowDown"}, nil
 	}
 	if op == "PUT" && cnt.takeLose() {
 		return nil, noAnswer

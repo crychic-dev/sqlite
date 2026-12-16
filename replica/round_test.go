@@ -743,18 +743,19 @@ func damage(t *testing.T, name string) {
 // anything went at its key, it is damaged: a full copy takes its place and
 // counts. Cut short or gone after a send whose PUT landed with its answer
 // lost and the HEAD after it failed, the HEAD of the next send finds the
-// object, which counts as it went up. Gone after a send that made nothing,
+// object, which counts as it went up. Gone after a completion that failed
+// with nothing at its key, whose outcome the HEAD after it could not tell,
 // it cannot be sent again: replication stops, and not as taken over.
 func TestBigStagedFileChanged(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		before string // what the first send does: cut, landed or failed
+		before string // what the first send does: cut, landed, or failed in its completion
 		change string // what happens to the file after it: cut or gone
 	}{
 		{"cut before any send", "cut", ""},
 		{"cut after a send that landed", "landed", "cut"},
 		{"gone after a send that landed", "landed", "gone"},
-		{"gone after a send that failed", "failed", "gone"},
+		{"gone after a completion that failed", "failed", "gone"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, cnt := countingStore(t, testConfig(t))
@@ -798,14 +799,13 @@ func TestBigStagedFileChanged(t *testing.T) {
 				cnt.lose.Store(1)
 			case "failed":
 				cnt.head.Store(&headDown)
-				cnt.down.Store(1)
+				cnt.failWrite.Store(1)
 			}
 			if tc.before != "cut" {
 				if err := r.Sync(context.Background()); err == nil {
 					t.Fatal("Sync returned nil with the outcome of its PUT not known")
 				}
 				cnt.head.Store(nil)
-				cnt.down.Store(0)
 				change(tc.change)
 			}
 			err := r.Sync(context.Background())
@@ -840,6 +840,78 @@ func TestBigStagedFileChanged(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A part of a file that goes in parts fails once with a 503: the client of
+// S3 sends that part again by itself, the upload completes, and nothing
+// else goes again: one start, one more part, one completion. Only the
+// completion, which writes the object, is sent once, and the replicator
+// sends it again itself.
+func TestBigPartFailsAlone(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	if cfg.mem != nil {
+		t.Skip("the client of S3 sends a part again, and the store in memory has no client")
+	}
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	run(t, r.db, "INSERT INTO t VALUES (randomblob(70 << 20))")
+	if err := r.c.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f, err := capture.ReadStaged(name, r.Status().Staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := (f.Size + s3.PartSize(f.Size) - 1) / s3.PartSize(f.Size)
+	var mu sync.Mutex
+	steps := map[string]int64{}
+	count := func(step string) {
+		mu.Lock()
+		steps[step]++
+		mu.Unlock()
+	}
+	cnt.step.Store(&count)
+	cnt.failPart.Store(1)
+	syncNow(t, r)
+	cnt.step.Store(nil)
+	mu.Lock()
+	defer mu.Unlock()
+	if steps["create"] != 1 || steps["part"] != parts+1 || steps["complete"] != 1 || steps["abort"] != 0 {
+		t.Fatalf("the upload of %d parts sent %v, want one start, %d parts and one completion", parts, steps, parts+1)
+	}
+	if got := r.Status(); got.Uploaded != f.Header.MaxTXID || got.FullCopies != 0 {
+		t.Fatalf("Latest TXID %d, %d full copies: want TXID %d", got.Uploaded, got.FullCopies, f.Header.MaxTXID)
+	}
+	sameAs(t, cfg, name)
+}
+
+// The parts of a file that goes in parts fail, each sent by the client as
+// often as it sends a request: no completion went, so nothing can be at
+// the key. The file then is damaged on the local disk: it is staged
+// again, a full copy that counts, and replication goes on.
+func TestBigPartFailsThenDamaged(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	run(t, r.db, "INSERT INTO t VALUES (randomblob(70 << 20))")
+	cnt.failPart.Store(1 << 20)
+	if err := r.Sync(context.Background()); err == nil {
+		t.Fatal("Sync returned nil with every part failing")
+	}
+	cnt.failPart.Store(0)
+	txid := r.Status().Staged
+	damage(t, filepath.Join(capture.StageDir(name), capture.FileName(txid, txid)))
+	syncNow(t, r)
+	if got := r.Status(); got.Uploaded != txid || got.FullCopies != 1 || got.Phase == PhaseStopped {
+		t.Fatalf("Latest TXID %d, %d full copies, phase %v: want the full copy of TXID %d", got.Uploaded, got.FullCopies, got.Phase, txid)
+	}
+	sameAs(t, cfg, name)
 }
 
 // A staged file larger than a part goes up in parts, read again as it is

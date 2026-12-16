@@ -583,8 +583,10 @@ func checkStaged(file io.ReaderAt, size int64, f capture.StagedFile) (*fileSums,
 type sending struct {
 	tailObject
 	body []byte // nil for a file that goes in parts
-	// sent says that a send went out that may have made the object: any
-	// that failed after its request went, whatever the answer.
+	// sent says that a request that may have made the object went out:
+	// the PUT, or the completion of the upload in parts, whatever its
+	// answer. A send that failed before it (s3.ErrNotSent), as in a part,
+	// leaves sent as it was.
 	sent bool
 }
 
@@ -692,14 +694,15 @@ func (r *replicator) send(ctx context.Context) error {
 }
 
 // sendOnce sends the bytes of s once: from memory, or the file read again
-// in parts. went says whether a request that may make the object went
-// out: not when the file could not be opened, nor when it is gone, cut
-// short or changed (s3.ErrBodyChanged), which the parts find before the
-// request that completes the upload.
+// in parts. went says whether the request that may make the object went
+// out: the PUT, or the completion of the upload in parts. Not when the
+// file could not be opened, is gone, or the send failed before it
+// (s3.ErrNotSent): in a part, which the client sends again alone, or as
+// the parts find the file cut short or changed (s3.ErrBodyChanged).
 func (r *replicator) sendOnce(ctx context.Context, key string, s *sending, opt s3.PutOptions) (went bool, err error) {
 	if s.body != nil {
 		_, err := r.client.PutBytes(ctx, key, s.body, opt)
-		return true, err
+		return !errors.Is(err, s3.ErrNotSent), err
 	}
 	file, err := os.Open(s.Name)
 	switch {
@@ -710,7 +713,7 @@ func (r *replicator) sendOnce(ctx context.Context, key string, s *sending, opt s
 	}
 	defer file.Close()
 	_, err = r.client.PutObject(ctx, key, stagedBody{file, s.Size}, s.Size, opt)
-	return !errors.Is(err, s3.ErrBodyChanged), err
+	return !errors.Is(err, s3.ErrNotSent), err
 }
 
 // stagedBody is a staged file of size bytes sent in parts: a read that

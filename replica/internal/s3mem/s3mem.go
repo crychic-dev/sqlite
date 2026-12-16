@@ -323,7 +323,9 @@ func (s *Store) enter(ctx context.Context, r Request) (Fault, error) {
 // (Fault.Before). An object larger than a part, or with opt.Multipart,
 // goes in parts, each a request UploadPart, and lands with a request PUT
 // (Multipart set) that is the completion. With opt.SHA256 the bytes read
-// to hash are checked against it before that last request.
+// to hash are checked against it before that last request. An error found
+// before the request that writes the object is s3.ErrNotSent, as the
+// client's.
 func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
 	if size < 0 {
 		return "", fmt.Errorf("s3mem: PUT %s: a size of %d", key, size)
@@ -346,11 +348,11 @@ func (s *Store) PutObject(ctx context.Context, key string, body io.ReaderAt, siz
 	}
 	hashed, err := read(body, 0, size)
 	if err != nil {
-		return "", err
+		return "", s3.NotSent(err)
 	}
 	sum := sha256.Sum256(hashed)
 	if opt.SHA256 != nil && sum != *opt.SHA256 {
-		return "", fmt.Errorf("s3mem: PUT %s: %w", key, s3.ErrBodyChanged)
+		return "", s3.NotSent(fmt.Errorf("s3mem: PUT %s: %w", key, s3.ErrBodyChanged))
 	}
 	if sb, ok := body.(s3.Summed); ok && opt.SHA256 == nil {
 		if given, ok := sb.SHA256(0, size); ok {
@@ -409,47 +411,12 @@ func (s *Store) send(ctx context.Context, key string, hashed []byte, sum [sha256
 	return etag, s.land(key, r, f, put)
 }
 
-// putParts sends the object in parts of part bytes, as the client does.
+// putParts sends the object in parts of part bytes, as the client does:
+// what fails before the completion is s3.ErrNotSent.
 func (s *Store) putParts(ctx context.Context, key string, body io.ReaderAt, size, part int64, opt s3.PutOptions) (string, error) {
-	sb, summed := body.(s3.Summed)
-	whole := sha256.New()
-	var b []byte
-	n := 0
-	for off := int64(0); off < size; off += part {
-		size := min(part, size-off)
-		hashed, err := read(body, off, size)
-		if err != nil {
-			return "", err
-		}
-		whole.Write(hashed)
-		sum := sha256.Sum256(hashed)
-		if summed && opt.SHA256 == nil {
-			if given, ok := sb.SHA256(off, size); ok {
-				sum = given
-			}
-		}
-		f, err := s.enter(ctx, Request{Op: "UploadPart", Key: key, Body: hashed})
-		if err == nil && f.Action != Pass {
-			err = noAnswer("UploadPart", key)
-		}
-		if err != nil {
-			return "", err
-		}
-		sent, err := read(body, off, size)
-		if err != nil {
-			return "", err
-		}
-		s.mu.Lock()
-		err = s.signed("UploadPart", key, sent, sum)
-		s.mu.Unlock()
-		if err != nil {
-			return "", err
-		}
-		b = append(b, sent...)
-		n++
-	}
-	if opt.SHA256 != nil && [sha256.Size]byte(whole.Sum(nil)) != *opt.SHA256 {
-		return "", fmt.Errorf("s3mem: CompleteMultipartUpload %s: %w", key, s3.ErrBodyChanged)
+	b, n, err := s.sendParts(ctx, key, body, size, part, opt)
+	if err != nil {
+		return "", s3.NotSent(err)
 	}
 	r := Request{Op: "PUT", Key: key, Body: b, IfMatch: ifMatch(opt), IfNoneMatch: opt.IfNoneMatch, Multipart: true}
 	f, err := s.enter(ctx, r)
@@ -464,6 +431,52 @@ func (s *Store) putParts(ctx context.Context, key string, body io.ReaderAt, size
 		return err
 	}
 	return etag, s.land(key, r, f, put)
+}
+
+// sendParts sends the parts of the object, and gives its bytes and the
+// number of parts.
+func (s *Store) sendParts(ctx context.Context, key string, body io.ReaderAt, size, part int64, opt s3.PutOptions) ([]byte, int, error) {
+	sb, summed := body.(s3.Summed)
+	whole := sha256.New()
+	var b []byte
+	n := 0
+	for off := int64(0); off < size; off += part {
+		size := min(part, size-off)
+		hashed, err := read(body, off, size)
+		if err != nil {
+			return nil, 0, err
+		}
+		whole.Write(hashed)
+		sum := sha256.Sum256(hashed)
+		if summed && opt.SHA256 == nil {
+			if given, ok := sb.SHA256(off, size); ok {
+				sum = given
+			}
+		}
+		f, err := s.enter(ctx, Request{Op: "UploadPart", Key: key, Body: hashed})
+		if err == nil && f.Action != Pass {
+			err = noAnswer("UploadPart", key)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		sent, err := read(body, off, size)
+		if err != nil {
+			return nil, 0, err
+		}
+		s.mu.Lock()
+		err = s.signed("UploadPart", key, sent, sum)
+		s.mu.Unlock()
+		if err != nil {
+			return nil, 0, err
+		}
+		b = append(b, sent...)
+		n++
+	}
+	if opt.SHA256 != nil && [sha256.Size]byte(whole.Sum(nil)) != *opt.SHA256 {
+		return nil, 0, fmt.Errorf("s3mem: CompleteMultipartUpload %s: %w", key, s3.ErrBodyChanged)
+	}
+	return b, n, nil
 }
 
 // land applies put as the fault f of the request r says: now, late, or

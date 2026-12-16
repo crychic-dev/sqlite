@@ -732,6 +732,62 @@ func TestOnce(t *testing.T) {
 	}
 }
 
+// With Once, the request that writes the object goes one time: the PUT,
+// or the completion of a multipart upload. The steps before the completion
+// write nothing, and go again: a part that fails is sent again alone. An
+// error before the request that writes is ErrNotSent, and one of it is
+// not.
+func TestOnceWritesOnce(t *testing.T) {
+	ctx := context.Background()
+	data := []byte("0123456789")
+	sum := sha256.Sum256(data)
+	opt := PutOptions{IfNoneMatch: true, Once: true, SHA256: &sum}
+	rc := &recorder{failN: map[string]int{"create": 1, "part": 1}}
+	c := rc.client(t)
+	c.partSize = 4
+	c.retryWait = time.Millisecond
+	if _, err := c.PutObject(ctx, "k", bytes.NewReader(data), 10, opt); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"create", "create",
+		"part 1 " + hexSum(data[0:4]) + " 0123", "part 1 " + hexSum(data[0:4]) + " 0123",
+		"part 2 " + hexSum(data[4:8]) + " 4567", "part 3 " + hexSum(data[8:]) + " 89", "complete"}
+	if got := rc.take(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("sent %q, want %q", got, want)
+	}
+	steps := func(got []string, step string) int {
+		n := 0
+		for _, s := range got {
+			if strings.Fields(s)[0] == step {
+				n++
+			}
+		}
+		return n
+	}
+	rc.fail = map[string]int{"complete": http.StatusServiceUnavailable}
+	_, err := c.PutObject(ctx, "k", bytes.NewReader(data), 10, opt)
+	if got := rc.take(); !Retryable(err) || errors.Is(err, ErrNotSent) || steps(got, "complete") != 1 {
+		t.Errorf("a completion that fails: sent %q, %v", got, err)
+	}
+	rc.fail = map[string]int{"part": http.StatusServiceUnavailable}
+	_, err = c.PutObject(ctx, "k", bytes.NewReader(data), 10, opt)
+	if got := rc.take(); !errors.Is(err, ErrNotSent) || steps(got, "part") != tries || steps(got, "complete") != 0 {
+		t.Errorf("a part that fails: sent %q, %v", got, err)
+	}
+	rc.fail = nil
+	_, err = c.PutObject(ctx, "k", bytes.NewReader([]byte("0123456788")), 10, opt)
+	if !errors.Is(err, ErrBodyChanged) || !errors.Is(err, ErrNotSent) {
+		t.Errorf("changed bytes: %v, want ErrBodyChanged and ErrNotSent", err)
+	}
+	rc.take()
+	c.partSize = 64 << 20
+	rc.fail = map[string]int{"put": http.StatusServiceUnavailable}
+	_, err = c.PutObject(ctx, "k", bytes.NewReader(data), 10, opt)
+	if got := rc.take(); !Retryable(err) || errors.Is(err, ErrNotSent) || len(got) != 1 {
+		t.Errorf("one PUT that fails: sent %q, %v", got, err)
+	}
+}
+
 // GetObject reads the whole object and its ETag, and refuses one larger
 // than its limit.
 func TestGetObject(t *testing.T) {
@@ -901,6 +957,8 @@ type recorder struct {
 	mu    sync.Mutex
 	steps []string
 	fail  map[string]int // a status to answer to a step
+	// failN is how many of the next requests of a step get 503.
+	failN map[string]int
 }
 
 func (rc *recorder) client(t *testing.T) *Client {
@@ -923,6 +981,10 @@ func (rc *recorder) client(t *testing.T) *Client {
 		rc.mu.Lock()
 		rc.steps = append(rc.steps, step)
 		status := rc.fail[strings.Fields(step)[0]]
+		if rc.failN[strings.Fields(step)[0]] > 0 {
+			rc.failN[strings.Fields(step)[0]]--
+			status = http.StatusServiceUnavailable
+		}
 		rc.mu.Unlock()
 		if status != 0 {
 			w.WriteHeader(status)

@@ -35,9 +35,12 @@ type PutOptions struct {
 	// and nothing is sent: a write without its condition could write over
 	// any object.
 	IfMatch *string
-	// Once sends each request one time, never again after an error. The
-	// replicator finds out what became of a write of the head by reading
-	// the head, so it sends each one once.
+	// Once sends the request that writes the object one time, never again
+	// after an error: the PUT, or the completion of a multipart upload. The
+	// replicator finds out what became of such a write by reading the key,
+	// and sends it again itself. The steps of a multipart upload before its
+	// completion write nothing, and go again as any request: a part that
+	// fails is sent again alone.
 	Once bool
 	// Multipart sends the object as a multipart upload even when it fits
 	// one PUT, as one part: a probe of whether the store makes the
@@ -61,6 +64,27 @@ type PutOptions struct {
 // the caller gave (PutOptions.SHA256). They changed since the caller
 // checked them. Nothing was made at the key.
 var ErrBodyChanged = errors.New("s3: the body is not the bytes of its SHA-256")
+
+// ErrNotSent is an error of a write found before the request that writes
+// the object was sent: the PUT, or the completion of a multipart upload.
+// The write made nothing at the key. Put marks its errors with it (any
+// ErrBodyChanged is one), and its text is the error's own.
+var ErrNotSent = errors.New("s3: the write of the object was not sent")
+
+// NotSent marks err as found before the request that writes the object was
+// sent (ErrNotSent), with the text of err: for a store in memory that does
+// as the client does.
+func NotSent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return notSent{err}
+}
+
+type notSent struct{ error }
+
+func (e notSent) Unwrap() error        { return e.error }
+func (e notSent) Is(target error) bool { return target == ErrNotSent }
 
 func (o PutOptions) header() (http.Header, error) {
 	h := http.Header{}
@@ -92,6 +116,12 @@ func (c *Client) Put(ctx context.Context, key string, body io.ReaderAt, size int
 // PutObject is Put, and gives the ETag the store answered for the object
 // it wrote.
 func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions) (etag string, err error) {
+	sent := false // the request that writes the object
+	defer func() {
+		if err != nil && !sent {
+			err = NotSent(err)
+		}
+	}()
 	if err := checkKey(key); err != nil {
 		return "", err
 	}
@@ -112,7 +142,7 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, si
 		return "", fmt.Errorf("s3: PUT %s: If-Match with a multipart upload", key)
 	}
 	if multipart {
-		return c.putParts(ctx, key, body, size, opt, h)
+		return c.putParts(ctx, key, body, size, opt, h, &sent)
 	}
 	var hash string
 	if opt.SHA256 != nil {
@@ -132,6 +162,7 @@ func (c *Client) PutObject(ctx context.Context, key string, body io.ReaderAt, si
 	if opt.IfMatch != nil {
 		h.Set("If-Match", *opt.IfMatch)
 	}
+	sent = true
 	resp, err := c.do(ctx, request{op: "PUT", method: http.MethodPut, key: key, header: h, body: body, size: size, hash: hash, once: opt.Once})
 	if err != nil {
 		return "", err
@@ -176,10 +207,11 @@ func (o PutOptions) trusted() PutOptions {
 }
 
 // putParts writes the object in parts: at most 10000, of partSize or more.
-func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions, h http.Header) (etag string, err error) {
-	once := opt.Once
+// It sets sent as it sends the completion, the request that writes the
+// object, the only one opt.Once sends once.
+func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, size int64, opt PutOptions, h http.Header, sent *bool) (etag string, err error) {
 	partSize := max(c.partSize, (size+9999)/10000)
-	id, shown, err := c.createUpload(ctx, key, h, once)
+	id, shown, err := c.createUpload(ctx, key, h, false)
 	if err != nil {
 		return "", err
 	}
@@ -212,7 +244,7 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 		if err != nil {
 			return "", fmt.Errorf("s3: UploadPart %s: reading the body: %w", key, err)
 		}
-		partETag, err := c.uploadPart(ctx, key, id, num, body, off, n, partHash, once)
+		partETag, err := c.uploadPart(ctx, key, id, num, body, off, n, partHash, false)
 		if err != nil {
 			return "", err
 		}
@@ -223,7 +255,8 @@ func (c *Client) putParts(ctx context.Context, key string, body io.ReaderAt, siz
 			return "", fmt.Errorf("s3: CompleteMultipartUpload %s: %w: read %x, not %x", key, ErrBodyChanged, got, opt.SHA256[:])
 		}
 	}
-	return c.completeUpload(ctx, key, id, parts, opt.IfNoneMatch, once)
+	*sent = true
+	return c.completeUpload(ctx, key, id, parts, opt.IfNoneMatch, opt.Once)
 }
 
 // Part is a part of a multipart upload, as its completion names it.
