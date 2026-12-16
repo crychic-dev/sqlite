@@ -234,6 +234,36 @@ func TestMigrationCheckpointOnlyPastLimit(t *testing.T) {
 	}
 }
 
+// With the staging folder there, _wal_limit=0 counts as the default limit:
+// the WAL is kept only for the next Start, and nothing else would ever
+// start it over, so it starts over past 64 MiB. Without the folder, 0 still
+// turns the tries off.
+func TestMigrationNoLimitIsDefault(t *testing.T) {
+	for _, staged := range []bool{true, false} {
+		name := mainName(t, mPath(t))
+		if staged {
+			stagingFolder(t, name)
+		}
+		db := mOpen(t, "file:"+name+"?_pragma=synchronous(OFF)&_wal_limit=0")
+		mExec(t, db, "CREATE TABLE t(x)")
+		l := walLock(t, db)
+		// Commits of about 1 MiB each, to past the default limit.
+		for range defaultWALLimit>>20 + 8 {
+			mExec(t, db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 256) INSERT INTO t SELECT randomblob(4000) FROM n")
+		}
+		tries, restarts := l.walTries.Load(), l.walRestarts.Load()
+		if staged && (tries == 0 || restarts == 0) {
+			t.Errorf("with the staging folder: %d tries, %d restarts past the default limit: want the WAL started over", tries, restarts)
+		}
+		if !staged && tries != 0 {
+			t.Errorf("without the staging folder: %d tries: want none", tries)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // A database with no staging folder checkpoints as it always did: the
 // driver's automatic checkpoints, PRAGMA wal_checkpoint, and the one of
 // the last connection that closes, which deletes the WAL. Nothing is made

@@ -154,7 +154,8 @@ type Connector struct {
 	// write puts the database in WAL mode as it opens.
 	wal bool
 	// walLimit is _wal_limit: the length in bytes past which the driver
-	// starts the WAL over, 0 for never (wallimit.go).
+	// starts the WAL over, 0 for never but while the staging folder keeps the
+	// WAL (wallimit.go).
 	walLimit int64
 	opts     options // what Register and NewConnector gave
 	// key is the same for connectors that open a file the same way: group
