@@ -638,6 +638,56 @@ func TestSnapshotTimeUnknownVoid(t *testing.T) {
 	}
 }
 
+// A start knows the time of the end of the head: a snapshot of that TXID
+// taken at once after a restart is named, though a version that ends past
+// it was written while it went up.
+func TestSnapshotOfStartEnd(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("commits while the store in memory takes a snapshot")
+	}
+	cfg.Retention = time.Hour
+	m := newMaintained(t, cfg)
+	for i := range 5 {
+		m.commit(i, 20*time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.clock.Add(2 * time.Hour)
+	m.r = newReplica(t, m.name, m.cfg)
+	end := head(t, m.cfg).End.TXID
+	var once sync.Once
+	var during uint64
+	cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
+		k, err := m.r.com.Layout().Parse(q.Key)
+		if q.Op != "PUT" || err != nil || k.Kind != history.KeyFile || k.Level != history.Snapshot {
+			return s3mem.Fault{}
+		}
+		return s3mem.Fault{Before: func() {
+			once.Do(func() {
+				run(t, m.r.db, "INSERT INTO t VALUES (3)")
+				syncNow(t, m.r)
+				writeHeadNow(t, m.r)
+				during = head(t, m.cfg).End.TXID
+			})
+		}}
+	})
+	defer cfg.mem.SetFault(nil)
+	m.maintain()
+	if during <= end {
+		t.Fatalf("the head ends at %d while the snapshot goes up, the start at %d", during, end)
+	}
+	snap := history.File{Level: history.Snapshot}
+	for _, f := range meta(t, m.cfg).Snapshots() {
+		snap = f
+	}
+	if snap.Max != end {
+		t.Fatalf("the newest snapshot named is of TXID %d, want the end of the start, %d", snap.Max, end)
+	}
+	m.restores(end)
+}
+
 // A queued file that can never be named leaves the queue on a database
 // that no longer writes: no version is needed for that, since none named
 // it. The work it held back goes on: the next pass takes a snapshot in

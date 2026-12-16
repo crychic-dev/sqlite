@@ -152,6 +152,9 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	base := r.com.Base()
 	r.setHead(base)
 	r.last = base.Head.End
+	// The time the history has at the end, for a snapshot of it taken
+	// once a later version no longer ends there (snapshotIn).
+	r.maint.times[r.last.TXID] = r.last.Time
 	r.setLatest(r.last)
 	end := base.Head.End
 	replica := [16]byte(base.Head.Replica)
