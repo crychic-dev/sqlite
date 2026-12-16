@@ -44,8 +44,12 @@ var (
 
 // notConfirmedTries is how many uploads in a row that ended with
 // ErrNotConfirmed (the check read, or a write of the head the tail needs,
-// not answered) a Sync goes through before it gives the error.
-const notConfirmedTries = 4
+// not answered) a Sync goes through before it gives the error. It waits
+// notConfirmedWait before the second, and twice as long before each after.
+const (
+	notConfirmedTries = 4
+	notConfirmedWait  = 100 * time.Millisecond
+)
 
 // errClosed is the error of an upload after Close.
 var errClosed = errors.New("replica: closed")
@@ -113,9 +117,10 @@ func (r *replicator) upload(ctx context.Context) error {
 	return r.uploadAll(ctx, headIfFull)
 }
 
-// uploadTo has the staged files up to TXID t counted. An
-// upload that ended with ErrNotConfirmed is tried again,
-// notConfirmedTries times in a row at most.
+// uploadTo has the staged files up to TXID t counted. An upload that
+// ended with ErrNotConfirmed is tried again after a wait, longer each
+// time, notConfirmedTries times in a row at most: a store that does not
+// answer the reads of the head gets them backed off.
 func (r *replicator) uploadTo(ctx context.Context, t uint64) error {
 	for tries := 1; ; tries++ {
 		// Staging again after a damaged file (errRestaged) numbers on from
@@ -129,6 +134,9 @@ func (r *replicator) uploadTo(ctx context.Context, t uint64) error {
 		switch {
 		case err == nil:
 		case errors.Is(err, headcas.ErrNotConfirmed) && tries < notConfirmedTries:
+			if serr := sleep(ctx, notConfirmedWait<<(tries-1)); serr != nil {
+				return fmt.Errorf("%w, and then %w", err, serr)
+			}
 		default:
 			return err
 		}

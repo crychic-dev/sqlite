@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -265,6 +266,40 @@ func TestUncheckedOnlyRechecks(t *testing.T) {
 	if got, want := s.take(), []string{"GET-IF-NONE-MATCH head"}; !slices.Equal(got, want) {
 		t.Fatalf("the round after sent %q, want %q", got, want)
 	}
+	sameAs(t, cfg, name)
+}
+
+// A store that fails every check read gets them backed off. A Sync reads
+// the head notConfirmedTries times, 100ms, 200ms and 400ms apart: Syncs
+// one after the other for a second are two at most, the first taking
+// 0.7s, so they send 2*notConfirmedTries reads at most.
+func TestCheckReadBacksOff(t *testing.T) {
+	cfg, s := recordingStore(t, testConfig(t))
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	s.set(func() error { return down503("GET") }, nil)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	s.take()
+	syncs := 0
+	for start := time.Now(); time.Since(start) < time.Second; syncs++ {
+		if err := r.Sync(context.Background()); err == nil {
+			t.Fatal("Sync returned nil with every check read failing")
+		}
+	}
+	reads := 0
+	for _, req := range s.take() {
+		if req == "GET-IF-NONE-MATCH head" {
+			reads++
+		}
+	}
+	if reads > 2*notConfirmedTries {
+		t.Fatalf("%d check reads in %d Syncs over a second, want %d at most", reads, syncs, 2*notConfirmedTries)
+	}
+	s.set(nil, nil)
+	syncNow(t, r)
 	sameAs(t, cfg, name)
 }
 
