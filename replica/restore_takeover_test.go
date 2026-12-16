@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/liustack/sqlite/replica/internal/capture"
@@ -73,6 +75,58 @@ func TestRestoreTakeOver(t *testing.T) {
 	run(t, b.db, "INSERT INTO t VALUES (4)")
 	syncNow(t, b)
 	sameAs(t, cfg, other)
+}
+
+// Every error of Restore with TakeOver is a *StartError. One before the
+// takeover says the head was not written. One after it, here the store
+// down as Restore downloads the replica, says the head was written: the
+// machine that wrote the replica stops, and Restore run again, with no
+// TakeOver, puts the database in place.
+func TestRestoreTakeOverFenced(t *testing.T) {
+	ctx := context.Background()
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	a := newReplica(t, name, cfg)
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, a)
+	end := a.Status().Uploaded
+
+	other := filepath.Join(t.TempDir(), "app.db")
+	if err := os.WriteFile(other, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var se *StartError
+	if _, err := Restore(ctx, other, cfg.store(), TakeOver()); !errors.As(err, &se) || se.Fenced != HeadNotWritten {
+		t.Fatalf("Restore with TakeOver over a database: %v, want a StartError, head not written", err)
+	}
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	var heads atomic.Int32
+	hook := func(key string) {
+		if strings.HasSuffix(key, "/head") && heads.Add(1) == 2 {
+			// The head two of the takeover: the store is down after it.
+			cnt.down.Store(1)
+		}
+	}
+	cnt.put.Store(&hook)
+	_, err := Restore(ctx, other, cfg.store(), TakeOver())
+	cnt.put.Store(nil)
+	cnt.down.Store(0)
+	if !errors.As(err, &se) || se.Fenced != HeadWritten {
+		t.Fatalf("Restore with TakeOver, the store down after the takeover: %v, want a StartError, head written", err)
+	}
+	if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a failed Restore put a database in place: %v", err)
+	}
+	run(t, a.db, "INSERT INTO t VALUES (3)")
+	if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Sync of the machine taken over: %v, want ErrTakenOver", err)
+	}
+	if p, err := Restore(ctx, other, cfg.store()); err != nil || p.TXID != end {
+		t.Fatalf("Restore again: %+v %v, want TXID %d", p, err, end)
+	}
 }
 
 // Restore puts an earlier state of the replica in place on the disk that

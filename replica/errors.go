@@ -266,10 +266,11 @@ func when(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// A StartError is every error of Start. Fenced says whether the Start
-// changed the head of the replica, which stops the machine that wrote it
-// before at its next write. errors.Is and errors.As find the error under
-// it (Err), such as an *OtherWriterError.
+// A StartError is every error of Start, and of Restore with TakeOver.
+// Fenced says whether the Start or the Restore changed the head of the
+// replica, which stops the machine that wrote it before at its next write.
+// errors.Is and errors.As find the error under it (Err), such as an
+// *OtherWriterError.
 type StartError struct {
 	Fenced Fenced
 	Err    error

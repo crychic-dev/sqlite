@@ -297,20 +297,36 @@ func nothingAt(names ...string) error {
 // uploads this disk does not have, Restore needs TakeOver, and without it
 // fails with ErrOtherWriter, having written nothing. With TakeOver it
 // takes the replica over in the store before it restores: the other
-// machine stops the next time it writes. An error of Restore with
+// machine stops the next time it writes. Every error of Restore with
 // TakeOver is a *StartError, whose Fenced says whether it changed the
-// head of the replica.
+// head of the replica: an error after the takeover, such as a store down
+// as Restore downloads the replica, says HeadWritten.
 func Restore(ctx context.Context, name string, store Store, opts ...RestoreOption) (Point, error) {
 	o, err := restoreOpts(opts)
-	if err != nil {
-		return Point{}, err
+	var state string // the database whose state file says Fenced, "" before it is known
+	var out headcas.Outcome
+	p, err := restoreInPlace(ctx, name, store, o, err, &state, &out)
+	if err != nil && o.takeOver {
+		return Point{}, startError(err, state, out)
+	}
+	return p, err
+}
+
+// restoreInPlace is Restore with the options o, or their error oerr. It
+// sets state to the database once its name is resolved, and out with what
+// it did to the head.
+func restoreInPlace(ctx context.Context, name string, store Store, o restoreOptions, oerr error, state *string, out *headcas.Outcome) (Point, error) {
+	if oerr != nil {
+		return Point{}, oerr
 	}
 	if err := store.check(); err != nil {
 		return Point{}, err
 	}
-	if name, err = resolvedName(name); err != nil {
+	name, err := resolvedName(name)
+	if err != nil {
 		return Point{}, err
 	}
+	*state = name
 	// No process replicates the database until the end.
 	lk, err := capture.TryLockStaging(name)
 	if errors.Is(err, capture.ErrStagedElsewhere) {
@@ -331,11 +347,7 @@ func Restore(ctx context.Context, name string, store Store, opts ...RestoreOptio
 	if err != nil {
 		return Point{}, err
 	}
-	var out headcas.Outcome
-	if err := restoreHead(ctx, name, store.URL, client, path, o.takeOver, &out); err != nil {
-		if o.takeOver {
-			return Point{}, startError(err, name, out)
-		}
+	if err := restoreHead(ctx, name, store.URL, client, path, o.takeOver, out); err != nil {
 		return Point{}, err
 	}
 	res, err := restore.Restore(ctx, restore.Config{Store: client, Path: path, Beside: name, Schema: o.schema}, o.target())
