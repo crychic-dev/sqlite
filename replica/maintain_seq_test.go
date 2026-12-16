@@ -31,7 +31,8 @@ import (
 // names (Recent and Gone): a manifest goes up when the delta grows past
 // 64 entries, or a version names an L2 or takes a snapshot off, not with
 // each merge into L1. Every TXID restores as before across each new
-// manifest, Verify reads the delta, and so does a restart.
+// manifest, and a restart reads the delta (TestVerifyReadsDelta holds
+// Verify to it).
 func TestManifestRebase(t *testing.T) {
 	cfg := testConfig(t)
 	cfg, cnt := countingStore(t, cfg)
@@ -91,6 +92,41 @@ func TestManifestRebase(t *testing.T) {
 	m.r = newReplica(t, m.name, m.cfg)
 	m.commit(0, time.Second)
 	sameAs(t, m.cfg, m.name)
+}
+
+// Verify looks for the files the head names in its delta as for those of
+// the manifest: one of them gone, which the restore did not read, fails
+// it.
+func TestVerifyReadsDelta(t *testing.T) {
+	ctx := context.Background()
+	m := newMaintained(t, testConfig(t))
+	m.r.sched.snapshots = 10 * time.Minute
+	for i := range 45 {
+		m.commit(i, 20*time.Second)
+	}
+	v := meta(t, m.cfg)
+	snaps := v.Snapshots()
+	newest := snaps[len(snaps)-1]
+	i := slices.IndexFunc(v.Head.Recent, func(f history.File) bool {
+		return f.Level == history.L1 && f.Max < newest.Max
+	})
+	if i < 0 {
+		t.Fatalf("no L1 before the snapshot of TXID %d in the delta %v", newest.Max, v.Head.Recent)
+	}
+	if _, err := Verify(ctx, m.cfg.store()); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := m.cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := m.r.com.Layout().Key(v.Head.Recent[i].Key())
+	if err := c.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(ctx, m.cfg.store()); err == nil {
+		t.Fatalf("Verify of a replica without %s, which the delta names", key)
+	}
 }
 
 // settle runs the work of the next minutes, so that the tail is in the
