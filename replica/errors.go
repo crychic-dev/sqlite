@@ -62,8 +62,15 @@ var (
 	// ErrBroken is under the error of Start, Restore, RestoreFile and
 	// Verify when the log of the replica does not follow its head, and the
 	// head read again is the same: something other than this driver
-	// wrote or removed objects of the replica. Nothing was written. Restore
-	// an earlier state with AtTXID, or start a new replica at a new path.
+	// wrote or removed objects of the replica. They fail before they
+	// write, but for a Start, or a Restore with TakeOver, that finds the
+	// log broken just after it wrote the head: the Fenced of its
+	// *StartError then says HeadWritten. Start, Restore, Verify, and
+	// RestoreFile of the latest state or of a time read the log after the
+	// head, and fail again. RestoreFile with AtTXID of a TXID up to where
+	// the head ends does not read it: copy that state out with it, put it
+	// in place as the database, and start a new replica from it at a new
+	// path.
 	ErrBroken = errors.New("replica: the replica is broken: its log does not follow its head")
 	// ErrStagingFull is under Status.Err, and of EventStagingFull, while
 	// staging is stopped at StagingLimit.

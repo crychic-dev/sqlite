@@ -17,30 +17,34 @@
 //	}
 //
 // Call Start right after opening the database, before the program writes
-// to it. On a machine where the database is new, Start restores the
-// replica into it first. Each commit reaches the store about a second later,
-// writes never wait for it, and db.Close uploads what is left.
+// to it. Each commit reaches the store about a second later, writes never
+// wait for it, and db.Close uploads what is left. To bring the replica to a
+// new machine, run Restore there before the program starts.
 //
 // # One writer per replica
 //
 // The replica has one object that is written over, its head
 // (<path>/head), and only with a conditional write: the version it names
 // is the whole history of the replica. A restore only ever gives a state
-// some version of the head named, and Sync returns nil only once a version
-// that names the commits before it is written and confirmed.
+// some version of the head named, or one of the log after its end that
+// follows it, and Sync returns nil only once a version that names the
+// commits before it is written and confirmed.
 //
 // One machine writes a replica. Start on another machine fails with
 // ErrOtherWriter and writes nothing. To move the replica to another
-// machine, stop the old one, then start the new one with the token of that
-// error (TakeOver). A machine taken over while it runs stops: Sync and the
-// writes to the database in that process fail with ErrStopped, reads go on.
+// machine, stop the old one, then run Restore with TakeOver on the new one
+// before its program starts. A machine taken over while it runs stops:
+// Sync and the writes to the database in that process fail with
+// ErrStopped, reads go on.
 // On one machine, the process that holds the lock of the staging folder
 // beside the database uploads, and the others that call Start write with
 // no checkpoint of their own, make no request to the store, and take over
 // when it stops.
 //
-// The replica is laid out as <path>/head, and the files and manifests of
-// each epoch (each process that wrote it) under <path>/<replica>/e/.
+// The replica is laid out as <path>/head, the log under
+// <path>/<replica>/log/ (one object for each sequence number, shared by
+// every writer), and the merged files, snapshots and manifests of each
+// epoch (each start of a writer) under <path>/<replica>/e/.
 package replica
 
 import (

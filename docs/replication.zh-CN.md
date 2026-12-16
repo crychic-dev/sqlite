@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrNeedsRestore、ErrTakenOver、ErrHeadMissing、ErrBroken 或 ErrStopped
   - 看坏发布之前的数据，把库退回到更早的状态，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 27caa0a28240
+translatedFrom: 2428e7c0fb13
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -61,7 +61,7 @@ if err := replica.Start(ctx, db, replica.Store{URL: url}); err != nil {
 
 就这些：比不复制只多一行。库名只出现在打开它的那一行里，`db.Close()` 结束复制。打开数据库后马上调用 `Start`，放在迁移和 `queue.New` 之前：如果本进程的语句在它之前经这个驱动写过这个库文件，`Start` 会报错，这样顺序写错在程序第一次运行时就会暴露。算进去的是进程第一次打开这个文件以来、没在复制时的每一次写入，经任何一个 `*sql.DB`，包括已经关掉的，也包括 `db.Close` 结束复制之后、某个还在用的连接又写的：之后同一进程里再 `Start` 就会报错。DSN 里的 `PRAGMA` 设置，比如 `_pragma=user_version(3)`，不算写入。别的数据库的连接用 `ATTACH` 挂上这个文件、写完又 DETACH 的写入，检查不到。这个检查是为了在开发时抓住写错的顺序，不是用来保护数据的：一个进程只记得它见过被写的最近 1024 个文件，而在不记录文件创建时间的文件系统上（Linux 上有一些），改了名的文件，或者删掉后在原路径重建的文件，可能被当成另一个。`Start` 照样会核对它在库里看到的内容（[新机器](#新机器)）。
 
-每次 `Start` 都会核对存储守不守副本需要的条件写入（见[存储](#存储)），读一次副本的头对象（`<path>/head`，唯一一个说明副本里有什么的对象），再写它，从此这个进程就是它唯一的写者。存储连不上（指负责上传的进程，见[几个进程](#同一台机器上的几个进程)）、最后写这份副本的是别的机器（`replica.ErrOtherWriter`，见[新机器](#新机器)）、库是空的而副本里有数据（`replica.ErrNeedsRestore`，见[新机器](#新机器)）、库不在 WAL 模式（比如用 `_pragma=journal_mode(delete)` 打开的，`sqlite.Open` 和 `sql.Open` 默认用 WAL）、内存库或只读打开的库，`Start` 都会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。`Start` 的每个错误都是 `*replica.StartError`，它的 `Fenced` 说这台机器有没有改过副本的头对象：`replica.HeadNotWritten` 是没有发出过还可能落地的头对象写，读到的头对象也不是它自己写的，`replica.HeadWritten` 是有一次落地了，这次 `Start` 写的，或者以前一次启动写的、这次读到了（之前写这份副本的机器在它下一次写时停下），`replica.HeadMaybeWritten` 是有一次可能落地了，或者之后还可能落地，比如以前一次启动发出、没等到回应的写。`errors.Is` 和 `errors.As` 照样能找到里面的错误，比如 `replica.ErrOtherWriter`。因为最后写副本的是别的机器、或者因为库是空的而副本里有数据而被拒的 `Start`，不发出头对象的写，盘上什么都不挪。
+每次 `Start` 都会核对存储守不守副本需要的条件写入（见[存储](#存储)），读一次副本的头对象（`<path>/head`，唯一一个说明副本里有什么的对象），再写它，从此这个进程就是它唯一的写者。存储连不上（指负责上传的进程，见[几个进程](#同一台机器上的几个进程)）、最后写这份副本的是别的机器（`replica.ErrOtherWriter`，见[新机器](#新机器)）、在写这份副本的机器上库是空的而副本里有数据（`replica.ErrNeedsRestore`，见[新机器](#新机器)）、库不在 WAL 模式（比如用 `_pragma=journal_mode(delete)` 打开的，`sqlite.Open` 和 `sql.Open` 默认用 WAL）、内存库或只读打开的库，`Start` 都会报错。连接器被别的包包过一层（调用追踪类的包会这样做）的 `*sql.DB`，`Start` 也会报错，和 `sqlite.OptimizePool` 一样。`Start` 的每个错误都是 `*replica.StartError`，它的 `Fenced` 说这台机器有没有改过副本的头对象：`replica.HeadNotWritten` 是没有发出过还可能落地的头对象写，读到的头对象也不是它自己写的，`replica.HeadWritten` 是有一次落地了，这次 `Start` 写的，或者以前一次启动写的、这次读到了（之前写这份副本的机器在它下一次写时停下），`replica.HeadMaybeWritten` 是有一次可能落地了，或者之后还可能落地，比如以前一次启动发出、没等到回应的写。`errors.Is` 和 `errors.As` 照样能找到里面的错误，比如 `replica.ErrOtherWriter`。因为最后写副本的是别的机器、或者因为库是空的而副本里有数据而被拒的 `Start`，不发出头对象的写，盘上什么都不挪。
 
 `Start` 返回之前什么都不要写。本进程在调用它之前写，它会报错。它把副本恢复进新库的过程中有写入，它也会报错，不会把任何东西拷到这次写入上面。它把恢复好的副本拷进新库时持有写锁，每 GB 大约一秒：别的进程这时的写入要等它，等得比自己的 busy timeout 还久就会报 `database is locked`。
 
@@ -96,13 +96,15 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
    p, err := replica.Restore(ctx, "app.db", store, replica.TakeOver())
    ```
 
+   给它的 `Store.URL` 要和程序用的一字不差：写法不同的 URL（查询参数的顺序不同，末尾多一个斜杠），下一次 `Start` 会当成另一份副本，报 `ErrOtherWriter`。
+
 3. 启动程序。`Start` 从 `Restore` 放好的库接着走：不再恢复，也不上传它的整库。
 
-不带 `TakeOver()` 时，`Restore` 报 `ErrOtherWriter`，什么都不写，它的 `*replica.OtherWriterError` 写明最后写副本的是哪台机器、副本停在哪里。带上它，`Restore` 先在存储里接手：从此由这台机器写副本，旧机器要是还在跑，下一次写时就会停下（见[被接手](#被接手)）。`TakeOver()` 不绑定头对象的某一版：旧机器在那之前写的都在副本里，之后写的只在它自己的盘上。所以先把它停掉。接着 `Restore` 恢复最新状态，或者 `replica.At`、`replica.AtTXID` 选的状态，做恢复会做的每一项核对（见[下文](#恢复成文件)），再放到位。带 `TakeOver()` 的 `Restore` 的错误是 `*replica.StartError`，它的 `Fenced` 说有没有改过头对象。
+不带 `TakeOver()` 时，`Restore` 报 `ErrOtherWriter`，什么都不写，它的 `*replica.OtherWriterError` 写明最后写副本的是哪台机器、副本停在哪里。带上它，`Restore` 先在存储里接手：从此由这台机器写副本，旧机器要是还在跑，下一次写时就会停下（见[被接手](#被接手)）。`TakeOver()` 不绑定头对象的某一版：旧机器在那之前写的都在副本里，之后写的只在它自己的盘上。所以先把它停掉。接着 `Restore` 恢复最新状态，或者 `replica.At`、`replica.AtTXID` 选的状态，做恢复会做的每一项核对（见[下文](#恢复成文件)），再放到位。带 `TakeOver()` 的 `Restore` 的每个错误都是 `*replica.StartError`，它的 `Fenced` 说有没有改过头对象。接手之后的错误都说 `replica.HeadWritten`，比如下载时存储断了：旧机器下一次写时停下，不带 `TakeOver()` 再跑一次 `Restore`，就从那里接着走。
 
 库的路径上已经有库、`-wal` 或 `-journal`，或者有进程在复制这个库，`Restore` 都会拒绝：停掉程序，把库和它的 `-wal`、`-shm` 移到旁边（不要删），再跑一次。它从不覆盖文件。存储里没有副本时，它报 `replica.ErrNoReplica`。这块盘以前为被换掉的库暂存的文件挪进 `app.db-replica/aside/<时间>-restore/`，从不上传。
 
-副本里有数据而库是空的，比如新盘上 `sqlite.Open` 建出的库，或者库丢了之后，库不会自己恢复：`Start` 报 `replica.ErrNeedsRestore`，什么都不写。跑 `Restore`（最后写副本的是别的机器时带上 `TakeOver()`），或者带 `replica.RestoreIfEmpty()` 启动（见[下文](#没有持久盘的机器)）：这时 `Start` 在返回之前把最新状态恢复进库，做恢复会做的每一项核对。`replica.OnEvent` 会收到一个带 TXID 的 `EventRestored`，`Status` 的 `Restores` 也会加一。
+副本里有数据而库是空的，库不会自己恢复，`Start` 什么都不写。在新盘上，比如新机器上 `sqlite.Open` 建出的库，`Start` 报 `replica.ErrOtherWriter`，和任何不是最后写副本的机器一样。在写这份副本的机器上，库丢了而暂存目录 `app.db-replica/` 还在时，它报 `replica.ErrNeedsRestore`。跑 `Restore`（最后写副本的是别的机器时带上 `TakeOver()`），或者带 `replica.RestoreIfEmpty()` 启动（见[下文](#没有持久盘的机器)）：这时 `Start` 在返回之前把最新状态恢复进库，做恢复会做的每一项核对。`replica.OnEvent` 会收到一个带 TXID 的 `EventRestored`，`Status` 的 `Restores` 也会加一。
 
 「空」指这是一个新库，连同 WAL 里的内容一起看：`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页，而且它的 schema 从没改过（schema cookie 是 0，`PRAGMA schema_version` 读的就是它）。表全删光的库不算空：那是它自己的一个状态，`Start` 绝不会用副本盖掉它。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。
 
@@ -326,9 +328,9 @@ p, err := replica.Verify(ctx, store)
 
 头对象不再点名一个文件 10 分钟后，副本的后台工作会删掉它。恢复发现计划里的某个文件没了，或者新的头对象不再点名它读过的某个文件，就从新的头对象重新规划，最多再来三次，然后报错。恢复最新状态时，它接着去恢复更新的那个状态，只有连着四次都这样才失败，这要一次很长的恢复，副本这期间又在写。按 TXID 或按时间恢复时，如果它要的状态在恢复过程中被合并掉了，它就报错，错误里给出之前最近的、能恢复的 TXID。
 
-副本的日志接不上它的头对象，再读一次头对象还是同一个时，`Start`、`Restore`、`RestoreFile` 和 `Verify` 报 `replica.ErrBroken`，什么都不写：驱动以外的东西写了或删了副本的对象。用 `AtTXID` 恢复更早的状态，或者在新路径上开一份新副本。
+副本的日志接不上它的头对象，再读一次头对象还是同一个时，`Start`、`Restore`、`RestoreFile` 和 `Verify` 报 `replica.ErrBroken`：驱动以外的东西写了或删了副本的对象。它们在写之前就停下，只有一种例外：`Start`，或者带 `TakeOver()` 的 `Restore`，刚写完头对象才发现日志接不上，这时它的 `Fenced` 说 `replica.HeadWritten`。`Start`、`Restore`、`Verify`，以及恢复最新状态或按时间恢复的 `RestoreFile`，都会读头对象之后的日志，再跑还是报错。`RestoreFile` 带 `AtTXID`、TXID 不超过头对象的末端时不读它：用它把那个状态拷出来，放到库的位置上，再从它在新路径上开一份新副本。
 
-如果有索引用到你程序里的排序规则或函数（`x COLLATE fold`，或者建在调用这种函数的表达式上的索引），`PRAGMA integrity_check` 就需要它们，就像 SQLite 读这个索引时也需要一样。`Start` 从交给它的数据库那里拿。`RestoreFile`、`Verify` 和 `RemoveLocal` 要用 `replica.DriverOptions` 把它们交过去，也就是你传给 `sqlite.Open` 的那些选项（`sqlite.Register` 注册的不用传也算）。不给的话，核对会失败，错误里会提到 `DriverOptions`：
+如果有索引用到你程序里的排序规则或函数（`x COLLATE fold`，或者建在调用这种函数的表达式上的索引），`PRAGMA integrity_check` 就需要它们，就像 SQLite 读这个索引时也需要一样。`Start` 从交给它的数据库那里拿。`Restore`、`RestoreFile`、`Verify` 和 `RemoveLocal` 要用 `replica.DriverOptions` 把它们交过去，也就是你传给 `sqlite.Open` 的那些选项（`sqlite.Register` 注册的不用传也算）。不给的话，核对会失败，错误里会提到 `DriverOptions`：
 
 ```go
 p, err := replica.RestoreFile(ctx, "copy.db", store, replica.DriverOptions(sqlite.WithCollation("fold", fold)))
@@ -352,11 +354,11 @@ rm, err := replica.RemoveLocal(ctx, "app.db", store)
 
 每个打开这个库的进程都在打开后马上调 `Start`：服务，以及它旁边的命令，比如服务启动前跑的迁移、定时任务。同一时刻只有一个进程上传，就是持有暂存目录那把锁（`app.db-replica/lock`）的进程。这个进程结束时内核会放开锁，被杀掉也一样。
 
-- **拿到锁的进程**照本页说的做：核对副本，把副本恢复进新库，上传。它把自己的情况写进 `app.db-replica/state`，给别的进程看。启动期间它还持有 `app.db-replica/start`，就绪后持有 `app.db-replica/ready` 直到放锁，所以别的进程不会把之前某个进程留下的状态文件当成它的，正在启动的进程失败或被杀时也不会。
-- **没拿到锁的进程**不向存储发任何请求，也不读凭证，`Start` 里、写入时、`db.Close` 时都是。`Start` 核对持锁进程复制到的是同一个桶和路径（不是就报 `replica.ErrOtherReplica`，写明那个进程和两个 URL），等那个进程就绪（新机器上就是等它把副本恢复完），然后返回。之后这个进程的连接不做检查点，会做检查点的 PRAGMA 也被拒绝，所以它的写入留在 WAL 里，由持锁进程连同自己的一起上传。锁空出来后一秒之内，它在后台拿到锁，从此由它上传，从暂存目录接着走，不传整库。它的接手就是这台机器的一次 `Start`：读头对象，再写一次。这期间别的机器写过副本，它什么都不传，`Status.Err` 和 `OnEvent`（`EventTakeoverFailed`）会说明原因。存储连不上时它过一会再试。`Start` 在这种进程里也会核对不用发请求就能核对的设置，比如另一台主机上的 `http://` 端点没设 `AllowHTTP`，这类设置马上报错，而不是等到接手时。
+- **拿到锁的进程**照本页说的做：核对副本，带 `RestoreIfEmpty()` 时把副本恢复进新库，上传。它把自己的情况写进 `app.db-replica/state`，给别的进程看。启动期间它还持有 `app.db-replica/start`，就绪后持有 `app.db-replica/ready` 直到放锁，所以别的进程不会把之前某个进程留下的状态文件当成它的，正在启动的进程失败或被杀时也不会。
+- **没拿到锁的进程**不向存储发任何请求，也不读凭证，`Start` 里、写入时、`db.Close` 时都是。`Start` 核对持锁进程复制到的是同一个桶和路径（不是就报 `replica.ErrOtherReplica`，写明那个进程和两个 URL），等那个进程就绪（新机器上带 `RestoreIfEmpty()` 时，就是等它把副本恢复完），然后返回。之后这个进程的连接不做检查点，会做检查点的 PRAGMA 也被拒绝，所以它的写入留在 WAL 里，由持锁进程连同自己的一起上传。锁空出来后一秒之内，它在后台拿到锁，从此由它上传，从暂存目录接着走，不传整库。它的接手就是这台机器的一次 `Start`：读头对象，再写一次。这期间别的机器写过副本，它什么都不传，`Status.Err` 和 `OnEvent`（`EventTakeoverFailed`）会说明原因。存储连不上时它过一会再试。`Start` 在这种进程里也会核对不用发请求就能核对的设置，比如另一台主机上的 `http://` 端点没设 `AllowHTTP`，这类设置马上报错，而不是等到接手时。
 - **这种进程里的 `Status`** 只读状态文件：给出持锁进程的数字，`Phase` 是 `replica.PhaseFollowing`，`Replicator` 是它的 pid。这种进程里的 `Sync` 立即返回 `replica.ErrNotReplicator`：要在负责复制的进程里调用，也就是 `Replicator` 指的那个。
 - **本驱动的连接不会对别的进程正在复制的文件做检查点**，在哪个进程里都一样：驱动自己的检查点、`PRAGMA wal_checkpoint`（会返回 busy）、经 ATTACH 的数据库做的检查点，以及库的最后一个连接关闭时 SQLite 做的检查点，都不会：只要有进程持锁（复制器自己的进程也算），这个连接就把 WAL 原样留下，由复制器之后暂存。所以从不调 `Start` 的进程在别的进程持锁时同样不做检查点地写，之前就打开的连接也一样。没人持锁时它照常做检查点，下一次 `Start` 会发现库在暂存文件到不了的地方：上传一份整库（见[上文](#库和副本走岔了时)）。
-- **服务在跑时启动的定时任务或迁移**跟着服务走。如果服务先停（比如发布），任务接手上传，直到它的 `db.Close`，然后新服务再接手。任务里也调了 `Start` 时，新机器上不用管启动顺序：谁先启动谁恢复副本，别的进程等它。
+- **服务在跑时启动的定时任务或迁移**跟着服务走。如果服务先停（比如发布），任务接手上传，直到它的 `db.Close`，然后新服务再接手。新机器上先跑 `Restore`，再启动它们（见[新机器](#新机器)）。改用 `RestoreIfEmpty()`、任务里也调了 `Start` 时，不用管启动顺序：谁先启动谁恢复副本，别的进程等它。
 
 sqlite3 命令行和别的程序不在此列：它们的帧会和别的一起上传，复制器运行期间它们的检查点没法让 WAL 从头开始。
 
