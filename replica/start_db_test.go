@@ -27,6 +27,7 @@ import (
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -78,6 +79,7 @@ func setUp(t *testing.T, name string, queries ...string) {
 // driver, as a program run before or another process would.
 func outside(t testing.TB, name string, queries ...string) {
 	t.Helper()
+	defer asOutsideProgram(t, name)()
 	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
 	if err != nil {
 		t.Fatal(err)
@@ -449,6 +451,7 @@ func TestStartAfterDSNPragma(t *testing.T) {
 // connection outside the driver, as another process would.
 func writeOutside(t *testing.T, name string, queries ...string) {
 	t.Helper()
+	defer asOutsideProgram(t, name)()
 	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
 	if err != nil {
 		t.Fatal(err)
@@ -950,8 +953,10 @@ func TestStartStoreDown(t *testing.T) {
 	if f := reported(t, name); f == nil || f.Replica != nil {
 		t.Fatalf("replicated: %+v", f)
 	}
-	if _, err := db.Exec("PRAGMA wal_checkpoint"); err != nil {
-		t.Fatal(err)
+	// The staging folder Start made stays: the WAL stays too, for the next
+	// Start.
+	if _, err := db.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, csqlite.ErrGuarded) {
+		t.Fatalf("PRAGMA wal_checkpoint with the staging folder there: %v", err)
 	}
 }
 
@@ -1875,5 +1880,26 @@ func TestFillAfterKilledBeforeDirSync(t *testing.T) {
 	}
 	if !slices.Contains(seen[:i], "sync") {
 		t.Fatalf("TXID %d was moved aside before the staging folder was synced: %v", staged, seen)
+	}
+}
+
+// asOutsideProgram makes the connections of this process, until restore,
+// checkpoint the database name as a program outside the driver does while
+// no process replicates it, which does not look at the staging folder: its
+// lock file goes aside meanwhile, when no process holds it. While one does,
+// nothing changes.
+func asOutsideProgram(t testing.TB, name string) (restore func()) {
+	t.Helper()
+	lock := replhook.LockFile(name)
+	if _, err := os.Stat(lock); err != nil || replhook.Held(name) {
+		return func() {}
+	}
+	if err := os.Rename(lock, lock+".outside"); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Rename(lock+".outside", lock); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

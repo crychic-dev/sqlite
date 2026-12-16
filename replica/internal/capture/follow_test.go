@@ -17,8 +17,9 @@ import (
 // While another process holds the lock of the staging of a database, the
 // driver of a process that did not start replication writes as a follower:
 // no checkpoint, and the PRAGMAs that checkpoint refused, so that the
-// holder stages every frame. Once the lock is free, the driver finds it
-// before the next checkpoint would have run, and checkpoints again.
+// holder stages every frame. Once the lock is free, it still runs none
+// while the staging folder is there, for the next Start, and checkpoints
+// again once a connection that opens finds the folder gone.
 func TestFollowsHeldLock(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	runOutside(t, name, "CREATE TABLE t(x)")
@@ -54,10 +55,27 @@ func TestFollowsHeldLock(t *testing.T) {
 	for range 12 {
 		run(t, db, fill)
 	}
+	// The staging folder is still there: the WAL stays for the next Start.
+	if salt, _ := wal(); salt != before {
+		t.Fatal("the WAL started over once the lock was free, with the staging folder there")
+	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint"); !errors.Is(err, csqlite.ErrGuarded) {
+		t.Fatalf("PRAGMA wal_checkpoint with the staging folder there: %v", err)
+	}
+	// Gone, as a connection that opens finds.
+	if err := os.RemoveAll(name + "-replica"); err != nil {
+		t.Fatal(err)
+	}
+	if err := openApp(t, name).Ping(); err != nil {
+		t.Fatal(err)
+	}
+	for range 12 {
+		run(t, db, fill)
+	}
 	if salt, _ := wal(); salt == before {
-		t.Fatal("the WAL did not start over once the lock was free")
+		t.Fatal("the WAL did not start over once the staging folder was gone")
 	}
 	if _, err := db.Exec("PRAGMA wal_checkpoint"); err != nil {
-		t.Fatalf("PRAGMA wal_checkpoint once the lock is free: %v", err)
+		t.Fatalf("PRAGMA wal_checkpoint once the staging folder is gone: %v", err)
 	}
 }

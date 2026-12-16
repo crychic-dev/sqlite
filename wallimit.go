@@ -29,7 +29,12 @@ import (
 // the limit: the wait is paid once in that much writing, not at each commit.
 //
 // A file that is replicated is left alone here: its replicator runs the
-// checkpoints (replica/internal/capture).
+// checkpoints (replica/internal/capture). While only its staging folder is
+// there, as when a migration runs with the server stopped, the connections
+// run no other checkpoint, and this one goes with a permit of the
+// connection that runs it, which no other connection has
+// (replhook.CheckpointGuard): once a commit starts the WAL over after it,
+// the next replica.Start stages a full copy.
 
 // defaultWALLimit is the length past which the driver starts the WAL over
 // when the DSN has no _wal_limit.
@@ -107,7 +112,7 @@ func (c *conn) restartWAL(l *writeLock) {
 		return
 	}
 	start := time.Now()
-	_, _, err := c.c.Checkpoint(csqlite.CheckpointRestart)
+	_, _, err := c.c.CheckpointPermitted(csqlite.CheckpointRestart)
 	l.n.checkpoints.Add(1)
 	l.n.checkpointTime.Add(int64(time.Since(start)))
 	c.c.BusyTimeout(was)

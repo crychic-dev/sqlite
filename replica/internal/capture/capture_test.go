@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 )
@@ -52,6 +53,7 @@ func open(t *testing.T, name string, opt Options) *Capturer {
 // this process through the driver would keep Open from attaching it.
 func runOutside(t *testing.T, name string, queries ...string) {
 	t.Helper()
+	defer asOutsideProgram(t, name)()
 	raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenNoMutex, "")
 	if err != nil {
 		t.Fatal(err)
@@ -2115,7 +2117,9 @@ func TestStagingLimitReopen(t *testing.T) {
 		if err := c.Close(); err != nil && !errors.Is(err, ErrStagingFull) {
 			t.Fatal(err)
 		}
-		// The WAL starts over: the staged files cannot go on.
+		// The WAL starts over, as another program starts it over: the
+		// staged files cannot go on.
+		restore := asOutsideProgram(t, name)
 		raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
 		if err != nil {
 			t.Fatal(err)
@@ -2124,6 +2128,7 @@ func TestStagingLimitReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw.Close()
+		restore()
 	}
 	// The database is not where the staged files end: a full copy
 	// follows, and restores it.
@@ -2319,12 +2324,11 @@ func TestStagingStoppedFullCopyAfterRestart(t *testing.T) {
 	}
 }
 
-// Close that gives up on a write transaction leaves the WAL as it is: what
-// that transaction commits after replication ended can reach the database
-// file unstaged, as the last connection checkpoints as it closes, and a
-// start after finds that the database does not go on from the staged
-// files, and makes a full copy.
-func TestCloseBusyFullCopyAfterRestart(t *testing.T) {
+// Close that gives up on a write transaction leaves the WAL as it is, and
+// so does the last connection as it closes, while the staging folder is
+// there: what that transaction commits after replication ended stays in
+// the WAL, and a start after goes on from the staged files and stages it.
+func TestCloseBusyGoesOnAfterRestart(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	c := open(t, name, testOptions(t))
 	db := openApp(t, name)
@@ -2357,12 +2361,13 @@ func TestCloseBusyFullCopyAfterRestart(t *testing.T) {
 		return standalone(l)
 	}
 	c = open(t, copy, opt)
-	if seen.GoesOn {
-		t.Fatalf("Start took the database for one that goes on from the staged files: %+v", seen)
+	if !seen.GoesOn {
+		t.Fatal("Start found that the database does not go on from the staged files")
 	}
-	if c.FullCopies() != 1 {
-		t.Fatalf("%d full copies, want 1", c.FullCopies())
+	if c.FullCopies() != 0 {
+		t.Fatalf("%d full copies, want none", c.FullCopies())
 	}
+	sameAs(t, c, copy)
 }
 
 // The time in a staged file never goes back along the files: with a clock
@@ -2641,5 +2646,26 @@ func TestDamagedReportsGeneration(t *testing.T) {
 	}
 	if c.cutLost == nil || c.cutLost.Generation != 1 || c.cutLost.Replica != c.replica {
 		t.Fatalf("a cut after Damaged: %+v, want generation 1 of replica %x", c.cutLost, c.replica)
+	}
+}
+
+// asOutsideProgram makes the connections of this process, until restore,
+// checkpoint the database name as a program outside the driver does while
+// no process replicates it, which does not look at the staging folder: its
+// lock file goes aside meanwhile, when no process holds it. While one does,
+// nothing changes.
+func asOutsideProgram(t testing.TB, name string) (restore func()) {
+	t.Helper()
+	lock := replhook.LockFile(name)
+	if _, err := os.Stat(lock); err != nil || replhook.Held(name) {
+		return func() {}
+	}
+	if err := os.Rename(lock, lock+".outside"); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Rename(lock+".outside", lock); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

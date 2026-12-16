@@ -66,6 +66,9 @@ type File struct {
 	dirty    int64  // a rollback journal: the first byte written since its last good sync
 	stopped  bool   // a rollback journal whose sync failed: see journal_unix.go
 	shm      *shm
+	// permit says CheckpointGuard is asked with permitted true
+	// (PermitCheckpoint).
+	permit bool
 	// ckptDone lets go of what CheckpointGuard took for the checkpoint
 	// lock this File holds, nil for none.
 	ckptDone func()
