@@ -454,3 +454,135 @@ func TestRestoreTakeOverAdopts(t *testing.T) {
 		})
 	}
 }
+
+// Restore with TakeOver on a new machine, killed on its way (design 5.6):
+// before the head two, before the database is in place, and once the
+// database has its name and the restore its temporary one still. Each
+// time the writer before is fenced, and what is run next goes on with no
+// person: Restore again with no TakeOver, or Start, which on the empty
+// database a program made meanwhile wants RestoreIfEmpty, and on a
+// database of two names says to remove the temporary one.
+func TestRestoreTakeOverCrashes(t *testing.T) {
+	for _, at := range []string{"head two", "in place", "temporary name"} {
+		t.Run(at, func(t *testing.T) {
+			ctx := context.Background()
+			cfg, cnt := countingStore(t, testConfig(t))
+			name := filepath.Join(t.TempDir(), "app.db")
+			setUp(t, name, "INSERT INTO t VALUES (1)")
+			a := newReplica(t, name, cfg)
+			run(t, a.db, "INSERT INTO t VALUES (2)")
+			syncNow(t, a)
+			want := dump(t, name)
+
+			other := filepath.Join(t.TempDir(), "app.db")
+			var temp string // the second name a kill leaves
+			opts := []RestoreOption{TakeOver()}
+			switch at {
+			case "head two":
+				// The store is down once the fence is in: the head two
+				// is not written.
+				hook := func(key string) {
+					if strings.Contains(key, "/log/") {
+						cnt.down.Store(1)
+					}
+				}
+				cnt.put.Store(&hook)
+			case "in place":
+				// The store is down once the head two is in: the restore
+				// that follows fails.
+				var heads atomic.Int32
+				hook := func(key string) {
+					if strings.HasSuffix(key, "/head") && heads.Add(1) == 2 {
+						cnt.down.Store(1)
+					}
+				}
+				cnt.put.Store(&hook)
+			case "temporary name":
+				// Killed once the database has its name: the file of the
+				// restore keeps its temporary name too.
+				opts = append(opts, func(o *restoreOptions) {
+					o.placing = func(step string) {
+						if step != "linked" {
+							return
+						}
+						made, err := filepath.Glob(other + ".*.restoring")
+						if err != nil || len(made) != 1 {
+							t.Fatalf("the file of the restore: %v %v", made, err)
+						}
+						temp = other + ".0123456789abcdef.restoring"
+						if err := os.Link(made[0], temp); err != nil {
+							t.Fatal(err)
+						}
+					}
+				})
+			}
+			_, err := Restore(ctx, other, cfg.store(), opts...)
+			cnt.put.Store(nil)
+			cnt.down.Store(0)
+			var se *StartError
+			switch {
+			case at == "temporary name":
+				if err != nil {
+					t.Fatalf("Restore: %v", err)
+				}
+			case !errors.As(err, &se) || se.Fenced != HeadWritten:
+				t.Fatalf("Restore killed before %s: %v, want a StartError, head written", at, err)
+			}
+			run(t, a.db, "INSERT INTO t VALUES (3)")
+			if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+				t.Fatalf("Sync of the machine taken over: %v, want ErrTakenOver", err)
+			}
+
+			switch at {
+			case "head two":
+				if h := head(t, cfg); !h.Runs[len(h.Runs)-1].Open() {
+					t.Fatal("the head two was written")
+				}
+				if _, err := Restore(ctx, other, cfg.store()); err != nil {
+					t.Fatalf("Restore again: %v", err)
+				}
+			case "in place":
+				if h := head(t, cfg); h.Runs[len(h.Runs)-1].Open() {
+					t.Fatal("the head two was not written")
+				}
+				db := openApp(t, other)
+				if err := Start(ctx, db, cfg.store(), cfg.options()...); !errors.Is(err, ErrNeedsRestore) {
+					t.Fatalf("Start on the empty database a program made: %v, want ErrNeedsRestore", err)
+				}
+				r := startOn(t, db, cfg, RestoreIfEmpty())
+				if s := r.Status(); s.Restores != 1 || s.FullCopies != 0 {
+					t.Fatalf("Start with RestoreIfEmpty: %d restores, %d full copies, want a fill", s.Restores, s.FullCopies)
+				}
+				if got := dump(t, other); got != want {
+					t.Fatalf("filled\n%s\nwant\n%s", got, want)
+				}
+				run(t, db, "INSERT INTO t VALUES (4)")
+				syncNow(t, &testReplica{r, db})
+				sameAs(t, cfg, other)
+				return
+			case "temporary name":
+				db := openApp(t, other)
+				err := Start(ctx, db, cfg.store(), cfg.options()...)
+				if err == nil || !strings.Contains(err.Error(), filepath.Base(temp)) {
+					t.Fatalf("Start of a database of two names: %v, want an error that names %s", err, temp)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(temp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := dump(t, other); got != want {
+				t.Fatalf("restored\n%s\nwant\n%s", got, want)
+			}
+			b := newReplica(t, other, cfg)
+			run(t, b.db, "INSERT INTO t VALUES (4)")
+			syncNow(t, b)
+			if s := b.Status(); s.FullCopies != 0 || s.Restores != 0 {
+				t.Fatalf("Start after Restore: %d full copies, %d restores, want none", s.FullCopies, s.Restores)
+			}
+			sameAs(t, cfg, other)
+		})
+	}
+}

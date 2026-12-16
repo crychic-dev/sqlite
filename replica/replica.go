@@ -61,6 +61,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -514,7 +515,7 @@ func startOutcome(ctx context.Context, db *sql.DB, store Store, opts []Option, n
 	if n, err := links(name, file); err != nil {
 		return nil, err
 	} else if n > 1 {
-		return nil, fmt.Errorf("replica: %s has %d names (hard links): a replicated database has one, remove the others", name, n)
+		return nil, twoNames(name, file, n)
 	}
 	running.Lock()
 	for _, n := range running.dbs {
@@ -1422,4 +1423,32 @@ func lossOf(l capture.Loss) Loss {
 		return MaybeLost
 	}
 	return NotLost
+}
+
+// twoNames is the error of Start on the database name, whose file fi has n
+// names (hard links): it lists the other names in the folder of name. A
+// Restore killed after it linked the database to its name leaves the file
+// of the restore under its temporary name there (design 6.9).
+func twoNames(name string, fi os.FileInfo, n uint64) error {
+	var others []string
+	dir := filepath.Dir(name)
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			p := filepath.Join(dir, e.Name())
+			if p == name || !e.Type().IsRegular() {
+				continue
+			}
+			if o, err := os.Lstat(p); err == nil && os.SameFile(o, fi) {
+				others = append(others, p)
+			}
+		}
+	}
+	where := "in other folders"
+	if len(others) > 0 {
+		where = strings.Join(others, ", ")
+		if len(others) < int(n)-1 {
+			where += ", and others in other folders"
+		}
+	}
+	return fmt.Errorf("replica: %s has %d names (hard links): a replicated database has one. Remove the others: %s (a Restore killed as it put the database in place leaves the file of the restore under a name ending in .restoring)", name, n, where)
 }
