@@ -858,6 +858,30 @@ func (c *Capturer) finishCreate() error {
 	return dropNew(c.path)
 }
 
+// clearFirst moves aside a file of the staging folder that has the name of
+// the first file of a new replica, which NewStage puts there: of a replica
+// before, or damaged, since the start found no first file of the replica
+// staged. The rename takes no name a file has.
+func (c *Capturer) clearFirst() error {
+	name := filepath.Base(c.newEntry.File.Name)
+	if _, err := os.Lstat(filepath.Join(c.dir, name)); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	m, err := moveAside(c.path, c.dir, "new", []Aside{{Name: name, Why: "in the place of the first file of a new replica: of a replica before, or damaged"}}, c.opt.Now())
+	c.entries = slices.DeleteFunc(slices.Clone(c.entries), func(e Entry) bool {
+		return slices.ContainsFunc(m.Files, func(a Aside) bool { return a.Name == e.Name })
+	})
+	if err != nil {
+		return err
+	}
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
+	}
+	return nil
+}
+
 // readNew removes the temporary files of NewDir, which a start that ended
 // left, and reads its file of TXID 1 whole (Local.New), unless it does not
 // check: the start moves that aside.
@@ -912,6 +936,9 @@ func (c *Capturer) settleNew(fate NewFate, why string) error {
 		first := c.newEntry != nil && e.Name() == c.newEntry.Name
 		switch {
 		case first && fate == NewStage:
+			if err := c.clearFirst(); err != nil {
+				return err
+			}
 			if err := place(name, c.newEntry.File.Name); err != nil {
 				return err
 			}

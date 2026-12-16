@@ -115,3 +115,52 @@ func TestNewReplicaCheckpointedByOtherFullCopy(t *testing.T) {
 	syncNow(t, tr)
 	sameAs(t, cfg, name)
 }
+
+// A start of a new replica that ended once its head was made, before its
+// first file took its name in the staging folder, with a file of that name
+// there that is not of the new replica: damaged here, or of a replica
+// before. The next start moves it aside, puts the first file in its place
+// and goes on from it, with no full copy.
+func TestNewReplicaCrashFirstNameTaken(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	// The new replica made, and its first file left where such a start
+	// leaves it (as killedAfterCreate does, which needs a store another
+	// process reaches).
+	db := openApp(t, name)
+	startOn(t, db, cfg)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if h := head(t, cfg); h.End.TXID != 1 {
+		t.Fatalf("the head ends at %d, want the new replica at 1", h.End.TXID)
+	}
+	taken := filepath.Join(stageDir(name), capture.FileName(1, 1))
+	if err := os.MkdirAll(capture.NewDir(name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(taken, filepath.Join(capture.NewDir(name), capture.FileName(1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taken, []byte("not a staged file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	db = openApp(t, name)
+	var got events
+	r := startOn(t, db, cfg, OnEvent(got.add))
+	if s := r.Status(); s.FullCopies != 0 || s.Restores != 0 {
+		t.Fatalf("Start: %d full copies, %d restores, want none: events %s", s.FullCopies, s.Restores, got.String())
+	}
+	if files := asideFiles(t, name); !slices.Equal(files, []string{capture.FileName(1, 1)}) {
+		t.Fatalf("moved aside: %v, want the file in the place of the first", files)
+	}
+	if _, err := os.Stat(capture.NewDir(name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the folder of the first file after the start: %v", err)
+	}
+	tr := &testReplica{r, db}
+	run(t, db, "INSERT INTO t VALUES (2)")
+	syncNow(t, tr)
+	sameAs(t, cfg, name)
+}

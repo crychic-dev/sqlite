@@ -88,8 +88,12 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 		case first >= 0:
 			v.newWhy = "the first file of the replica, other bytes than the one staged"
 		default:
+			// A file of its name in the staging folder is not of the
+			// replica (or first would be it): the start moves it aside
+			// before it puts the first file there (capture.NewStage).
 			v.newFate = capture.NewStage
-			l.Entries = append([]capture.Entry{*n}, l.Entries...)
+			others := slices.DeleteFunc(slices.Clone(l.Entries), func(e capture.Entry) bool { return e.Name == n.Name })
+			l.Entries = append([]capture.Entry{*n}, others...)
 		}
 	}
 
