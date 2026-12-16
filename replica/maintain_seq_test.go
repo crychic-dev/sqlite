@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -423,4 +425,108 @@ func TestTakeOverIdleFloorAtEnd(t *testing.T) {
 	run(t, b.db, "INSERT INTO t VALUES (7)")
 	syncNow(t, b)
 	sameAs(t, cfg, other)
+}
+
+// logGets counts the GETs of log objects the replicator of cfg sends, by
+// sequence number.
+func logGets(t *testing.T, cfg config) (config, func() map[uint64]int) {
+	cfg, cnt := countingStore(t, cfg)
+	var mu sync.Mutex
+	gets := map[uint64]int{}
+	get := func(key string) {
+		if _, seq, ok := strings.Cut(key, "/log/"); ok {
+			n, err := strconv.ParseUint(seq, 16, 64)
+			if err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			gets[n]++
+			mu.Unlock()
+		}
+	}
+	cnt.get.Store(&get)
+	return cfg, func() map[uint64]int {
+		mu.Lock()
+		defer mu.Unlock()
+		return maps.Clone(gets)
+	}
+}
+
+// The merges into L1 read the log objects this process counted from its
+// staged files, and download none. After a restart the first merges
+// download those staged before it, which the start removed, and only
+// those.
+func TestMergeLocalFirst(t *testing.T) {
+	cfg, gets := logGets(t, testConfig(t))
+	m := newMaintained(t, cfg)
+	for i := range 30 {
+		m.commit(i, 20*time.Second)
+	}
+	if lv := levels(meta(t, m.cfg)); lv[1] < 5 {
+		t.Fatalf("files by level %v", lv)
+	}
+	if g := gets(); len(g) != 0 {
+		t.Fatalf("the merges downloaded log objects %v", g)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := head(t, m.cfg).End.Seq
+	m.r = newReplica(t, m.name, m.cfg)
+	// The start reads the tail: 8 keys after the end at once, absent.
+	started := gets()
+	for i := range 30 {
+		m.commit(i, 20*time.Second)
+	}
+	g := gets()
+	for seq, n := range started {
+		if g[seq] -= n; g[seq] == 0 {
+			delete(g, seq)
+		}
+	}
+	if len(g) == 0 {
+		t.Fatal("no merge after the restart downloaded the log objects staged before it")
+	}
+	for seq, n := range g {
+		if seq > before || n != 1 {
+			t.Fatalf("log object %d downloaded %d times, the restart at %d: %v", seq, n, before, g)
+		}
+	}
+	t.Logf("downloaded %d log objects after the restart at %d", len(g), before)
+	sameAs(t, m.cfg, m.name)
+}
+
+// A staged file damaged on the disk after its upload is not what the
+// replica holds: the merge downloads its object, that one only, and the
+// merged file restores.
+func TestMergeLocalDamaged(t *testing.T) {
+	cfg, gets := logGets(t, testConfig(t))
+	m := newMaintained(t, cfg)
+	m.commit(0, 20*time.Second)
+	m.commit(1, 20*time.Second)
+	// Named, and waiting for the merge of the next minute.
+	writeHeadNow(t, m.r)
+	txid := m.r.Status().Uploaded - 1
+	f := stagedOrKept(t, m.name, txid)
+	b, err := os.ReadFile(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)/2] ^= 1
+	if err := os.WriteFile(f, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.commit(2, 40*time.Second)
+	m.commit(3, 40*time.Second)
+	g := gets()
+	if len(g) != 1 {
+		t.Fatalf("downloaded %v, want the object of the damaged file only", g)
+	}
+	if !slices.ContainsFunc(meta(t, m.cfg).Files(), func(f history.File) bool {
+		return f.Level == history.L1 && f.Min <= txid && txid <= f.Max
+	}) {
+		t.Fatalf("no L1 holds TXID %d", txid)
+	}
+	m.restores(txid)
+	sameAs(t, m.cfg, m.name)
 }
