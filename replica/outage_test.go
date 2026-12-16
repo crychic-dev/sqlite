@@ -56,6 +56,13 @@ func TestOutage(t *testing.T) {
 	cfg.SyncInterval = 20 * time.Millisecond
 	cfg.StagingLimit = 2 << 20
 	cfg.checkpointFrames = 1000
+	// Files that went up stay staged until the head names them, which it
+	// does with each merge into L1: one a second here, as one a minute
+	// is to a run of hours.
+	cfg.schedule = func(s *schedule) {
+		quiet(s)
+		s.l1 = time.Second
+	}
 	// What held the commits, for their bound and its failure: the stalls of
 	// the process, resets of the race detector among them, the calls on the
 	// files of the database and the staging over 5ms, the pauses of the
@@ -523,8 +530,8 @@ func TestStartReplacedFileStagingStopped(t *testing.T) {
 		t.Fatalf("%d full copies, want 1", r.c.FullCopies())
 	}
 	syncNow(t, r)
-	if after := head(t, cfg); after.End.TXID != before.End.TXID+1 {
-		t.Fatalf("the head went from TXID %d to %d, want the full copy right after", before.End.TXID, after.End.TXID)
+	if got := r.Status().Uploaded; got != before.End.TXID+1 {
+		t.Fatalf("the replica went from TXID %d to %d, want the full copy right after", before.End.TXID, got)
 	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)

@@ -299,6 +299,7 @@ func TestFillKeepsUnprovenStaged(t *testing.T) {
 	r := newReplica(t, name, cfg)
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
+	writeHeadNow(t, r)
 	end := r.Status().Uploaded
 	cnt.down.Store(1) // what follows stays staged
 	run(t, r.db, "INSERT INTO t VALUES (2)")
@@ -400,6 +401,7 @@ func TestStartCorruptLastStagedFullCopy(t *testing.T) {
 			r := newReplica(t, name, cfg)
 			run(t, r.db, "INSERT INTO t VALUES (1)")
 			syncNow(t, r)
+			writeHeadNow(t, r)
 			end := r.Status().Uploaded
 			cnt.down.Store(1) // what follows stays staged
 			run(t, r.db, "INSERT INTO t VALUES (2)")
@@ -600,6 +602,7 @@ func TestStagingLost(t *testing.T) {
 	r := newReplica(t, name, cfg)
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
+	writeHeadNow(t, r)
 	end := r.Status().Uploaded
 	cnt.down.Store(1) // what follows stays staged
 	run(t, r.db, "INSERT INTO t VALUES (2)")

@@ -524,7 +524,7 @@ func history0(t *testing.T, cfg config) (string, uint64) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return dump(t, name), r.confirmedEnd()
+	return dump(t, name), r.countedEnd()
 }
 
 // On a new machine, Start restores the replica into the database
@@ -609,8 +609,8 @@ func TestStartRestoreDSNFramesInWAL(t *testing.T) {
 		t.Fatalf("%d full copies", n)
 	}
 	syncNow(t, &testReplica{r, db})
-	if r.confirmedEnd() != end+1 || onePage(t, cfg, end+1) != 1 {
-		t.Fatalf("the replica ends at %d, want page 1 alone at %d", r.confirmedEnd(), end+1)
+	if r.countedEnd() != end+1 || onePage(t, cfg, end+1) != 1 {
+		t.Fatalf("the replica ends at %d, want page 1 alone at %d", r.countedEnd(), end+1)
 	}
 	run(t, db, "INSERT INTO t VALUES ('d')")
 	syncNow(t, &testReplica{r, db})
@@ -733,7 +733,7 @@ func TestStartRestorePageSize(t *testing.T) {
 	r0 := newReplica(t, name0, big)
 	run(t, openDB(t, name0), "CREATE TABLE t(x)", "INSERT INTO t(rowid, x) VALUES (100, 'a'), (200, 'b')")
 	syncNow(t, r0)
-	end := r0.confirmedEnd()
+	end := r0.countedEnd()
 	if err := r0.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1416,12 +1416,13 @@ func TestRemoveLocalConfirmed(t *testing.T) {
 	if got := dump(t, name); got != want {
 		t.Fatalf("restored\n%s\nwant\n%s", got, want)
 	}
-	if _, err := Sync(ctx, db); err != nil {
+	synced, err := Sync(ctx, db)
+	if err != nil {
 		t.Fatal(err)
 	}
 	// The last write is staged and not uploaded: the store is down as the
 	// database closes.
-	end := head(t, cfg).End.TXID
+	end := synced.TXID
 	run(t, db, "INSERT INTO t VALUES (2)")
 	want2 := dump(t, name)
 	was := closeTime
@@ -1440,8 +1441,8 @@ func TestRemoveLocalConfirmed(t *testing.T) {
 	if got := dump(t, filepath.Join(rm.MovedTo, "app.db")); got != want2 {
 		t.Fatalf("moved aside\n%s\nwant\n%s", got, want2)
 	}
-	if h := head(t, cfg); h.End.TXID != end {
-		t.Fatalf("the replica ends at %d after RemoveLocal, before at %d", h.End.TXID, end)
+	if _, got := rebuild(t, cfg); got != end {
+		t.Fatalf("the replica ends at %d after RemoveLocal, before at %d", got, end)
 	}
 }
 
@@ -1669,7 +1670,7 @@ func TestRestoreSchemaOfProgram(t *testing.T) {
 	r0 := startOn(t, db0, cfg)
 	run(t, db0, schemaQueries...)
 	syncNow(t, &testReplica{r0, db0})
-	end := r0.confirmedEnd()
+	end := r0.countedEnd()
 	db0.Close()
 
 	t.Setenv("TMPDIR", t.TempDir())
@@ -1768,6 +1769,7 @@ func TestStartFillTakenOver(t *testing.T) {
 	a := newReplica(t, filepath.Join(t.TempDir(), "a.db"), cfg)
 	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
 	syncNow(t, a)
+	writeHeadNow(t, a)
 	cfg.mem.SetFault(func(r s3mem.Request) s3mem.Fault {
 		if r.Op == "GET" && strings.Contains(r.Key, "/log/") {
 			return s3mem.Fault{Action: s3mem.Fail, Status: 404, Code: "NoSuchKey"}

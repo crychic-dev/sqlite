@@ -51,6 +51,7 @@ func TestStartKeptCorruptOtherWriter(t *testing.T) {
 	r := newReplica(t, name, cfg)
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
+	writeHeadNow(t, r)
 	end := head(t, cfg).End.TXID
 	cnt.down.Store(1) // what follows stays staged
 	run(t, r.db, "INSERT INTO t VALUES (2)")
@@ -117,6 +118,7 @@ func TestStartFillConflictingStaged(t *testing.T) {
 	ra := newReplica(t, a, cfgA)
 	run(t, ra.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, ra)
+	writeHeadNow(t, ra)
 	end := head(t, cfgA).End.TXID
 	// b is an image of the disk of a as it is now.
 	b := filepath.Join(t.TempDir(), "app.db")

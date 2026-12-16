@@ -43,8 +43,13 @@ func TestReplicate(t *testing.T) {
 	}
 	syncNow(t, r)
 	txid := sameAs(t, cfg, name)
-	if s := r.Status(); s.Uploaded != txid || s.Staged != s.Uploaded || s.Err != nil || s.Epoch != 1 || s.Version < 2 || s.Replica == "" {
+	if s := r.Status(); s.Uploaded != txid || s.Staged != s.Uploaded || s.Err != nil || s.Epoch != 1 || s.Replica == "" {
 		t.Fatalf("status %+v, the replica ends at %d", s, txid)
+	}
+	// The head takes in the objects counted.
+	writeHeadNow(t, r)
+	if v := r.Status().Version; v < 2 {
+		t.Fatalf("the head is at version %d after a write", v)
 	}
 	if h := head(t, cfg); h.End.TXID != txid || h.Epoch != 1 {
 		t.Fatalf("the head ends at TXID %d in epoch %d, want %d in 1", h.End.TXID, h.Epoch, txid)
@@ -300,6 +305,7 @@ func TestDiskImageAttemptLandsAfter(t *testing.T) {
 	}))
 	run(t, dbA, "INSERT INTO t VALUES (2)")
 	syncNow(t, a)
+	writeHeadNow(t, a)
 	cnt.put.Store(nil)
 	if !took {
 		t.Fatal("no write of the head after the image was armed")
@@ -376,6 +382,9 @@ func TestTakeOver(t *testing.T) {
 	// The head moves on: Restore with TakeOver takes the one it reads.
 	run(t, dbA, "INSERT INTO t VALUES (2)")
 	syncNow(t, a)
+	// The state file this disk keeps learns the end with a write of the
+	// head: the fork a restart reads from it.
+	writeHeadNow(t, a)
 	for _, s := range []string{"", "-wal", "-shm"} {
 		if err := os.Remove(other + s); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)

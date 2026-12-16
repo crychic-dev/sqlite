@@ -60,7 +60,7 @@ func walCutRun(t *testing.T, cfg config) (r *testReplica, name string, first uin
 	t.Cleanup(func() { r.Close() })
 	run(t, r.db, "INSERT INTO t VALUES (1)")
 	syncNow(t, r)
-	first = head(t, cfg).End.TXID
+	first = r.Status().Uploaded
 	failed := failWALSync(t, name+"-wal")
 	_, err = r.db.Exec("INSERT INTO t VALUES (randomblob(40000))")
 	// With synchronous=NORMAL the commit checkpoints as it gives the write

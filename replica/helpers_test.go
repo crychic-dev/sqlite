@@ -741,7 +741,8 @@ func (s *countedStore) GetRange(ctx context.Context, key string, off, n int64) (
 }
 
 // logKey is the log key of the data object of txid that the head of the
-// replica of cfg names.
+// replica of cfg names, or, past its end, of its tail: a tail of data
+// objects only, as one writer leaves it, one key a TXID.
 func logKey(t *testing.T, cfg config, txid uint64) string {
 	t.Helper()
 	h := head(t, cfg)
@@ -753,6 +754,9 @@ func logKey(t *testing.T, cfg config, txid uint64) string {
 		if r.Has(txid) {
 			return history.Layout{Path: path, Replica: h.Replica}.Log(r.Lo + txid - r.TXID)
 		}
+	}
+	if txid > h.End.TXID {
+		return history.Layout{Path: path, Replica: h.Replica}.Log(h.End.Seq + txid - h.End.TXID)
 	}
 	t.Fatalf("the head names no data object of TXID %d", txid)
 	return ""

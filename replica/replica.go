@@ -27,8 +27,9 @@
 // (<path>/head), and only with a conditional write: the version it names
 // is the whole history of the replica. A restore only ever gives a state
 // some version of the head named, or one of the log after its end that
-// follows it, and Sync returns nil only once a version that names the
-// commits before it is written and confirmed.
+// follows it, and Sync returns nil only once each object that holds the
+// commits before it was put at its key of the log and a read of the head
+// after it found the head still this machine's.
 //
 // One machine writes a replica. Start on another machine fails with
 // ErrOtherWriter and writes nothing. To move the replica to another
@@ -201,8 +202,9 @@ type State struct {
 	// database: os.Getpid() when it is this one, 0 when none does now.
 	// Another process uploads what this one writes, and Sync waits for it.
 	Replicator int
-	// Latest is the end of the last version of the head this machine
-	// wrote and confirmed: the newest state in the replica.
+	// Latest is the last commit this machine uploaded whose upload counted
+	// (a read of the head after it found the head still its own): the
+	// newest state in the replica.
 	Latest Point
 	// Replica is the ID of the replica, Epoch the epoch this process
 	// writes it in, Lineage the ID of the staging folder of this machine,
@@ -283,12 +285,16 @@ type replicator struct {
 	// busy holds a value while the replicator writes to the replica: one
 	// round of the commit path at a time.
 	busy chan struct{}
-	// Under busy: the level 0 files this epoch uploaded, by TXID, as they
-	// were checked and uploaded (their header and the state after them),
-	// and the state after those a confirmed version named.
-	uploaded  map[uint64]uploadedL0
-	confirmed map[uint64]confirmedL0
-	// confirmedLow is the lowest TXID confirmed may hold.
+	// Under busy: the last object counted, at the end of the
+	// head or of the tail, the objects counted that no confirmed version
+	// names (the tail), in order, and the object made last whose check
+	// read did not count it yet, nil for none. confirmedL0s holds the state
+	// after the data objects of this epoch a confirmed version named, and
+	// the SHA-256 of what went up, by TXID, from confirmedLow.
+	last         history.Point
+	tail         []tailObject
+	made         *tailObject
+	confirmedL0s map[uint64]confirmedL0
 	confirmedLow uint64
 	// n counts the objects of this epoch with a number in their key
 	// (manifests, merged files, snapshots).
@@ -609,7 +615,7 @@ func errWrittenBefore(name string) error {
 // newReplicator is a replicator for n, which does not run yet.
 func (n *node) newReplicator() *replicator {
 	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
-		done: make(chan struct{}), busy: make(chan struct{}, 1), uploaded: map[uint64]uploadedL0{}, confirmed: map[uint64]confirmedL0{},
+		done: make(chan struct{}), busy: make(chan struct{}, 1), confirmedL0s: map[uint64]confirmedL0{},
 		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{})}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
@@ -923,8 +929,9 @@ func find(ctx context.Context, db *sql.DB) (*node, error) {
 }
 
 // Sync stages what db committed up to now and uploads it. Once it returns
-// nil, a version of the head this machine wrote and confirmed holds every
-// commit made before the call: no restore of the replica ever gives a
+// nil, every commit made before the call is in the replica: the object
+// that holds it went up, and a read of the head after it found the head
+// still this machine's, so no restore of the replica ever gives a
 // state without them. Use it before answering a request whose write must
 // not be lost with the machine.
 //
@@ -1196,9 +1203,10 @@ func (r *replicator) Status() State {
 	return s
 }
 
-// Sync stages what was committed up to now and has it in a version of
-// the head confirmed. When staging stopped at StagingLimit, it uploads what
-// is staged first, so that staging goes on. Close ends it.
+// Sync stages what was committed up to now and has it counted: each
+// object that holds it went up and a read of the head after found the
+// head still this writer's. When staging stopped at StagingLimit, it
+// uploads what is staged first, so that staging goes on. Close ends it.
 func (r *replicator) Sync(ctx context.Context) error {
 	return r.syncSince(ctx, capture.CutSeq())
 }
@@ -1304,7 +1312,13 @@ func (r *replicator) closeNow() error {
 	// A process that starts now waits for the lock (readyState), not for
 	// this one.
 	r.writeState(phaseClosed)
-	uerr := r.uploadAll(ctx, false)
+	uerr := r.uploadAll(ctx, headIfFull)
+	if uerr == nil && len(r.tail) > 0 {
+		// The head takes in the last objects counted, so that the next start
+		// reads no tail. They count already: a write that fails is no
+		// error of Close.
+		r.writeHead(ctx)
+	}
 	if st := r.stopped.Load(); st != nil {
 		r.setStatus(func(s *State) { s.Phase = PhaseClosed })
 		r.writeState(phaseClosed)
@@ -1374,11 +1388,15 @@ func (s Store) open() (storeAPI, string, error) {
 // of the head it sent and did not hear the outcome of.
 func headState(name string) string { return filepath.Join(name+"-replica", "head.json") }
 
-// setLatest sets the status from m, the last version of the head this
+// setLatest sets the status from p, the last object counted.
+func (r *replicator) setLatest(p history.Point) {
+	r.setStatus(func(s *State) { s.Latest = point(p) })
+}
+
+// setHead sets the status from m, the last version of the head this
 // process confirmed.
-func (r *replicator) setLatest(m history.Meta) {
+func (r *replicator) setHead(m history.Meta) {
 	r.setStatus(func(s *State) {
-		s.Latest = point(m.Head.End)
 		s.Replica = m.Head.Replica.String()
 		s.Epoch = m.Head.Epoch
 		s.Version = m.Head.Version

@@ -42,8 +42,9 @@ type Committer struct {
 	// previous are the writes over base a process of this disk before
 	// sent, from the state file.
 	previous [][]byte
-	// confirmedEnd is the end of the last version this process confirmed,
-	// 0 for none: a lower bound of the fork of a twin.
+	// confirmedEnd is the TXID of the last data object of this writer in
+	// the history, by a version it confirmed or its check read (Counted), 0
+	// for none: a lower bound of the fork of a twin.
 	confirmedEnd   uint64
 	confirmedEpoch uint64
 	// dropped is the keys of files and manifests the versions this
@@ -93,6 +94,16 @@ type Confirmed struct {
 // Base is the confirmed version, which the next is written over. The
 // caller does not change it.
 func (c *Committer) Base() history.Meta { return c.base }
+
+// Counted says the data objects of this writer up to txid are in the
+// history: a confirmed version names them, or each counted by the check
+// read after its PUT. The end the state file records, and the
+// local point of a fork (ForkOf), move on to it, never back.
+func (c *Committer) Counted(txid uint64) {
+	if c.confirmedEpoch != c.epoch || txid > c.confirmedEnd {
+		c.confirmedEnd, c.confirmedEpoch = txid, c.epoch
+	}
+}
 
 // Epoch is the epoch of the versions this writer writes.
 func (c *Committer) Epoch() uint64 { return c.epoch }
@@ -457,7 +468,11 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 	c.base, c.baseRaw, c.baseETag, c.baseOwned = a.meta, a.raw, etag, true
 	c.pending, c.previous = nil, nil
 	c.refused = 0
-	c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, a.meta.Head.Epoch
+	if e := a.meta.Head.Epoch; e != c.confirmedEpoch || a.meta.Head.End.TXID > c.confirmedEnd {
+		// Never back: the objects counted past a write that landed late
+		// are in the history too.
+		c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, e
+	}
 	// Every write over the old base is settled: none can land over the new
 	// one. The state file says so now, not at the next write, so that a
 	// start after a crash finds no write of unknown outcome (design 4.5).

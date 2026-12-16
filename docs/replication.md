@@ -155,7 +155,7 @@ Change data through the program itself, so that this never comes up. Until a per
 
 ## How far behind the copy is
 
-When the store is up and nothing is backlogged, the copy is usually `SyncInterval` plus one round of uploads behind the last commit. A round uploads the files staged since the last one, then writes the head that names them: they are in the replica once the head is written.
+When the store is up and nothing is backlogged, the copy is usually `SyncInterval` plus one round of uploads behind the last commit. A round uploads each file staged since the last one to a key of its own, and reads the head after each: a file is in the replica once that read finds the head still this machine's. The head itself is written about once a minute, with the merges, and takes in what went up since.
 
 If a write must reach the store before you go on, call `replica.Sync`: once it returns without an error, everything committed before the call is in the replica's history. The `Point` it returns names that state:
 
@@ -407,7 +407,7 @@ What each case does, and how to handle it. The backup stays whole in every row.
 
 ### One writer per replica
 
-A replica has one machine writing it, and the store enforces it. Each round of uploads ends with a conditional write of the head (`If-Match` on the version this machine wrote last), and each file is uploaded only if its key has none yet (`If-None-Match`). Another machine that writes the head first makes this one's write fail: it stops, and nothing it wrote is named by the head. Another machine that starts with the same URL is refused with `ErrOtherWriter` before it writes anything.
+A replica has one machine writing it, and the store enforces it. Each file is uploaded only if its key has none yet (`If-None-Match`), and counts only once a read of the head after it finds the head still the version this machine wrote last. The head is only written with a conditional write (`If-Match` on that version). Another machine that takes the replica over writes the head and a marker at the next key: this machine's next upload meets the marker, or its next read of the head finds the head changed, and it stops. What it uploaded after the other machine read the replica never counts. Another machine that starts with the same URL is refused with `ErrOtherWriter` before it writes anything.
 
 - **On one machine, per database file**, the process that holds the lock of the staging folder uploads, and the others follow it ([several processes](#several-processes-on-one-machine)).
 - **When moving a database to another machine**, stop the old program before the new one takes over ([above](#moving-to-another-machine)).
@@ -454,7 +454,7 @@ The replicator needs `If-None-Match: *` on PUT and on the completion of a multip
 | Store | Works |
 | --- | --- |
 | AWS S3 | Yes |
-| Cloudflare R2 | Yes. R2 takes one write of a key a second, so a round takes at least a second |
+| Cloudflare R2 | Yes. R2 takes one write of a key a second: the head is written about once a minute, and each file goes to a key of its own |
 | MinIO, one server | Yes, from the release with fix #21526 (2025-09-06), which `Start` checks |
 | MinIO, distributed | From the release with fix #21603 (2025-10-24). Before, it did not keep conditional writes when a read quorum failed, which `Start` cannot check: not supported |
 | MinIO with site replication | No |

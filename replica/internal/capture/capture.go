@@ -2967,9 +2967,13 @@ func (c *Capturer) Done(txid uint64) error { return c.DoneKeeping(txid, txid+1) 
 // name, and OnError is told. Only the kept files this run made are ever
 // removed: a file at a kept name it did not make, such as another
 // branch's copy of the TXID put there by hand, stays.
-func (c *Capturer) DoneKeeping(txid, from uint64) error {
-	durable := c.Durable()
+// Counted records that the staged files up to txid are uploaded and count
+// (in the history): they are no longer pending, nor count against
+// Options.Limit. They stay on the disk: Done or DoneKeeping removes them
+// once a version of the head names them.
+func (c *Capturer) Counted(txid uint64) {
 	c.sizeMu.Lock()
+	defer c.sizeMu.Unlock()
 	if txid > c.acked {
 		c.acked = txid
 		i := 0
@@ -2980,7 +2984,11 @@ func (c *Capturer) DoneKeeping(txid, from uint64) error {
 		c.pending = slices.Delete(c.pending, 0, i)
 		c.setOldest()
 	}
-	c.sizeMu.Unlock()
+}
+
+func (c *Capturer) DoneKeeping(txid, from uint64) error {
+	durable := c.Durable()
+	c.Counted(txid)
 	done := min(txid, durable-1)
 	keep := min(done, from-1)
 	entries, err := os.ReadDir(c.dir)

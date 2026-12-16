@@ -187,6 +187,7 @@ func (r *replicator) held(ctx context.Context, f func() error) error {
 type maintView struct {
 	base    history.Meta
 	queued  int
+	tail    int // objects counted that the head does not name
 	off     bool
 	deletes []deletion // due
 	sweep   bool
@@ -204,10 +205,12 @@ func (r *replicator) view(ctx context.Context, now time.Time, arm bool) (v maint
 		if arm {
 			base := r.com.Base()
 			snaps := base.Snapshots()
-			m.wakeOnEnd = base.MergeStart(history.L1) >= base.Head.End.TXID ||
+			// With objects in the tail, the pass is due with the merge into
+			// L1 that takes them in (nextDue).
+			m.wakeOnEnd = len(r.tail) == 0 && base.MergeStart(history.L1) >= base.Head.End.TXID ||
 				len(snaps) > 0 && r.c.Durable() <= snaps[len(snaps)-1].Max
 		}
-		v = maintView{base: cloneMeta(r.com.Base()), queued: len(m.queue), off: m.off != nil, pending: map[string]bool{}}
+		v = maintView{base: cloneMeta(r.com.Base()), queued: len(m.queue), tail: len(r.tail), off: m.off != nil, pending: map[string]bool{}}
 		for _, d := range m.deletes {
 			v.pending[d.key] = true
 			if !now.Before(d.due) {
@@ -272,10 +275,10 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 	// files are left to the uploads, which back off on their own while
 	// the store is down.
 	errs = append(errs, r.held(ctx, func() error {
-		if !r.maintDue() && !r.snapshotWaits() {
+		if !r.maintDue() && !r.snapshotWaits() && !r.tailDue() {
 			return nil
 		}
-		return r.uploadAll(ctx, true)
+		return r.uploadAll(ctx, headIfMaint)
 	}))
 	if err := errors.Join(errs...); err != nil {
 		return time.Time{}, err
@@ -346,6 +349,10 @@ func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, err
 		// Files wait for a version: they are named with the next commit,
 		// or by the next pass.
 		next = earliest(next, now)
+	}
+	if v.tail > 0 {
+		// The head takes in the tail with the next merge into L1.
+		next = earliest(next, r.mergeDue(v.base, history.L1))
 	}
 	for _, level := range []int{history.L1, history.L2} {
 		if ms, err := v.base.Merges(level, nil); err == nil && len(ms) > 0 {
@@ -535,7 +542,7 @@ func (r *replicator) readStaged(ctx context.Context, m history.Merge, epoch uint
 	var sums map[uint64]history.Digest
 	err := r.held(ctx, func() error {
 		for t := m.Min; t <= m.Max; t++ {
-			if c, ok := r.confirmed[t]; ok {
+			if c, ok := r.confirmedL0s[t]; ok {
 				if sums == nil {
 					sums = map[uint64]history.Digest{}
 				}

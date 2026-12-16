@@ -388,7 +388,9 @@ func TestRetention(t *testing.T) {
 				m.restores(txid)
 			}
 		}
-		if lv := levels(v); lv[0] > 3 {
+		// The merges into L1 read what the head named before them, which
+		// takes in the commits with the work: one more level 0 file.
+		if lv := levels(v); lv[0] > 4 {
 			t.Fatalf("pass %d: %d level 0 files", i, lv[0])
 		}
 	}
@@ -671,6 +673,9 @@ func TestTakeoverDuringMerge(t *testing.T) {
 	for i := range 10 {
 		m.commit(i, 5*time.Second)
 	}
+	// The head takes the commits in, for the next merge to read.
+	m.clock.Add(time.Minute)
+	m.maintain()
 	other := filepath.Join(t.TempDir(), "x.db")
 	var b *testReplica
 	var mergedKey string
@@ -783,10 +788,14 @@ func TestLatePassKeepsWayIntoRun(t *testing.T) {
 	m := newMaintained(t, cfg)
 	start := m.clock.Now()
 	to := func(d time.Duration) { m.clock.Add(start.Add(d).Sub(m.clock.Now())) }
-	m.commit(0, time.Minute+time.Second) // the first L1
+	m.commit(0, time.Minute+time.Second) // the head takes it in
+	m.clock.Add(time.Minute)
+	m.maintain() // the first L1
 	to(40 * time.Minute)
 	m.maintain() // its level 0 files leave the run
 	m.commit(1, time.Minute)
+	m.clock.Add(time.Minute)
+	m.maintain() // the second L1
 	v := meta(t, m.cfg)
 	run := v.Head.Runs[len(v.Head.Runs)-1]
 	if lv := levels(v); lv[history.L1] != 2 || run.First() != run.Last() {
@@ -923,10 +932,13 @@ func TestDeletesFail(t *testing.T) {
 	if failed == 0 {
 		t.Fatal("no delete failed")
 	}
-	// Idle: the pass that merges names the merged file itself.
-	m.clock.Add(time.Minute)
-	if _, err := m.r.maintain(context.Background()); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
-		t.Fatalf("the pass with the deletes due: %v", err)
+	// Idle: the first pass takes the last commits into the head, the
+	// second merges them and names the merged file itself.
+	for range 2 {
+		m.clock.Add(time.Minute)
+		if _, err := m.r.maintain(context.Background()); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+			t.Fatalf("the pass with the deletes due: %v", err)
+		}
 	}
 	v := meta(t, m.cfg)
 	if i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.L1 && f.Max == v.Head.End.TXID }); i < 0 {
@@ -991,8 +1003,11 @@ func TestTwinNamesUnconfirmedManifest(t *testing.T) {
 	if err := m.r.c.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.r.upload(ctx); !errors.Is(err, headcas.ErrNotConfirmed) {
-		t.Fatalf("the round whose write of the head is held: %v", err)
+	if err := m.r.upload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.r.held(ctx, func() error { return m.r.writeHead(ctx) }); !errors.Is(err, headcas.ErrNotConfirmed) {
+		t.Fatalf("the write of the head that is held: %v", err)
 	}
 	held := cfg.mem.Held()
 	if len(held) != 1 {
@@ -1099,8 +1114,8 @@ func TestSnapshotTime(t *testing.T) {
 	// The next TXID, before the next merge.
 	m.commit(13, time.Second)
 	v := meta(t, m.cfg)
-	if v.Head.End.TXID != txid+1 {
-		t.Fatalf("the replica ends at %d, not %d", v.Head.End.TXID, txid+1)
+	if got := m.r.Status().Uploaded; got != txid+1 {
+		t.Fatalf("the replica ends at %d, not %d", got, txid+1)
 	}
 	i := slices.IndexFunc(v.Manifest.Files, func(f history.File) bool { return f.Level == history.Snapshot && f.Max == txid })
 	if i < 0 {

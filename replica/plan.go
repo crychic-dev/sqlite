@@ -150,7 +150,9 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	}
 	r.com, r.newReplica = started.Committer, started.NewReplica
 	base := r.com.Base()
-	r.setLatest(base)
+	r.setHead(base)
+	r.last = base.Head.End
+	r.setLatest(r.last)
 	end := base.Head.End
 	replica := [16]byte(base.Head.Replica)
 	at := capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}

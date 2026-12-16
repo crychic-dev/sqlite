@@ -33,7 +33,7 @@ type stateFile struct {
 	Phase string `json:"phase"` // phaseStarting, phaseReady or phaseClosed
 	URL   string `json:"url"`   // of the replica, which holds no secret
 
-	// Latest is the end of the last version of the head confirmed.
+	// Latest is the last commit uploaded that counted.
 	Latest     uint64    `json:"latest_txid,omitempty"`
 	LatestTime time.Time `json:"latest_time,omitzero"`
 

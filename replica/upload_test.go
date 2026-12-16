@@ -115,8 +115,9 @@ func TestMultipartNoSuchUpload(t *testing.T) {
 	}
 }
 
-// Writes of the head that fail round after round send each level 0 file
-// once: the rounds after write the head again, over the files uploaded.
+// Writes of the head that fail send each staged file once: the objects
+// count by their check reads, and the head that takes them in later names
+// them as they went up.
 func TestNoReupload(t *testing.T) {
 	cfg, s := hookStore(t, testConfig(t))
 	name := filepath.Join(t.TempDir(), "x.db")
@@ -129,13 +130,20 @@ func TestNoReupload(t *testing.T) {
 	})
 	for i := range 3 {
 		run(t, r.db, fmt.Sprintf("CREATE TABLE t%d(x)", i))
-		if err := r.Sync(context.Background()); err == nil {
-			t.Fatal("Sync with every write of the head failing returned nil")
+		syncNow(t, r)
+		r.busy <- struct{}{}
+		err := r.writeHead(context.Background())
+		<-r.busy
+		if err == nil {
+			t.Fatal("a write of the head went through with every one failing")
 		}
 	}
 	s.setPut(nil)
-	syncNow(t, r)
+	writeHeadNow(t, r)
 	end := r.Status().Uploaded
+	if h := head(t, cfg); h.End.TXID != end {
+		t.Fatalf("the head ends at TXID %d, the last counted is %d", h.End.TXID, end)
+	}
 	if end < 3 {
 		t.Fatalf("the replica ends at TXID %d", end)
 	}
@@ -147,10 +155,9 @@ func TestNoReupload(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
-// A level 0 file uploaded in a round whose write of the head failed is
-// named by a later round as it was uploaded, not as the staged file reads
-// by then: the end of the staged file changed on the local disk in
-// between, and the replica restores.
+// An object counted is named by the head that takes it in as it went up,
+// not as the staged file reads by then: the end of the staged file changed
+// on the local disk in between, and the replica restores.
 func TestNoReuploadStagedChanged(t *testing.T) {
 	cfg, s := hookStore(t, testConfig(t))
 	cfg.manual = true // only Sync uploads
@@ -163,9 +170,7 @@ func TestNoReuploadStagedChanged(t *testing.T) {
 		}
 		return true, nil
 	})
-	if err := r.Sync(context.Background()); err == nil {
-		t.Fatal("Sync with every write of the head failing returned nil")
-	}
+	syncNow(t, r)
 	s.setPut(nil)
 	f, err := capture.ReadStaged(name, r.c.Durable())
 	if err != nil {
@@ -183,8 +188,9 @@ func TestNoReuploadStagedChanged(t *testing.T) {
 	if g, err := capture.ReadStaged(name, r.c.Durable()); err != nil || g.Post == f.Post {
 		t.Fatalf("the staged file reads %v, %v after the change", g.Post, err)
 	}
-	if err := r.Sync(context.Background()); err != nil {
-		t.Fatalf("Sync: %v", err)
+	writeHeadNow(t, r)
+	if h := head(t, cfg); h.End.TXID != r.Status().Uploaded {
+		t.Fatalf("the head ends at TXID %d, the last counted is %d", h.End.TXID, r.Status().Uploaded)
 	}
 	sameAs(t, cfg, name)
 }
@@ -243,17 +249,18 @@ func TestUploadTablesShrink(t *testing.T) {
 	for i := range 120 {
 		m.commit(i, 20*time.Second)
 	}
-	var uploaded, confirmed int
+	var tail, confirmed int
 	if err := m.r.held(context.Background(), func() error {
-		uploaded, confirmed = len(m.r.uploaded), len(m.r.confirmed)
+		tail, confirmed = len(m.r.tail), len(m.r.confirmedL0s)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	end := m.r.Status().Uploaded
-	t.Logf("end %d, uploaded %d, confirmed %d", end, uploaded, confirmed)
-	if uploaded != 0 {
-		t.Fatalf("%d level 0 files uploaded and confirmed are still in the table", uploaded)
+	t.Logf("end %d, tail %d, confirmed %d", end, tail, confirmed)
+	// The head takes in the tail each minute.
+	if tail > 10 {
+		t.Fatalf("%d objects counted are not in the head, of %d TXIDs", tail, end)
 	}
 	// Commits every 20 seconds, merged each minute: a few TXIDs at most
 	// are after the last L1 file.

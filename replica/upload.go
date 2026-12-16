@@ -30,17 +30,15 @@ import (
 // told from another writer's object at the key (R3).
 const metaSHA256 = "sha256"
 
-// The most files and bytes of level 0 one version of the head appends. A
-// single file larger goes alone.
-const (
-	roundFiles = 256
-	roundBytes = 64 << 20
-)
+// The lengths of the tail of the head, the objects this writer counted
+// that no confirmed version names yet. At each multiple of tailWrite the
+// commit path writes the head, which takes them in: a failed write is
+// told, and the uploads go on. Tests change it.
+var tailWrite = 256
 
-// notConfirmedTries is how many rounds in a row whose write of the head
-// was not confirmed a Sync goes through before it gives the error: the
-// head is written again over the same version, after Hmin when the store
-// limited the rate (429).
+// notConfirmedTries is how many uploads in a row that ended with
+// ErrNotConfirmed (the check read, or a write of the head the tail needs,
+// not answered) a Sync goes through before it gives the error.
 const notConfirmedTries = 4
 
 // errClosed is the error of an upload after Close.
@@ -90,9 +88,8 @@ func (r *replicator) run(ctx context.Context) {
 	}
 }
 
-// upload has every file staged up to now in a version of the head
-// confirmed, or fails. It records its error in the status. ctx bounds the
-// wait for another round too.
+// upload counts every file staged up to now, or fails. It records its
+// error in the status. ctx bounds the wait for another round too.
 func (r *replicator) upload(ctx context.Context) error {
 	select {
 	case r.busy <- struct{}{}:
@@ -103,19 +100,19 @@ func (r *replicator) upload(ctx context.Context) error {
 	if r.closed {
 		return errClosed
 	}
-	return r.uploadAll(ctx, false)
+	return r.uploadAll(ctx, headIfFull)
 }
 
-// uploadTo has the staged files up to TXID t in a version of the head
-// confirmed (R6). A round whose write of the head was not confirmed is
-// tried again, notConfirmedTries times in a row at most.
+// uploadTo has the staged files up to TXID t counted. An
+// upload that ended with ErrNotConfirmed is tried again,
+// notConfirmedTries times in a row at most.
 func (r *replicator) uploadTo(ctx context.Context, t uint64) error {
 	for tries := 1; ; tries++ {
 		// Staging again after a damaged file (errRestaged) numbers on from
-		// where the replica goes on, with a full copy that holds all that
-		// was staged before: once it is confirmed, so is what t named.
+		// the last object counted, with a full copy that holds all that
+		// was staged before: once it counts, so does what t named.
 		t = min(t, r.c.Durable())
-		if r.confirmedEnd() >= t {
+		if r.countedEnd() >= t {
 			return nil
 		}
 		err := r.upload(ctx)
@@ -128,26 +125,32 @@ func (r *replicator) uploadTo(ctx context.Context, t uint64) error {
 	}
 }
 
-// confirmedEnd is the end of the last version of the head confirmed.
-func (r *replicator) confirmedEnd() uint64 {
+// countedEnd is the TXID of the last object counted.
+func (r *replicator) countedEnd() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.status.Latest.TXID
 }
 
-// uploadAll runs rounds of the commit path until a version of the head
-// confirmed holds every file staged as it began, holding busy. Every round
-// goes through it, so that Status.Err and the state file always tell how
-// the last one went. With maint, a version follows that names the files of
-// the work on the replica and takes off the lists what is due, when the
-// rounds did not.
-func (r *replicator) uploadAll(ctx context.Context, maint bool) (err error) {
+// When uploadAll writes the head after its rounds.
+type headWhen int
+
+const (
+	headIfFull  headWhen = iota // only at the multiples of tailWrite and at tailCap
+	headIfMaint                 // also when the work on the replica is due
+)
+
+// uploadAll runs rounds of the commit path until every file staged as it
+// began counts, holding busy, then writes the head when when says so.
+// Every round goes through it, so that Status.Err and the state file
+// always tell how the last one went.
+func (r *replicator) uploadAll(ctx context.Context, when headWhen) (err error) {
 	if st := r.stopped.Load(); st != nil {
 		return st
 	}
 	durable := r.c.Durable()
 	restaged := false
-	for err == nil && r.com.Base().Head.End.TXID < durable {
+	for err == nil && r.last.TXID < durable {
 		err = r.round(ctx, durable)
 		if errors.Is(err, errRestaged) && !restaged {
 			// A full copy took the place of a damaged file: it goes up
@@ -155,8 +158,18 @@ func (r *replicator) uploadAll(ctx context.Context, maint bool) (err error) {
 			restaged, err, durable = true, nil, r.c.Durable()
 		}
 	}
-	if err == nil && maint && r.maintDue() {
-		_, err = r.commitFiles(ctx, nil)
+	if err == nil && r.made != nil {
+		// Nothing more was staged: the object made last is checked.
+		err = r.check(ctx)
+	}
+	switch {
+	case err != nil:
+	case when == headIfMaint:
+		// A write sent before that lands late is confirmed in place of the
+		// one built: what is still due goes in one more.
+		for try := 0; err == nil && try < 2 && (r.maintDue() || r.snapshotWaits() || r.tailDue()); try++ {
+			err = r.writeHead(ctx)
+		}
 	}
 	defer r.saveState()
 	if st := r.stopped.Load(); st != nil {
@@ -169,122 +182,146 @@ func (r *replicator) uploadAll(ctx context.Context, maint bool) (err error) {
 	return err
 }
 
-// round is one round of the commit path (design 6.5): it uploads the
-// staged files after the end of the confirmed version, up to TXID to,
-// roundFiles or roundBytes at most, and writes a version of the head that
-// appends them.
+// tailDue says whether the work on the replica writes the head for the
+// tail alone: it holds objects, and a merge into L1 is due.
+// Under busy.
+func (r *replicator) tailDue() bool {
+	return len(r.tail) > 0 && !r.sched.now().Before(r.mergeDue(r.com.Base(), history.L1))
+}
+
+// round is the commit path: the object made last is checked,
+// then each staged file after the last object counted, up to TXID to, is
+// put at the next log key and checked, one after the other.
 func (r *replicator) round(ctx context.Context, to uint64) error {
-	end := r.com.Base().Head.End
-	var files []capture.StagedFile
-	var size int64
-	for t := end.TXID + 1; t <= to && len(files) < roundFiles; t++ {
-		// A file uploaded in a round before goes as it was uploaded.
-		u, ok := r.uploaded[t]
-		f := u.StagedFile
-		if !ok {
-			var err error
-			f, err = capture.ReadStaged(r.name, t)
-			switch {
-			case errors.Is(err, lsr.ErrCorrupt) && len(files) > 0:
-				// The files before it go up first: the next round finds it.
-				return r.commitRound(ctx, files)
-			case errors.Is(err, lsr.ErrCorrupt):
-				// Cut short, or a header that does not check.
-				return r.restage(ctx, end, fmt.Errorf("%w: %w", errDamaged, err))
-			case err != nil:
-				return err
+	if r.made != nil {
+		if err := r.check(ctx); err != nil {
+			return err
+		}
+	}
+	for t := r.last.TXID + 1; t <= to; t++ {
+		f, err := capture.ReadStaged(r.name, t)
+		switch {
+		case errors.Is(err, lsr.ErrCorrupt):
+			// Cut short, or a header that does not check.
+			return r.restage(ctx, fmt.Errorf("%w: %w", errDamaged, err))
+		case err != nil:
+			return err
+		}
+		if err := r.follows(f); err != nil {
+			return r.halt(err)
+		}
+		seq := r.last.Seq + 1
+		sum, err := r.putFile(ctx, r.com.Layout().Log(seq), f)
+		switch {
+		case errors.Is(err, headcas.ErrTakenOver):
+			return r.halt(err)
+		case errors.Is(err, errDamaged):
+			return r.restage(ctx, err)
+		case err != nil:
+			return err
+		}
+		r.made = &tailObject{seq: seq, StagedFile: f, sum: sum}
+		if err := r.check(ctx); err != nil {
+			return err
+		}
+		if len(r.tail)%tailWrite == 0 {
+			// A failed write leaves the objects in the tail: they count,
+			// and the uploads go on up to tailCap.
+			if err := r.writeHead(ctx); err != nil {
+				if st := r.stopped.Load(); st != nil {
+					return st
+				}
+				r.report(err)
 			}
 		}
-		if len(files) > 0 && size+f.Size > roundBytes {
-			break
-		}
-		files = append(files, f)
-		size += f.Size
 	}
-	return r.commitRound(ctx, files)
+	return nil
 }
 
-// commitRound is commitFiles, for a round.
-func (r *replicator) commitRound(ctx context.Context, files []capture.StagedFile) error {
-	_, err := r.commitFiles(ctx, files)
-	return err
+// follows checks that the staged file f goes on from the last object
+// counted: the next TXID, from the state after it (a full copy from any),
+// staged no earlier. A file that does not is a bug: ErrCheck.
+func (r *replicator) follows(f capture.StagedFile) error {
+	last, h := r.last, f.Header
+	switch {
+	case h.MinTXID != last.TXID+1 || h.MaxTXID != last.TXID+1:
+		return fmt.Errorf("%w: the staged file %s holds TXIDs %d to %d, and the replica goes on at TXID %d", headcas.ErrCheck, f.Name, h.MinTXID, h.MaxTXID, last.TXID+1)
+	case !h.Full && h.Pre != last.State:
+		return fmt.Errorf("%w: the staged file %s goes on from the state %v, and the replica is at %v", headcas.ErrCheck, f.Name, h.Pre, last.State)
+	case h.Time < last.Time:
+		return fmt.Errorf("%w: the staged file %s was staged at %d, before the last object counted, at %d", headcas.ErrCheck, f.Name, h.Time, last.Time)
+	}
+	return nil
 }
 
-// restage has the capturer stage a full copy of the database after at, in
-// place of the staged file after it, which is damaged (why, under
-// errDamaged), the files from it on moved aside, and gives errRestaged:
-// uploads go on from at.
-func (r *replicator) restage(ctx context.Context, at history.Point, why error) error {
+// check reads the head after the object made last, with If-None-Match:
+// when it is still this writer's, the object counts. A write of the head
+// this writer sent that the read finds landed is confirmed with it.
+func (r *replicator) check(ctx context.Context) error {
+	conf, err := r.com.Check(ctx)
+	switch {
+	case err == nil:
+	case errors.Is(err, headcas.ErrTakenOver), errors.Is(err, headcas.ErrHeadMissing):
+		return r.halt(err)
+	default:
+		return err
+	}
+	if conf != nil {
+		r.confirmed(*conf)
+	}
+	o := *r.made
+	r.made = nil
+	r.tail = append(r.tail, o)
+	r.last = history.Point{Seq: o.seq, TXID: o.Header.MinTXID, State: o.Post, Time: o.Header.Time}
+	r.com.Counted(r.last.TXID)
+	r.c.Counted(r.last.TXID)
+	r.setLatest(r.last)
+	if r.maint.wakeOnEnd {
+		r.maint.wakeOnEnd = false
+		r.wakeMaint()
+	}
+	return nil
+}
+
+// restage has the capturer stage a full copy of the database after the
+// last object counted, in place of the staged file after it, which is
+// damaged (why, under errDamaged), the files from it on moved aside, and
+// gives errRestaged: uploads go on from there.
+func (r *replicator) restage(ctx context.Context, why error) error {
 	if r.c == nil {
 		return why
 	}
+	at := r.last
 	if err := r.c.Damaged(ctx, capture.Point{TXID: at.TXID, State: at.State, Time: at.Time}, why); err != nil {
 		return errors.Join(why, err)
 	}
 	return fmt.Errorf("%w: %w", errRestaged, why)
 }
 
-// commitFiles uploads files, the staged files right after the end of the
-// confirmed version of the head, as data objects at the log keys after
-// its end (those not uploaded before), and writes a version that appends them. n is how
-// many the version confirmed holds: all, or fewer when a write of the head
-// sent before for fewer landed late. The version also names what the work
-// on the replica made, and takes off the lists what is due (maintain.go):
-// with no files, it is written only for that.
-func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile) (n int, err error) {
+// writeHead writes a version of the head that takes in the tail, with the
+// work on the replica due (maintain.go). Under busy.
+func (r *replicator) writeHead(ctx context.Context) error {
 	if st := r.stopped.Load(); st != nil {
-		return 0, st
+		return st
 	}
 	base := r.com.Base()
-	layout := r.com.Layout()
 	next := cloneHead(base)
 	h := &next.Head
-	appended := make([]history.Appended, 0, len(files))
-	for _, f := range files {
-		t := h.End.TXID + 1
-		// A file uploaded in a round before is named as it was checked and
-		// uploaded: the staged file may read otherwise by now.
-		u, uploaded := r.uploaded[t]
-		up := u.StagedFile
-		if !uploaded {
-			up = f
+	appended := make([]history.Appended, 0, len(r.tail))
+	for _, o := range r.tail {
+		if o.seq != h.End.Seq+1 || o.Header.MinTXID != h.End.TXID+1 {
+			return r.halt(fmt.Errorf("%w: the object of TXID %d counted at sequence number %d, and the head ends at %d, TXID %d",
+				headcas.ErrCheck, o.Header.MinTXID, o.seq, h.End.Seq, h.End.TXID))
 		}
-		if up.Header.MinTXID != t || up.Header.MaxTXID != t {
-			return 0, fmt.Errorf("replica: the staged file %s holds TXIDs %d to %d, and the replica goes on at TXID %d", f.Name, up.Header.MinTXID, up.Header.MaxTXID, t)
-		}
-		if up.Header.Pre != h.End.State {
-			return 0, fmt.Errorf("replica: the staged file %s goes on from the state %v, and the replica is at %v", f.Name, up.Header.Pre, h.End.State)
-		}
-		// The data object of t goes at the log key after the end: the
-		// sequence numbers of the version confirmed go on one a TXID.
-		seq := h.End.Seq + 1
-		if uploaded && u.seq != seq {
-			return 0, r.halt(fmt.Errorf("%w: TXID %d went up at sequence number %d, and the replica goes on at %d", headcas.ErrCheck, t, u.seq, seq))
-		}
-		if !uploaded {
-			sum, err := r.putFile(ctx, layout.Log(seq), f)
-			if err != nil {
-				switch {
-				case errors.Is(err, headcas.ErrTakenOver):
-					return 0, r.halt(err)
-				case errors.Is(err, errDamaged):
-					// The files before it in this round are uploaded, and
-					// it goes on from the last: staging goes on from there.
-					return 0, r.restage(ctx, h.End, err)
-				}
-				return 0, err
-			}
-			r.uploaded[t] = uploadedL0{up, seq, sum}
-		}
-		if up.Header.Full {
+		if o.Header.Full {
 			marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Full: true})
 			if err != nil {
-				return 0, r.halt(fmt.Errorf("%w: %w", headcas.ErrCheck, err))
+				return r.halt(fmt.Errorf("%w: %w", headcas.ErrCheck, err))
 			}
 			h.Marks = marks
 		}
-		h.Append(up.Post, up.Header.Time)
-		appended = append(appended, history.Appended{Header: up.Header, Post: up.Post})
+		h.Append(o.Post, o.Header.Time)
+		appended = append(appended, history.Appended{Header: o.Header, Post: o.Post})
 	}
 	// The work on the replica goes with the version: when its part fails
 	// the checks, a bug, the version goes without it (R2).
@@ -296,78 +333,81 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		r.maintFailed(err)
 		next, withMaint = plain, false
 	case err != nil:
-		return 0, err
+		return err
 	}
 	if len(appended) == 0 && !withMaint {
-		return 0, nil
+		return nil
 	}
 	conf, err := r.com.Write(ctx, headcas.Change{Next: next, Appended: appended, Confirmed: r.confirmedState})
 	if withMaint && errors.Is(err, headcas.ErrCheck) {
 		r.maintFailed(err)
 		if len(appended) == 0 {
-			return 0, nil
+			return nil
 		}
 		conf, err = r.com.Write(ctx, headcas.Change{Next: plain, Appended: appended, Confirmed: r.confirmedState})
 	}
 	switch {
 	case err == nil:
 	case errors.Is(err, headcas.ErrNotConfirmed):
-		return 0, err
+		return err
 	case errors.Is(err, headcas.ErrTakenOver), errors.Is(err, headcas.ErrHeadMissing),
 		errors.Is(err, headcas.ErrNoConditionalWrites), errors.Is(err, headcas.ErrCheck):
-		return 0, r.halt(err)
+		return r.halt(err)
 	default:
 		// The state file could not be written: nothing was sent.
-		return 0, err
+		return err
 	}
-	r.maintConfirmed(conf)
-	confEnd := conf.Meta.Head.End.TXID
-	r.noteConfirmed(base.Head.End.TXID, conf.Meta)
-	r.setLatest(conf.Meta)
-	if confEnd > base.Head.End.TXID && r.maint.wakeOnEnd {
-		r.maint.wakeOnEnd = false
-		r.wakeMaint()
-	}
-	if r.c != nil {
-		if err := r.c.DoneKeeping(confEnd, r.keepFrom(conf.Meta)); err != nil {
-			return int(confEnd - base.Head.End.TXID), err
-		}
-	}
-	return int(confEnd - base.Head.End.TXID), nil
+	return r.confirmed(conf)
 }
 
-// noteConfirmed moves the level 0 files after TXID from that the confirmed
-// version m names from the table of uploads to the table of states
-// confirmed: no round uploads or names them again. It then takes off the
-// second the TXIDs no later version can name a new state at: a new merged
-// file ends after the start of the merges into L1 (history.Meta.Merges),
-// and a new snapshot at a TXID staged after the merges that came before
-// it, which is not before that start. With the work on the
-// replica stopped, no version names a new state but at the files it
-// appends, which the checks hold to how they were staged. Under busy.
-func (r *replicator) noteConfirmed(from uint64, m history.Meta) {
-	end := m.Head.End.TXID
-	for t := from + 1; t <= end; t++ {
-		if len(r.confirmed) == 0 {
-			r.confirmedLow = t
-		}
-		u := r.uploaded[t]
-		r.confirmed[t] = confirmedL0{u.Post, u.sum}
-		delete(r.uploaded, t)
+// confirmed takes conf, a version of the head this writer wrote and
+// confirmed, which may be an earlier write that landed late: the objects
+// of the tail it names leave the tail, the work on the replica takes what
+// it named, and the staged files it names are removed, or kept for the
+// merges. Under busy.
+func (r *replicator) confirmed(conf headcas.Confirmed) error {
+	r.maintConfirmed(conf)
+	end := conf.Meta.Head.End.TXID
+	r.noteConfirmed(conf.Meta)
+	r.setHead(conf.Meta)
+	if r.c != nil {
+		return r.c.DoneKeeping(end, r.keepFrom(conf.Meta))
 	}
+	return nil
+}
+
+// noteConfirmed moves the objects of the tail the confirmed version m
+// names to the table of states confirmed: no version takes them in again.
+// It then takes off the second the TXIDs no later version can name a new
+// state at: a new merged file ends after the start of the merges into L1
+// (history.Meta.Merges), and a new snapshot at a TXID staged after the
+// merges that came before it, which is not before that start. With the
+// work on the replica stopped, no version names a new state but at the
+// objects it takes in, which the checks hold to how they were staged.
+// Under busy.
+func (r *replicator) noteConfirmed(m history.Meta) {
+	end := m.Head.End.TXID
+	n := 0
+	for ; n < len(r.tail) && r.tail[n].Header.MinTXID <= end; n++ {
+		o := r.tail[n]
+		if len(r.confirmedL0s) == 0 {
+			r.confirmedLow = o.Header.MinTXID
+		}
+		r.confirmedL0s[o.Header.MinTXID] = confirmedL0{o.Post, o.sum}
+	}
+	r.tail = slices.Delete(r.tail, 0, n)
 	floor := m.MergeStart(history.L1)
 	if r.maint.off != nil {
 		floor = end + 1
 	}
-	for ; r.confirmedLow < floor && len(r.confirmed) > 0; r.confirmedLow++ {
-		delete(r.confirmed, r.confirmedLow)
+	for ; r.confirmedLow < floor && len(r.confirmedL0s) > 0; r.confirmedLow++ {
+		delete(r.confirmedL0s, r.confirmedLow)
 	}
 }
 
-// An uploadedL0 is a level 0 file this epoch uploaded, as it was checked
-// and uploaded, the sequence number of its log key, and the SHA-256 of
-// what went up.
-type uploadedL0 struct {
+// A tailObject is a data object this writer made at the log key seq: the
+// staged file as it was checked and put, and the SHA-256 of what went up.
+type tailObject struct {
 	capture.StagedFile
 	seq uint64
 	sum history.Digest
@@ -408,7 +448,7 @@ func (r *replicator) keepFrom(m history.Meta) uint64 {
 // confirmedState is headcas.Change.Confirmed: the state after the level 0
 // file of txid this epoch uploaded, once a confirmed version named it.
 func (r *replicator) confirmedState(txid uint64) (lsr.State, bool) {
-	c, ok := r.confirmed[txid]
+	c, ok := r.confirmedL0s[txid]
 	return c.post, ok
 }
 
@@ -607,7 +647,7 @@ func (r *replicator) takenOverAt(ctx context.Context, key string) error {
 	}
 	// The writes of the head sent and not settled are the commit path's,
 	// not read here: without them the fork is at worst a lower bound.
-	f, ferr := headcas.ForkOf(h, r.com.Epoch(), r.confirmedEnd(), nil)
+	f, ferr := headcas.ForkOf(h, r.com.Epoch(), r.countedEnd(), nil)
 	if ferr != nil {
 		return fmt.Errorf("%w, and the fork point: %w", err, ferr)
 	}

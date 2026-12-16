@@ -76,9 +76,9 @@ func TestForkAfterNormalPowerLoss(t *testing.T) {
 	}
 }
 
-// A machine crashed right after its full copy was confirmed, and another
-// took over: the fork point is the full copy, which restores as the
-// database it copied.
+// A machine stopped once the head named its full copy (db.Close writes
+// the head), and another took over: the fork point is the full copy, which
+// restores as the database it copied.
 func TestForkAfterFullCopyCrash(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -100,12 +100,12 @@ func TestForkAfterFullCopyCrash(t *testing.T) {
 	r = newReplica(t, name, cfg)
 	syncNow(t, r)
 	full, want := r.Status().Uploaded, dump(t, name)
-	// The crash: the disk as it was right then.
-	img := t.TempDir()
-	copyDir(t, img, filepath.Dir(name))
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// The disk as it was then.
+	img := t.TempDir()
+	copyDir(t, img, filepath.Dir(name))
 	newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(RestoreIfEmpty()))
 	_, err := New(context.Background(), filepath.Join(img, "app.db"), cfg)
 	var ow *OtherWriterError
