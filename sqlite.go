@@ -303,10 +303,11 @@ func (c *Connector) setUp(conn *conn) (alone bool, err error) {
 		}
 		cc.SetWakeTables(queueTables{conn.wl})
 		// Another process may replicate the file: the connection then
-		// writes as its replicator needs.
+		// writes as its replicator needs. Or its staging folder is there:
+		// the connection leaves the WAL for the next replica.Start.
 		conn.wl.probe(path)
 		conn.wl.mu.Lock()
-		attached, conn.replGen = conn.wl.replOn, conn.wl.replGen.Load()
+		attached, conn.replGen = conn.wl.keepWAL, conn.wl.replGen.Load()
 		conn.wl.mu.Unlock()
 		cc.SetBusy(conn.busyWait, conn.noteLock)
 		cc.SetSleep(conn.sleepRead)

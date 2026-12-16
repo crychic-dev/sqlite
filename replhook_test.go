@@ -462,7 +462,9 @@ func TestOpenWhileRemoving(t *testing.T) {
 // The last connection of a database closes with no checkpoint while a
 // process holds the lock of its staging: SQLite checkpoints then with no
 // lock of the shared memory, which CheckpointGuard would see. Once no
-// process does, it checkpoints and deletes the WAL as usual.
+// process does, it still leaves the WAL while the staging folder is there,
+// for the next replica.Start. With no staging folder, it checkpoints and
+// deletes the WAL as usual.
 func TestCloseLastWhileReplicated(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "x.db")
 	path := realName(t, name)
@@ -495,7 +497,14 @@ func TestCloseLastWhileReplicated(t *testing.T) {
 	}
 	f.Close()
 	write()
+	if st, err := os.Stat(name + "-wal"); err != nil || st.Size() == 0 {
+		t.Fatalf("the last connection checkpointed and cut the WAL while the staging folder is there: %v", err)
+	}
+	if err := os.RemoveAll(path + "-replica"); err != nil {
+		t.Fatal(err)
+	}
+	write()
 	if _, err := os.Stat(name + "-wal"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the last connection left the WAL with no process replicating the file: %v", err)
+		t.Fatalf("the last connection left the WAL with no staging folder: %v", err)
 	}
 }

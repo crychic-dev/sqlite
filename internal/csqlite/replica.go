@@ -273,15 +273,23 @@ func (c *Conn) pageCount() (int64, error) {
 // NoCheckpointOnClose makes c leave the WAL as it is when it closes as the
 // last connection of the database, where SQLite would checkpoint it and
 // delete it (SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE).
-func (c *Conn) NoCheckpointOnClose() error {
+func (c *Conn) NoCheckpointOnClose() error { return c.noCheckpointOnClose(1) }
+
+// CheckpointOnClose undoes NoCheckpointOnClose: c checkpoints the WAL and
+// deletes it when it closes as the last connection of the database, as
+// SQLite does by default.
+func (c *Conn) CheckpointOnClose() error { return c.noCheckpointOnClose(0) }
+
+// noCheckpointOnClose sets SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE to on, 1 or 0.
+func (c *Conn) noCheckpointOnClose(on uintptr) error {
 	if err := c.brokenErr(); err != nil {
 		return err
 	}
 	a := c.args()
-	// The variable arguments, as the engine takes them: an int, 1, and a
+	// The variable arguments, as the engine takes them: an int, on, and a
 	// null int*, each in a slot of 8 bytes.
 	p := a.space(16)
-	*(*uintptr)(at(p)) = 1
+	*(*uintptr)(at(p)) = on
 	*(*uintptr)(at(p + 8)) = 0
 	return c.err(int(int32(sqlite3_db_config(a.top, c.db, dbconfigNoCkptOnClose, p))))
 }
@@ -334,6 +342,20 @@ func (c *Conn) ReadsDatabaseAlone() (bool, error) {
 		return false, err
 	}
 	return file.ReadsDatabaseAlone(), nil
+}
+
+// CheckpointPermitted is Checkpoint with a permit on the file of the main
+// database of c while it runs (vfs.File.PermitCheckpoint), which no other
+// connection holds. The main database of c is a file, opened with no VFS
+// named: it fails for one in memory.
+func (c *Conn) CheckpointPermitted(mode int) (log, ckpt int, err error) {
+	file, err := c.mainFile()
+	if err != nil {
+		return 0, 0, err
+	}
+	file.PermitCheckpoint(true)
+	defer file.PermitCheckpoint(false)
+	return c.Checkpoint(mode)
 }
 
 // mainFile is the Go file of the main database of c.

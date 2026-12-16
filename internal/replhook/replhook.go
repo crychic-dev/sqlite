@@ -143,6 +143,22 @@ func LockFile(db string) string {
 // of another user, is held: the process that holds it may be uploading.
 func Held(db string) bool { return HeldFile(LockFile(db)) }
 
+// Staging says whether the lock file of the staging of the database file
+// db is there, LockFile(db), and held as Held says, with one open of it: a
+// replicator made the staging folder and may start again from it. A lock
+// file this process cannot open is there and held.
+func Staging(db string) (there, held bool) {
+	f, err := os.Open(LockFile(db))
+	if err != nil {
+		if NoLock(err) {
+			return false, false
+		}
+		return true, true
+	}
+	defer f.Close()
+	return true, heldFile(f)
+}
+
 // HeldFile says another process holds the lock of the lock file name, as
 // Held does for the lock of the staging.
 func HeldFile(name string) bool {
@@ -228,15 +244,21 @@ func heldHere(st os.FileInfo) bool {
 	return slices.ContainsFunc(holding.files, func(h heldStaging) bool { return os.SameFile(h.st, st) })
 }
 
-// CheckpointGuard is vfs.CheckpointGuard: a checkpoint of the database db
-// goes only while no other process replicates it, so that no frame that
-// process has not staged is copied into the database and dropped from the
-// WAL. When no other process holds the lock of the staging, it takes that
-// lock shared until done: a process that tries to take it meanwhile fails,
-// and tries again later (it follows until then). The process that holds the
-// lock checkpoints as it chooses. A lock file this process cannot open
+// CheckpointGuard is vfs.CheckpointGuard: while the staging folder of the
+// database db is there (its lock file, LockFile), a checkpoint of db goes
+// only in the process that holds the lock of the staging, the replicator,
+// which checkpoints as it chooses. In another process no frame is copied
+// into the database and dropped from the WAL: one the replicator has not
+// staged yet, or one of a process that did not call Start, as a migration
+// run while the server is stopped, which the next Start stages from the WAL.
+// The one exception is permitted, the checkpoint the driver runs to start
+// the WAL over once it is past the _wal_limit of the connection
+// (vfs.File.PermitCheckpoint), while no process holds the lock: it then
+// takes that lock shared until done, so that a process that tries to take it
+// meanwhile fails, and tries again later (it follows until then). With no
+// lock file, every checkpoint goes. A lock file this process cannot open
 // counts as held (Held).
-func CheckpointGuard(db string) (done func(), ok bool) {
+func CheckpointGuard(db string, permitted bool) (done func(), ok bool) {
 	f, err := os.Open(LockFile(db))
 	if err != nil {
 		return nil, NoLock(err)
@@ -245,7 +267,7 @@ func CheckpointGuard(db string) (done func(), ok bool) {
 		f.Close()
 		return nil, true
 	}
-	if !lockShared(f) {
+	if !permitted || !lockShared(f) {
 		f.Close()
 		return nil, false
 	}
@@ -322,25 +344,18 @@ func OpenGuard(db string, allow any) error {
 	return fmt.Errorf("a replica.RemoveLocal of %s did not end (%s is there): run it again before opening the database", db, RemovingFile(db))
 }
 
-// ExclusiveGuard is vfs.ExclusiveGuard: while a process holds the lock of
-// the staging of the database db, this one too, no connection takes the
-// EXCLUSIVE lock of db in WAL mode, so that the last connection of db that
-// closes, in any process, leaves the WAL as it is: only the replicator
-// checkpoints, with its own checkpoints. Otherwise the lock of the staging
-// is held shared until the EXCLUSIVE lock goes, so that no process starts
-// to replicate db while it checkpoints. A lock file this process cannot
-// open counts as held (Held).
+// ExclusiveGuard is vfs.ExclusiveGuard: while the staging folder of the
+// database db is there (its lock file, LockFile), no connection takes the
+// EXCLUSIVE lock of db in WAL mode, in any process, so that the last
+// connection of db that closes leaves the WAL as it is: only the
+// replicator checkpoints, with its own checkpoints, and the next Start
+// stages what a process that did not call Start wrote. With no lock file
+// the lock goes.
 func ExclusiveGuard(db string) (done func(), ok bool) {
 	f, err := os.Open(LockFile(db))
 	if err != nil {
 		return nil, NoLock(err)
 	}
-	if !lockShared(f) {
-		f.Close()
-		return nil, false
-	}
-	return func() {
-		unlockShared(f)
-		f.Close()
-	}, true
+	f.Close()
+	return nil, false
 }

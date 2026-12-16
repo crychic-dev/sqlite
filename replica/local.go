@@ -236,6 +236,11 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 		switch {
 		case g == nil:
 			v.why = fmt.Errorf("no staged file leads from TXID %d of the replica to the database, and the database is not that state", end.TXID)
+		case g.File.Header.FrameTo > 0 && g.File.Header.WALSalt != l.WALSalt:
+			// While the staging folder is there, the driver checkpoints
+			// in a process that does not replicate only to start the WAL
+			// over past its _wal_limit.
+			v.why = fmt.Errorf("the WAL started over since the staged file of TXID %d, and the database file is not that state: a checkpoint copied frames that were not staged, most likely of a program that did not call Start, such as a migration that wrote past its _wal_limit, or the database file was replaced", g.File.TXID())
 		default:
 			v.why = fmt.Errorf("the database does not go on from the staged file of TXID %d, and is not the state of TXID %d (the WAL started over, lost frames, or the database file was changed)", g.File.TXID(), end.TXID)
 		}
