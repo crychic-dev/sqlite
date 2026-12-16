@@ -688,6 +688,46 @@ func TestSnapshotOfStartEnd(t *testing.T) {
 	m.restores(end)
 }
 
+// The snapshot a pass read holds the time of its TXID until it is in the
+// queue: a version that ends past it, written after its upload and before
+// it is queued, leaves it to be named.
+func TestSnapshotTimeHeldUntilQueued(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Retention = time.Hour
+	m := newMaintained(t, cfg)
+	for i := range 5 {
+		m.commit(i, 20*time.Second)
+	}
+	m.clock.Add(time.Hour)
+	ctx := context.Background()
+	var base history.Meta
+	m.held(func() { base = cloneMeta(m.r.com.Base()) })
+	files, numbering, err := m.r.make(ctx, base, m.clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(files, func(f history.File) bool { return f.Level == history.Snapshot })
+	if i < 0 {
+		t.Fatalf("the pass made %v, no snapshot", files)
+	}
+	snap := files[i]
+	run(t, m.r.db, "INSERT INTO t VALUES (3)")
+	syncNow(t, m.r)
+	m.dumps[m.r.Status().Uploaded] = dump(t, m.name)
+	writeHeadNow(t, m.r)
+	if end := head(t, m.cfg).End.TXID; end <= snap.Max {
+		t.Fatalf("the head ends at %d, the snapshot is of %d", end, snap.Max)
+	}
+	if err := m.r.queueMade(ctx, files, numbering); err != nil {
+		t.Fatal(err)
+	}
+	m.maintain()
+	if !m.namesFile(snap) {
+		t.Fatalf("the snapshot of TXID %d is not named", snap.Max)
+	}
+	m.restores(snap.Max)
+}
+
 // A queued file that can never be named leaves the queue on a database
 // that no longer writes: no version is needed for that, since none named
 // it. The work it held back goes on: the next pass takes a snapshot in

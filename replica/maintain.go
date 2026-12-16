@@ -86,7 +86,7 @@ type maintenance struct {
 	numbering map[history.Key]int
 	// times is when each TXID this run counted was staged, for the
 	// snapshots to compare with, from pinned on while a snapshot is read
-	// (pinned 0 for none).
+	// and until it is queued (pinned 0 for none).
 	times  map[uint64]int64
 	pinned uint64
 	// built is the manifest of the last version with maintenance not
@@ -263,18 +263,7 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 	}
 	if v.queued == 0 && !v.off {
 		files, numbering, err := r.make(ctx, v.base, now)
-		if len(files) > 0 {
-			errs = append(errs, r.held(ctx, func() error {
-				r.maint.queue = append(r.maint.queue, files...)
-				for _, f := range files {
-					if f.Level == history.Snapshot {
-						r.maint.numbering[f.Key()] = numbering
-					}
-				}
-				return nil
-			}))
-		}
-		errs = append(errs, err)
+		errs = append(errs, r.queueMade(ctx, files, numbering), err)
 	}
 	if err := errors.Join(errs...); errors.Is(err, headcas.ErrTakenOver) {
 		return time.Time{}, r.held(ctx, func() error { return r.halt(err) })
@@ -294,6 +283,23 @@ func (r *replicator) maintain(ctx context.Context) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return r.nextDue(ctx, r.sched.now())
+}
+
+// queueMade puts the files make uploaded in the queue, the numbering of
+// the snapshot with it, and lets go of the times the snapshot held while
+// it was read (pinned), in one hold: a version written in between would
+// forget the time of its TXID, and the snapshot could never be named.
+func (r *replicator) queueMade(ctx context.Context, files []history.File, numbering int) error {
+	return r.held(context.WithoutCancel(ctx), func() error {
+		r.maint.pinned = 0
+		r.maint.queue = append(r.maint.queue, files...)
+		for _, f := range files {
+			if f.Level == history.Snapshot {
+				r.maint.numbering[f.Key()] = numbering
+			}
+		}
+		return nil
+	})
 }
 
 // make runs the merges and the snapshot due at now on base, and gives the
@@ -707,13 +713,12 @@ func (r *replicator) download(ctx context.Context, key, name string) (history.Di
 // more than the newest snapshot base names: the full file of TXIDs 1 to
 // the last staged, read from the database. It is not named yet. A zero
 // File is no snapshot. It gives the numbering of the TXIDs it was read in.
-// While it reads, the times of the TXIDs from the last one counted on
-// stay (snapshotIn).
+// From the start of its read the times of the TXIDs from the last one
+// counted on stay (snapshotIn), until queueMade queues what it made.
 func (r *replicator) snapshot(ctx context.Context, base history.Meta) (history.File, int, error) {
 	if err := r.held(ctx, func() error { r.maint.pinned = r.last.TXID; return nil }); err != nil {
 		return history.File{}, 0, err
 	}
-	defer r.held(context.WithoutCancel(ctx), func() error { r.maint.pinned = 0; return nil })
 	snap, err := r.c.Snapshot(ctx)
 	if err != nil {
 		return history.File{}, 0, err
