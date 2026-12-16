@@ -1832,11 +1832,16 @@ func TestFillAfterKilledBeforeDirSync(t *testing.T) {
 		}
 	})
 	t.Cleanup(func() { capture.SetTrace(nil) })
-	suffix := fmt.Sprintf("/0/%016x.lsr", staged)
+	// A PUT of the staged file goes to a log key: its bytes say which.
+	body, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
 	put := func(key string) {
-		if strings.HasSuffix(key, suffix) {
+		if strings.Contains(key, "/log/") {
 			mu.Lock()
-			seen = append(seen, "put")
+			logs = append(logs, key)
 			mu.Unlock()
 		}
 	}
@@ -1847,8 +1852,21 @@ func TestFillAfterKilledBeforeDirSync(t *testing.T) {
 	if got := s.Status().Latest.TXID; got >= staged {
 		t.Fatalf("the replica ends at %d, the staged file was %d: the fill uploaded it", got, staged)
 	}
+	c, _, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
+	for _, k := range logs {
+		got, _, err := c.GetObject(context.Background(), k, 64<<20)
+		if err != nil {
+			t.Fatalf("the log object at %s: %v", k, err)
+		}
+		if bytes.Equal(got, body) {
+			seen = append(seen, "put")
+		}
+	}
 	i := slices.Index(seen, "aside")
 	if i < 0 || slices.Contains(seen, "put") {
 		t.Fatalf("TXID %d was not moved aside, or was uploaded: %v", staged, seen)
