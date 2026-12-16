@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -460,6 +461,13 @@ func (c *conn) syncAttached() error {
 	for _, i := range add {
 		// ATTACH opened the file a moment ago.
 		file, err := fileOf(names[i])
+		if there, _ := replhook.Staging(names[i]); err == nil && there {
+			// Its WAL is kept for the next replica.Start (keepWAL), and
+			// only a connection that opens it as its main database starts
+			// it over past _wal_limit (restartWAL): writes through c
+			// would let it grow for good.
+			err = fmt.Errorf("sqlite: %s has the staging folder of a replica (%s): ATTACH cannot write to it, open it as the main database of a connection", names[i], filepath.Dir(replhook.LockFile(names[i])))
+		}
 		if err == nil {
 			writeLocks.Lock()
 			l := findWriteLock(file)

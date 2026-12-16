@@ -13,6 +13,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -299,5 +300,41 @@ func TestNoStagingFolderAsBefore(t *testing.T) {
 	}
 	if list, err := os.ReadDir(filepath.Dir(name)); err != nil || len(list) != 1 {
 		t.Errorf("beside the database: %v %v", list, err)
+	}
+}
+
+// While the staging folder of a database is there, ATTACH of it fails:
+// its WAL is kept for the next Start, and only a connection that opens it
+// as its main database starts the WAL over past _wal_limit. Writes through
+// ATTACH would let it grow for good. Without the folder ATTACH works.
+func TestMigrationNoAttach(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		dir := t.TempDir()
+		app := mainName(t, filepath.Join(dir, "app.db"))
+		db := mOpen(t, "file:"+app)
+		mExec(t, db, "CREATE TABLE t(x)")
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if staged {
+			stagingFolder(t, app)
+		}
+		db = mOpen(t, "file:"+filepath.Join(dir, "other.db"))
+		db.SetMaxOpenConns(1)
+		_, err := db.Exec("ATTACH '" + app + "' AS app")
+		if staged && (err == nil || !strings.Contains(err.Error(), "staging folder")) {
+			t.Errorf("ATTACH with the staging folder there: %v, want it refused", err)
+		}
+		if !staged && err != nil {
+			t.Errorf("ATTACH without the staging folder: %v", err)
+		}
+		var n int
+		err = db.QueryRow("SELECT count(*) FROM pragma_database_list WHERE name = 'app'").Scan(&n)
+		if err != nil || n != map[bool]int{false: 1}[staged] {
+			t.Errorf("attached after the ATTACH: %d %v", n, err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
