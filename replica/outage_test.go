@@ -56,13 +56,6 @@ func TestOutage(t *testing.T) {
 	cfg.SyncInterval = 20 * time.Millisecond
 	cfg.StagingLimit = 2 << 20
 	cfg.checkpointFrames = 1000
-	// Files that went up stay staged until the head names them, which it
-	// does with each merge into L1: one a second here, as one a minute
-	// is to a run of hours.
-	cfg.schedule = func(s *schedule) {
-		quiet(s)
-		s.l1 = time.Second
-	}
 	// What held the commits, for their bound and its failure: the stalls of
 	// the process, resets of the race detector among them, the calls on the
 	// files of the database and the staging over 5ms, the pauses of the
@@ -279,6 +272,9 @@ func TestOutage(t *testing.T) {
 	if s := r.Status(); s.Uploaded != s.Staged || s.Pending != 0 {
 		t.Fatalf("not caught up: %+v", s)
 	}
+	// What counted stays staged until a head names it, as the next merge
+	// into L1 writes one: write it now.
+	writeHeadNow(t, r)
 	check("back", 1)
 	out, txid := restoreTo(t, cfg, restoreAt{})
 	if txid != r.Status().Uploaded || dump(t, out) != dump(t, name) {
