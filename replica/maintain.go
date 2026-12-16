@@ -362,9 +362,6 @@ func (r *replicator) nextDue(ctx context.Context, now time.Time) (time.Time, err
 	if due, ok := r.snapshotDue(v.base); ok {
 		next = earliest(next, due)
 	}
-	if at, ok := v.base.TrimAt(r.sched.rules(now), v.base.Head.End.TXID); ok {
-		next = earliest(next, at)
-	}
 	return next, nil
 }
 
@@ -850,21 +847,21 @@ func namedKeys(l history.Layout, m history.Meta) map[string]bool {
 
 // maintChange is next with the work on the replica due: the files of the
 // queue it can name, and what is due to come off the lists at r.wall. It
-// says whether that changed anything, and gives the files of the queue
-// that can never be named. Under busy.
-func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, []history.File) {
+// says whether that changed anything, and whether it names a file, and
+// gives the files of the queue that can never be named. Under busy.
+func (r *replicator) maintChange(base, next history.Meta) (n history.Meta, changed, names bool, void []history.File) {
 	if r.maint.off != nil {
-		return next, false, nil
+		return next, false, false, nil
 	}
 	rules := r.sched.rules(r.wall)
 	if len(r.maint.queue) == 0 {
 		// Most versions: nothing to name, and nothing due to come off the
 		// lists by TrimAt, which Trim never runs ahead of.
 		if at, ok := next.TrimAt(rules, next.Head.End.TXID); !ok || rules.Now.Before(at) {
-			return next, false, nil
+			return next, false, false, nil
 		}
 	}
-	n := cloneMeta(next)
+	n = cloneMeta(next)
 	h := &n.Head
 	snaps := base.Snapshots()
 	oldest := snaps[0].Max
@@ -880,7 +877,6 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 		}
 		return r.confirmedState(txid)
 	}
-	var void []history.File
 	added := false
 	files := slices.Clone(n.Files())
 	for _, f := range r.maint.queue {
@@ -923,12 +919,12 @@ func (r *replicator) maintChange(base, next history.Meta) (history.Meta, bool, [
 	// the end by the object the head names for it.
 	trimmed, cut := n.Trim(rules, n.Head.End.TXID)
 	if !added && !cut {
-		return next, false, void
+		return next, false, false, void
 	}
 	if r.opt.maintHook != nil {
 		r.opt.maintHook(&trimmed)
 	}
-	return trimmed, true, void
+	return trimmed, true, added, void
 }
 
 // maxDelta is the most entries the delta of the head (Recent and Gone)
@@ -943,7 +939,7 @@ var maxDelta = 64
 // snapshot off: a manifest a few times an hour, not one each minute. It
 // says whether the work changed next. Under busy.
 func (r *replicator) withMaintenance(ctx context.Context, base, next history.Meta) (history.Meta, bool, error) {
-	n, changed, void := r.maintChange(base, next)
+	n, changed, _, void := r.maintChange(base, next)
 	r.voidQueued(void)
 	if !changed {
 		return next, false, nil
@@ -1073,13 +1069,15 @@ func (r *replicator) maintConfirmed(conf headcas.Confirmed) {
 }
 
 // maintDue says whether a version is due for the work on the replica
-// alone: files of the queue it can name, or something due to come off the
-// lists. Under busy.
+// alone: files of the queue it can name. What is due to come off the lists
+// wakes no version of its own: it goes with the next version written, on a
+// database that changes the one that names the next merge into L1. Under
+// busy.
 func (r *replicator) maintDue() bool {
 	r.wall = r.sched.now()
 	base := r.com.Base()
-	_, changed, _ := r.maintChange(base, base)
-	return changed
+	_, _, names, _ := r.maintChange(base, base)
+	return names
 }
 
 // snapshotWaits says whether the queue holds a snapshot of a TXID after

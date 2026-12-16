@@ -80,3 +80,86 @@ func TestManifestRebase(t *testing.T) {
 	m.commit(0, time.Second)
 	sameAs(t, m.cfg, m.name)
 }
+
+// settle runs the work of the next minutes, so that the tail is in the
+// head and the merges into L1 are named.
+func (m *maintained) settle() {
+	m.t.Helper()
+	for range 3 {
+		m.clock.Add(time.Minute)
+		m.maintain()
+	}
+}
+
+// What is due to come off the lists wakes no version of its own: it goes
+// with the version the next write brings, that of the next merge into L1.
+func TestExpiryRidesL1(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	m.r.sched.snapshots = 1000 * time.Hour
+	for i := range 6 {
+		m.commit(i, 20*time.Second)
+	}
+	m.settle()
+	before := head(t, m.cfg)
+	// Idle past the time the data objects under the L1 files come off.
+	m.clock.Add(31 * time.Minute)
+	v := meta(t, m.cfg)
+	if at, ok := v.TrimAt(m.r.sched.rules(m.clock.Now()), v.Head.End.TXID); !ok || m.clock.Now().Before(at) {
+		t.Fatalf("nothing due to come off the lists (%v, %v)", at, ok)
+	}
+	for range 5 {
+		m.maintain()
+		m.clock.Add(time.Minute)
+	}
+	if h := head(t, m.cfg); h.Version != before.Version {
+		t.Fatalf("version %d, after %d: written for what came due alone", h.Version, before.Version)
+	}
+	// A write: the version that takes it in takes the floor on too.
+	m.commit(6, time.Minute)
+	h := head(t, m.cfg)
+	if h.Version != before.Version+1 || h.End.TXID != m.r.Status().Latest.TXID {
+		t.Fatalf("version %d at TXID %d, want %d at %d", h.Version, h.End.TXID, before.Version+1, m.r.Status().Latest.TXID)
+	}
+	if h.Floor <= before.Floor {
+		t.Fatalf("the floor at %d, before %d: what came due did not go with the version", h.Floor, before.Floor)
+	}
+	sameAs(t, m.cfg, m.name)
+}
+
+// A write now and then, far fewer than the objects that write the head:
+// the merge into L1 that comes due writes the version that takes the tail
+// in, and the next one names the merged file. Then an idle database gets
+// no version more.
+func TestSparseWritesAbsorbed(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	m.r.sched.snapshots = 1000 * time.Hour
+	m.r.sched.l2 = 1000 * time.Hour
+	m.commit(0, time.Second)
+	m.settle()
+	before := head(t, m.cfg)
+	run(t, m.r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, m.r)
+	latest := m.r.Status().Latest.TXID
+	if h := head(t, m.cfg); h.Version != before.Version {
+		t.Fatalf("the upload wrote version %d", h.Version)
+	}
+	m.clock.Add(time.Minute)
+	m.maintain()
+	if h := head(t, m.cfg); h.Version != before.Version+1 || h.End.TXID != latest {
+		t.Fatalf("version %d ends at %d, want %d at %d", h.Version, h.End.TXID, before.Version+1, latest)
+	}
+	m.clock.Add(time.Minute)
+	m.maintain()
+	v := meta(t, m.cfg)
+	if v.Head.Version != before.Version+2 || v.MergeStart(history.L1) != latest {
+		t.Fatalf("version %d merged up to %d, want %d and %d", v.Head.Version, v.MergeStart(history.L1), before.Version+2, latest)
+	}
+	for range 120 {
+		m.clock.Add(time.Minute)
+		m.maintain()
+	}
+	if h := head(t, m.cfg); h.Version != before.Version+2 {
+		t.Fatalf("version %d of an idle database, after %d", h.Version, before.Version+2)
+	}
+	sameAs(t, m.cfg, m.name)
+}
