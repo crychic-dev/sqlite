@@ -188,6 +188,8 @@ type hooked struct {
 	mu     sync.Mutex
 	onGet  func(key string) error
 	onHead func(key string) error
+	// onRange is called by GetRange, which reads the tail.
+	onRange func(key string) error
 	// onObject is called by GetObject, which reads the head and the
 	// manifests.
 	onObject func(key string) error
@@ -263,4 +265,16 @@ func (h *hooked) GetObject(ctx context.Context, key string, limit int64) ([]byte
 		}
 	}
 	return h.Store.GetObject(ctx, key, limit)
+}
+
+func (h *hooked) GetRange(ctx context.Context, key string, off, n int64) (s3.Range, error) {
+	h.mu.Lock()
+	f := h.onRange
+	h.mu.Unlock()
+	if f != nil {
+		if err := f(key); err != nil {
+			return s3.Range{}, err
+		}
+	}
+	return h.Store.GetRange(ctx, key, off, n)
 }

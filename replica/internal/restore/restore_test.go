@@ -114,6 +114,9 @@ func TestAtTime(t *testing.T) {
 	must(t, e.b.Merge(history.L2, 2, 7))
 	must(t, e.b.Merge(history.L1, 8, 10))
 	must(t, e.b.DropL0(1, 11))
+	// A tail no version names yet: its times are in the headers the read
+	// of the tail gives.
+	must(t, e.b.Stage(g.exec(insert(14, 1000)), g.exec(insert(15, 1050)), g.exec(insert(16, 1100))))
 	at := func(txid uint64, d time.Duration) Target { return At(time.UnixMilli(e.b.Time(txid)).Add(d)) }
 	for _, tc := range []struct {
 		name   string
@@ -123,7 +126,11 @@ func TestAtTime(t *testing.T) {
 		{"level 0, at the time", at(12, 0), 12},
 		{"level 0, after", at(12, 500*time.Millisecond), 12},
 		{"level 0, just before", at(12, -time.Millisecond), 11},
-		{"after the end", at(13, time.Hour), 13},
+		{"the end of the head", at(13, 0), 13},
+		{"the tail, at the time", at(15, 0), 15},
+		{"the tail, just before", at(15, -time.Millisecond), 14},
+		{"the tail, its first", at(14, 0), 14},
+		{"after the end", at(16, time.Hour), 16},
 		{"level 1, inside", at(9, 0), 7},
 		{"level 1, its end", at(10, 0), 10},
 		{"level 1 under level 2", at(5, 0), 4},

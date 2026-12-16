@@ -57,6 +57,9 @@ type Builder struct {
 	dropped   map[history.Key]bool
 	lineage   history.ID
 	process   history.ID
+	// tail is the log objects put after the end of the head that no
+	// version names yet, as a writer's uploads before its next head write.
+	tail []history.Appended
 }
 
 func newID() history.ID {
@@ -309,10 +312,25 @@ func (b *Builder) CommitFull(db DB) error {
 func (b *Builder) commit(full bool, dbs []DB) error {
 	next := clone(b.meta)
 	h := &next.Head
+	// The version takes the tail in first, as the head write of a writer
+	// names the objects it uploaded before.
+	for _, a := range b.tail {
+		if a.Fence != nil {
+			return errors.New("testreplica: a commit over a tail that holds a fence")
+		}
+		if a.Header.Full {
+			marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Full: true})
+			if err != nil {
+				return err
+			}
+			h.Marks = marks
+		}
+		h.Append(a.Post, a.Header.Time)
+	}
 	end := h.End.TXID
 	prev := b.dbs[end]
 	now := b.now
-	var app []history.Appended
+	app := slices.Clone(b.tail)
 	var times []int64
 	for _, db := range dbs {
 		t := end + 1
@@ -349,11 +367,105 @@ func (b *Builder) commit(full bool, dbs []DB) error {
 		return err
 	}
 	b.now = now
+	for _, a := range b.tail {
+		b.confirmed[a.Header.MaxTXID] = a.Post
+	}
+	tail := len(b.tail)
+	b.tail = nil
 	for i, db := range dbs {
 		b.dbs = append(b.dbs, db.Clone())
 		b.times = append(b.times, times[i])
-		b.confirmed[app[i].Header.MaxTXID] = app[i].Post
+		b.confirmed[app[tail+i].Header.MaxTXID] = app[tail+i].Post
 	}
+	return nil
+}
+
+// Stage puts a data object for each of dbs, one TXID each, at the log
+// keys after the tail, and writes no version: a tail, as the uploads of a
+// writer before its next head write leave it. The next Commit takes it
+// in.
+func (b *Builder) Stage(dbs ...DB) error {
+	for _, db := range dbs {
+		if err := b.stage(false, db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StageFull is Stage of db as a full file, as a writer stages a full copy.
+func (b *Builder) StageFull(db DB) error { return b.stage(true, db) }
+
+// TailEnd is the sequence number of the last object of the log: of the
+// tail, or the end of the head.
+func (b *Builder) TailEnd() uint64 { return b.meta.Head.End.Seq + uint64(len(b.tail)) }
+
+// LastTXID is the TXID of the last state of the builder: of the tail, or
+// the end of the head.
+func (b *Builder) LastTXID() uint64 { return uint64(len(b.dbs) - 1) }
+
+func (b *Builder) stage(full bool, db DB) error {
+	t := b.LastTXID() + 1
+	prev := b.dbs[t-1]
+	if !full && db.PageSize != prev.PageSize {
+		return fmt.Errorf("testreplica: TXID %d of page size %d after %d: stage it full", t, db.PageSize, prev.PageSize)
+	}
+	now := b.now.Add(b.Step)
+	fh := lsr.Header{
+		Full: full, Replica: b.layout.Replica, MinTXID: t, MaxTXID: t, Pre: prev.State(),
+		Pages: db.N(), PageSize: db.PageSize, Time: now.UnixMilli(),
+	}
+	pages := Diff(prev, db)
+	if full {
+		pages = All(db)
+	}
+	raw, s, err := Encode(fh, db, pages, db.State().Sum)
+	if err != nil {
+		return err
+	}
+	if err := b.putLog(b.TailEnd()+1, raw); err != nil {
+		return err
+	}
+	b.now = now
+	b.tail = append(b.tail, history.Appended{Header: fh, Post: s.Post})
+	b.dbs = append(b.dbs, db.Clone())
+	b.times = append(b.times, fh.Time)
+	return nil
+}
+
+// StartDies is a start of the next epoch that stops after its fence: the
+// head one, which takes the tail in and opens the run of the epoch, and
+// the fence at the log key after it, and no head two. The fence is then
+// the tail. The builder writes nothing more after it.
+func (b *Builder) StartDies() error {
+	e := b.epoch + 1
+	one, err := b.meta.HeadOne(e, b.tail)
+	if err != nil {
+		return err
+	}
+	b.epoch, b.process = e, newID()
+	b.confirmed, b.dropped = map[uint64]lsr.State{}, map[history.Key]bool{}
+	if err := b.publish(one, false, b.tail); err != nil {
+		return err
+	}
+	b.tail = nil
+	return b.PutFence(e)
+}
+
+// PutFence puts a fence of epoch at the log key after the tail, after
+// the state the tail ends in, and writes no version.
+func (b *Builder) PutFence(epoch uint64) error {
+	t := b.LastTXID()
+	f := lsr.Fence{Replica: b.layout.Replica, Epoch: epoch, TXID: t, State: b.dbs[t].State(),
+		Lineage: b.lineage, Process: b.process, Nonce: newID()}
+	raw, err := lsr.EncodeFence(f)
+	if err != nil {
+		return err
+	}
+	if err := b.putLog(b.TailEnd()+1, raw); err != nil {
+		return err
+	}
+	b.tail = append(b.tail, history.Appended{Fence: &history.Fence{Replica: f.Replica, Epoch: epoch, TXID: t, State: f.State}})
 	return nil
 }
 

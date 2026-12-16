@@ -244,15 +244,15 @@ func TestStartTailBudget(t *testing.T) {
 	e.mustStart("a", local(1), Options{})
 	id := e.head().Replica
 	f := fenceOf(t, id, 1, 1, st(1))
-	for seq := uint64(1); seq <= tailBudget; seq++ {
+	for seq := uint64(1); seq <= TailBudget; seq++ {
 		e.putLog(seq, f)
 	}
 	gets := logGets(e)
 	if _, err := e.start("a", local(1), Options{}); !errors.Is(err, ErrBroken) {
 		t.Fatalf("Start: %v, want ErrBroken", err)
 	}
-	if got := gets(""); got != tailBudget {
-		t.Errorf("%d reads of the log, want %d", got, tailBudget)
+	if got := gets(""); got != TailBudget {
+		t.Errorf("%d reads of the log, want %d", got, TailBudget)
 	}
 }
 

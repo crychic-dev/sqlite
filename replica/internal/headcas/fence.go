@@ -41,7 +41,7 @@ func (s *starter) fence(ctx context.Context) ([]history.Appended, []history.Tail
 	var objs []history.Appended
 	var adopted []history.TailObject
 	for seq := end.Seq + 1; ; seq++ {
-		if len(objs) >= tailBudget {
+		if len(objs) >= TailBudget {
 			return nil, nil, fmt.Errorf("%w: %d objects in the way of the fence after the head one", ErrBroken, len(objs))
 		}
 		f := lsr.Fence{Replica: h.Replica, Epoch: c.epoch, TXID: end.TXID, State: end.State,
@@ -128,7 +128,7 @@ func (s *starter) putFence(ctx context.Context, seq uint64, b []byte) (history.L
 		// No answer, or one that may pass: the key is read before the
 		// same bytes go again.
 		last = err
-		o, err := c.readLog(ctx, c.layout, seq)
+		o, _, err := ReadLog(ctx, c.cfg.Store, c.layout, seq)
 		switch {
 		case err != nil:
 			// Not known what the key holds: the same bytes again, which a
