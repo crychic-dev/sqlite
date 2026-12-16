@@ -113,3 +113,11 @@ func (e *fromSyncError) Error() string {
 }
 
 func (e *fromSyncError) Unwrap() error { return e.err }
+
+// MoveAside moves the files of folder from, by base name, into a new
+// folder aside of the database path named after now and why, as a start
+// does (moveAside): for Restore, which holds the lock of the staging
+// folder and moves what was staged for the database it replaces.
+func MoveAside(path, from, why string, files []Aside, now time.Time) (Moved, error) {
+	return moveAside(path, from, why, files, now)
+}

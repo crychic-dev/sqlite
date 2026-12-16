@@ -7,9 +7,9 @@ package replica
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -61,7 +61,7 @@ func TestStartFencedBeforeS2(t *testing.T) {
 func TestStartFencedCaptureError(t *testing.T) {
 	cfg := testConfig(t)
 	history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver())
+	cfg = cfg.with(RestoreIfEmpty())
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	hook := func(o *options) {
@@ -78,8 +78,8 @@ func TestStartFencedCaptureError(t *testing.T) {
 		}
 	}
 	_, err := start(context.Background(), db, cfg.store(), append(cfg.options(), hook))
-	if !errors.Is(err, ErrDiverged) {
-		t.Fatalf("Start: %v, want ErrDiverged", err)
+	if err == nil || !strings.Contains(err.Error(), "another program wrote to") {
+		t.Fatalf("Start: %v, want the error of a database written to as it was filled", err)
 	}
 	if f := fencedOf(t, err); f != HeadWritten {
 		t.Fatalf("Fenced %v, want %v", f, HeadWritten)

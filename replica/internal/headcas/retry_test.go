@@ -43,17 +43,16 @@ func (e *env) fencedNow(name string, out *Outcome) history.Fenced {
 
 // A takeover whose head one finds that the writer before wrote a version
 // of its epoch since the read starts over from the head (S2), with the
-// token of the first read, and takes over: the writer before only moved
+// leave of TakeOver, which binds no version, and takes over: the writer before only moved
 // on, no one else took over.
 func TestStartTakeoverRetriesWhenOwnerMoves(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
 	e.mustWrite(a, 2)
-	token := TakeOverToken(e.head())
 	epoch := e.head().Epoch
 	cfg := e.config("b")
 	sent := headOnes(&cfg, map[int]func(){1: func() { e.mustWrite(a, 3) }})
-	s, err := e.startWith(cfg, local(3), Options{TakeOver: token})
+	s, err := e.startWith(cfg, local(3), Options{TakeOver: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +72,6 @@ func TestStartUnfinishedFailsFenced(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
 	e.mustWrite(a, 2)
-	token := TakeOverToken(e.head())
 	cfg := e.config("b")
 	end := uint64(2)
 	moves := map[int]func(){}
@@ -82,7 +80,7 @@ func TestStartUnfinishedFailsFenced(t *testing.T) {
 	}
 	sent := headOnes(&cfg, moves)
 	out := new(Outcome)
-	_, err := e.startWith(cfg, local(9), Options{TakeOver: token, Outcome: out})
+	_, err := e.startWith(cfg, local(9), Options{TakeOver: true, Outcome: out})
 	if !errors.Is(err, ErrOtherWriter) || *sent != 4 {
 		t.Fatalf("Start: %v after %d head ones, want ErrOtherWriter after 4", err, *sent)
 	}
@@ -107,10 +105,10 @@ func TestStartTwoTakeovers(t *testing.T) {
 			if other == "head one" {
 				headTwoFails(&b)
 			}
-			e.startWith(b, local(0), Options{AlwaysTakeOver: true})
+			e.startWith(b, local(0), Options{RestoreIfEmpty: true})
 		}})
 		out := new(Outcome)
-		_, err := e.startWith(cfg, local(0), Options{AlwaysTakeOver: true, Outcome: out})
+		_, err := e.startWith(cfg, local(0), Options{RestoreIfEmpty: true, Outcome: out})
 		if !errors.Is(err, ErrOtherWriter) || *sent != 1 {
 			t.Fatalf("%s: Start of c: %v after %d head ones, want ErrOtherWriter after 1", other, err, *sent)
 		}
@@ -149,7 +147,6 @@ func TestStart409(t *testing.T) {
 func TestStartHeadOneStoreDownBounded(t *testing.T) {
 	e := newEnv(t)
 	e.mustStart("a", local(1), Options{})
-	token := TakeOverToken(e.head())
 	puts := 0
 	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
 		if puts++; puts > 100 {
@@ -158,7 +155,7 @@ func TestStartHeadOneStoreDownBounded(t *testing.T) {
 		return s3mem.Fault{Action: s3mem.Fail, Status: 503, Code: "SlowDown"}
 	}))
 	out := new(Outcome)
-	if _, err := e.start("b", local(1), Options{TakeOver: token, Outcome: out}); err == nil {
+	if _, err := e.start("b", local(1), Options{TakeOver: true, Outcome: out}); err == nil {
 		t.Fatal("Start with the store down: no error")
 	}
 	if puts > startTries {
@@ -170,14 +167,13 @@ func TestStartHeadOneStoreDownBounded(t *testing.T) {
 }
 
 // A takeover starts over because the writer before moved on, and the head
-// it reads again is of another replica, made at the path since: the token
-// was for the replica of the first read, and the start does not go past
+// it reads again is of another replica, made at the path since: the start
+// is pinned to the replica of the first read, and does not go past
 // the pin. It stops with ErrOtherWriter and writes nothing over it.
 func TestStartTakeoverRetryOtherReplica(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
 	e.mustWrite(a, 2)
-	token := TakeOverToken(e.head())
 	cfg := e.config("b")
 	moved := false
 	headOnes(&cfg, map[int]func(){1: func() {
@@ -213,7 +209,7 @@ func TestStartTakeoverRetryOtherReplica(t *testing.T) {
 			e.put(testPath+"/head", raw)
 		}}
 	})
-	if _, err := e.startWith(cfg, local(3), Options{TakeOver: token}); !errors.Is(err, ErrOtherWriter) {
+	if _, err := e.startWith(cfg, local(3), Options{TakeOver: true}); !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start b: %v, want ErrOtherWriter", err)
 	}
 	if h := e.head(); h.Replica != other || h.Version != 1 {

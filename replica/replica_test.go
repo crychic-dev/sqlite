@@ -163,7 +163,8 @@ func TestStartBrokenLog(t *testing.T) {
 
 // A machine made from an image of the disk, after the original wrote to
 // the replica again, is refused with ErrOtherWriter and writes nothing.
-// Its token does not make its old database the replica's: ErrDiverged.
+// Restore on it without TakeOver is refused the same way: the replica holds
+// uploads its disk does not have.
 func TestDiskImage(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "x.db")
@@ -184,16 +185,25 @@ func TestDiskImage(t *testing.T) {
 
 	_, err := New(context.Background(), image, cfg)
 	var ow *OtherWriterError
-	if !errors.As(err, &ow) || ow.Token == "" || ow.End.TXID != a.Status().Uploaded || ow.Fork == nil {
-		t.Fatalf("Start of the image: %v, want ErrOtherWriter with a token and a fork", err)
+	if !errors.As(err, &ow) || ow.End.TXID != a.Status().Uploaded || ow.Fork == nil {
+		t.Fatalf("Start of the image: %v, want ErrOtherWriter with a fork", err)
 	}
 	if got := keys(t, cfg); !slices.Equal(got, before) {
 		t.Fatalf("the image wrote to the store: %v, before %v", got, before)
 	}
-	_, err = New(context.Background(), image, cfg.with(TakeOver(ow.Token)))
-	var dv *DivergedError
-	if !errors.As(err, &dv) || dv.Token == "" {
-		t.Fatalf("Start of the image with the token: %v, want ErrDiverged with a token", err)
+	for _, s := range []string{"", "-wal", "-shm"} {
+		if err := os.Rename(image+s, image+".aside"+s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Restore(context.Background(), image, cfg.store()); !errors.As(err, &ow) {
+		t.Fatalf("Restore on the image: %v, want ErrOtherWriter", err)
+	}
+	if got := keys(t, cfg); !slices.Equal(got, before) {
+		t.Fatalf("Restore on the image wrote to the store: %v, before %v", got, before)
+	}
+	if _, err := os.Lstat(image); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Restore on the image put a database in place: %v", err)
 	}
 	// The original goes on.
 	run(t, dbA, "INSERT INTO t VALUES ('a2')")
@@ -342,9 +352,9 @@ func readDB(t *testing.T, db *sql.DB, name string) []byte {
 }
 
 // Another machine with an empty database is refused, and writes nothing.
-// With the token it restores the latest state and writes the replica,
-// and the machine it took over stops. A token is void once the head
-// moved on.
+// Restore with TakeOver takes the replica over as it is when it runs, after
+// the head moved on, and puts the latest state in place. Start goes on
+// from it, and the machine it took over stops.
 func TestTakeOver(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "x.db")
@@ -363,15 +373,24 @@ func TestTakeOver(t *testing.T) {
 	if got := keys(t, cfg); !slices.Equal(got, before) {
 		t.Fatalf("the other machine wrote to the store: %v", got)
 	}
-	// The head moves on: the token is void.
+	// The head moves on: Restore with TakeOver takes the one it reads.
 	run(t, dbA, "INSERT INTO t VALUES (2)")
 	syncNow(t, a)
-	if _, err := New(context.Background(), other, cfg.with(TakeOver(ow.Token))); !errors.As(err, &ow) {
-		t.Fatalf("Start with a token the head moved past: %v, want ErrOtherWriter", err)
+	for _, s := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(other + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
 	}
-	b := newReplica(t, other, cfg.with(TakeOver(ow.Token)))
-	if s := b.Status(); s.Restores != 1 {
-		t.Fatalf("status %+v, want a restore", s)
+	if _, err := Restore(context.Background(), other, cfg.store()); !errors.As(err, &ow) {
+		t.Fatalf("Restore without TakeOver: %v, want ErrOtherWriter", err)
+	}
+	p, err := Restore(context.Background(), other, cfg.store(), TakeOver())
+	if err != nil || p.TXID != a.Status().Uploaded {
+		t.Fatalf("Restore with TakeOver: %+v %v, want TXID %d", p, err, a.Status().Uploaded)
+	}
+	b := newReplica(t, other, cfg)
+	if s := b.Status(); s.Restores != 0 || s.FullCopies != 0 {
+		t.Fatalf("status %+v, want neither a restore nor a full copy: Start goes on from what Restore put in place", s)
 	}
 	dbB := openDB(t, other)
 	var n int
@@ -407,9 +426,9 @@ func TestTakeOver(t *testing.T) {
 	}
 }
 
-// AlwaysTakeOver takes the replica over with no token into an empty
-// database, and changes nothing for one that holds data.
-func TestAlwaysTakeOver(t *testing.T) {
+// RestoreIfEmpty takes the replica over into an empty database, and
+// changes nothing for one that holds data.
+func TestRestoreIfEmptyTakesOver(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "x.db")
 	a := newReplica(t, name, cfg)
@@ -420,11 +439,11 @@ func TestAlwaysTakeOver(t *testing.T) {
 
 	full := filepath.Join(t.TempDir(), "x.db")
 	setUp(t, full, "INSERT INTO t VALUES ('mine')")
-	if _, err := New(context.Background(), full, cfg.with(AlwaysTakeOver())); !errors.Is(err, ErrOtherWriter) {
-		t.Fatalf("AlwaysTakeOver with data: %v, want ErrOtherWriter", err)
+	if _, err := New(context.Background(), full, cfg.with(RestoreIfEmpty())); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("RestoreIfEmpty with data: %v, want ErrOtherWriter", err)
 	}
 	other := filepath.Join(t.TempDir(), "x.db")
-	b := newReplica(t, other, cfg.with(AlwaysTakeOver()))
+	b := newReplica(t, other, cfg.with(RestoreIfEmpty()))
 	syncNow(t, b)
 	sameAs(t, cfg, other)
 	if _, err := New(context.Background(), name, cfg); !errors.Is(err, ErrOtherWriter) {
@@ -898,7 +917,7 @@ func takenOverAndClosed(t *testing.T, cfg config, name string) {
 	if err := a.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	b, err := startReplica(ctx, filepath.Join(t.TempDir(), "b.db"), cfg.with(AlwaysTakeOver()))
+	b, err := startReplica(ctx, filepath.Join(t.TempDir(), "b.db"), cfg.with(RestoreIfEmpty()))
 	if err != nil {
 		t.Fatal(err)
 	}

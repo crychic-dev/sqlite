@@ -27,7 +27,6 @@ import (
 	"time"
 
 	_ "github.com/liustack/sqlite"
-	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/s3"
 	"github.com/liustack/sqlite/replica/internal/s3mem"
@@ -778,13 +777,6 @@ func otherProcess(t *testing.T, cfg config) {
 	if cfg.mem != nil {
 		t.Skip("another process needs a store it reaches: set MINIO or S3_TEST_ENDPOINT")
 	}
-}
-
-// takeOver is the option that takes the replica of cfg over as it is now,
-// with the token Start gives in its ErrOtherWriter.
-func takeOver(t *testing.T, cfg config) Option {
-	t.Helper()
-	return TakeOver(headcas.TakeOverToken(head(t, cfg)))
 }
 
 // copyDir copies the folder src to dst, as an image of a disk would. A

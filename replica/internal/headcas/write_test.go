@@ -345,7 +345,7 @@ func TestWriteRaceTakeOver(t *testing.T) {
 		if !errors.As(err, &ow) {
 			t.Fatalf("Start b: %v", err)
 		}
-		s, err := e.start("b", local(0), Options{TakeOver: ow.Token})
+		s, err := e.start("b", local(0), Options{TakeOver: true})
 		if err == nil {
 			b = s.Committer
 		} else if !errors.Is(err, ErrOtherWriter) {
@@ -421,7 +421,7 @@ func TestWriteStopsAfterTakenOver(t *testing.T) {
 	if _, err := e.start("b", local(1), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	e.mustStart("b", local(1), Options{TakeOver: ow.Token})
+	e.mustStart("b", local(1), Options{TakeOver: true})
 	if _, err := e.write(a, 2); !errors.Is(err, ErrTakenOver) {
 		t.Fatal(err)
 	}
@@ -662,7 +662,7 @@ func TestWriteNoETag(t *testing.T) {
 	if _, err := e.start("b", local(1), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	b := e.mustStart("b", local(1), Options{TakeOver: ow.Token})
+	b := e.mustStart("b", local(1), Options{TakeOver: true})
 	e.mustWrite(b, 4)
 	if _, err := e.write(a, 2); !errors.Is(err, ErrTakenOver) {
 		t.Fatalf("a: %v", err)
@@ -745,7 +745,7 @@ func TestWriteTwinsThenTakeOver(t *testing.T) {
 	if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	e.mustStart("c", local(7), Options{TakeOver: ow.Token})
+	e.mustStart("c", local(7), Options{TakeOver: true})
 	_, err := e.write(b, 5)
 	var to *TakenOverError
 	if !errors.As(err, &to) || to.Fork != (Fork{TXID: 4, LowerBound: true}) {
@@ -784,7 +784,7 @@ func TestForkWriteLandedUnseen(t *testing.T) {
 	if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	c := e.mustStart("c", local(7), Options{TakeOver: ow.Token})
+	c := e.mustStart("c", local(7), Options{TakeOver: true})
 	e.mustWrite(c, 8)
 	_, err := e.write(a, 9)
 	var to *TakenOverError
@@ -824,7 +824,7 @@ func TestForkRestartLosesEpoch(t *testing.T) {
 		if _, err := e.start("c", local(7), Options{}); !errors.As(err, &ow) {
 			return err
 		}
-		_, err := e.start("c", local(7), Options{TakeOver: ow.Token})
+		_, err := e.start("c", local(7), Options{TakeOver: true})
 		return err
 	})
 	_, err := e.startWith(cfg, local(7), Options{})

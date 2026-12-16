@@ -122,31 +122,34 @@ func rowsOf(t *testing.T, name string) string {
 	return s
 }
 
-// startTakeOver is the start of a new machine of the docs: the token of the
-// ErrOtherWriter of the first start, given once.
-func startTakeOver(ctx context.Context, db *sql.DB, store replica.Store) error {
-	err := replica.Start(ctx, db, store, replica.TakeOver(os.Getenv("REPLICA_TAKEOVER")))
-	return err
+// restoreTakeOver is the Restore of the docs that takes the replica over
+// on a new machine.
+func restoreTakeOver(ctx context.Context, store replica.Store) (replica.Point, error) {
+	p, err := replica.Restore(ctx, "app.db", store, replica.TakeOver())
+	return p, err
+}
+
+// moveAside moves the database at name with its -wal and -shm to name+to,
+// as a person does before Restore. The files that are not there are left
+// out.
+func moveAside(t *testing.T, name, to string) {
+	t.Helper()
+	for _, s := range []string{"", "-wal", "-shm"} {
+		if err := os.Rename(name+s, name+to+s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
 }
 
 // startAlways is the start of the docs on a machine with no disk that
 // lasts.
 func startAlways(ctx context.Context, db *sql.DB, store replica.Store) error {
-	err := replica.Start(ctx, db, store, replica.AlwaysTakeOver())
-	return err
-}
-
-// startAccept is the start of the docs that takes the replica over and
-// keeps the local database.
-func startAccept(ctx context.Context, db *sql.DB, store replica.Store) error {
-	err := replica.Start(ctx, db, store,
-		replica.TakeOver(os.Getenv("REPLICA_TAKEOVER")),
-		replica.AcceptLocal(os.Getenv("REPLICA_ACCEPT")))
+	err := replica.Start(ctx, db, store, replica.RestoreIfEmpty())
 	return err
 }
 
 // The start, its sql.Open twin, and a new machine, which takes the replica
-// over with the token of the error of its first start.
+// over with Restore and TakeOver after its first start was refused.
 func TestDocStart(t *testing.T) {
 	ctx := t.Context()
 	url, store := docStore(t)
@@ -163,19 +166,18 @@ func TestDocStart(t *testing.T) {
 	machine(t)
 	err = runSQLApp(ctx, url, func(*sql.DB) error { return nil })
 	var ow *replica.OtherWriterError
-	if !errors.As(err, &ow) || ow.Token == "" {
-		t.Fatalf("Start on a new machine: %v, want ErrOtherWriter with a token", err)
+	if !errors.As(err, &ow) {
+		t.Fatalf("Start on a new machine: %v, want ErrOtherWriter", err)
 	}
-	t.Setenv("REPLICA_TAKEOVER", ow.Token)
-	db, err := sqlite.Open("app.db")
-	if err != nil {
+	// The refused start left the empty database sqlite.Open made.
+	if _, err := restoreTakeOver(ctx, store); err == nil {
+		t.Fatal("Restore over the empty database of the refused start")
+	}
+	moveAside(t, "app.db", ".empty")
+	if _, err := restoreTakeOver(ctx, store); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if err := startTakeOver(ctx, db, store); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := write(ctx, db, "b"); err != nil {
+	if err := runApp(ctx, url, func(db *sql.DB) error { _, err := write(ctx, db, "b"); return err }); err != nil {
 		t.Fatal(err)
 	}
 	if got := rowsOf(t, "app.db"); got != "a,b" {
@@ -183,7 +185,7 @@ func TestDocStart(t *testing.T) {
 	}
 }
 
-// A machine with no disk that lasts restores at each start, with no token.
+// A machine with no disk that lasts restores at each start.
 // One that kept its disk goes on as it is, and a database written by hand
 // goes after the replica as a full copy.
 func TestDocAlwaysByHand(t *testing.T) {
@@ -245,7 +247,7 @@ func restoreFork(ctx context.Context, store replica.Store, fork replica.ForkPoin
 // point, and the replica restores at the fork and at its end.
 func TestDocBringBack(t *testing.T) {
 	ctx := t.Context()
-	url, store := docStore(t)
+	_, store := docStore(t)
 	old, err := filepath.Abs("app.db")
 	if err != nil {
 		t.Fatal(err)
@@ -263,18 +265,15 @@ func TestDocBringBack(t *testing.T) {
 	}
 	// The new machine takes over while the old one runs.
 	machine(t)
-	err = runApp(ctx, url, func(*sql.DB) error { return nil })
-	var ow *replica.OtherWriterError
-	if !errors.As(err, &ow) {
-		t.Fatalf("Start on the new machine: %v, want ErrOtherWriter", err)
+	if _, err := restoreTakeOver(ctx, store); err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("REPLICA_TAKEOVER", ow.Token)
 	dbNew, err := sqlite.Open("app.db")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dbNew.Close()
-	if err := startTakeOver(ctx, dbNew, store); err != nil {
+	if err := replica.Start(ctx, dbNew, store); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := write(ctx, dbNew, "b"); err != nil {
@@ -441,7 +440,7 @@ func removeLocal(ctx context.Context, store replica.Store) (replica.Removal, err
 
 // Verify restores the latest state. A database put in place by hand is
 // refused by Start, and RemoveLocal moves it aside, as the replica does not
-// hold it: the next Start restores the replica.
+// hold it: Restore with TakeOver puts the replica in its place.
 func TestDocVerifyRemoveLocal(t *testing.T) {
 	ctx := t.Context()
 	url, store := docStore(t)
@@ -479,23 +478,11 @@ func TestDocVerifyRemoveLocal(t *testing.T) {
 	if got := rowsOf(t, filepath.Join(rm.MovedTo, "app.db")); got != "by hand" {
 		t.Fatalf("moved aside: %q", got)
 	}
-	// Its staging folder went with it: the next Start takes the replica
-	// over with its token, and restores it.
-	err = runApp(ctx, url, func(*sql.DB) error { return nil })
-	var ow *replica.OtherWriterError
-	if !errors.As(err, &ow) || ow.Token == "" {
-		t.Fatalf("Start after RemoveLocal: %v, want ErrOtherWriter with a token", err)
-	}
-	t.Setenv("REPLICA_TAKEOVER", ow.Token)
-	db, err := sqlite.Open("app.db")
-	if err != nil {
+	// Its staging folder went with it: Restore takes the replica over.
+	if _, err := restoreTakeOver(ctx, store); err != nil {
 		t.Fatal(err)
 	}
-	if err := startTakeOver(ctx, db, store); err != nil {
-		db.Close()
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
+	if err := runApp(ctx, url, func(*sql.DB) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if got := rowsOf(t, "app.db"); got != "a" {
@@ -649,8 +636,9 @@ func TestDocOnEvent(t *testing.T) {
 	}
 }
 
-// A machine that takes the replica over with a database of its own gets
-// ErrDiverged, and with both tokens puts its database after the replica.
+// A machine with a database of its own is refused, and keeps it as the
+// docs say: moved aside, Restore with TakeOver, put back. The next Start
+// puts it after the replica as a full copy.
 func TestDocAccept(t *testing.T) {
 	ctx := t.Context()
 	url, store := docStore(t)
@@ -668,32 +656,29 @@ func TestDocAccept(t *testing.T) {
 	mine.Close()
 	err = runApp(ctx, url, func(*sql.DB) error { return nil })
 	var ow *replica.OtherWriterError
-	if !errors.As(err, &ow) || ow.Token == "" {
-		t.Fatalf("Start on a machine with its own database: %v, want ErrOtherWriter with a token", err)
+	if !errors.As(err, &ow) {
+		t.Fatalf("Start on a machine with its own database: %v, want ErrOtherWriter", err)
 	}
-	t.Setenv("REPLICA_TAKEOVER", ow.Token)
-	db, err := sqlite.Open("app.db")
+	moveAside(t, "app.db", ".mine")
+	if _, err := restoreTakeOver(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	moveAside(t, "app.db", ".restored")
+	if err := os.Rename("app.db.mine", "app.db"); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"-wal", "-shm"} {
+		if err := os.Rename("app.db.mine"+s, "app.db"+s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	err = runApp(ctx, url, func(db *sql.DB) error {
+		_, err := replica.Sync(ctx, db)
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = startAccept(ctx, db, store)
-	db.Close()
-	var de *replica.DivergedError
-	if !errors.As(err, &de) || de.Token == "" {
-		t.Fatalf("Start with the token of the takeover: %v, want ErrDiverged with a token", err)
-	}
-	t.Setenv("REPLICA_ACCEPT", de.Token)
-	db, err = sqlite.Open("app.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := startAccept(ctx, db, store); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := replica.Sync(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
 	if _, err := replica.RestoreFile(ctx, "copy.db", store); err != nil {
 		t.Fatal(err)
 	}

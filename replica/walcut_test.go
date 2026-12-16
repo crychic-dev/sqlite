@@ -317,7 +317,7 @@ func TestForkPublishTakesCutQueue(t *testing.T) {
 	if err := r.c.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg.with(takeOver(t, cfg)))
+	newReplica(t, filepath.Join(t.TempDir(), "x.db"), cfg.with(RestoreIfEmpty()))
 	// The cut, which no step takes before the upload.
 	failed := failWALSync(t, name+"-wal")
 	if _, err := r.db.Exec("INSERT INTO t VALUES (randomblob(40000))"); err != nil {

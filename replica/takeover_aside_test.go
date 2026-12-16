@@ -57,7 +57,7 @@ func TestStartMovedAsideThenFails(t *testing.T) {
 		return s3mem.Fault{}
 	})
 	var got events
-	b := cfg.with(AlwaysTakeOver(), OnEvent(got.add))
+	b := cfg.with(RestoreIfEmpty(), OnEvent(got.add))
 	_, err = start(context.Background(), db, b.store(), b.options())
 	if err == nil {
 		t.Fatal("Start with the head refused: no error")

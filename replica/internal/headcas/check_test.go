@@ -100,7 +100,7 @@ func TestCheckOtherHead(t *testing.T) {
 	if _, err := e.start("b", local(1), Options{}); !errors.As(err, &ow) {
 		t.Fatal(err)
 	}
-	e.mustStart("b", local(1), Options{TakeOver: ow.Token})
+	e.mustStart("b", local(1), Options{TakeOver: true})
 	var to *TakenOverError
 	if _, err := a.Check(context.Background()); !errors.As(err, &to) || !errors.Is(err, ErrTakenOver) {
 		t.Fatalf("Check: %v", err)

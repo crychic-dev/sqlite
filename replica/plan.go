@@ -95,25 +95,15 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 			return ok && r == [16]byte(replica)
 		},
 		Decide: func(ctx context.Context, m history.Meta, takeOver bool) (headcas.Mode, error) {
-			// Today an empty database is filled from any replica this disk
-			// may write: the option of the design is not there yet.
-			v, err := decideStart(ctx, l, m, r.namedSum, true, takeOver)
+			v, err := decideStart(ctx, l, m, r.namedSum, r.opt.restoreIfEmpty, takeOver)
 			if err != nil {
 				return 0, err
 			}
-			// A takeover by Start is for a database the replica restores
-			// into, or one that goes on from its end. A database that
-			// would follow the replica as a full copy, on a takeover, is
-			// outside what Start decides alone: the design takes the
-			// replica over only by a restore, which replaces the database.
-			// It stops, and the token of the error puts the database after
-			// the replica.
-			if takeOver && v.next == history.NextFullCopy && r.opt.acceptLocal != headcas.AcceptToken(m.Head, l.State) {
-				e := &headcas.DivergedError{Token: headcas.AcceptToken(m.Head, l.State), LocalState: l.State, End: m.Head.End}
-				if n := len(l.Staged); n > 0 {
-					e.Local, e.LocalTime = l.Staged[n-1].TXID(), l.Staged[n-1].Header.Time
-				}
-				return 0, e
+			// A takeover by Start is only of an empty database
+			// (RestoreIfEmpty), which is filled or at the end: never a
+			// full copy (design 6.4).
+			if takeOver && v.next == history.NextFullCopy {
+				return 0, fmt.Errorf("replica: the start of %s takes the replica over with a full copy of a database that is not empty: a bug", r.name)
 			}
 			r.verdict = v
 			switch v.next {
@@ -125,6 +115,8 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 				return headcas.FullCopy, nil
 			case history.NextStopPageSize:
 				return 0, pageSizeError(r.name, int(m.Head.End.State.PageSize), l.PageSize)
+			case history.NextNeedsRestore:
+				return 0, needsRestore(r.name, r.store.URL, m.Head.End)
 			}
 			return 0, fmt.Errorf("replica: the start of %s found %v", r.name, v.next)
 		},
@@ -148,7 +140,7 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 			return err
 		},
 	}
-	opt := headcas.Options{TakeOver: r.opt.takeOver, AcceptLocal: r.opt.acceptLocal, AlwaysTakeOver: r.opt.alwaysTakeOver, Outcome: r.outcome}
+	opt := headcas.Options{RestoreIfEmpty: r.opt.restoreIfEmpty, Outcome: r.outcome}
 	r.wall = r.sched.now()
 	started, err := headcas.Start(ctx, r.headConfig(), local, opt, func(ctx context.Context, layout history.Layout) (history.Meta, error) {
 		return r.create(ctx, l, layout)

@@ -16,11 +16,11 @@ import (
 
 // tookOverLate is a takeover by b whose head one is held by the store, and
 // a start that gave up: the head one of a process before, which lands
-// later. It gives the token of the head it went over.
-func (e *env) tookOverLate() string {
+// later. It gives the TakeOver of the restore that goes on.
+func (e *env) tookOverLate() bool {
 	e.t.Helper()
 	e.mustStart("a", local(1), Options{})
-	token := e.token("b", local(1))
+	token := e.refused("b", local(1))
 	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
 	cfg, ctx := e.giveUp(e.config("b"))
 	if _, err := Start(ctx, cfg, local(1), Options{TakeOver: token}, e.create); err == nil {

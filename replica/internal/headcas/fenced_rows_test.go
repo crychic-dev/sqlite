@@ -112,7 +112,7 @@ func TestStartFencedCreateOtherURL(t *testing.T) {
 func TestStartRecordedBaseNotOwn(t *testing.T) {
 	e := newEnv(t)
 	e.mustStart("a", local(1), Options{})
-	token := e.token("b", local(1))
+	token := e.refused("b", local(1))
 	cfg := e.config("b")
 	killed := errors.New("killed before the send")
 	cfg.beforeSend = func([]byte) error { return killed }
@@ -187,7 +187,7 @@ func TestStartFencedIgnoresMaintAttempt(t *testing.T) {
 		if got := len(st.Attempts) == 0; got != settled {
 			t.Fatalf("settled %v: %d attempts in the state file", settled, len(st.Attempts))
 		}
-		e.mustStart("b", local(1), Options{TakeOver: e.token("b", local(1))})
+		e.mustStart("b", local(1), Options{TakeOver: e.refused("b", local(1))})
 		var out Outcome
 		if _, err := e.start("a", local(1), Options{Outcome: &out}); !errors.Is(err, ErrOtherWriter) {
 			t.Fatalf("settled %v: Start a: %v, want ErrOtherWriter", settled, err)

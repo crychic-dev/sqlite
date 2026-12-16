@@ -55,7 +55,7 @@ func TestForkAfterNormalPowerLoss(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(takeOver(t, cfg)))
+	newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(RestoreIfEmpty()))
 	powerLoss()
 	_, err := New(context.Background(), name, cfg)
 	var ow *OtherWriterError
@@ -106,7 +106,7 @@ func TestForkAfterFullCopyCrash(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
-	newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(takeOver(t, cfg)))
+	newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(RestoreIfEmpty()))
 	_, err := New(context.Background(), filepath.Join(img, "app.db"), cfg)
 	var ow *OtherWriterError
 	if !errors.As(err, &ow) || ow.Fork == nil {
@@ -156,7 +156,7 @@ func TestForkDuringUncountedAccept(t *testing.T) {
 		}
 	}))
 	r = newReplica(t, name, cfgA)
-	newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(takeOver(t, cfg)))
+	newReplica(t, filepath.Join(t.TempDir(), "app.db"), cfg.with(RestoreIfEmpty()))
 	close(release)
 	var to *TakenOverError
 	if err := r.Sync(context.Background()); !errors.As(err, &to) {

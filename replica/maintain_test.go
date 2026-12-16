@@ -645,7 +645,7 @@ func TestTakeoverDuringMerge(t *testing.T) {
 		once.Do(func() {
 			mergedKey = key
 			var err error
-			b, err = New(context.Background(), other, m.cfg.with(takeOver(t, m.cfg)))
+			b, err = New(context.Background(), other, m.cfg.with(RestoreIfEmpty()))
 			if err != nil {
 				t.Error(err)
 			}

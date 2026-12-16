@@ -153,7 +153,7 @@ func procHelper() int {
 		case "start", "start-trap", "start-hang":
 			store := Store{URL: arg, AllowHTTP: true}
 			// A new machine, whose empty database takes the replica over.
-			opts := []Option{SyncInterval(20 * time.Millisecond), AlwaysTakeOver()}
+			opts := []Option{SyncInterval(20 * time.Millisecond), RestoreIfEmpty()}
 			switch command {
 			case "start-trap":
 				store.Credentials = trapCredentials{}
@@ -603,7 +603,7 @@ func TestTakeoverDiverged(t *testing.T) {
 func TestStartWaitsReady(t *testing.T) {
 	cfg := multiConfig(t)
 	want, _ := history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	reached, goOn := make(chan struct{}), make(chan struct{})
@@ -659,7 +659,7 @@ func TestStartWaitsReady(t *testing.T) {
 func TestStartHolderDiesWhileRestoring(t *testing.T) {
 	cfg := multiConfig(t)
 	want, _ := history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	a := startProc(t, cfg)
 	a.must("open " + name)
@@ -838,7 +838,7 @@ func TestHolderSyncAfterMergedWrite(t *testing.T) {
 func TestCloseWhileStartWaits(t *testing.T) {
 	cfg := multiConfig(t)
 	history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	a := startProc(t, cfg)
 	a.must("open " + name)
@@ -883,7 +883,7 @@ func TestCloseWhileStartWaits(t *testing.T) {
 func TestStartIgnoresReadyOfAnother(t *testing.T) {
 	cfg := multiConfig(t)
 	history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	a := startProc(t, cfg)
 	a.must("open " + name)

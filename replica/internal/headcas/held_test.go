@@ -154,7 +154,7 @@ func TestStartEmptyImageOtherWriter(t *testing.T) {
 		t.Fatalf("Start: %v, want ErrOtherWriter", err)
 	}
 	var asked []decision
-	s, err := e.start("c", recorded(local(0), &asked), Options{AlwaysTakeOver: true})
+	s, err := e.start("c", recorded(local(0), &asked), Options{RestoreIfEmpty: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestStartAdoptRechecksE(t *testing.T) {
 	id = e.head().Replica
 	inWay(e, 1, dataFile(t, id, 2, st(1), st(2), 2000), nil)
 	var asked []decision
-	s, err := e.start("a", recorded(local(0), &asked), Options{AlwaysTakeOver: true})
+	s, err := e.start("a", recorded(local(0), &asked), Options{RestoreIfEmpty: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestStartUnfinishedAdoptedOtherWriter(t *testing.T) {
 	if got := len(e.store.Versions(testPath + "/head")); got != n {
 		t.Fatalf("%d versions of the head, want %d", got, n)
 	}
-	s, err := e.start("a", local(0), Options{AlwaysTakeOver: true})
+	s, err := e.start("a", local(0), Options{RestoreIfEmpty: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,19 +253,18 @@ func TestStartUnfinishedAdoptedOtherWriter(t *testing.T) {
 
 // A machine started from an image of a disk whose takeover was refused:
 // the state file holds the head of the other writer as its base, not one
-// of this disk, so the image does not write it with no token.
+// of this disk, so the image does not write it without TakeOver.
 func TestStartImageBaseNotOwn(t *testing.T) {
 	e := newEnv(t)
 	a := e.mustStart("a", local(1), Options{})
 	e.mustWrite(a, 3)
-	token := TakeOverToken(e.head())
 	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault {
 		return s3mem.Fault{Action: s3mem.Fail, Status: 403, Code: "AccessDenied"}
 	}))
 	cfg := e.config("b")
 	stop := errors.New("given up")
 	cfg.Sleep = func(context.Context, time.Duration) error { return stop }
-	if _, err := e.startWith(cfg, diverged(1, 9), Options{TakeOver: token}); !errors.Is(err, stop) {
+	if _, err := e.startWith(cfg, diverged(1, 9), Options{TakeOver: true}); !errors.Is(err, stop) {
 		t.Fatalf("takeover refused: %v", err)
 	}
 	e.store.SetFault(nil)
@@ -292,7 +291,7 @@ func TestStartAdoptTakeOverMovesFirst(t *testing.T) {
 		moves = append(moves, isHeadOne(vs[len(vs)-1].Body))
 		return nil
 	}
-	s, err := e.start("a", l, Options{AlwaysTakeOver: true})
+	s, err := e.start("a", l, Options{RestoreIfEmpty: true})
 	if err != nil {
 		t.Fatal(err)
 	}

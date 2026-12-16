@@ -180,7 +180,7 @@ func TestStartSQLOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	startOn(t, db, cfg, AlwaysTakeOver())
+	startOn(t, db, cfg, RestoreIfEmpty())
 	if got := dump(t, other); got != want {
 		t.Fatalf("the new machine has\n%s\nwant\n%s", got, want)
 	}
@@ -532,7 +532,7 @@ func history0(t *testing.T, cfg config) (string, uint64) {
 func TestStartRestoresEmpty(t *testing.T) {
 	cfg := testConfig(t)
 	want, end := history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	var got events
@@ -574,7 +574,7 @@ func TestStartRestoreDSNFramesInWAL(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
 	want, end := history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db, err := sqlite.Open(name + "?_pragma=user_version(3)")
 	if err != nil {
@@ -666,7 +666,7 @@ func TestStartRestoreDSNUserVersion(t *testing.T) {
 	if err := r0.Close(); err != nil {
 		t.Fatal(err)
 	}
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db, err := sqlite.Open(name + "?_pragma=user_version(3)&_pragma=application_id(7)")
 	if err != nil {
@@ -689,7 +689,7 @@ func TestStartRestoreCookie(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
 	want, end := history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	cs := heldConns(t, db, 3)
@@ -746,7 +746,7 @@ func TestStartRestorePageSize(t *testing.T) {
 		return s
 	}
 
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db, err := sqlite.Open(name)
 	if err != nil {
@@ -805,7 +805,7 @@ func TestPageSizeExitReopensRealDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg = cfg.with(AlwaysTakeOver())
+	cfg = cfg.with(RestoreIfEmpty())
 	name := filepath.Join(t.TempDir(), "app.db")
 	db, err := sqlite.Open(name)
 	if err != nil {
@@ -835,7 +835,7 @@ func TestPageSizeExitReopensRealDatabase(t *testing.T) {
 func TestStartRestoreWriteDuringDownload(t *testing.T) {
 	cfg := testConfig(t)
 	history0(t, cfg)
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	hook := func(o *options) {
@@ -852,8 +852,8 @@ func TestStartRestoreWriteDuringDownload(t *testing.T) {
 		}
 	}
 	_, err := start(context.Background(), db, cfg.store(), append(cfg.options(), hook))
-	if !errors.Is(err, ErrDiverged) {
-		t.Fatalf("Start: %v, want ErrDiverged", err)
+	if err == nil || !strings.Contains(err.Error(), "another program wrote to") {
+		t.Fatalf("Start: %v, want the error of a database written to as it was filled", err)
 	}
 	var tables string
 	if err := db.QueryRow("SELECT group_concat(name) FROM sqlite_schema").Scan(&tables); err != nil || tables != "z" {
@@ -878,7 +878,7 @@ func TestStartRestorePageSizeNoCopy(t *testing.T) {
 	if err := r0.Close(); err != nil {
 		t.Fatal(err)
 	}
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	before := keys(t, cfg)
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
@@ -1238,9 +1238,9 @@ func TestRestoreFileNoStaging(t *testing.T) {
 	if err := Start(ctx, db, cfg.store(), cfg.options()...); !errors.Is(err, ErrOtherWriter) {
 		t.Fatalf("Start on a copy of an earlier state: %v, want ErrOtherWriter", err)
 	}
-	// Taken over, the copy does not reach the end of the replica.
-	if err := Start(ctx, db, cfg.store(), append(cfg.options(), takeOver(t, cfg))...); !errors.Is(err, ErrDiverged) {
-		t.Fatalf("Start on a copy of an earlier state with the token: %v, want ErrDiverged", err)
+	// RestoreIfEmpty changes nothing for a database that holds data.
+	if err := Start(ctx, db, cfg.store(), append(cfg.options(), RestoreIfEmpty())...); !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start on a copy of an earlier state with RestoreIfEmpty: %v, want ErrOtherWriter", err)
 	}
 }
 
@@ -1412,7 +1412,7 @@ func TestRemoveLocalConfirmed(t *testing.T) {
 		t.Fatalf("left: %v", left)
 	}
 	db = openApp(t, name)
-	startOn(t, db, cfg, takeOver(t, cfg))
+	startOn(t, db, cfg, RestoreIfEmpty())
 	if got := dump(t, name); got != want {
 		t.Fatalf("restored\n%s\nwant\n%s", got, want)
 	}
@@ -1699,7 +1699,7 @@ func TestRestoreSchemaOfProgram(t *testing.T) {
 		t.Fatalf("RemoveLocal: %+v, %v", rm, err)
 	}
 
-	cfg = cfg.with(AlwaysTakeOver()) // a new machine, which takes the replica over
+	cfg = cfg.with(RestoreIfEmpty()) // a new machine, which takes the replica over
 	name := filepath.Join(t.TempDir(), "app.db")
 	db, err := sqlite.Open(name, schemaOptions...)
 	if err != nil {
@@ -1749,7 +1749,7 @@ func TestRestoreNeverWritten(t *testing.T) {
 
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
-	r := startOn(t, db, cfg, AlwaysTakeOver())
+	r := startOn(t, db, cfg, RestoreIfEmpty())
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
 	syncNow(t, &testReplica{r, db})
 	sameAs(t, cfg, name)
@@ -1776,7 +1776,7 @@ func TestStartFillTakenOver(t *testing.T) {
 	})
 	name := filepath.Join(t.TempDir(), "b.db")
 	db := openApp(t, name)
-	_, err := start(ctx, db, cfg.store(), append(cfg.options(), AlwaysTakeOver()))
+	_, err := start(ctx, db, cfg.store(), append(cfg.options(), RestoreIfEmpty()))
 	if !errors.Is(err, ErrTakenOver) {
 		t.Fatalf("Start: %v, want ErrTakenOver", err)
 	}
@@ -1843,7 +1843,7 @@ func TestFillAfterKilledBeforeDirSync(t *testing.T) {
 	cnt.put.Store(&put)
 	t.Cleanup(func() { cnt.put.Store(nil) })
 	cnt.down.Store(0)
-	s := newReplica(t, name, cfg)
+	s := newReplica(t, name, cfg.with(RestoreIfEmpty()))
 	if got := s.Status().Latest.TXID; got >= staged {
 		t.Fatalf("the replica ends at %d, the staged file was %d: the fill uploaded it", got, staged)
 	}

@@ -18,11 +18,11 @@
 //
 // Start reads the head and decides: a restart of this disk (the head is
 // the version the state file recorded, or one of the writes it recorded),
-// a take over by a token or AlwaysTakeOver, or ErrOtherWriter. It then
-// checks the local database reaches the end of the head (ErrDiverged
-// otherwise, unless a token accepts it), probes the store, and writes a
-// version with a new epoch. With no head at the path, it makes a new
-// replica, or sends again the write that makes one it recorded.
+// a take over (a restore that takes it over, or an empty database to
+// restore into), or ErrOtherWriter. It then asks the caller how the local
+// database goes on, probes the store, and writes a version with a new
+// epoch. With no head at the path, it makes a new replica, or sends again
+// the write that makes one it recorded.
 //
 // Nothing here uploads data or reads the database: the caller gives what
 // the start needs to know of the database (Local) and a function that
@@ -42,7 +42,6 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
-	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
@@ -157,17 +156,13 @@ const (
 
 var (
 	// ErrOtherWriter: the head was written by a writer this disk is not,
-	// and no token or AlwaysTakeOver let this one take over. Nothing was
-	// written to the bucket.
-	ErrOtherWriter = errors.New("headcas: another writer writes this replica")
-	// ErrDiverged: the local database does not reach the end of the
-	// replica, and no token accepted it. Nothing was written to the
+	// or the tail after a head of this disk holds data it does not have,
+	// and nothing let this one take over. Nothing was written to the
 	// bucket.
-	ErrDiverged = errors.New("headcas: the database and the replica went different ways")
-	// ErrAcceptEmpty: AcceptLocal with an empty database. An empty database
-	// is restored from the replica, never put after it as its latest
-	// state.
-	ErrAcceptEmpty = errors.New("headcas: AcceptLocal with an empty database: an empty database is restored from the replica, start without the token to restore it")
+	ErrOtherWriter = errors.New("headcas: another writer writes this replica")
+	// ErrNoHead: a restore found no head at the path. Restore never makes
+	// one. Nothing was written to the bucket.
+	ErrNoHead = errors.New("headcas: there is no head at the path")
 	// ErrHeadMissing: the head is gone from a path that had a replica.
 	ErrHeadMissing = errors.New("headcas: the head of the replica is missing")
 	// ErrTakenOver: another writer wrote the head over a version this
@@ -210,8 +205,6 @@ var errNoETag = errors.New("headcas: no ETag in the answer about the head")
 // OtherWriterError is ErrOtherWriter with what it knows of the writer of
 // the head.
 type OtherWriterError struct {
-	// Token takes over this version of the head (Options.TakeOver).
-	Token   string
 	Replica history.ID
 	Version uint64
 	Host    string
@@ -229,8 +222,8 @@ type OtherWriterError struct {
 }
 
 func (e *OtherWriterError) Error() string {
-	s := fmt.Sprintf("%v: version %d of replica %v, written by %s pid %d, ends at TXID %d; to take it over, start with the token %s",
-		ErrOtherWriter, e.Version, e.Replica, e.Host, e.PID, e.End.TXID, e.Token)
+	s := fmt.Sprintf("%v: version %d of replica %v, written by %s pid %d, ends at TXID %d",
+		ErrOtherWriter, e.Version, e.Replica, e.Host, e.PID, e.End.TXID)
 	if e.Unheld != 0 {
 		s += fmt.Sprintf("; this machine wrote the head, but the write of TXID %d after it is on no file of its disk: another machine started from an image of this disk put it, or a takeover took in the last writes of the writer before, or the staging folder here was lost or damaged", e.Unheld)
 	}
@@ -241,28 +234,6 @@ func (e *OtherWriterError) Error() string {
 }
 
 func (e *OtherWriterError) Unwrap() error { return ErrOtherWriter }
-
-// DivergedError is ErrDiverged with where each side is.
-type DivergedError struct {
-	// Token accepts the local database as it is (Options.AcceptLocal).
-	// An empty database has none: it is restored, never accepted.
-	Token      string
-	Local      uint64 // the last TXID of the local database
-	LocalTime  int64
-	LocalState lsr.State
-	End        history.Point // of the replica
-}
-
-func (e *DivergedError) Error() string {
-	if e.Token == "" {
-		return fmt.Sprintf("%v: the database is empty and its staged files do not follow the replica at TXID %d; an empty database is restored from the replica: remove the database with its staging folder and start again to restore it",
-			ErrDiverged, e.End.TXID)
-	}
-	return fmt.Sprintf("%v: the database is at TXID %d (time %d), the replica at TXID %d (time %d); to put the database after the replica, start with the token %s",
-		ErrDiverged, e.Local, e.LocalTime, e.End.TXID, e.End.Time, e.Token)
-}
-
-func (e *DivergedError) Unwrap() error { return ErrDiverged }
 
 // HeadMissingError is ErrHeadMissing at start, with what the path holds.
 type HeadMissingError struct {
@@ -390,16 +361,4 @@ func (s State) Fork(h history.Head) (Fork, error) {
 		}
 	}
 	return ForkOf(h, s.Epoch, s.End, sent)
-}
-
-// TakeOverToken is the token that takes over the version h of the head:
-// its replica, version and lineage.
-func TakeOverToken(h history.Head) string {
-	return fmt.Sprintf("takeover.%v.%016x.%v", h.Replica, h.Version, h.Writer.Lineage)
-}
-
-// AcceptToken is the token that accepts a local database in state s
-// after the version h of the head.
-func AcceptToken(h history.Head, s lsr.State) string {
-	return fmt.Sprintf("accept.%v.%016x.%v.%08x.%08x", h.Replica, h.Version, s.Sum, s.Pages, s.PageSize)
 }

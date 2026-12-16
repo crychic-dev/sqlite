@@ -20,18 +20,20 @@ import (
 	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
-// Options are what a person gives Start.
+// Options say who may take the replica over, and for what.
 type Options struct {
-	// TakeOver is a token of OtherWriterError: this machine takes over
-	// the version of the head it was given for, and no other.
-	TakeOver string
-	// AcceptLocal is a token of DivergedError: the local database goes
-	// after the end of the version of the head it was given for, in the
-	// state it was given for.
-	AcceptLocal string
-	// AlwaysTakeOver takes over with no token when the local database is
-	// empty, for a machine that restores at each start.
-	AlwaysTakeOver bool
+	// TakeOver is TO of table two (design 6.4): a restore with TakeOver()
+	// takes the replica over from the writer of the head.
+	TakeOver bool
+	// RestoreIfEmpty, with Local.Empty, is RIE of table two: an empty
+	// database is restored from the replica, which this disk takes over
+	// when another wrote it last.
+	RestoreIfEmpty bool
+	// Restore says the start is of a restore (design 5.6): it never makes
+	// a head (no head is ErrNoHead), and without TakeOver it ends once
+	// table two and Local.Decide said it may go on, writing nothing to
+	// the bucket: Started has no Committer then.
+	Restore bool
 	// Outcome, when not nil, is filled with what the start did to the
 	// head, whether it fails or not: Fenced reads it.
 	Outcome *Outcome
@@ -137,8 +139,8 @@ type Started struct {
 	// that began it.
 	Committer *Committer
 	Mode      Mode
-	// TookOver says a token or AlwaysTakeOver took the replica over from
-	// another writer.
+	// TookOver says the start took the replica over from another writer
+	// (Options.TakeOver, or Options.RestoreIfEmpty on an empty database).
 	TookOver bool
 	// NewReplica, when not nil, says a new replica was made at this URL
 	// by a disk that wrote another one before.
@@ -167,16 +169,13 @@ const retryWait = time.Second
 // begins its epoch (design 5.3): it reads the head and its tail, writes
 // the head one, puts the fence of the epoch in the log after what is in
 // its way, and writes the head two. It writes nothing to the bucket when
-// it refuses: ErrOtherWriter, ErrDiverged, ErrHeadMissing, ErrBroken.
+// it refuses: ErrOtherWriter, ErrHeadMissing, ErrBroken, ErrNoHead.
 // After the head one it stops with ErrTakenOver when another writer
 // moved the head on. A write of the head or the fence with no answer is
 // sent again, at most startTries times in all, and then the start fails.
 func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create) (*Started, error) {
 	if err := cfg.defaults(); err != nil {
 		return nil, err
-	}
-	if opt.AcceptLocal != "" && l.Empty {
-		return nil, ErrAcceptEmpty
 	}
 	st, ok, err := LoadState(cfg.StateFile)
 	if err != nil {
@@ -216,9 +215,6 @@ type starter struct {
 	// (S2), or of a write of this disk it took for its own since: a head
 	// read again past it is another writer's takeover, never gone past.
 	pin *pin
-	// takeOver is TO, of the token and the first head this start read:
-	// the person's leave holds for the tries after it.
-	takeOver *bool
 	// retries is how many times a takeover started over because the
 	// writer before moved its head on.
 	retries int
@@ -253,7 +249,9 @@ func (s *starter) run(ctx context.Context) (*Started, error) {
 	c := s.c
 	for {
 		raw, etag, err := c.getHead(ctx, history.Layout{Path: c.cfg.Path}.Head())
-		if errors.Is(err, s3.ErrNotFound) {
+		if errors.Is(err, s3.ErrNotFound) && s.opt.Restore {
+			return nil, ErrNoHead
+		} else if errors.Is(err, s3.ErrNotFound) {
 			var done *Started
 			done, raw, etag, err = s.noHead(ctx)
 			if done != nil || err != nil {
@@ -649,10 +647,6 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	} else if !restart && (h.Replica != p.replica || h.Epoch > p.epoch || p.open && h.Epoch == p.epoch && h.Version > p.version) {
 		return nil, c.otherWriter(h)
 	}
-	if s.takeOver == nil {
-		ok := s.opt.TakeOver != "" && s.opt.TakeOver == TakeOverToken(h)
-		s.takeOver = &ok
-	}
 	// S3: the tail of the head, read once what the head says of this disk
 	// is known (Outcome): a failure here says it too.
 	tail, err := s.readTail(ctx, l, h, raw)
@@ -660,16 +654,16 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		return nil, err
 	}
 	// Table two: a head this disk wrote goes on when the tail after it is
-	// on this disk (E), another only with a token or AlwaysTakeOver on an
-	// empty database.
+	// on this disk (E), another only by a restore that takes it over or
+	// on an empty database to restore into.
 	seen := history.HeadOwn
 	if !restart {
 		seen = history.HeadOther
 	}
 	held, unheld := s.local.holds(h.Replica, tail.Objects)
 	eligible := history.Eligible{Head: seen, Tail: held,
-		RestoreIfEmpty: s.opt.AlwaysTakeOver && s.local.Empty,
-		TakeOver:       *s.takeOver}
+		RestoreIfEmpty: s.opt.RestoreIfEmpty && s.local.Empty,
+		TakeOver:       s.opt.TakeOver}
 	may, err := history.Decide(eligible)
 	if err != nil {
 		return nil, err
@@ -692,6 +686,10 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 	mode, err := s.local.Decide(ctx, view, tookOver)
 	if err != nil {
 		return nil, err
+	}
+	if s.opt.Restore && !s.opt.TakeOver {
+		// A restore on the head of this disk: nothing to write.
+		return &Started{Mode: mode}, nil
 	}
 
 	if !s.probed {
@@ -865,7 +863,7 @@ func (s *starter) sendAll(ctx context.Context, a attempt) (result, error) {
 // otherWriter is ErrOtherWriter for the head h, with the fork when this
 // disk wrote the replica.
 func (c *Committer) otherWriter(h history.Head) error {
-	e := &OtherWriterError{Token: TakeOverToken(h), Replica: h.Replica, Version: h.Version,
+	e := &OtherWriterError{Replica: h.Replica, Version: h.Version,
 		Host: h.Writer.Host, PID: h.Writer.PID, End: h.End}
 	if st := c.st; st.Replica == h.Replica && st.Epoch > 0 {
 		f, err := st.Fork(h)

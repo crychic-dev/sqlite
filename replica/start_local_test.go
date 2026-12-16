@@ -314,7 +314,7 @@ func TestFillKeepsUnprovenStaged(t *testing.T) {
 		os.Remove(name + suffix)
 	}
 	before := head(t, cfg).End.TXID
-	r = newReplica(t, name, cfg)
+	r = newReplica(t, name, cfg.with(RestoreIfEmpty()))
 	if r.Status().Restores != 1 {
 		t.Fatalf("%d restores", r.Status().Restores)
 	}
@@ -722,7 +722,7 @@ func TestCreateKeepsForeignStaged(t *testing.T) {
 // A disk with files staged for another replica starts a new one at an
 // empty path, and another machine makes its replica there first: the head
 // of this one is refused (412), and the disk, empty, takes the other
-// replica over (AlwaysTakeOver). Its staging folder was not touched before
+// replica over (RestoreIfEmpty). Its staging folder was not touched before
 // the head of its replica was confirmed, so what the start decides holds
 // to the files there: the old file goes aside once, as of another replica,
 // and no file of the replica that was never made is left (item 21).
@@ -742,7 +742,7 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 	}
 
 	to := moved(t, cfg, "race")
-	toA, cnt := countingStore(t, to.with(AlwaysTakeOver()))
+	toA, cnt := countingStore(t, to.with(RestoreIfEmpty()))
 	var once sync.Once
 	cnt.put.Store(new(func(key string) {
 		if strings.Contains(key, "/e/") {

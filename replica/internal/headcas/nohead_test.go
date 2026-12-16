@@ -186,7 +186,7 @@ func TestStartNoHeadOwnCreateWentOn(t *testing.T) {
 		t.Fatalf("state file: %+v %v", st, err)
 	}
 	e.put(testPath+"/head", st.Attempts[0]) // the write lands late
-	b := e.mustStart("b", local(1), Options{TakeOver: e.token("b", local(1))})
+	b := e.mustStart("b", local(1), Options{TakeOver: e.refused("b", local(1))})
 	e.put(b.Layout().Log(e.head().End.Seq+1), []byte("the data object of TXID 2"))
 	e.mustWrite(b, 2)
 	if err := e.store.Delete(context.Background(), testPath+"/head"); err != nil {

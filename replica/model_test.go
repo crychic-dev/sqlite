@@ -129,8 +129,10 @@ type machine struct {
 	id   int
 	disk string // the database, as the last process left it, "" for none yet
 	live *incarnation
-	// The tokens of the last ErrOtherWriter and ErrDiverged of Start.
-	token, accept string
+	// otherWriter and needsRestore say the last Start of the machine
+	// failed with ErrOtherWriter or ErrNeedsRestore: the next one runs
+	// Restore first, most of the time.
+	otherWriter, needsRestore bool
 	// dumps is what the database held at each TXID it staged.
 	dumps map[uint64]string
 }
@@ -311,8 +313,10 @@ func (m *model) liveMachines() []*machine {
 	return out
 }
 
-// start starts a process on a copy of the disk of mc, with the tokens of
-// the last errors of its Start, most of the time.
+// start starts a process on a copy of the disk of mc, after the exit the
+// last error of its Start names, most of the time: Restore with TakeOver
+// after ErrOtherWriter, keeping the database of the disk half of those
+// times (design 6.9), and Restore after ErrNeedsRestore.
 func (m *model) start(mc *machine) {
 	t := m.t
 	name := m.newPath()
@@ -324,36 +328,72 @@ func (m *model) start(mc *machine) {
 	cfg := m.cfg
 	cfg.api = api
 	cfg.OnError = m.onError
+	switch {
+	case mc.otherWriter && m.coin(0.8):
+		m.restore(mc, name, cfg, true, m.coin(0.5))
+	case mc.needsRestore && m.coin(0.8):
+		m.restore(mc, name, cfg, false, false)
+	}
 	var opts []Option
-	if mc.token != "" && m.coin(0.8) {
-		opts = append(opts, TakeOver(mc.token))
-	}
-	if mc.accept != "" && m.coin(0.8) {
-		opts = append(opts, AcceptLocal(mc.accept))
-	}
 	if m.coin(0.1) {
-		opts = append(opts, AlwaysTakeOver())
+		opts = append(opts, RestoreIfEmpty())
 	}
 	r, err := startReplica(m.ctx, name, cfg.with(opts...))
 	if err != nil {
 		var ow *OtherWriterError
-		var dv *DivergedError
-		switch {
-		case errors.As(err, &ow):
-			mc.token = ow.Token
-			if ow.Fork != nil {
-				m.checkFork(mc, *ow.Fork)
-			}
-		case errors.As(err, &dv):
-			mc.accept = dv.Token
+		mc.otherWriter, mc.needsRestore = errors.As(err, &ow), errors.Is(err, ErrNeedsRestore)
+		if ow != nil && ow.Fork != nil {
+			m.checkFork(mc, *ow.Fork)
 		}
 		m.checkErr("Start", err)
 		t.Logf("machine %d: Start: %v", mc.id, err)
 		return
 	}
-	mc.token, mc.accept = "", ""
+	mc.otherWriter, mc.needsRestore = false, false
 	mc.live = &incarnation{r: r, api: api, name: name}
 	m.note(mc)
+}
+
+// restore runs Restore on the disk of mc at name, as a person does after
+// the error of a Start: it moves the database aside, restores the latest
+// state, with takeOver when another machine wrote the replica last, and
+// with keep puts the database of the disk back over it, which the next
+// Start uploads as a full copy. When Restore fails, the database of the
+// disk goes back as it was.
+func (m *model) restore(mc *machine, name string, cfg config, takeOver, keep bool) {
+	t := m.t
+	files := []string{"", "-wal", "-shm"}
+	move := func(from, to string) {
+		for _, s := range files {
+			if err := os.Rename(from+s, to+s); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+	}
+	mine := name + ".mine"
+	move(name, mine)
+	var opts []RestoreOption
+	if takeOver {
+		opts = append(opts, TakeOver())
+	}
+	p, err := Restore(m.ctx, name, cfg.store(), opts...)
+	if err != nil {
+		m.checkErr("Restore", err)
+		t.Logf("machine %d: Restore: %v", mc.id, err)
+		keep = true
+	} else {
+		t.Logf("machine %d: Restore (take over %v, keep %v) at TXID %d", mc.id, takeOver, keep, p.TXID)
+		// The TXIDs after the end of the replica are given out again.
+		mc.dumps = map[uint64]string{}
+	}
+	if keep {
+		for _, s := range files {
+			if err := os.Remove(name + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		move(mine, name)
+	}
 }
 
 // write writes to the database of mc: it fails with ErrStopped once
@@ -527,7 +567,7 @@ func (m *model) removeLocal(mc *machine) {
 		m.checkFork(mc, *rm.Fork)
 	}
 	mc.dumps = map[uint64]string{}
-	mc.token, mc.accept = "", ""
+	mc.otherWriter, mc.needsRestore = false, false
 }
 
 // finish lands every request held, has each machine that runs sync, and

@@ -146,7 +146,7 @@ func TestStartFillConflictingStaged(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ra = newReplica(t, a, cfgA.with(AlwaysTakeOver()))
+	ra = newReplica(t, a, cfgA.with(RestoreIfEmpty()))
 	if got := ra.Status().Latest.TXID; got != end+1 {
 		t.Fatalf("the replica ends at TXID %d, want %d", got, end+1)
 	}

@@ -126,9 +126,7 @@ type options struct {
 	retention      time.Duration
 	stagingLimit   int64
 	onEvent        func(Event)
-	takeOver       string
-	acceptLocal    string
-	alwaysTakeOver bool
+	restoreIfEmpty bool
 
 	checkpointFrames uint32              // set by tests: capture.Options.CheckpointFrames
 	manual           bool                // set by tests: nothing runs in the background, only Sync and Close upload
@@ -161,29 +159,23 @@ func Retention(d time.Duration) Option { return func(o *options) { o.retention =
 // one database more. Default 1 GiB.
 func StagingLimit(bytes int64) Option { return func(o *options) { o.stagingLimit = bytes } }
 
-// TakeOver takes the replica over from the machine that writes it, with
-// the token of the *OtherWriterError Start gave: Start goes on from the
-// latest state of the replica, and that machine stops the next time it
-// writes to the replica (ErrTakenOver). The token holds for the version of
-// the head it came with, and is void once the head is written again, such
-// as by that machine while it runs: stop it first. Read the token from a
-// flag or a variable set for one start, never from the configuration.
-func TakeOver(token string) Option { return func(o *options) { o.takeOver = token } }
-
-// AcceptLocal puts the database as it is after the end of the replica,
-// with the token of the *DivergedError Start gave: the replica keeps every
-// state up to its end, and the database becomes its latest. The token
-// holds for the version of the head and the state of the database it came
-// with. Start may take both TakeOver and AcceptLocal.
-func AcceptLocal(token string) Option { return func(o *options) { o.acceptLocal = token } }
-
-// AlwaysTakeOver takes the replica over with no token at each Start that
-// finds the database empty: for a machine with no disk that lasts, which
-// restores the replica each time it starts. It changes nothing when the
-// database holds data. Use it only where the platform runs one instance at
-// a time and stops the old one before it starts a new one: an old instance
-// still running is taken over, and its last writes are not in the replica.
-func AlwaysTakeOver() Option { return func(o *options) { o.alwaysTakeOver = true } }
+// RestoreIfEmpty restores the replica into the database when the database
+// is empty and the replica holds data: for a machine with no disk that
+// lasts, which starts from the replica each time. When another machine
+// wrote the replica last, Start takes the replica over from it: that
+// machine stops the next time it writes (ErrTakenOver), and what it wrote
+// after this Start read the replica is not in the replica. Use it only
+// where the platform runs one instance at a time and stops the old one
+// before it starts a new one. What this disk staged before is moved
+// aside, never uploaded: it came from a database that is no longer here.
+//
+// A database is empty when no table, index or view was ever made in it.
+// A database that is the latest state of the replica is not restored
+// again: Start goes on from it, with this option, or on the disk that
+// made the replica. A database Restore put in place goes on from what
+// Restore put there, with or without this option. The option changes
+// nothing for a database that holds data.
+func RestoreIfEmpty() Option { return func(o *options) { o.restoreIfEmpty = true } }
 
 // A Point is a state of the database in the replica.
 type Point struct {
@@ -388,20 +380,28 @@ func (n *node) holder() *replicator {
 //
 // Start reads the head of the replica and decides whether this machine
 // writes it. It does when it wrote the head last (a restart), when the
-// path is empty (a new replica, from the database), or when an option
-// says so: TakeOver with a token, AlwaysTakeOver for an empty database.
-// Otherwise it fails with ErrOtherWriter and writes nothing to the store.
-// It then checks the database against the end of the replica: an empty
-// database (no page but the first, nothing in sqlite_schema, and no change
-// of its schema ever made) gets the latest state of the replica, checked
-// as RestoreFile checks it. A database that holds data goes on when its
-// staged files and the WAL prove it is where the replica ends or goes on
-// from there, and goes after the end as a full copy otherwise. Staged
-// files it neither uploads nor finds in the replica are moved aside, never
-// removed (EventMovedAside). On a takeover, a database that does not go on
-// from the end fails with ErrDiverged (AcceptLocal takes it as it is). Before it writes
-// to the store, it checks that the store keeps conditional writes, and
-// fails with ErrNoConditionalWrites when not.
+// path is empty (a new replica, from the database), or with
+// RestoreIfEmpty on an empty database. The database on the disk is the
+// truth: it goes on when its staged files and the WAL prove it is where
+// the replica ends or goes on from there. When Start cannot prove that (a
+// database put back or copied in, a migration that restarted the WAL, a
+// power loss under synchronous=NORMAL, a lost staging folder), it uploads
+// the whole database as the newest state of the replica and says why
+// (EventFullCopy). The states before it stay in the replica. Staged files
+// it neither uploads nor finds in the replica are moved aside, never
+// removed (EventMovedAside).
+//
+// Start stops mainly when another machine wrote the replica last
+// (ErrOtherWriter: run Restore with TakeOver), or when the database is
+// empty (no page but the first, nothing in sqlite_schema, and no change of
+// its schema ever made) and the replica holds data (ErrNeedsRestore: run
+// Restore, or Start with RestoreIfEmpty). Its other stops are rare, and
+// each error says the way out: an empty database whose page size is not
+// the replica's, a database with two names, a staging folder it cannot
+// read, a replica whose head is gone, a store that does not keep
+// conditional writes (ErrNoConditionalWrites), which it checks before it
+// writes. When it stops it has moved nothing on the disk and written
+// nothing in the store but its probe.
 //
 // On one machine one process uploads at a time: the one that holds the
 // lock of the staging folder beside the database. When another process
@@ -419,6 +419,9 @@ func (n *node) holder() *replicator {
 // attached the file (ATTACH) is not seen. The database must be in WAL mode.
 // Start also fails for a database whose writes stopped in this process
 // (ErrStopped): only a new process starts it again.
+//
+// A Start can also fail after it began to create a replica or to take one
+// over. That is not a refusal: its error says what it wrote in the store.
 //
 // Every error of Start is a *StartError, whose Fenced says whether this
 // machine changed the head of the replica: HeadNotWritten when it never
@@ -659,7 +662,7 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 		return errWrittenBefore(r.name)
 	case errors.Is(err, capture.ErrNotEmpty):
 		// Written to while the replica was restored for it.
-		return &DivergedError{Path: r.name, URL: r.store.URL, End: point(r.com.Base().Head.End), Written: true}
+		return fmt.Errorf("replica: another program wrote to %s while %s was restored into it: nothing was copied over it. Stop that program, and start again: %w", r.name, r.store.URL, err)
 	case errors.As(err, &pse):
 		return pageSizeError(r.name, pse.Fill, pse.Database)
 	case err != nil:

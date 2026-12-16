@@ -164,7 +164,7 @@ func (e *env) start(name string, l Local, opt Options) (*Started, error) {
 
 func (e *env) startWith(cfg Config, l Local, opt Options) (*Started, error) {
 	s, err := Start(context.Background(), cfg, l, opt, e.create)
-	if err == nil {
+	if err == nil && s.Committer != nil {
 		e.noteConfirmed(s.Committer.baseRaw)
 	}
 	return s, err

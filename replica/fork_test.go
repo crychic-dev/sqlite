@@ -108,7 +108,7 @@ func TestRemoveLocalForkRestores(t *testing.T) {
 	// was taken over, and stops.
 	b := &maintained{t: t, cfg: cfg, clock: a.clock, name: filepath.Join(t.TempDir(), "x.db"),
 		dumps: map[uint64]string{}, staged: map[uint64]time.Time{}, left: map[string]time.Time{}, names: map[string]bool{}}
-	b.r = newReplica(t, b.name, cfg.with(takeOver(t, cfg)))
+	b.r = newReplica(t, b.name, cfg.with(RestoreIfEmpty()))
 	run(t, a.r.db, "INSERT INTO t VALUES ('after the fork')")
 	var to *TakenOverError
 	if err := a.r.Sync(ctx); !errors.As(err, &to) || to.Fork.LowerBound || to.Fork.BeforeOldest {
