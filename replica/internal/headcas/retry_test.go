@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/s3mem"
@@ -214,5 +215,53 @@ func TestStartTakeoverRetryOtherReplica(t *testing.T) {
 	}
 	if h := e.head(); h.Replica != other || h.Version != 1 {
 		t.Fatalf("head of replica %v, version %d: b wrote over the other replica", h.Replica, h.Version)
+	}
+}
+
+// On a store that takes one write of a key a second, the head one of each
+// try of a takeover comes less than a second after the writer before
+// wrote the head: 429. The first try finds the next version of the writer
+// before at once. Each try after finds the head still the one it read:
+// the store refused it, and it goes again a second later, to find the
+// next version of the writer before. The sends are counted for each try: three
+// versions written meanwhile, and the takeover goes on. A fourth, and it
+// stops with ErrOtherWriter, having written nothing.
+func TestTakeoverRetry429PerAttempt(t *testing.T) {
+	for _, writes := range []int{3, 4} {
+		e := newEnv(t)
+		a := e.mustStart("a", local(1), Options{})
+		e.mustWrite(a, 2)
+		e.store.SetModes(s3mem.Modes{RatePerKey: time.Second})
+		end := uint64(2)
+		moves := map[int]func(){}
+		for i := 1; i <= writes; i++ {
+			// The first send, and the second of each try after.
+			moves[2*i-1] = func() { end++; e.mustWrite(a, end) }
+		}
+		cfg := e.config("b")
+		sent := headOnes(&cfg, moves)
+		out := new(Outcome)
+		s, err := e.startWith(cfg, local(9), Options{TakeOver: true, Outcome: out})
+		if writes == 3 {
+			if err != nil {
+				t.Fatalf("%d versions meanwhile: Start: %v after %d head ones", writes, err, *sent)
+			}
+			if h := e.head(); !s.TookOver || *sent != 7 || h.End.TXID != end {
+				t.Fatalf("%d versions meanwhile: took over %v, %d head ones, end %d, want 7 and %d", writes, s.TookOver, *sent, h.End.TXID, end)
+			}
+			if _, err := e.write(a, end+1); !errors.Is(err, ErrTakenOver) {
+				t.Fatalf("Write of a after the takeover: %v, want ErrTakenOver", err)
+			}
+		} else {
+			if !errors.Is(err, ErrOtherWriter) || *sent != 7 {
+				t.Fatalf("%d versions meanwhile: Start: %v after %d head ones, want ErrOtherWriter after 7", writes, err, *sent)
+			}
+			if f := e.fencedNow("b", out); f != history.FencedNot {
+				t.Fatalf("Fenced %v, want %v", f, history.FencedNot)
+			}
+			e.advance(time.Second)
+			e.mustWrite(a, end+1)
+		}
+		e.check()
 	}
 }
