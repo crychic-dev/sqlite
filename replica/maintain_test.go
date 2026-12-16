@@ -565,10 +565,10 @@ func TestCrashBeforeDelete(t *testing.T) {
 	sameAs(t, m.cfg, m.name)
 }
 
-// The sweep of the log stops at the floor: a key at or below it that no
+// The sweep of the log deletes below the floor: a key at or below it that no
 // version names goes, a key after the end of the head stays, as the tail
 // does that the uploader put and no version names yet.
-func TestSweepLogStopsAtFloor(t *testing.T) {
+func TestSweepLogBelowFloor(t *testing.T) {
 	m := newMaintained(t, testConfig(t))
 	for i := range 120 {
 		m.commit(i, 20*time.Second)

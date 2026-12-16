@@ -635,3 +635,122 @@ func TestSnapshotTimeUnknownVoid(t *testing.T) {
 		t.Fatalf("the snapshot of TXID %d, whose time is not known, is named", snap.Max)
 	}
 }
+
+// inStore says which of ks the store of cfg holds.
+func inStore(t *testing.T, cfg config, ks []string) map[string]bool {
+	t.Helper()
+	all := map[string]bool{}
+	for _, k := range keys(t, cfg) {
+		all[k] = true
+	}
+	out := map[string]bool{}
+	for _, k := range ks {
+		out[k] = all[k]
+	}
+	return out
+}
+
+// The log objects the floor passes leave the store the grace after the
+// version that moved it, not before: a reader of the version before may
+// still read them.
+func TestFloorDeleteGrace(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	f0, i := head(t, m.cfg).Floor, 0
+	for ; head(t, m.cfg).Floor == f0; i++ {
+		if i == 200 {
+			t.Fatal("the floor never moved")
+		}
+		m.commit(i, 20*time.Second)
+	}
+	f1 := head(t, m.cfg).Floor
+	layout := m.r.com.Layout()
+	var passed []string
+	for s := f0 + 1; s <= f1; s++ {
+		passed = append(passed, layout.Log(s))
+	}
+	// The floor moved in the last step of 20 seconds.
+	for k, ok := range inStore(t, m.cfg, passed) {
+		if !ok {
+			t.Fatalf("%s is gone as the floor passes it", k)
+		}
+	}
+	for range 27 {
+		m.commit(i, 20*time.Second)
+		i++
+	}
+	for k, ok := range inStore(t, m.cfg, passed) {
+		if !ok {
+			t.Fatalf("%s is gone 9 minutes after the floor passed it", k)
+		}
+	}
+	for range 6 {
+		m.commit(i, 20*time.Second)
+		i++
+	}
+	for k, ok := range inStore(t, m.cfg, passed) {
+		if ok {
+			t.Fatalf("%s is there 11 minutes after the floor passed it", k)
+		}
+	}
+	sameAs(t, m.cfg, m.name)
+}
+
+// fenced is a maintained database whose replica was started again after
+// a few commits: the start put the fence of its epoch in the log. It gives
+// the sequence number of the fence.
+func fenced(t *testing.T) (*maintained, uint64) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 10 {
+		m.commit(i, 20*time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	h := head(t, m.cfg)
+	last := h.Runs[len(h.Runs)-1]
+	if last.Epoch != h.Epoch || last.FLo != last.FHi {
+		t.Fatalf("the run of the epoch of the start is %+v", last)
+	}
+	return m, last.FLo
+}
+
+// The floor passes a fence: it needs no merged file to hold it, and stops
+// at no fence once the data after it is merged.
+func TestFloorPassesFence(t *testing.T) {
+	m, fence := fenced(t)
+	for i := range 150 {
+		m.commit(10+i, 20*time.Second)
+	}
+	h := head(t, m.cfg)
+	if h.Floor <= fence {
+		t.Fatalf("the floor is at %d, the fence at %d, the end at %d", h.Floor, fence, h.End.Seq)
+	}
+	m.restores(h.End.TXID - 5)
+	sameAs(t, m.cfg, m.name)
+}
+
+// The fence the floor passed leaves the store the grace after, as the
+// data objects do.
+func TestFenceDeletedWithFloor(t *testing.T) {
+	m, fence := fenced(t)
+	key := m.r.com.Layout().Log(fence)
+	i := 10
+	for ; head(t, m.cfg).Floor < fence; i++ {
+		if i == 250 {
+			t.Fatal("the floor never passed the fence")
+		}
+		m.commit(i, 20*time.Second)
+	}
+	if !inStore(t, m.cfg, []string{key})[key] {
+		t.Fatalf("the fence %s is gone as the floor passes it", key)
+	}
+	for range 33 {
+		m.commit(i, 20*time.Second)
+		i++
+	}
+	if inStore(t, m.cfg, []string{key})[key] {
+		t.Fatalf("the fence %s is there 11 minutes after the floor passed it", key)
+	}
+	sameAs(t, m.cfg, m.name)
+}
