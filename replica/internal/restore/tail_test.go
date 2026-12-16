@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -168,6 +169,128 @@ func TestRestoreTailCutByGC(t *testing.T) {
 				_, hookErr = e.b.Sweep()
 			}
 		})
+		return nil
+	}
+	e.restore(Latest(), 5).Remove()
+	must(t, hookErr)
+	if e.attempts != 2 {
+		t.Errorf("%d attempts, want 2", e.attempts)
+	}
+	e.clean()
+}
+
+// TestRestoreTailCutByGCAtTXID: the tail cut as in TestRestoreTailCutByGC,
+// with a TXID of the tail as the target. The 404 ends the tail before the
+// TXID, and the plan has no state to give: the head read again has its
+// floor at or past the 404, so the restore begins again from it, and
+// gives the TXID the replica holds.
+func TestRestoreTailCutByGCAtTXID(t *testing.T) {
+	d := syn(512, 3, 0)
+	e := newEnv(t, d).synthetic()
+	must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11)))
+	must(t, e.b.Merge(history.L1, 2, 3))
+	must(t, e.b.DropL0(1, 4))
+	must(t, e.b.Stage(with(e.b.DB(3), 3, 12), with(e.b.DB(3), 1, 13)))
+	first := e.b.Layout().Log(e.b.Meta().Head.End.Seq + 1)
+	h := &hooked{Store: e.store}
+	e.cfg.Store = h
+	var once sync.Once
+	var hookErr error
+	h.onRange = func(k string) error {
+		if k != first {
+			return nil
+		}
+		once.Do(func() {
+			hookErr = errors.Join(e.b.Commit(), e.b.Merge(history.L1, 4, 5), e.b.DropL0(1, 6))
+			if hookErr == nil {
+				_, hookErr = e.b.Sweep()
+			}
+		})
+		return nil
+	}
+	e.restore(AtTXID(5), 5).Remove()
+	must(t, hookErr)
+	if e.attempts != 2 {
+		t.Errorf("%d attempts, want 2", e.attempts)
+	}
+	e.clean()
+}
+
+// TestRestoreTimeHeaderRecreated: a restore by time reads the header of a
+// data object of the head, and as it does the writer merges it, moves the
+// floor past it, deletes it, and a late PUT makes the key again with other
+// bytes. The header is bad, but the head read again has its floor at or
+// past the key: the restore begins again from it.
+func TestRestoreTimeHeaderRecreated(t *testing.T) {
+	d := syn(512, 3, 0)
+	e := newEnv(t, d).synthetic()
+	must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12), with(d, 1, 13)))
+	h := &hooked{Store: e.store}
+	e.cfg.Store = h
+	var once sync.Once
+	var hookErr error
+	h.onGet = func(k string) error {
+		if !strings.Contains(k, "/log/") {
+			return nil
+		}
+		once.Do(func() {
+			hookErr = errors.Join(e.b.Merge(history.L1, 2, 5), e.b.DropL0(1, 6))
+			if hookErr == nil {
+				_, hookErr = e.b.Sweep()
+			}
+			if hookErr == nil {
+				junk := []byte("the bytes of a late PUT, longer than the header of a file")
+				_, hookErr = e.store.PutObject(context.Background(), k, bytes.NewReader(junk), int64(len(junk)), s3.PutOptions{})
+			}
+		})
+		return nil
+	}
+	// Inside the L1 file the merge makes: the snapshot before it.
+	e.restore(At(time.UnixMilli(e.b.Time(3))), 1).Remove()
+	must(t, hookErr)
+	if e.attempts != 2 {
+		t.Errorf("%d attempts, want 2", e.attempts)
+	}
+	e.clean()
+}
+
+// TestRestoreRecreatedKeyHeadReadFails: as in
+// TestRestoreOldHeadRecreatedKey, a data object the restore downloads is
+// merged, deleted and made again by a late PUT, and the read of the head
+// after the log fails. The head read again then has its floor at or past
+// the key: the bad bytes are not an error of the replica, and the restore
+// begins again from that head.
+func TestRestoreRecreatedKeyHeadReadFails(t *testing.T) {
+	d := syn(512, 3, 0)
+	e := newEnv(t, d).synthetic()
+	must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12), with(d, 1, 13)))
+	key, _ := e.b.LogKey(3)
+	h := &hooked{Store: e.store}
+	e.cfg.Store = h
+	var once sync.Once
+	var hookErr error
+	var failHead atomic.Bool
+	h.onGet = func(k string) error {
+		if k != key {
+			return nil
+		}
+		once.Do(func() {
+			hookErr = errors.Join(e.b.Merge(history.L1, 2, 5), e.b.DropL0(1, 6))
+			if hookErr == nil {
+				_, hookErr = e.b.Sweep()
+			}
+			if hookErr == nil {
+				junk := []byte("the bytes of a late PUT")
+				_, hookErr = e.store.PutObject(context.Background(), key, bytes.NewReader(junk), int64(len(junk)), s3.PutOptions{})
+			}
+			failHead.Store(true)
+		})
+		return nil
+	}
+	h.onObject = func(k string) error {
+		if strings.HasSuffix(k, "/head") && failHead.CompareAndSwap(true, false) {
+			return &s3.Error{Op: "GET", Key: k, StatusCode: 503, Code: "SlowDown"}
+		}
 		return nil
 	}
 	e.restore(Latest(), 5).Remove()

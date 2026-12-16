@@ -218,17 +218,20 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 			}
 			last = err
 			continue
-		case err != nil && !errors.Is(err, ErrBadFile) && !errors.Is(err, ErrIntegrity):
-			if !gone(err) && !errors.Is(err, errMoved) {
-				return nil, m, err
-			}
+		case err != nil && !errors.Is(err, ErrBadFile) && !errors.Is(err, ErrIntegrity) && (gone(err) || errors.Is(err, errMoved)):
 			last = err
 			continue
+		case err != nil && !errors.Is(err, ErrBadFile) && !errors.Is(err, ErrIntegrity) && lowest(used) == 0:
+			return nil, m, err
 		}
 		// The database the files made, or a file that is not what the
 		// head says, holds only while the head names every file of the
-		// manifest read (step 7). The log objects read are proven by the
-		// floor (step 5).
+		// manifest read. The log objects read are proven by the floor: a
+		// restore that succeeded proved them by the read of the head after
+		// the log. A failure after a read of the log is an error of the
+		// replica only while the head read again has its floor below every
+		// log key read: a key at or below the floor proves nothing, the
+		// writer may have deleted it and a late PUT made it again.
 		now, rerr := readMetaOver(ctx, cfg, &m)
 		if rerr != nil {
 			if res != nil {
@@ -241,7 +244,11 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 			continue
 		}
 		key, named := stillNamed(cfg, m, now, used)
-		switch {
+		switch low := lowest(used); {
+		case err != nil && now.Head.Replica == m.Head.Replica && low > 0 && now.Head.Floor >= low:
+			again = &now
+			last = fmt.Errorf("restore: the floor of the head moved to %d, at or past the log key %d the restore read: %w", now.Head.Floor, low, err)
+			continue
 		case named && err != nil:
 			return nil, m, err
 		case named:
@@ -260,17 +267,29 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 }
 
 // read is a file of the version a restore planned from that it read: a
-// file of the manifest, or the data object of TXID txid at the log key
-// seq.
+// file of the manifest, or the log key seq, which holds the data object of
+// TXID txid (0 for the first key of the tail, read before the restore
+// knows what it holds).
 type read struct {
 	file      *history.File
 	seq, txid uint64
 }
 
+// lowest is the first log key of used, 0 when used holds none.
+func lowest(used []read) uint64 {
+	var low uint64
+	for _, r := range used {
+		if r.file == nil && (low == 0 || r.seq < low) {
+			low = r.seq
+		}
+	}
+	return low
+}
+
 // stillNamed says whether now, the head read again, names each file of
 // the manifest in used, which a restore read of m. It gives the key of
-// one it does not. The log objects of used are not looked at: the read of
-// the head after the log proved them (design 5.11 steps 5 and 7).
+// one it does not. The log keys of used are not looked at: the floor of
+// the head proves them.
 func stillNamed(cfg Config, m, now history.Meta, used []read) (string, bool) {
 	l := cfg.layout(m.Head.Replica)
 	same := now.Head.Replica == m.Head.Replica
@@ -453,18 +472,17 @@ func newName(cfg Config) string {
 // them: the floor of that head must be below them all, else the attempt
 // ends with an *againError. The fill (reader false) restores the end of m
 // and proves nothing (design 5.0). A tail that does not follow m is an
-// error under history.ErrTail. It gives the files of m it read or began
-// to read, also when it fails.
+// error under history.ErrTail. It gives the files of m and the log keys it
+// read or began to read, also when it fails.
 func restoreMeta(ctx context.Context, cfg Config, m history.Meta, target Target, reader bool) (*Result, []read, error) {
 	var used []read
 	l := cfg.layout(m.Head.Replica)
 	view := m
-	var low uint64 // the first log key read, 0 for none
 	bodies := map[uint64][]byte{}
 	if reader && target.inTail(m) {
-		low = m.Head.End.Seq + 1
+		used = append(used, read{seq: m.Head.End.Seq + 1})
 		var kept int
-		objs, err := headcas.ReadLogs(ctx, cfg.Store, l, low, func(seq uint64, b []byte) {
+		objs, err := headcas.ReadLogs(ctx, cfg.Store, l, m.Head.End.Seq+1, func(seq uint64, b []byte) {
 			if kept+len(b) <= keepTail {
 				bodies[seq], kept = b, kept+len(b)
 			}
@@ -488,11 +506,7 @@ func restoreMeta(ctx context.Context, cfg Config, m history.Meta, target Target,
 	for _, j := range js {
 		used = append(used, read{file: j.file, seq: j.seq, txid: j.txid})
 	}
-	for _, r := range used {
-		if r.file == nil && (low == 0 || r.seq < low) {
-			low = r.seq
-		}
-	}
+	low := lowest(used)
 	var prove func(context.Context) error
 	if reader && low > 0 {
 		prove = func(ctx context.Context) error {
