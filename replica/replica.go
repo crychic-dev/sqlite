@@ -169,8 +169,9 @@ func StagingLimit(bytes int64) Option { return func(o *options) { o.stagingLimit
 // is empty and the replica holds data: for a machine with no disk that
 // lasts, which starts from the replica each time. When another machine
 // wrote the replica last, Start takes the replica over from it: that
-// machine stops the next time it writes (ErrTakenOver), and what it wrote
-// after this Start read the replica is not in the replica. Use it only
+// machine stops the next time it uploads (ErrTakenOver). What it uploads
+// after this Start wrote the head never counts, and what it uploaded
+// before stays in the replica. Use it only
 // where the platform runs one instance at a time and stops the old one
 // before it starts a new one. What this disk staged before is moved
 // aside, never uploaded: it came from a database that is no longer here.
