@@ -518,6 +518,9 @@ type Capturer struct {
 	named, merged uint64
 	taken         map[string]bool
 	tells         []error
+	// unsynced says maintain removed a file since Passing last synced the
+	// folder.
+	unsynced bool
 }
 
 // Open starts staging the changes of the database name, which the driver
@@ -3015,6 +3018,56 @@ func (c *Capturer) Named(named, merged uint64) error {
 	return c.maintained(c.maintain())
 }
 
+// Passing readies the staging folder for a version of the head whose floor
+// passes the log objects of the TXIDs after from up to to: the maintenance
+// runs, which removes the files of those TXIDs it can, then the folder is
+// synced when a file was removed since it last was, so that no file the
+// floor passes comes back after a crash, with no object left to compare it
+// with. It gives the first of those TXIDs a staged or kept file of this
+// replica still holds, the chain start aside: the floor stops before it.
+// 0 for none.
+func (c *Capturer) Passing(from, to uint64) (uint64, error) {
+	c.keptMu.Lock()
+	err := c.maintain()
+	var first uint64
+	if err == nil {
+		first, err = c.stillStaged(from, to)
+	}
+	if err == nil && c.unsynced {
+		if err = syncDir(c.dir); err == nil {
+			c.unsynced = false
+		}
+	}
+	return first, c.maintained(err)
+}
+
+// stillStaged is the first TXID after from up to to a staged or kept file of
+// this replica holds, the chain start aside, 0 for none. keptMu is held.
+func (c *Capturer) stillStaged(from, to uint64) (uint64, error) {
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return 0, err
+	}
+	durable := c.Durable()
+	var first uint64
+	for _, e := range entries {
+		base := strings.TrimSuffix(e.Name(), keptSuffix)
+		lo, hi, ok := parseName(base)
+		if !ok || hi <= from || lo > to || lo == durable && hi == durable && base == e.Name() {
+			continue
+		}
+		// A file that does not read is no file of this replica: the next
+		// start moves it aside, never comparing it.
+		if h, err := readHeader(filepath.Join(c.dir, e.Name())); err != nil || h.Replica != c.replica {
+			continue
+		}
+		if t := max(lo, from+1); first == 0 || t < first {
+			first = t
+		}
+	}
+	return first, nil
+}
+
 // maintained lets keptMu go, which is held, tells OnError what maintain
 // had to tell, and gives err.
 func (c *Capturer) maintained(err error) error {
@@ -3133,6 +3186,7 @@ func (c *Capturer) maintainOne(f *Counted, durable uint64, merge bool) (bool, er
 		if err == nil || errors.Is(err, fs.ErrNotExist) {
 			delete(c.taken, name)
 		}
+		c.unsynced = c.unsynced || err == nil
 	case history.KeepRename:
 		err = keepName(name)
 		switch {

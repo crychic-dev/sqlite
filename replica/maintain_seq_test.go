@@ -9,16 +9,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
+	"github.com/liustack/sqlite/replica/internal/s3"
 )
 
 // The head names what maintenance makes by a delta over the manifest it
@@ -252,4 +255,172 @@ func TestMaintChainTipKept(t *testing.T) {
 	if got := stagedNames(t, m.name, tip, tip+1); !slices.Equal(got, []string{"gone", "staged"}) {
 		t.Fatalf("the files of TXID %d and %d are %v once the chain moved on", tip, tip+1, got)
 	}
+}
+
+// headWatch gives see each head a write of the head sends, before it goes.
+type headWatch struct {
+	storeAPI
+	see func(history.Head)
+}
+
+func (s *headWatch) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
+	if strings.HasSuffix(key, "/head") {
+		b, err := io.ReadAll(io.NewSectionReader(body, 0, size))
+		if err != nil {
+			return "", err
+		}
+		if h, err := history.DecodeHead(b); err == nil {
+			s.see(h)
+		}
+	}
+	return s.storeAPI.PutObject(ctx, key, body, size, opt)
+}
+
+// A version of the head whose floor moves goes only once the staging
+// folder is synced after the files the maintenance removed: a power loss
+// after it brings none of them back, which the next start could compare
+// with no object, and would move aside.
+func TestFloorAfterUnsyncedDeletes(t *testing.T) {
+	cfg := testConfig(t)
+	if cfg.mem == nil {
+		t.Skip("reads each write of the head to the store in memory")
+	}
+	var (
+		mu       sync.Mutex
+		stage    string
+		unsynced []string // removed since the folder was synced
+		floor    uint64
+		moves    int
+	)
+	capture.SetTrace(func(c capture.Change) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case stage == "":
+		case c.Kind == capture.ChangeRemove && filepath.Dir(c.Path) == stage:
+			unsynced = append(unsynced, filepath.Base(c.Path))
+		case c.Kind == capture.ChangeDirSync && c.Path == stage:
+			unsynced = nil
+		}
+	})
+	defer capture.SetTrace(nil)
+	cfg.api = &headWatch{storeAPI: cfg.api, see: func(h history.Head) {
+		mu.Lock()
+		defer mu.Unlock()
+		if h.Floor > floor {
+			moves++
+			if len(unsynced) > 0 {
+				t.Errorf("the head moves the floor to %d with %v removed and not synced", h.Floor, unsynced)
+			}
+			floor = h.Floor
+		}
+	}}
+	m := newMaintained(t, cfg)
+	mu.Lock()
+	stage = capture.StageDir(m.name)
+	mu.Unlock()
+	// Busy, then idle: no new staged file syncs the folder between the
+	// removals a confirmed head makes and the next version.
+	for i := range 90 {
+		m.commit(i, 20*time.Second)
+	}
+	for range 45 {
+		m.clock.Add(time.Minute)
+		m.maintain()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if moves == 0 {
+		t.Fatal("the floor never moved")
+	}
+	t.Logf("the floor moved %d times, to %d", moves, floor)
+}
+
+// A start puts a mark at the end of the replica, which no merge needs to
+// end at: the floor moves past it once the merged files hold it, the
+// versions pass their checks, and the work on the replica goes on.
+func TestFloorNotAtMark(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 10 {
+		m.commit(i, 20*time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	mark := m.r.Status().Uploaded
+	if !slices.ContainsFunc(meta(t, m.cfg).Head.Marks, func(k history.Mark) bool { return k.TXID == mark }) {
+		t.Fatalf("no mark at TXID %d after the restart: %v", mark, meta(t, m.cfg).Head.Marks)
+	}
+	for i := range 150 {
+		m.commit(i, 20*time.Second)
+	}
+	var off error
+	if err := m.r.held(context.Background(), func() error { off = m.r.maint.off; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if off != nil {
+		t.Fatalf("the work on the replica stopped: %v", off)
+	}
+	v := meta(t, m.cfg)
+	if first := v.Head.Runs[0].First(); first <= mark+1 {
+		t.Fatalf("the run starts at %d, the mark at %d", first, mark)
+	}
+	m.restores(m.r.Status().Uploaded - 10)
+}
+
+// A replica left idle with its floor at its end, the log object of the end
+// deleted, as a writer leaves it when its chain start was staged after the
+// end: another disk takes it over by the merged files alone, and goes on.
+func TestTakeOverIdleFloorAtEnd(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	var m *maintained
+	cfg.maintHook = func(v *history.Meta) {
+		h := &v.Head
+		end := h.End
+		old := m.clock.Now().Add(-31 * time.Minute).UnixMilli()
+		held := slices.ContainsFunc(v.Files(), func(f history.File) bool {
+			return f.Level == history.L1 && f.Max == end.TXID && f.Made <= old
+		})
+		if held && h.Runs[0].First() <= end.TXID {
+			h.Runs[0] = h.Runs[0].From(end.TXID+1, end.State)
+			h.SetFloor()
+		}
+	}
+	m = newMaintained(t, cfg)
+	// An idle replica writes its head again for a snapshot only: one
+	// once the merged files are old.
+	m.r.sched.snapshots = 40 * time.Minute
+	for i := range 5 {
+		m.commit(i, 50*time.Second)
+	}
+	for range 130 {
+		m.clock.Add(time.Minute)
+		m.maintain()
+	}
+	h := head(t, m.cfg)
+	if h.Floor != h.End.Seq {
+		t.Fatalf("the floor is at %d, the end at %d", h.Floor, h.End.Seq)
+	}
+	if key := m.r.com.Layout().Log(h.End.Seq); slices.Contains(keys(t, m.cfg), key) {
+		t.Fatalf("the log object of the end, %s, is still there", key)
+	}
+	end := m.r.Status().Uploaded
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "app.db")
+	p, err := Restore(ctx, other, m.cfg.store(), TakeOver())
+	if err != nil || p.TXID != end {
+		t.Fatalf("Restore with TakeOver: %+v %v, want TXID %d", p, err, end)
+	}
+	if got, want := dump(t, other), m.dumps[end]; got != want {
+		t.Fatalf("the restore holds\n%s\nwant\n%s", got, want)
+	}
+	cfg.maintHook = nil
+	b := newReplica(t, other, cfg)
+	run(t, b.db, "INSERT INTO t VALUES (7)")
+	syncNow(t, b)
+	sameAs(t, cfg, other)
 }

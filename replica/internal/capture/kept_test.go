@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/liustack/sqlite/internal/replhook"
@@ -369,5 +370,52 @@ func TestMaintLeavesForeignFiles(t *testing.T) {
 		if b, err := os.ReadFile(filepath.Join(c.Dir(), name)); err != nil || !bytes.Equal(b, want) {
 			t.Fatalf("%s: %q %v", name, b, err)
 		}
+	}
+}
+
+// Before a version whose floor passes the TXIDs after from up to to,
+// Passing removes the files of those TXIDs the maintenance can, syncs the
+// folder when it removed one, and gives the first TXID a file of the
+// replica still holds, the chain start aside: the floor stops before it.
+func TestFloorStopsAtStagedFile(t *testing.T) {
+	c, first, _ := keptSetUp(t)
+	c.opt.MergeKeep = 1
+	for txid := first; txid <= c.Durable(); txid++ {
+		countFile(t, c, txid)
+	}
+	var mu sync.Mutex
+	var changes []Change
+	SetTrace(func(ch Change) {
+		mu.Lock()
+		changes = append(changes, ch)
+		mu.Unlock()
+	})
+	defer SetTrace(nil)
+	// The head names them all, and the merges hold none: the snapshot of
+	// TXID 1, which this run never counted, stays.
+	c.named = c.Durable()
+	held, err := c.Passing(0, c.Durable())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held != 1 {
+		t.Fatalf("the floor stops before %d, want 1", held)
+	}
+	wantStaged(t, c, first, "gone", "gone", "gone", "staged")
+	mu.Lock()
+	n := len(changes)
+	last := changes[n-1]
+	mu.Unlock()
+	if last.Kind != ChangeDirSync || last.Path != c.Dir() {
+		t.Fatalf("the last change of Passing is %v, not the sync of the folder", last)
+	}
+	// Past the snapshot, only the chain start, which stays.
+	if held, err = c.Passing(1, c.Durable()); err != nil || held != 0 {
+		t.Fatalf("the floor stops before %d: %v", held, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(changes) != n {
+		t.Fatalf("Passing with nothing removed changed %v", changes[n:])
 	}
 }

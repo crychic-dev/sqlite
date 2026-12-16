@@ -835,6 +835,30 @@ func namedKeys(l history.Layout, m history.Meta) map[string]bool {
 	return out
 }
 
+// trim is n.Trim with the chain start O, the last staged file whose name
+// is synced (capture.Capturer.Durable): a start proves its staged file of
+// O by the object the head names for it, so the floor stays before that
+// object. A version whose floor moves passes only log objects that no
+// file of the staging folder holds any more (capture.Capturer.Passing):
+// the floor stops before the first one still held. The floor does not
+// move when the folder cannot say.
+func (r *replicator) trim(n history.Meta, rules history.Rules) (history.Meta, bool) {
+	floor := func(m history.Meta) uint64 { return m.Head.Runs[0].First() - 1 }
+	trimmed, cut := n.Trim(rules, r.c.Durable())
+	if !cut || floor(trimmed) <= floor(n) {
+		return trimmed, cut
+	}
+	held, err := r.c.Passing(floor(n), floor(trimmed))
+	if err != nil {
+		r.report(fmt.Errorf("replica: the floor stays at TXID %d: %w", floor(n), err))
+		held = floor(n) + 1
+	}
+	if held != 0 {
+		trimmed, cut = n.Trim(rules, held)
+	}
+	return trimmed, cut
+}
+
 // maintChange is next with the work on the replica due: the files of the
 // queue it can name, and what is due to come off the lists at r.wall. It
 // says whether that changed anything, and whether it names a file, and
@@ -847,7 +871,7 @@ func (r *replicator) maintChange(base, next history.Meta) (n history.Meta, chang
 	if len(r.maint.queue) == 0 {
 		// Most versions: nothing to name, and nothing due to come off the
 		// lists by TrimAt, which Trim never runs ahead of.
-		if at, ok := next.TrimAt(rules, next.Head.End.TXID); !ok || rules.Now.Before(at) {
+		if at, ok := next.TrimAt(rules, r.c.Durable()); !ok || rules.Now.Before(at) {
 			return next, false, false, nil
 		}
 	}
@@ -905,9 +929,7 @@ func (r *replicator) maintChange(base, next history.Meta) (n history.Meta, chang
 		added = true
 	}
 	n = n.WithFiles(files)
-	// The chain start is the end today: a start proves its staged file of
-	// the end by the object the head names for it.
-	trimmed, cut := n.Trim(rules, n.Head.End.TXID)
+	trimmed, cut := r.trim(n, rules)
 	if !added && !cut {
 		return next, false, false, void
 	}

@@ -386,13 +386,17 @@ func (s *sim) snapshot() {
 	s.write(next, nil)
 }
 
-// trim takes off the lists what is due. TrimAt must say it is due when it
-// is: a writer that sees nothing due by TrimAt does not trim.
-func (s *sim) trim() {
+// trim takes off the lists what is due, the chain start at the end.
+func (s *sim) trim() { s.trimFrom(s.m.Head.End.TXID) }
+
+// trimFrom takes off the lists what is due, the chain start O at origin.
+// TrimAt must say it is due when it is: a writer that sees nothing due by
+// TrimAt does not trim.
+func (s *sim) trimFrom(origin uint64) {
 	r := s.rules(nil)
-	next, changed := s.m.Trim(r, s.m.Head.End.TXID)
+	next, changed := s.m.Trim(r, origin)
 	next = flat(next)
-	if at, ok := s.m.TrimAt(r, s.m.Head.End.TXID); changed && (!ok || r.Now.Before(at)) {
+	if at, ok := s.m.TrimAt(r, origin); changed && (!ok || r.Now.Before(at)) {
 		s.t.Fatalf("at %v: Trim takes something, TrimAt says %v %v", r.Now, at, ok)
 	}
 	if changed {
@@ -602,4 +606,27 @@ func flat(m Meta) Meta {
 	m.Manifest.Files = slices.Clone(m.Files())
 	m.Head.Recent, m.Head.Gone = nil, nil
 	return m
+}
+
+// The floor stops at the end of a merged file, never inside one: with an
+// L1 of 5 to 10 and the chain start O at 10, whose log object stays named,
+// it stays at 4, and the version passes the checks. Once O moves on, it
+// goes to 10.
+func TestFloorAtMergeEnd(t *testing.T) {
+	s := newSim(t, 0)
+	s.commit(3, false) // 2 to 4
+	s.merge(L1)
+	s.commit(6, false) // 5 to 10
+	s.merge(L1)
+	s.now = s.now.Add(31 * time.Minute)
+	s.trimFrom(10)
+	if lo := s.m.Head.Runs[0].First(); lo != 5 {
+		t.Fatalf("the run starts at %d with O at 10, want 5", lo)
+	}
+	s.commit(1, false) // 11
+	s.trimFrom(11)
+	if lo := s.m.Head.Runs[0].First(); lo != 11 {
+		t.Fatalf("the run starts at %d with O at 11, want 11", lo)
+	}
+	s.check()
 }
