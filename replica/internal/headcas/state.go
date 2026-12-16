@@ -30,7 +30,8 @@ type State struct {
 	// Epoch is the epoch of the last version of the head of Replica this
 	// disk confirmed, and End its local point: the last TXID of Replica
 	// the disk shows its database held (HeldAt), recorded with each write
-	// of the head. Zero for none.
+	// of the head, as a start goes on or fills (HeldAtStart), and as
+	// Restore puts a database in place (HeldAtFile). Zero for none.
 	Epoch uint64
 	End   uint64
 	// Creating is a replica this disk began to make and whose first head
@@ -140,6 +141,20 @@ func LoadState(path string) (s State, ok bool, err error) {
 		s.Base = &Base{Version: b.Version, SHA256: b.SHA256, Owned: b.Owned}
 	}
 	return s, true, nil
+}
+
+// HeldAtFile is HeldAt for a disk with no writer: the database of the disk
+// holds the state of replica at txid, as Restore put it in place. The
+// state file at path records it when it is of that URL and replica, and
+// says this disk wrote an epoch of it. A state file of another one, or
+// none, is left as it is.
+func HeldAtFile(path, url string, replica history.ID, txid uint64) error {
+	st, ok, err := LoadState(path)
+	if err != nil || !ok || st.URL != url || st.Replica != replica || st.Epoch == 0 || st.End >= txid {
+		return err
+	}
+	st.End = txid
+	return SaveState(path, st)
 }
 
 // SaveState writes s as the state file at path: to a new file, which is

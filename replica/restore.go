@@ -375,6 +375,11 @@ func restoreInPlace(ctx context.Context, name string, store Store, o restoreOpti
 	if err := capture.SyncDir(filepath.Dir(name)); err != nil {
 		return Point{}, fmt.Errorf("replica: %s is in place, and syncing its folder failed: %w", name, err)
 	}
+	// The database of this disk holds that state from now on: the local
+	// point of a fork, also before its next Start.
+	if err := headcas.HeldAtFile(headState(name), store.URL, res.Meta.Head.Replica, res.Point.TXID); err != nil {
+		return Point{}, fmt.Errorf("replica: %s is in place, and writing its state of the replica failed: %w", name, err)
+	}
 	return pointAt(res.Point.TXID, res.Point.Time), nil
 }
 

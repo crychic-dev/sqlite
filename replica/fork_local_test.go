@@ -326,3 +326,36 @@ func TestForkFillTakenOverBeforeHead(t *testing.T) {
 		})
 	}
 }
+
+// A new disk took the replica over with Restore and was taken over before
+// its Start: the database Restore put in place held the end of the
+// replica, which its state file says from then on. Its Start fails with
+// ErrOtherWriter at that fork point, not unknown.
+func TestForkRestoreTakenOverBeforeStart(t *testing.T) {
+	cfg := testConfig(t)
+	ctx := context.Background()
+	a := newReplica(t, filepath.Join(t.TempDir(), "a.db"), cfg)
+	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)")
+	syncNow(t, a)
+	writeHeadNow(t, a)
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	end := head(t, cfg).End.TXID
+	name := filepath.Join(t.TempDir(), "b.db")
+	if _, err := Restore(ctx, name, cfg.store(), TakeOver()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(ctx, filepath.Join(t.TempDir(), "c.db"), cfg.store(), TakeOver()); err != nil {
+		t.Fatal(err)
+	}
+	db := openApp(t, name)
+	_, err := start(ctx, db, cfg.store(), cfg.options())
+	var ow *OtherWriterError
+	if !errors.As(err, &ow) {
+		t.Fatalf("Start after the takeover: %v, want ErrOtherWriter", err)
+	}
+	if f := ow.Fork; f == nil || *f != (ForkPoint{TXID: end}) {
+		t.Fatalf("fork point %v of a disk whose database held TXID %d, want it", f, end)
+	}
+}
