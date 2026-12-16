@@ -373,3 +373,84 @@ func TestRestoreFileRefusesTakeOver(t *testing.T) {
 		t.Fatalf("wrote %v, before %v", got, before)
 	}
 }
+
+// Restore with TakeOver on a new machine while the machine that writes
+// the replica uploads (design 5.6, step 4): an object it makes after the
+// tail Restore read is adopted at the fence, and Restore goes on, with it
+// in the state it restores. A head the writer moves on as the head one is
+// sent starts the takeover over from the head. Neither touches the path of
+// the database before the head two: it stays empty until Restore puts the
+// restored database there.
+func TestRestoreTakeOverAdopts(t *testing.T) {
+	for _, moves := range []bool{false, true} {
+		t.Run(fmt.Sprintf("head moves %v", moves), func(t *testing.T) {
+			ctx := context.Background()
+			cfg, cnt := countingStore(t, testConfig(t))
+			name := filepath.Join(t.TempDir(), "app.db")
+			setUp(t, name, "INSERT INTO t VALUES (1)")
+			a := newReplica(t, name, cfg)
+			run(t, a.db, "INSERT INTO t VALUES (2)")
+			syncNow(t, a)
+
+			other := filepath.Join(t.TempDir(), "app.db")
+			var heads atomic.Int32
+			var touched atomic.Value // a file at other before the head two
+			hook := func(key string) {
+				if !strings.HasSuffix(key, "/head") {
+					return
+				}
+				n := heads.Add(1)
+				if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+					touched.Store(fmt.Sprintf("head write %d: %v", n, err))
+				}
+				switch {
+				case moves && n == 1:
+					// Before the head one: the writer writes a version of
+					// the head (412 to the head one), and uploads after it.
+					run(t, a.db, "INSERT INTO t VALUES (3)")
+					syncNow(t, a)
+					if err := a.held(ctx, func() error { return a.writeHead(ctx) }); err != nil {
+						t.Error(err)
+					}
+					run(t, a.db, "INSERT INTO t VALUES (4)")
+					syncNow(t, a)
+				case moves && n == 3, !moves && n == 1:
+					// The head one of the takeover that lands: the writer
+					// uploads once more after the tail Restore read.
+					run(t, a.db, "INSERT INTO t VALUES (5)")
+					syncNow(t, a)
+				}
+			}
+			cnt.put.Store(&hook)
+			p, err := Restore(ctx, other, cfg.store(), TakeOver())
+			cnt.put.Store(nil)
+			if err != nil {
+				t.Fatalf("Restore with TakeOver: %v", err)
+			}
+			if v := touched.Load(); v != nil {
+				t.Fatalf("a file at the path before the head two: %v", v)
+			}
+			if want := int32(4); moves && heads.Load() != want {
+				t.Fatalf("%d writes of the head, want %d: the head one, the writer's, the head one again, the head two", heads.Load(), want)
+			}
+			last := a.Status().Uploaded
+			if p.TXID != last {
+				t.Fatalf("Restore restored TXID %d, the writer uploaded to %d", p.TXID, last)
+			}
+			if got, want := dump(t, other), dump(t, name); got != want {
+				t.Fatalf("Restore put\n%s\nthe writer holds\n%s", got, want)
+			}
+			run(t, a.db, "INSERT INTO t VALUES (6)")
+			if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+				t.Fatalf("Sync of the machine taken over: %v, want ErrTakenOver", err)
+			}
+			b := newReplica(t, other, cfg)
+			run(t, b.db, "INSERT INTO t VALUES (7)")
+			syncNow(t, b)
+			if s := b.Status(); s.FullCopies != 0 || s.Restores != 0 {
+				t.Fatalf("Start after Restore: %d full copies, %d restores, want none", s.FullCopies, s.Restores)
+			}
+			sameAs(t, cfg, other)
+		})
+	}
+}
