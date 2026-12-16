@@ -197,3 +197,39 @@ func TestStartFencedIgnoresMaintAttempt(t *testing.T) {
 		}
 	}
 }
+
+// The head one of a takeover by b got no answer and landed late, and c
+// took the replica over on top of it before b's next send: b stops with
+// ErrOtherWriter, and its head one may have stopped the writer before, so
+// Fenced says so. The head of c is of a later epoch, which proves nothing
+// about b's head one.
+func TestTakeoverLandedThenOverwritten(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 2)
+	cfg := e.config("b")
+	sent := headOnes(&cfg, map[int]func(){2: func() {
+		e.store.SetFault(nil)
+		held := e.store.Held()
+		if len(held) != 1 {
+			t.Fatalf("%d writes held, want the head one of b", len(held))
+		}
+		if err := held[0].Release(); err != nil {
+			t.Fatalf("the head one of b: %v", err)
+		}
+		e.mustStart("c", local(2), Options{TakeOver: true})
+	}})
+	e.store.SetFault(headWrites(func(s3mem.Request) s3mem.Fault { return s3mem.Fault{Action: s3mem.Late} }))
+	out := new(Outcome)
+	_, err := e.startWith(cfg, local(2), Options{TakeOver: true, Outcome: out})
+	if *sent != 2 {
+		t.Fatalf("%d head ones of b, want the one held and one more", *sent)
+	}
+	if !errors.Is(err, ErrOtherWriter) {
+		t.Fatalf("Start of b: %v, want ErrOtherWriter", err)
+	}
+	if f := e.fenced("b", *out); f != history.FencedMaybe {
+		t.Fatalf("Fenced %v, want %v", f, history.FencedMaybe)
+	}
+	e.check()
+}
