@@ -107,7 +107,8 @@ func write(ctx context.Context, db *sql.DB, x string) (replica.Point, error) {
 	return p, err
 }
 
-// rowsOf is the x of the rows of t in the database name, in order.
+// rowsOf is the x of the rows of t in the database name, in order, "" when
+// it has no table t.
 func rowsOf(t *testing.T, name string) string {
 	t.Helper()
 	db, err := sql.Open("sqlite", name)
@@ -116,7 +117,13 @@ func rowsOf(t *testing.T, name string) string {
 	}
 	defer db.Close()
 	var s string
-	if err := db.QueryRow("SELECT group_concat(x, ',') FROM (SELECT x FROM t ORDER BY rowid)").Scan(&s); err != nil {
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name = 't'").Scan(&n); err != nil {
+		t.Fatal(err)
+	} else if n == 0 {
+		return ""
+	}
+	if err := db.QueryRow("SELECT coalesce(group_concat(x, ','), '') FROM (SELECT x FROM t ORDER BY rowid)").Scan(&s); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -302,7 +309,13 @@ func TestDocBringBack(t *testing.T) {
 	if err := restoreFork(ctx, store, *rm.Fork); err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]string{"base.db": "a", "latest.db": "a,b", filepath.Join(rm.MovedTo, "app.db"): "a,c"} {
+	// The old machine stopped before a write of the head named "a": the
+	// fork point it left on its disk is a lower bound, before "a".
+	base := "a"
+	if rm.Fork.LowerBound {
+		base = ""
+	}
+	for name, want := range map[string]string{"base.db": base, "latest.db": "a,b", filepath.Join(rm.MovedTo, "app.db"): "a,c"} {
 		if got := rowsOf(t, name); got != want {
 			t.Errorf("%s holds %q, want %q", name, got, want)
 		}
