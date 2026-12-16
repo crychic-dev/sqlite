@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrNeedsRestore、ErrTakenOver、ErrHeadMissing、ErrBroken 或 ErrStopped
   - 看坏发布之前的数据，把库退回到更早的状态，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 7ecea867fe86
+translatedFrom: 79cc0f1fc1eb
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -260,9 +260,9 @@ p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 
 ## 被接手
 
-别的机器接手了副本时，这台机器在它下一次写头对象时得知：复制以 `replica.ErrTakenOver` 停下，`OnEvent` 收到 `EventTakenOver`，从此这个进程里对这个库的每次写都报 `replica.ErrStopped`，`Sync` 也是。读照常。`*replica.TakenOverError` 写明现在是哪台机器在写副本，以及分叉点：副本里有这台机器到那个 TXID 为止的状态，它之后写的只在它自己的盘上。`Status` 也给出分叉点（`Fork`）。
+别的机器接手了副本时，这台机器在它下一次上传时得知：复制以 `replica.ErrTakenOver` 停下，`OnEvent` 收到 `EventTakenOver`，从此这个进程里对这个库的每次写都报 `replica.ErrStopped`，`Sync` 也是。读照常。`*replica.TakenOverError` 写明现在是哪台机器在写副本，以及分叉点：副本里有这台机器到那个 TXID 为止的状态，它之后写的只在它自己的盘上。`Status` 也给出分叉点（`Fork`）。
 
-分叉点可能只是一个下界（`ForkPoint.LowerBound`），比如带内存克隆出来、用同一个代号写的机器：副本里可能有它之后的一些写。这样的下界比副本留着的最老的快照还早时（`ForkPoint.BeforeOldest`），分叉点可能在那份快照之前，也可能在它之后，分不出来：错误里两个都给。
+分叉点可能只是一个下界（`ForkPoint.LowerBound`）：带内存克隆出来、用同一个代号写的机器是这样，被接手之后停下的机器也是这样，它的盘上记的是它最后写的那版头的末端（头对象大约每分钟写一次）。副本里可能有它之后的一些写。这样的下界比副本留着的最老的快照还早时（`ForkPoint.BeforeOldest`），分叉点可能在那份快照之前，也可能在它之后，分不出来：错误里两个都给。
 
 分叉点说的是副本的历史在哪里和这台机器分开，不说它的库现在在哪。`synchronous=NORMAL` 下断电、WAL 同步失败、或者换上了另一个库之后，库可能在分叉点之前，这时它和副本比出来的差异里会有反向的改动。每个分叉点的文字里都写了这一句。
 
