@@ -680,9 +680,10 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 	switch {
 	case errors.Is(err, replhook.ErrWritten):
 		return errWrittenBefore(r.name)
-	case errors.Is(err, capture.ErrNotEmpty):
-		// Written to while the replica was restored for it.
-		return fmt.Errorf("replica: another program wrote to %s while %s was restored into it: nothing was copied over it. Stop that program, and start again: %w", r.name, r.store.URL, err)
+	case errors.Is(err, capture.ErrNotEmpty), errors.Is(err, capture.ErrChanged):
+		// Written to, or checkpointed, while the replica was restored for
+		// it (design 5.3, S10).
+		return fmt.Errorf("replica: %s changed while %s was restored for it (a program wrote to it, or checkpointed it): the restore was not copied over it. To have the database of the replica, stop the programs that open %s, move it with its -wal and -shm aside, and start again. Started again as it is, a database that holds data becomes the newest state of the replica, as a full copy: %w", r.name, r.store.URL, r.name, err)
 	case errors.As(err, &pse):
 		return pageSizeError(r.name, pse.Fill, pse.Database)
 	case err != nil:

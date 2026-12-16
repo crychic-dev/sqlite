@@ -260,6 +260,13 @@ type Plan struct {
 // as it copies Plan.Fill into it.
 var ErrNotEmpty = errors.New("capture: the database is not empty")
 
+// ErrChanged is the error of Open when the end of the WAL is no longer the
+// one the start pinned as it copies Plan.Fill into the database: a commit
+// came since (one that leaves the database empty too, such as PRAGMA
+// user_version), or a checkpoint started the WAL over. The copy would
+// write over what came.
+var ErrChanged = errors.New("capture: the database changed since the start read it")
+
 // PageSizeError is the error of Open when Plan.Fill has pages of another
 // size than the database, which is empty: a database in WAL mode cannot
 // change its page size. It is only returned once the database was found
@@ -461,7 +468,12 @@ type Capturer struct {
 	// resuming is what Open found of the last staged file, for GoOn.
 	resuming *resumption
 	// pinned1 is the database as the start read it pinned.
-	pinned1    pinnedDB
+	pinned1 pinnedDB
+	// s1 is the WAL header the read the start pinned reads (s1Err when it
+	// could not be read): a fill copies only while the WAL still ends
+	// there.
+	s1         csqlite.WALHeader
+	s1Err      error
 	frame      []byte
 	commitPage []byte // the page of the last commit frame scanned (capture)
 	fullCopies int
@@ -643,6 +655,7 @@ func (c *Capturer) open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	c.s1, c.s1Err = c.conn.WALHeader()
 	local, err := c.local()
 	if err != nil {
 		return err
@@ -993,7 +1006,8 @@ func emptyIn(conn *csqlite.Conn) (bool, error) {
 // fill copies the database p.Fill into the database, which must be empty
 // (Plan.Fill), under the driver's write lock, and pins the database copied
 // before it lets the lock go: no write of this process comes in between.
-// The start's read is not pinned.
+// The read the start pinned is let go once the copy found the WAL ends
+// where that read found it (copyIn).
 func (c *Capturer) fill(ctx context.Context, p Plan) error {
 	unlock, err := replhook.Lock(ctx, c.path)
 	if err != nil {
@@ -1006,20 +1020,22 @@ func (c *Capturer) fill(ctx context.Context, p Plan) error {
 	return c.pinStart()
 }
 
-// copyIn is the copy of fill, under the driver's write lock.
+// copyIn is the copy of fill, under the driver's write lock (design 5.3,
+// S10). It copies on a connection of its own: the one of the start holds
+// its read until the copy holds SQLite's write lock of the database. The
+// check is made there, under that lock, which keeps every other connection
+// from a commit: the database is still empty, and the WAL ends where the
+// read of the start found it (sameEnd). The write lock of the driver keeps
+// this process out, not another program, and Empty does not see a commit
+// of user_version. The read of the start keeps a checkpoint from taking the
+// frames after it out of the WAL, so that its end cannot come back to the
+// one the start read.
 func (c *Capturer) copyIn(p Plan) error {
-	if empty, err := c.empty(); err != nil {
-		return err
-	} else if !empty {
-		return ErrNotEmpty
-	}
 	src, err := csqlite.Open(p.Fill, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	// After the empty check above: only a database that holds nothing may
-	// be called one that can be deleted.
 	ps, err := pragma(src, "page_size")
 	if err != nil {
 		return err
@@ -1027,27 +1043,35 @@ func (c *Capturer) copyIn(p Plan) error {
 	if n, err := strconv.Atoi(ps); err != nil {
 		return err
 	} else if n != c.pageSize {
+		// The database the start read was empty: only a database that
+		// holds nothing may be called one that can be moved aside.
 		return &PageSizeError{Fill: n, Database: c.pageSize}
 	}
+	to, err := openSide(c.path)
+	if err != nil {
+		return err
+	}
+	defer to.Close()
 	if err := WriteFill(c.path, FillMark{Replica: p.Replica, TXID: p.At.TXID, State: p.At.State, Page1: p.Page1}); err != nil {
 		return err
 	}
 	if fillWindow != nil {
 		fillWindow()
 	}
-	// The write lock of the driver keeps this process out, not another
-	// program: the backup takes SQLite's write lock of the database first,
-	// copying nothing, and another connection makes sure the database is
-	// still empty before it copies. A write that came in between stays.
-	err = c.conn.Backup(src, func() error {
+	err = to.Backup(src, func() error {
 		if empty, err := emptyAt(c.path); err != nil {
 			return err
 		} else if !empty {
 			return ErrNotEmpty
 		}
+		now, err := to.WALHeader()
+		if c.s1Err != nil || err != nil || !sameEnd(c.s1, now) {
+			return ErrChanged
+		}
+		c.unpin()
 		return nil
 	})
-	if errors.Is(err, ErrNotEmpty) {
+	if errors.Is(err, ErrNotEmpty) || errors.Is(err, ErrChanged) {
 		// Nothing was copied: the mark would make the next Open take the
 		// database, which holds what the other writer put there, for the
 		// state copied.
@@ -1059,6 +1083,13 @@ func (c *Capturer) copyIn(p Plan) error {
 		return afterFill()
 	}
 	return nil
+}
+
+// sameEnd says the WAL headers a and b end at the same frame of the same
+// WAL: the last frame, its checksum and both salts. A WAL started over
+// takes a new first salt and a random second one.
+func sameEnd(a, b csqlite.WALHeader) bool {
+	return a.MaxFrame == b.MaxFrame && a.Salt == b.Salt && a.Checksum == b.Checksum
 }
 
 // closeWindow, when set by a test, runs as Close ends, before the
@@ -1151,7 +1182,8 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	case At, Fill:
 		d, err := c.pinned1, error(nil)
 		if p.How == Fill {
-			c.unpin()
+			// The read of the start is kept until the fill checked the
+			// WAL still ends where it read it (copyIn).
 			if err := c.fill(ctx, p); err != nil {
 				return err
 			}

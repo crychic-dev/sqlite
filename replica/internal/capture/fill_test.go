@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -186,4 +187,136 @@ func fileOf(t *testing.T, name string, queries ...string) (lsr.State, []byte) {
 		t.Fatal(err)
 	}
 	return fileState(t, f, 4096), page1
+}
+
+// fillSource makes a database to fill from, and gives a plan of a fill of
+// it, as the replicator gives one.
+func fillSource(t *testing.T, dir string) Plan {
+	t.Helper()
+	src := filepath.Join(dir, "src.db")
+	post, page1 := fileOf(t, src, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
+	return Plan{How: Fill, Fill: src, At: Point{TXID: 3, State: post}, Page1: page1}
+}
+
+// userVersion is PRAGMA user_version of the database name, read on a
+// connection of its own.
+func userVersion(t *testing.T, name string) (v int, tables int) {
+	t.Helper()
+	raw, err := csqlite.Open(name, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	got, err := pragma(raw, "user_version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err = strconv.Atoi(got); err != nil {
+		t.Fatal(err)
+	}
+	n, err := pragma(raw, "page_count")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tables, err = strconv.Atoi(n); err != nil {
+		t.Fatal(err)
+	}
+	return v, tables - 1
+}
+
+// A fill checks, under SQLite's write lock of the database it copies into,
+// that the WAL still ends where the read of the start found it (design
+// 5.3, S10): a commit since then that leaves the database empty, a
+// PRAGMA user_version, is not copied over. One of this process after the
+// attach, one of another process after the driver's write lock and before
+// the copy, and one of another process that checkpointed TRUNCATE twice,
+// the second killed between the two copies of the header of the WAL index,
+// so that the index was rebuilt from an empty WAL: the read of the start
+// kept the first checkpoint from taking the commit out of the WAL. Each
+// time the fill copies nothing and the commit stays.
+func TestFillWALEndReadsNow(t *testing.T) {
+	for _, how := range []string{"this process", "another process", "truncated"} {
+		t.Run(how, func(t *testing.T) {
+			dir := t.TempDir()
+			p := fillSource(t, dir)
+			name := filepath.Join(dir, "app.db")
+			app := openApp(t, name)
+			if err := app.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			opt := testOptions(t)
+			opt.Start = func(l Local) (Plan, error) {
+				if !l.Empty {
+					t.Error("not empty at the start")
+				}
+				if how == "this process" {
+					if _, err := app.Exec("PRAGMA user_version = 42"); err != nil {
+						t.Error(err)
+					}
+				}
+				return p, nil
+			}
+			switch how {
+			case "another process":
+				fillWindow = func() { runOutside(t, name, "PRAGMA user_version = 42") }
+			case "truncated":
+				fillWindow = func() {
+					raw, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer raw.Close()
+					if err := raw.Exec("PRAGMA user_version = 42"); err != nil {
+						t.Fatal(err)
+					}
+					raw.Checkpoint(csqlite.CheckpointTruncate)
+					// The second TRUNCATE, killed as it wrote the header of
+					// the index: the next read rebuilds it from the WAL.
+					raw.Checkpoint(csqlite.CheckpointTruncate)
+					other, err := csqlite.Open(name, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer other.Close()
+					recoverIndex(t, other, name)
+				}
+			}
+			defer func() { fillWindow = nil }()
+			if _, err := Open(context.Background(), name, opt); !errors.Is(err, ErrChanged) {
+				t.Fatalf("Open: %v, want ErrChanged", err)
+			}
+			if v, tables := userVersion(t, name); v != 42 || tables != 0 {
+				t.Fatalf("user_version %d and %d pages past page 1 after the fill, want 42 and none", v, tables)
+			}
+			if _, ok, err := ReadFill(realPath(t, name)); ok || err != nil {
+				t.Fatalf("the mark of the copy given up is still there (%v)", err)
+			}
+		})
+	}
+}
+
+// Two WAL headers end at the same place only with the same last frame,
+// its checksum and both salts.
+func TestSameEnd(t *testing.T) {
+	a := csqlite.WALHeader{MaxFrame: 5, Checksum: [2]uint32{1, 2}, Salt: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, Change: 3}
+	if b := a; !sameEnd(a, b) {
+		t.Fatal("the same header")
+	}
+	b := a
+	b.Change++
+	if !sameEnd(a, b) {
+		t.Fatal("another count of commits ends at the same frame")
+	}
+	for _, edit := range []func(*csqlite.WALHeader){
+		func(h *csqlite.WALHeader) { h.MaxFrame++ },
+		func(h *csqlite.WALHeader) { h.Salt[0]++ },
+		func(h *csqlite.WALHeader) { h.Salt[7]++ },
+		func(h *csqlite.WALHeader) { h.Checksum[1]++ },
+	} {
+		b := a
+		edit(&b)
+		if sameEnd(a, b) {
+			t.Fatalf("%+v ends where %+v does", b, a)
+		}
+	}
 }

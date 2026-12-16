@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrNeedsRestore、ErrTakenOver、ErrHeadMissing、ErrBroken 或 ErrStopped
   - 看坏发布之前的数据，把库退回到更早的状态，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 5dd76bec93d4
+translatedFrom: 4fc062209e7d
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -106,7 +106,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 
 副本里有数据而库是空的，库不会自己恢复，`Start` 什么都不写。在新盘上，比如新机器上 `sqlite.Open` 建出的库，`Start` 报 `replica.ErrOtherWriter`，和任何不是最后写副本的机器一样。在写这份副本的机器上，库丢了而暂存目录 `app.db-replica/` 还在时，它报 `replica.ErrNeedsRestore`。跑 `Restore`（最后写副本的是别的机器时带上 `TakeOver()`），或者带 `replica.RestoreIfEmpty()` 启动（见[下文](#没有持久盘的机器)）：这时 `Start` 在返回之前把最新状态恢复进库，做恢复会做的每一项核对。`replica.OnEvent` 会收到一个带 TXID 的 `EventRestored`，`Status` 的 `Restores` 也会加一。
 
-「空」指这是一个新库，连同 WAL 里的内容一起看：`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页，而且它的 schema 从没改过（schema cookie 是 0，`PRAGMA schema_version` 读的就是它）。表全删光的库不算空：那是它自己的一个状态，`Start` 绝不会用副本盖掉它。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。
+「空」指这是一个新库，连同 WAL 里的内容一起看：`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页，而且它的 schema 从没改过（schema cookie 是 0，`PRAGMA schema_version` 读的就是它）。表全删光的库不算空：那是它自己的一个状态，`Start` 绝不会用副本盖掉它。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。不过 `Start` 开始之后，库里只要有一次提交，哪怕只改了 `user_version`（比如连接池这期间新开的连接，DSN 里设了它），或者别的程序做了一次检查点，`Start` 就在往库里拷任何东西之前失败：先开好连接、调 `Start`，程序再写。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。
 
 第一次启动、URL 下还没有副本时，`Start` 建一份：一份整库快照，加上头对象。URL 的路径写错了会指向一个空路径，`Start` 分不清这和第一次启动，会在那里开一份新副本。写过另一份副本的机器会用 `EventNewReplica` 说出来，里面写明旧 URL、旧副本，以及它停在哪个 TXID 或者更晚。桶、endpoint 或凭证写错都会报错。
 
