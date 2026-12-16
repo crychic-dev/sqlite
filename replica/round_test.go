@@ -303,6 +303,52 @@ func TestCheckReadBacksOff(t *testing.T) {
 	sameAs(t, cfg, name)
 }
 
+// A store that takes the objects and refuses every write of the head: the
+// objects count (TestHeadFailsTailGrows), and Status.Err says the head is
+// not written, after EventUploadFailed, until a write of the head lands.
+// Then Status.Err is nil again, and EventUploadsResumed follows.
+func TestHeadRefusedInStatus(t *testing.T) {
+	defer setTail(t, 2, 1<<20)()
+	var got events
+	cfg, s := recordingStore(t, testConfig(t))
+	cfg = cfg.with(OnEvent(got.add))
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	before := head(t, cfg)
+	s.set(nil, func() error { return down503("PUT") })
+	run(t, r.db, "CREATE TABLE t(x)")
+	for i := range 4 {
+		run(t, r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		syncNow(t, r)
+	}
+	st := r.Status()
+	if st.Uploaded != st.Staged {
+		t.Fatalf("Latest is TXID %d, staged %d", st.Uploaded, st.Staged)
+	}
+	if st.Err == nil {
+		t.Fatalf("Status.Err is nil with every write of the head refused, %d objects past it", len(r.tail))
+	}
+	kinds := got.kinds()
+	if !slices.Contains(kinds, EventUploadFailed) || slices.Contains(kinds, EventUploadsResumed) {
+		t.Fatalf("events %v with every write of the head refused, want EventUploadFailed and no EventUploadsResumed", got.String())
+	}
+	s.set(nil, nil)
+	for i := 0; head(t, cfg).Version == before.Version; i++ {
+		if i == 2 {
+			t.Fatal("no write of the head landed in 2 Syncs")
+		}
+		run(t, r.db, "INSERT INTO t VALUES (99)")
+		syncNow(t, r)
+	}
+	if st := r.Status(); st.Err != nil {
+		t.Fatalf("Status.Err once the head is written: %v", st.Err)
+	}
+	if kinds := got.kinds(); kinds[len(kinds)-1] != EventUploadsResumed {
+		t.Fatalf("events %v once the head is written, want EventUploadsResumed last", got.String())
+	}
+}
+
 // Writes of the head that fail do not hold the commits back: each object
 // counts by its check read, the tail grows past the length at which the
 // head is written, and a restore reads it all. db.Close writes the head

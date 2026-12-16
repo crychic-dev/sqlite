@@ -301,6 +301,9 @@ type replicator struct {
 	sending      *sending
 	confirmedL0s map[uint64]confirmedL0
 	confirmedLow uint64
+	// headErr is the error of the last write of the head that failed, while
+	// no write of it landed since: Status says it though the uploads go on.
+	headErr error
 	// n counts the objects of this epoch with a number in their key
 	// (manifests, merged files, snapshots).
 	n atomic.Uint64

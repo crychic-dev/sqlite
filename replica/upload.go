@@ -193,8 +193,13 @@ func (r *replicator) uploadAll(ctx context.Context, when headWhen) (err error) {
 	if st := r.stopped.Load(); st != nil {
 		return st
 	}
-	r.setStatus(func(s *State) { s.Err = err })
-	if err == nil && r.succeeded() {
+	// A write of the head that failed is told until one lands.
+	told := err
+	if told == nil {
+		told = r.headErr
+	}
+	r.setStatus(func(s *State) { s.Err = told })
+	if told == nil && r.succeeded() {
 		r.emit(Event{Kind: EventUploadsResumed})
 	}
 	return err
@@ -380,13 +385,13 @@ func (r *replicator) writeHead(ctx context.Context) error {
 	}
 	switch {
 	case err == nil:
-	case errors.Is(err, headcas.ErrNotConfirmed):
-		return err
 	case errors.Is(err, headcas.ErrTakenOver), errors.Is(err, headcas.ErrHeadMissing),
 		errors.Is(err, headcas.ErrNoConditionalWrites), errors.Is(err, headcas.ErrCheck):
 		return r.halt(err)
 	default:
-		// The state file could not be written: nothing was sent.
+		// Not answered (ErrNotConfirmed), or the state file could not be
+		// written and nothing was sent: Status tells it until a write lands.
+		r.headErr = err
 		return err
 	}
 	return r.confirmed(conf)
@@ -398,6 +403,7 @@ func (r *replicator) writeHead(ctx context.Context) error {
 // it named, and the staged files it names are removed, or kept for the
 // merges. Under busy.
 func (r *replicator) confirmed(conf headcas.Confirmed) error {
+	r.headErr = nil
 	r.maintConfirmed(conf)
 	end := conf.Meta.Head.End.TXID
 	r.noteConfirmed(conf.Meta)
