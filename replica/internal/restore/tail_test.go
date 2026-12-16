@@ -335,7 +335,8 @@ func TestRestoreLongWithWrite(t *testing.T) {
 }
 
 // TestRestoreNewerFence: the tail holds a fence of an epoch after the one
-// of the head. With the head as it was, the replica is broken. When a
+// of the head. With the head as it was, the replica is broken, and a TXID
+// up to the end of the head still restores: it reads no tail. When a
 // start wrote its head one meanwhile, the restore begins again from it.
 func TestRestoreNewerFence(t *testing.T) {
 	t.Run("head unchanged", func(t *testing.T) {
@@ -345,6 +346,7 @@ func TestRestoreNewerFence(t *testing.T) {
 		if !errors.Is(err, headcas.ErrBroken) || !errors.Is(err, history.ErrTail) {
 			t.Fatalf("restore over a fence of a later epoch: %v, want ErrBroken", err)
 		}
+		e.restore(AtTXID(3), 3).Remove()
 		e.clean()
 	})
 	t.Run("a start meanwhile", func(t *testing.T) {

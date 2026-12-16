@@ -177,14 +177,18 @@ func TestStartFenceNewerEpoch(t *testing.T) {
 }
 
 // An object in the way that does not follow the end: the head read again
-// is the head one, ErrBroken.
+// is the head one, ErrBroken. The head one was written: Fenced says so.
 func TestStartFenceInWayBroken(t *testing.T) {
 	e := newEnv(t)
 	e.mustStart("a", local(1), Options{})
 	id := e.head().Replica
 	inWay(e, 1, dataFile(t, id, 3, st(2), st(3), 3000), nil)
-	if _, err := e.start("a", local(1), Options{}); !errors.Is(err, ErrBroken) {
+	out := new(Outcome)
+	if _, err := e.start("a", local(1), Options{Outcome: out}); !errors.Is(err, ErrBroken) {
 		t.Fatalf("Start: %v, want ErrBroken", err)
+	}
+	if f, ferr := Fenced(e.stateFile("a"), *out); ferr != nil || f != history.FencedWrote {
+		t.Fatalf("Fenced %v %v, want %v", f, ferr, history.FencedWrote)
 	}
 }
 
