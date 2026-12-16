@@ -6,7 +6,10 @@
 package replica
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,8 +24,10 @@ import (
 	"testing"
 
 	"github.com/liustack/sqlite/replica/internal/capture"
+	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
+	"github.com/liustack/sqlite/replica/internal/s3mem"
 )
 
 // recStore records the requests a replicator sends to the store in memory,
@@ -601,4 +606,272 @@ func TestBigIncrementalUpload(t *testing.T) {
 		t.Fatalf("a file of %d bytes went up with %q", f.Size, got)
 	}
 	sameAs(t, cfg, name)
+}
+
+// A writer frozen with a backlog across a takeover and a sweep that took
+// the fence at its next log key away: its PUT there lands, the check read
+// after it finds the head of the other machine, and it stops. It counts
+// nothing, and puts nothing after that key.
+func TestBacklogFrozenAcrossGC(t *testing.T) {
+	ctx := context.Background()
+	plain := testConfig(t)
+	cfg, cnt := countingStore(t, plain)
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	a := newReplica(t, name, cfg)
+	run(t, a.db, "CREATE TABLE t(x)")
+	syncNow(t, a)
+	latest, next := a.Status().Uploaded, a.last.Seq+1
+	cnt.down.Store(1)
+	for i := range 3 {
+		run(t, a.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		if err := a.Sync(ctx); err == nil {
+			t.Fatal("Sync returned nil with the store down")
+		}
+	}
+	cnt.down.Store(0)
+	other := filepath.Join(t.TempDir(), "other.db")
+	if _, err := Restore(ctx, other, cfg.store(), TakeOver()); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := plain.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := a.com.Layout().Log(next)
+	if _, err := c.Head(ctx, fence); err != nil {
+		t.Fatalf("the fence at %s: %v", fence, err)
+	}
+	if err := c.Delete(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	taken := head(t, cfg)
+	var puts atomic.Int64
+	hook := func(key string) {
+		if strings.Contains(key, "/log/") {
+			puts.Add(1)
+		}
+	}
+	cnt.put.Store(&hook)
+	err = a.Sync(ctx)
+	cnt.put.Store(nil)
+	if !errors.Is(err, ErrTakenOver) {
+		t.Fatalf("Sync after a takeover and a sweep: %v, want ErrTakenOver", err)
+	}
+	if n := puts.Load(); n != 1 {
+		t.Fatalf("%d PUTs of the log after the takeover, want 1", n)
+	}
+	if got := a.Status().Uploaded; got != latest {
+		t.Fatalf("Latest moved from TXID %d to %d after the takeover", latest, got)
+	}
+	if h := head(t, cfg); h.Version != taken.Version {
+		t.Fatalf("the head moved from version %d to %d", taken.Version, h.Version)
+	}
+	if _, err := c.Head(ctx, a.com.Layout().Log(next+1)); !errors.Is(err, s3.ErrNotFound) {
+		t.Fatalf("the key after: %v, want nothing there", err)
+	}
+}
+
+// A twin of a writer, a clone of its machine with its memory, writes under
+// the same epoch. Where the twin put the same staged file at the log key,
+// it is one history, and the writer counts it. Where the twin put another,
+// the writer stops at the 412. Where the twin's object went in a sweep
+// after the twin moved the head on, the writer's PUT lands, its check read
+// finds a head it did not write, and it stops. A writer that stops counts
+// nothing, and puts nothing after the key.
+func TestTwinBacklogAcrossGC(t *testing.T) {
+	for _, twin := range []string{"same file", "other file", "other file swept"} {
+		t.Run(twin, func(t *testing.T) {
+			ctx := context.Background()
+			plain := testConfig(t)
+			cfg, cnt := countingStore(t, plain)
+			cfg.manual = true
+			name := filepath.Join(t.TempDir(), "x.db")
+			r := newReplica(t, name, cfg)
+			run(t, r.db, "CREATE TABLE t(x)")
+			syncNow(t, r)
+			writeHeadNow(t, r)
+			latest, seq := r.Status().Uploaded, r.last.Seq+1
+			run(t, r.db, "INSERT INTO t VALUES (1)")
+			if err := r.c.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			txid := r.Status().Staged
+			c, _, err := plain.store().open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := r.com.Layout().Log(seq)
+			body := []byte("a commit of the twin")
+			if twin == "same file" {
+				if body, err = os.ReadFile(filepath.Join(capture.StageDir(name), capture.FileName(txid, txid))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sum := sha256.Sum256(body)
+			opt := s3.PutOptions{IfNoneMatch: true, Metadata: map[string]string{metaSHA256: hex.EncodeToString(sum[:])}}
+			if _, err := c.PutObject(ctx, key, bytes.NewReader(body), int64(len(body)), opt); err != nil {
+				t.Fatal(err)
+			}
+			if twin == "other file swept" {
+				writeTwinHead(t, c, r.com.Layout().Head())
+				if err := c.Delete(ctx, key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var puts atomic.Int64
+			hook := func(key string) {
+				if strings.Contains(key, "/log/") {
+					puts.Add(1)
+				}
+			}
+			cnt.put.Store(&hook)
+			err = r.Sync(ctx)
+			cnt.put.Store(nil)
+			if n := puts.Load(); n != 1 {
+				t.Fatalf("%d PUTs of the log, want 1", n)
+			}
+			if twin == "same file" {
+				if err != nil {
+					t.Fatalf("Sync over the same file put by the twin: %v", err)
+				}
+				if got := r.Status().Uploaded; got != txid {
+					t.Fatalf("Latest is TXID %d, want %d", got, txid)
+				}
+				sameAs(t, cfg, name)
+				return
+			}
+			if !errors.Is(err, ErrTakenOver) {
+				t.Fatalf("Sync over the twin: %v, want ErrTakenOver", err)
+			}
+			if got := r.Status().Uploaded; got != latest {
+				t.Fatalf("Latest moved from TXID %d to %d", latest, got)
+			}
+			if _, err := c.Head(ctx, r.com.Layout().Log(seq+1)); !errors.Is(err, s3.ErrNotFound) {
+				t.Fatalf("the key after: %v, want nothing there", err)
+			}
+		})
+	}
+}
+
+// writeTwinHead writes the next version of the head at key over the one
+// there, with If-Match on its ETag, as a twin of the writer would.
+func writeTwinHead(t *testing.T, c storeAPI, key string) {
+	t.Helper()
+	ctx := context.Background()
+	raw, etag, err := c.GetObject(ctx, key, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := history.DecodeHead(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := h
+	next.Version++
+	next.Prev = sha256.Sum256(raw)
+	next.Writer.Attempt = history.ID{7}
+	b, err := history.EncodeHead(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.PutObject(ctx, key, bytes.NewReader(b), int64(len(b)), s3.PutOptions{IfMatch: &etag}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The check read trusts the ETag of the head. On a store that gives a
+// version of a key the ETag of an earlier one, another writer's two writes
+// of the head bring back the ETag the writer read: the writer counts an
+// object it made after them, as if the head were still its. This is why
+// the store must never reuse an ETag of a key, which no probe can tell. On
+// a store that does not, the writer stops.
+func TestEtagReuseIsUnsafe(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reuse=%v", reuse), func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig(t)
+			if cfg.mem == nil {
+				t.Skip("the store in memory reuses ETags on demand")
+			}
+			cfg.mem.SetModes(s3mem.Modes{ReuseETags: reuse})
+			cfg.manual = true
+			name := filepath.Join(t.TempDir(), "x.db")
+			r := newReplica(t, name, cfg)
+			run(t, r.db, "CREATE TABLE t(x)")
+			syncNow(t, r)
+			latest := r.Status().Uploaded
+			key := r.com.Layout().Head()
+			_, before, ok := cfg.mem.Object(key)
+			if !ok {
+				t.Fatal("no head")
+			}
+			writeTwinHead(t, cfg.mem, key)
+			writeTwinHead(t, cfg.mem, key)
+			if _, now, _ := cfg.mem.Object(key); (now == before) != reuse {
+				t.Fatalf("the head has the ETag %s, it had %s", now, before)
+			}
+			run(t, r.db, "INSERT INTO t VALUES (1)")
+			err := r.Sync(ctx)
+			if !reuse {
+				if !errors.Is(err, ErrTakenOver) {
+					t.Fatalf("Sync after two writes of the head by another: %v, want ErrTakenOver", err)
+				}
+				if got := r.Status().Uploaded; got != latest {
+					t.Fatalf("Latest moved from TXID %d to %d", latest, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Sync with the ETag back: %v", err)
+			}
+			if got := r.Status().Uploaded; got != latest+1 {
+				t.Fatalf("Latest is TXID %d: the check read was not fooled", got)
+			}
+		})
+	}
+}
+
+// A full copy counts as any staged file: once it does, a takeover gives
+// the fork point at it.
+func TestCountFullMovesFork(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	a := newReplica(t, name, cfg)
+	run(t, a.db, "CREATE TABLE t(x)")
+	syncNow(t, a)
+	run(t, a.db, "INSERT INTO t VALUES (1)")
+	if err := a.c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	txid := a.Status().Staged
+	staged := filepath.Join(capture.StageDir(name), capture.FileName(txid, txid))
+	b, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[lsr.HeaderSize+1] ^= 0xff
+	if err := os.WriteFile(staged, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syncNow(t, a)
+	full := a.Status().Uploaded
+	if got := a.Status().FullCopies; got != 1 || full != txid {
+		t.Fatalf("%d full copies, Latest TXID %d: want the full copy of TXID %d", got, full, txid)
+	}
+	other := filepath.Join(t.TempDir(), "other.db")
+	if _, err := Restore(ctx, other, cfg.store(), TakeOver()); err != nil {
+		t.Fatal(err)
+	}
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	err = a.Sync(ctx)
+	var to *TakenOverError
+	if !errors.As(err, &to) {
+		t.Fatalf("Sync after a takeover: %v, want a TakenOverError", err)
+	}
+	if to.Fork.TXID != full {
+		t.Fatalf("the fork point is %v, want the full copy at TXID %d", to.Fork, full)
+	}
 }
