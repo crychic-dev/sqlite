@@ -39,6 +39,19 @@ func stagedName(name string, txid uint64) string {
 	return filepath.Join(stageDir(name), capture.FileName(txid, txid))
 }
 
+// stagedOrKept is the staged file of txid of the database name, under its
+// kept name when it has that one: a file a head names that a merge reads.
+func stagedOrKept(t *testing.T, name string, txid uint64) string {
+	t.Helper()
+	f := stagedName(name, txid)
+	if _, err := os.Stat(f); errors.Is(err, os.ErrNotExist) {
+		return capture.KeptName(f)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
 // asideFiles are the files in the folders aside of the database name, by
 // base name.
 func asideFiles(t *testing.T, name string) []string {
@@ -306,7 +319,7 @@ func TestFillKeepsUnprovenStaged(t *testing.T) {
 	failClose(t, cnt, r)
 	// A file of another branch at the end, and the file after the end
 	// never uploaded.
-	if err := os.Rename(stagedName(name, end), stagedName(name, end)+".x"); err != nil {
+	if err := os.Rename(stagedOrKept(t, name, end), stagedName(name, end)+".x"); err != nil {
 		t.Fatal(err)
 	}
 	branch(t, stagedName(name, end)+".x", stagedName(name, end))
@@ -416,7 +429,7 @@ func TestStartCorruptLastStagedFullCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.noT {
-				if err := os.Remove(stagedName(name, end)); err != nil {
+				if err := os.Remove(stagedOrKept(t, name, end)); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -1114,7 +1114,7 @@ func uploadAll(t *testing.T, c *Capturer, remote string) {
 			t.Fatal(err)
 		}
 	}
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	if n := c.Pending(); n != 0 {
@@ -1319,7 +1319,7 @@ func TestStagingLimitSyncDir(t *testing.T) {
 	db := openApp(t, name)
 	run(t, db, "CREATE TABLE t(x)")
 	step(t, c)
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	fail := errors.New("no sync")
@@ -1336,7 +1336,7 @@ func TestStagingLimitSyncDir(t *testing.T) {
 	if c.Durable() != c.TXID() {
 		t.Fatalf("durable TXID %d after stopping at %d", c.Durable(), c.TXID())
 	}
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	step(t, c)
@@ -1385,7 +1385,7 @@ func TestStagingLimitStep(t *testing.T) {
 			db := openApp(t, name)
 			run(t, db, "CREATE TABLE t(x)")
 			step(t, c)
-			if err := c.Done(c.Durable()); err != nil {
+			if err := done(c, c.Durable(), c.Durable()); err != nil {
 				t.Fatal(err)
 			}
 			insert := func(n int) {
@@ -1557,7 +1557,7 @@ func TestStagingLimitAtCommitSyncDir(t *testing.T) {
 	c := open(t, name, opt)
 	db := openApp(t, name)
 	run(t, db, "CREATE TABLE t(x)")
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	fail := errors.New("no sync")
@@ -1593,7 +1593,7 @@ func TestStagingLimitAddsNoSyncOnCommit(t *testing.T) {
 	c := open(t, name, opt)
 	db := openApp(t, name)
 	run(t, db, "CREATE TABLE t(x)")
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	// Staged, not uploaded: past the limit.
@@ -2283,7 +2283,7 @@ func TestStagingStoppedFullCopyAfterRestart(t *testing.T) {
 	if err := c.Sync(context.Background()); err != nil && !errors.Is(err, ErrStagingFull) {
 		t.Fatal(err)
 	}
-	if err := c.Done(c.Durable()); err != nil {
+	if err := done(c, c.Durable(), c.Durable()); err != nil {
 		t.Fatal(err)
 	}
 	// Staged past the limit: staging stops at the next step.
@@ -2518,7 +2518,7 @@ func TestKeptDamagedStart(t *testing.T) {
 		step(t, c)
 	}
 	// All confirmed, all kept from first on.
-	if err := c.DoneKeeping(c.Durable(), first); err != nil {
+	if err := done(c, c.Durable(), first-1); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()

@@ -163,13 +163,15 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	switch started.Mode {
 	case headcas.Created:
 		// The snapshot create staged and uploaded is TXID 1.
-		return capture.Plan{How: capture.FromSnapshot, Replica: replica, Uploaded: 1}, nil
+		first := base.Files()[0]
+		return capture.Plan{How: capture.FromSnapshot, Replica: replica, Uploaded: 1,
+			Counted: []capture.Counted{{TXID: 1, SHA256: first.SHA256, Size: first.Size}}}, nil
 	case headcas.FullCopy:
 		return capture.Plan{How: capture.Full, Replica: replica, At: at, Uploaded: end.TXID, Since: end.Time,
-			Why: v.why, Aside: v.aside, Drop: v.drop, Unproven: v.unproven}, nil
+			Why: v.why, Aside: v.aside, Drop: v.drop}, nil
 	case headcas.Resume:
 		p := capture.Plan{How: capture.At, Replica: replica, At: at, Uploaded: end.TXID, Since: end.Time,
-			Aside: v.aside, Drop: v.drop, Unproven: v.unproven}
+			Aside: v.aside, Drop: v.drop, Counted: v.counted}
 		if v.k == history.KGoOn {
 			p.How, p.At, p.From = capture.GoOn, capture.Point{}, v.from.Name
 		}
@@ -253,7 +255,7 @@ func (r *replicator) fill(ctx context.Context, v startVerdict) (capture.Plan, er
 	r.dropFill = true
 	return capture.Plan{How: capture.Fill, Replica: [16]byte(base.Head.Replica), Fill: res.Name,
 		At: capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}, Page1: page1, Uploaded: end.TXID, Since: end.Time,
-		Aside: v.aside, Drop: v.drop, Unproven: v.unproven}, nil
+		Aside: v.aside, Drop: v.drop}, nil
 }
 
 // readPage1 is page 1 of the database file name, of pages of size bytes.

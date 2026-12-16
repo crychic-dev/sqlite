@@ -335,8 +335,9 @@ func TestDecideKeep(t *testing.T) {
 	head := func(k KeepIn) bool { return k.Why == KeepAfterHead }
 	by := check(t, all, []expect[KeepIn, Keep]{
 		{"O", func(k KeepIn) bool { return head(k) && k.Start }, KeepStay},
-		{"counted, not named or merge wants it", func(k KeepIn) bool {
-			return head(k) && !k.Start && k.Counted && !k.Kept && (!k.Named || k.Merge)
+		{"counted, not named", func(k KeepIn) bool { return head(k) && !k.Start && k.Counted && !k.Kept && !k.Named }, KeepStay},
+		{"counted, named, merge wants it", func(k KeepIn) bool {
+			return head(k) && !k.Start && k.Counted && !k.Kept && k.Named && k.Merge
 		}, KeepRename},
 		{"counted kept, not named or merge wants it", func(k KeepIn) bool {
 			return head(k) && !k.Start && k.Counted && k.Kept && (!k.Named || k.Merge)
@@ -348,7 +349,7 @@ func TestDecideKeep(t *testing.T) {
 		{"before the damaged file", func(k KeepIn) bool { return k.Why == KeepOnDamage && !k.After }, KeepStay},
 		{"on a new replica", func(k KeepIn) bool { return k.Why == KeepOnNewReplica }, KeepAside},
 	})
-	if len(by) != 9 {
+	if len(by) != 10 {
 		t.Errorf("%d kinds of files", len(by))
 	}
 	for _, k := range all {

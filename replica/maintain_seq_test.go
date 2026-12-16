@@ -7,11 +7,17 @@ package replica
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
 )
 
@@ -162,4 +168,88 @@ func TestSparseWritesAbsorbed(t *testing.T) {
 		t.Fatalf("version %d of an idle database, after %d", h.Version, before.Version+2)
 	}
 	sameAs(t, m.cfg, m.name)
+}
+
+// stagedNames is how the staging folder of the database name holds the
+// staged file of each TXID from first to last: "staged", "kept", "both"
+// or "gone".
+func stagedNames(t *testing.T, name string, first, last uint64) []string {
+	t.Helper()
+	var got []string
+	for txid := first; txid <= last; txid++ {
+		staged := filepath.Join(capture.StageDir(name), capture.FileName(txid, txid))
+		_, err := os.Stat(staged)
+		_, kerr := os.Stat(capture.KeptName(staged))
+		for _, e := range []error{err, kerr} {
+			if e != nil && !errors.Is(e, os.ErrNotExist) {
+				t.Fatal(e)
+			}
+		}
+		switch {
+		case err == nil && kerr == nil:
+			got = append(got, "both")
+		case err == nil:
+			got = append(got, "staged")
+		case kerr == nil:
+			got = append(got, "kept")
+		default:
+			got = append(got, "gone")
+		}
+	}
+	return got
+}
+
+// A file that counts keeps its name until a confirmed head names it: a
+// restart finds the object of the tail by it, and a rename not synced may
+// lose both names. Once named, it takes its kept name while a merge reads
+// it. The chain start keeps its name. The first file of the new replica,
+// which a head names, goes once the chain moves on from it.
+func TestMaintRenamesProven(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	syncNow(t, m.r)
+	for i := range 2 {
+		run(t, m.r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
+		syncNow(t, m.r)
+	}
+	if end := head(t, m.cfg).End.TXID; end != 1 {
+		t.Fatalf("the head ends at %d: a sync wrote it", end)
+	}
+	last := m.r.Status().Uploaded
+	if got, want := stagedNames(t, m.name, 1, last), []string{"gone", "staged", "staged", "staged"}; !slices.Equal(got, want) {
+		t.Fatalf("the staged files of TXID 1 to %d are %v before a head names them, want %v", last, got, want)
+	}
+	writeHeadNow(t, m.r)
+	if end := head(t, m.cfg).End.TXID; end != last {
+		t.Fatalf("the head ends at %d, want %d", end, last)
+	}
+	if got, want := stagedNames(t, m.name, 1, last), []string{"gone", "kept", "kept", "staged"}; !slices.Equal(got, want) {
+		t.Fatalf("the staged files of TXID 1 to %d are %v once named, want %v", last, got, want)
+	}
+}
+
+// The chain start of a restart, the file of the end of the replica, stays
+// as it is until the chain moves on from it: then it goes, as the head
+// names it and no merge reads it after a restart.
+func TestMaintChainTipKept(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 3 {
+		m.commit(i, 20*time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	tip := m.r.Status().Uploaded
+	if end := head(t, m.cfg).End.TXID; end != tip {
+		t.Fatalf("the restart goes on from %d, and the head ends at %d", tip, end)
+	}
+	m.clock.Add(time.Minute)
+	m.maintain()
+	if got := stagedNames(t, m.name, tip, tip); got[0] != "staged" {
+		t.Fatalf("the chain start of the restart is %s", got[0])
+	}
+	m.commit(10, 20*time.Second)
+	if got := stagedNames(t, m.name, tip, tip+1); !slices.Equal(got, []string{"gone", "staged"}) {
+		t.Fatalf("the files of TXID %d and %d are %v once the chain moved on", tip, tip+1, got)
+	}
 }

@@ -40,9 +40,9 @@ func NewDir(path string) string { return filepath.Join(path+"-replica", "new") }
 // FileName is the name of the staged file of TXIDs min to max.
 func FileName(min, max uint64) string { return fmt.Sprintf("%016x-%016x.lsr", min, max) }
 
-// KeptName is the name a staged file takes once its upload is confirmed,
-// when it stays only for a merge to read (DoneKeeping). Nothing that
-// lists the staged files reads it, and the next start removes it.
+// KeptName is the name a staged file counted (Count) takes once a confirmed
+// head names it, while a merge reads it (maintain): nothing uploads it
+// again. The next start compares it with the replica.
 func KeptName(name string) string { return name + keptSuffix }
 
 const keptSuffix = ".kept"

@@ -632,7 +632,12 @@ var keepTable = &table[Keep]{
 		{"why", []string{"after a head", "on damage", "on a new replica"}}, {"after", yesNo}},
 	rows: []row[Keep]{
 		{"1", []set{yes, all, all, all, all, all, afterHead, all}, KeepStay},
-		{"2a", []set{no, yes, no, no, all, all, afterHead, all}, KeepRename},
+		// A file counted that no confirmed head names keeps its name: its
+		// object is in the tail, which the next start finds on this disk
+		// only by the file. The rename to the kept name is a link and the
+		// removal of the old name, not synced: a power loss may keep
+		// neither name, and the start then stops (ErrOtherWriter).
+		{"2a", []set{no, yes, no, no, all, all, afterHead, all}, KeepStay},
 		{"2b", []set{no, yes, no, yes, yes, all, afterHead, all}, KeepRename},
 		{"3a", []set{no, yes, yes, no, all, all, afterHead, all}, KeepStay},
 		{"3b", []set{no, yes, yes, yes, yes, all, afterHead, all}, KeepStay},

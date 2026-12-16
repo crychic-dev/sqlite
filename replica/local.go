@@ -44,9 +44,9 @@ type startVerdict struct {
 	// are removed, by base name.
 	aside []capture.Aside
 	drop  []string
-	// unproven are the files left as they are because the store did not
-	// answer for the object they are compared with, by base name.
-	unproven []string
+	// counted is the chain start, when it is the file of the end of the
+	// replica: the staged files this run counts from the start.
+	counted []capture.Counted
 	// why is the reason of a full copy.
 	why error
 }
@@ -169,6 +169,10 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 			start = atEnd.Name
 		}
 	}
+	if atEnd != nil && start == atEnd.Name {
+		f := atEnd.File
+		v.counted = []capture.Counted{{TXID: f.TXID(), SHA256: atEnd.SHA256, Size: f.Size, Kept: atEnd.Kept}}
+	}
 	for _, e := range l.Entries {
 		kind := history.StagedRest
 		why := "not of this database"
@@ -202,10 +206,6 @@ func decideStart(ctx context.Context, l capture.Local, m history.Meta, named nam
 			v.aside = append(v.aside, capture.Aside{Name: e.Name, Why: why})
 		case history.FateDelete:
 			v.drop = append(v.drop, e.Name)
-		case history.FateKeep:
-			if unproven[e.Name] {
-				v.unproven = append(v.unproven, e.Name)
-			}
 		}
 	}
 	if v.next == history.NextFullCopy {

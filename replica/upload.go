@@ -311,7 +311,9 @@ func (r *replicator) check(ctx context.Context) error {
 	r.tail = append(r.tail, o)
 	r.last = history.Point{Seq: o.seq, TXID: o.Header.MinTXID, State: o.Post, Time: o.Header.Time}
 	r.com.Counted(r.last.TXID)
-	r.c.Counted(r.last.TXID)
+	if err := r.c.Count(capture.Counted{TXID: r.last.TXID, SHA256: o.sum, Size: o.Size}); err != nil {
+		r.report(err)
+	}
 	r.setLatest(r.last)
 	if r.maint.wakeOnEnd {
 		r.maint.wakeOnEnd = false
@@ -400,18 +402,23 @@ func (r *replicator) writeHead(ctx context.Context) error {
 // confirmed takes conf, a version of the head this writer wrote and
 // confirmed, which may be an earlier write that landed late: the objects
 // of the tail it names leave the tail, the work on the replica takes what
-// it named, and the staged files it names are removed, or kept for the
-// merges. Under busy.
+// it named, and the staging folder learns what it names (capture.Named):
+// a staged file it names is removed once no merge reads it. With the work
+// on the replica stopped, no merge reads one. Under busy.
 func (r *replicator) confirmed(conf headcas.Confirmed) error {
 	r.headErr = nil
 	r.maintConfirmed(conf)
 	end := conf.Meta.Head.End.TXID
 	r.noteConfirmed(conf.Meta)
 	r.setHead(conf.Meta)
-	if r.c != nil {
-		return r.c.DoneKeeping(end, r.keepFrom(conf.Meta))
+	if r.c == nil {
+		return nil
 	}
-	return nil
+	merged := conf.Meta.MergeStart(history.L1)
+	if r.maint.off != nil {
+		merged = end
+	}
+	return r.c.Named(end, merged)
 }
 
 // noteConfirmed moves the objects of the tail the confirmed version m
@@ -456,31 +463,6 @@ type tailObject struct {
 type confirmedL0 struct {
 	post lsr.State
 	sum  history.Digest
-}
-
-// keptStaged is the most staged files uploaded that stay on disk for the
-// merges into L1 to read (keepFrom): 30 minutes of them at the default
-// SyncInterval. Past it a merge downloads them.
-const keptStaged = 1800
-
-// keepFrom is the first TXID whose staged file stays on disk once
-// uploaded, once m is confirmed: those after the start of the merges into
-// L1, which read them there (merge), keptStaged of them at most, and those
-// of a merge that reads from earlier. With the work on the replica
-// stopped, none. Under busy, which merge holds as it says what it reads.
-func (r *replicator) keepFrom(m history.Meta) uint64 {
-	end := m.Head.End.TXID
-	if r.maint.off != nil {
-		return end + 1
-	}
-	from := m.MergeStart(history.L1) + 1
-	if end > keptStaged {
-		from = max(from, end-keptStaged+1)
-	}
-	if t := r.maint.reading; t != 0 {
-		from = min(from, t)
-	}
-	return from
 }
 
 // confirmedState is headcas.Change.Confirmed: the state after the level 0

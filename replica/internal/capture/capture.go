@@ -104,13 +104,17 @@ type Options struct {
 	// capturer checkpoints it. Default 4000 (about 16 MB of 4 KiB pages): at 1000, as
 	// SQLite's automatic checkpoints, a write costs about a tenth more.
 	CheckpointFrames uint32
-	// Limit is the most bytes of staged files not uploaded yet (see Done):
+	// Limit is the most bytes of staged files not uploaded yet (see Count):
 	// past it, staging stops until they are uploaded, and a full copy of
 	// the database follows them. Checkpoints go on, so the WAL stays
 	// bounded. The last full copy, which staging goes on from, does not
 	// count, and the step that passes the limit stages no more after that
 	// one read of the WAL. 0 is no limit.
 	Limit int64
+	// MergeKeep is the most bytes of staged files counted that stay on the
+	// disk for the merges to read once a confirmed head names them (Named):
+	// the newest. Default 64 MiB.
+	MergeKeep int64
 	// OnError, if set, gets the errors of the reads made in the background,
 	// and an error under ErrFullCopy for each full copy staged because the
 	// WAL could not be followed. Open, Close and the goroutine of the
@@ -125,7 +129,7 @@ type Options struct {
 	// capturer alone do.
 	Start func(Local) (Plan, error)
 	// Hold keeps the staging folder locked after Close, until Unlock, so
-	// that the caller can upload what Close staged, and call Done, before
+	// that the caller can upload what Close staged, and call Count, before
 	// another process stages the database.
 	Hold bool
 	// Locked, when not nil, is the lock of the staging of the database,
@@ -228,7 +232,8 @@ type Plan struct {
 	At      Point
 	Fill    string
 	Page1   []byte
-	// Uploaded is the last TXID uploaded, which Done takes from there.
+	// Uploaded is the last TXID uploaded, which the head the start
+	// confirmed names (Named).
 	Uploaded uint64
 	// Why is the reason of a Full plan, reported as a FullCopyError, nil for
 	// none (a local database accepted is no loss of the WAL).
@@ -245,10 +250,10 @@ type Plan struct {
 	// removed: Options.OnMoved gets where they went.
 	Aside []Aside
 	Drop  []string
-	// Unproven are files of the staging folder up to Uploaded the start
-	// could not compare with the replica, by base name: this run never
-	// counts them, so they stay until a start judges them.
-	Unproven []string
+	// Counted are the staged files the replica holds that this run counts
+	// from the start, in TXID order: the chain start, when it is the end of
+	// the replica, or the first file of a new replica.
+	Counted []Counted
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
@@ -502,14 +507,17 @@ type Capturer struct {
 	pendingBytes atomic.Int64
 	oldest       atomic.Int64
 
-	// kept are the kept files this run made (DoneKeeping), by name: the only
-	// ones it removes. taken are the staged files whose kept name another
-	// file took, told once.
-	keptMu      sync.Mutex
-	kept, taken map[string]bool
-	// unproven are the files of Plan.Unproven, by name: set before staging
-	// begins, read only after.
-	unproven map[string]bool
+	// The maintenance of the staging folder (maintain), under keptMu:
+	// inRun are the staged files this run counted, in TXID order, each
+	// under the name it has now. named is the last TXID a confirmed head
+	// names, and merged the last one the merged files it names hold. taken
+	// are the staged files whose kept name another file took, told once,
+	// and tells what maintain tells OnError once keptMu is let go.
+	keptMu        sync.Mutex
+	inRun         []Counted
+	named, merged uint64
+	taken         map[string]bool
+	tells         []error
 }
 
 // Open starts staging the changes of the database name, which the driver
@@ -535,7 +543,7 @@ func Open(ctx context.Context, name string, opt Options) (*Capturer, error) {
 		}
 		return nil, err
 	}
-	c := &Capturer{opt: opt, conn: conn, hasher: lsr.NewHasher(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1), kept: map[string]bool{}, taken: map[string]bool{}}
+	c := &Capturer{opt: opt, conn: conn, hasher: lsr.NewHasher(), mu: newLock(), snapMu: newLock(), done: make(chan struct{}), staged: make(chan struct{}, 1), taken: map[string]bool{}}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	// A write of the driver after Attach waits for the capturer to be open.
 	c.mu.Lock()
@@ -1102,10 +1110,6 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	if err := c.settle(p); err != nil {
 		return err
 	}
-	c.unproven = map[string]bool{}
-	for _, name := range p.Unproven {
-		c.unproven[filepath.Join(c.dir, name)] = true
-	}
 	if p.How == FromSnapshot {
 		// The files of the replica before go aside, and the first file of
 		// the new one takes its place, before the staging is counted:
@@ -1127,6 +1131,10 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	}
 	c.replica = p.Replica
 	c.since = p.Since
+	c.keptMu.Lock()
+	c.inRun = slices.Clone(p.Counted)
+	c.named, c.merged = p.Uploaded, p.Uploaded
+	c.keptMu.Unlock()
 	switch p.How {
 	case FromSnapshot:
 		return nil
@@ -2831,10 +2839,25 @@ func (c *Capturer) stagePages(page1 []byte, size uint32, h csqlite.WALHeader) er
 // setDurable records that the names of the staged files up to txid are
 // synced, and signals Staged.
 func (c *Capturer) setDurable(txid uint64) {
-	c.durable.Store(txid)
+	was := c.durable.Swap(txid)
 	select {
 	case c.staged <- struct{}{}:
 	default:
+	}
+	// The chain start moved on from a file counted: the maintenance has
+	// that file to do. c.mu is held, so what it tells waits for the next
+	// step.
+	c.keptMu.Lock()
+	var err error
+	if n := len(c.inRun); txid != was && n > 0 && c.inRun[n-1].TXID == was {
+		err = c.maintain()
+	}
+	tells := c.takeTells()
+	c.keptMu.Unlock()
+	for _, e := range append(tells, err) {
+		if e != nil {
+			c.note(e)
+		}
 	}
 }
 
@@ -2955,23 +2978,81 @@ func (c *Capturer) pendingCount() int {
 // Pending is the size of the staged files not uploaded yet.
 func (c *Capturer) Pending() int64 { return c.pendingBytes.Load() }
 
-// Done records that the staged files up to txid are uploaded, or never
-// will be, and removes them but the last staged file, which the capturer
-// goes on from after a restart.
-func (c *Capturer) Done(txid uint64) error { return c.DoneKeeping(txid, txid+1) }
+// A Counted is a staged file this run counts: the replica holds the object
+// uploaded from it, of SHA-256 SHA256 and Size bytes. Kept says it has its
+// KeptName.
+type Counted struct {
+	TXID   uint64
+	SHA256 history.Digest
+	Size   int64
+	Kept   bool
+}
 
-// DoneKeeping is Done, but the staged files from TXID from on that Done
-// would remove take their KeptName instead: the caller reads them again,
-// and a start does not need them. A later call removes them. A kept name
-// that is taken already is never written over: the staged file keeps its
-// name, and OnError is told. Only the kept files this run made are ever
-// removed: a file at a kept name it did not make, such as another
-// branch's copy of the TXID put there by hand, stays.
-// Counted records that the staged files up to txid are uploaded and count
-// (in the history): they are no longer pending, nor count against
-// Options.Limit. They stay on the disk: Done or DoneKeeping removes them
-// once a version of the head names them.
-func (c *Capturer) Counted(txid uint64) {
+// mergeKeep is the default of Options.MergeKeep.
+const mergeKeep = 64 << 20
+
+// Count records that the staged file of f.TXID counts, the replica holding
+// the object uploaded from it: it is no longer pending, nor counts against
+// Options.Limit, and the maintenance of the staging folder runs (maintain).
+// Files count in TXID order.
+func (c *Capturer) Count(f Counted) error {
+	c.uploaded(f.TXID)
+	c.keptMu.Lock()
+	if n := len(c.inRun); n > 0 && c.inRun[n-1].TXID >= f.TXID {
+		c.keptMu.Unlock()
+		return fmt.Errorf("capture: the staged file of TXID %d counts after the one of TXID %d", f.TXID, c.inRun[n-1].TXID)
+	}
+	c.inRun = append(c.inRun, f)
+	return c.maintained(c.maintain())
+}
+
+// Named records that a confirmed version of the head names the TXIDs up to
+// named, and that the merged files it names hold those up to merged, and
+// runs the maintenance of the staging folder (maintain).
+func (c *Capturer) Named(named, merged uint64) error {
+	c.keptMu.Lock()
+	c.named, c.merged = max(c.named, named), max(c.merged, merged)
+	return c.maintained(c.maintain())
+}
+
+// maintained lets keptMu go, which is held, tells OnError what maintain
+// had to tell, and gives err.
+func (c *Capturer) maintained(err error) error {
+	tells := c.takeTells()
+	c.keptMu.Unlock()
+	for _, e := range tells {
+		c.report(e)
+	}
+	return err
+}
+
+// takeTells gives what maintain had to tell, and forgets it. keptMu is
+// held.
+func (c *Capturer) takeTells() []error {
+	t := c.tells
+	c.tells = nil
+	return t
+}
+
+// forget takes the files moved off the files this run counted.
+func (c *Capturer) forget(moved []Aside) {
+	gone := map[string]bool{}
+	for _, a := range moved {
+		gone[a.Name] = true
+	}
+	c.keptMu.Lock()
+	defer c.keptMu.Unlock()
+	c.inRun = slices.DeleteFunc(c.inRun, func(f Counted) bool {
+		name := FileName(f.TXID, f.TXID)
+		if f.Kept {
+			name = KeptName(name)
+		}
+		return gone[name]
+	})
+}
+
+// uploaded takes the staged files up to txid off the pending ones.
+func (c *Capturer) uploaded(txid uint64) {
 	c.sizeMu.Lock()
 	defer c.sizeMu.Unlock()
 	if txid > c.acked {
@@ -2986,72 +3067,94 @@ func (c *Capturer) Counted(txid uint64) {
 	}
 }
 
-func (c *Capturer) DoneKeeping(txid, from uint64) error {
+// maintain does to each file this run counted what the maintenance table
+// says (history.KeepIn), the only removes and renames of the staging folder
+// while staging runs. The file of Durable is the chain start, which a
+// restart goes on from. A file counted that no confirmed head names yet
+// stays as it is: the next start finds the object of the tail by it. One
+// that one names takes its KeptName while a merge reads it, and is removed
+// once none does: once the merged files a confirmed head names hold its
+// TXID, or past the newest Options.MergeKeep bytes of those they do not
+// hold yet. A kept name that is taken already is never written over: the
+// staged file keeps its name, and OnError is told once. Every other file
+// of the folder stays as it is, for the next start to decide: files not
+// counted, of other runs or replicas, and kept files this run did not
+// make. Neither a rename nor a remove is synced. keptMu is held.
+func (c *Capturer) maintain() error {
 	durable := c.Durable()
-	c.Counted(txid)
-	done := min(txid, durable-1)
-	keep := min(done, from-1)
-	entries, err := os.ReadDir(c.dir)
+	limit := c.opt.MergeKeep
+	if limit == 0 {
+		limit = mergeKeep
+	}
+	// The files a merge reads, the newest first.
+	from := len(c.inRun)
+	var bytes int64
+	for i := len(c.inRun) - 1; i >= 0; i-- {
+		f := c.inRun[i]
+		if f.TXID <= c.merged || bytes+f.Size > limit {
+			break
+		}
+		bytes += f.Size
+		from = i
+	}
+	var err error
+	n := 0
+	for i, f := range c.inRun {
+		if err == nil {
+			var gone bool
+			gone, err = c.maintainOne(&f, durable, i >= from)
+			if gone {
+				continue
+			}
+		}
+		c.inRun[n] = f
+		n++
+	}
+	clear(c.inRun[n:])
+	c.inRun = c.inRun[:n]
+	return err
+}
+
+// maintainOne does to the counted file f what the maintenance table says,
+// merge saying a merge reads it, and says whether it left the folder.
+func (c *Capturer) maintainOne(f *Counted, durable uint64, merge bool) (bool, error) {
+	name := filepath.Join(c.dir, FileName(f.TXID, f.TXID))
+	if f.Kept {
+		name = KeptName(name)
+	}
+	v, err := decideKeep(name, history.KeepIn{Start: f.TXID == durable, Counted: true, Kept: f.Kept,
+		Named: f.TXID <= c.named, Merge: merge, Ours: true})
 	if err != nil {
-		return err
+		return false, err
 	}
-	for _, e := range entries {
-		name := filepath.Join(c.dir, e.Name())
-		kept := strings.HasSuffix(name, keptSuffix)
-		_, max, ok := parseName(strings.TrimSuffix(e.Name(), keptSuffix))
-		// The maintenance table (design 6.3), on what today's protocol knows: a
-		// file up to done is uploaded and named by a confirmed head, a kept
-		// file counts only when this run made it, and the files after keep
-		// are those merges read again. The last file whose name is synced
-		// is the one a start goes on from.
-		in := history.KeepIn{
-			Start: ok && !kept && max == durable,
-			Kept:  kept,
-			Ours:  ok,
+	switch v {
+	case history.KeepRemove:
+		err = remove(name)
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			delete(c.taken, name)
 		}
-		if ok && max <= done && !c.unproven[name] {
-			in.Counted, in.Named, in.Merge = true, true, max > keep
-			if kept {
-				c.keptMu.Lock()
-				in.Counted = c.kept[name]
-				c.keptMu.Unlock()
-			}
-		}
-		verdict, err := decideKeep(name, in)
-		if err != nil {
-			return err
-		}
-		switch verdict {
-		case history.KeepStay:
-		case history.KeepRemove:
-			if err = remove(name); err == nil {
-				c.keptMu.Lock()
-				delete(c.kept, name)
-				delete(c.taken, name)
-				c.keptMu.Unlock()
-			}
-		case history.KeepRename:
-			err = keepName(name)
-			if errors.Is(err, fs.ErrExist) {
-				c.keptMu.Lock()
-				told := c.taken[name]
+	case history.KeepRename:
+		err = keepName(name)
+		switch {
+		case err == nil:
+			f.Kept = true
+			delete(c.taken, name)
+			return false, nil
+		case errors.Is(err, fs.ErrExist):
+			if !c.taken[name] {
 				c.taken[name] = true
-				c.keptMu.Unlock()
-				if !told {
-					c.report(fmt.Errorf("capture: %s stays as it is: %s is there, which this run did not make (%w)", name, KeptName(name), err))
-				}
-				err = nil
-			} else if err == nil {
-				c.keptMu.Lock()
-				c.kept[KeptName(name)] = true
-				c.keptMu.Unlock()
+				c.tells = append(c.tells, fmt.Errorf("capture: %s stays as it is: %s is there, which this run did not make (%w)", name, KeptName(name), err))
 			}
+			return false, nil
 		}
-		if err != nil {
-			return err
-		}
+	default:
+		return false, nil
 	}
-	return nil
+	if errors.Is(err, fs.ErrNotExist) {
+		// Removed or moved by another hand: nothing left to do to it.
+		return true, fmt.Errorf("capture: the staged file %s this run counted is gone: %w", name, err)
+	}
+	return err == nil, err
 }
 
 // Damaged stages again from at, where the replica goes on, once the staged
@@ -3127,6 +3230,7 @@ func (c *Capturer) damaged(at Point, why error) error {
 			aside = append(aside, Aside{Name: e.Name, Why: why})
 		}
 		m, err := moveAside(c.path, c.dir, "damaged", aside, c.opt.Now())
+		c.forget(m.Files)
 		var fse *fromSyncError
 		if errors.As(err, &fse) {
 			// Durable aside: the copy may take the name of the damaged

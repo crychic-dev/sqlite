@@ -94,9 +94,6 @@ type maintenance struct {
 	// wakeOnEnd says the work on the replica waits for the end to move:
 	// the next commit wakes it (wakeMaint).
 	wakeOnEnd bool
-	// reading is the first TXID of the staged files a merge into L1 reads,
-	// 0 when none does: they stay on disk (keepFrom). Set under busy.
-	reading uint64
 }
 
 type deletion struct {
@@ -429,12 +426,6 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 		if err != nil {
 			return history.File{}, err
 		}
-		if sums != nil {
-			defer r.held(context.WithoutCancel(ctx), func() error {
-				r.maint.reading = 0
-				return nil
-			})
-		}
 		for t := m.Min; t <= m.Max; t++ {
 			in := input{key: layout.Log(m.Lo + t - m.Min)}
 			if sum, ok := sums[t]; ok {
@@ -530,8 +521,10 @@ type input struct {
 
 // readStaged gives the SHA-256 of the level 0 files of m, a merge into L1,
 // that the merge reads from their staged files: those of this epoch whose
-// upload a confirmed version names, by the SHA-256 of their upload. They
-// stay on disk until the merge clears reading (keepFrom). nil for none.
+// upload a confirmed version names, by the SHA-256 of their upload. The
+// staging folder keeps them until a confirmed head names the merged file
+// that holds them, the newest 64 MiB of them (capture.Options.MergeKeep):
+// one it removed first is downloaded (fetch). nil for none.
 func (r *replicator) readStaged(ctx context.Context, m history.Merge, epoch uint64) (map[uint64]history.Digest, error) {
 	if m.Epoch != epoch {
 		return nil, nil
@@ -545,9 +538,6 @@ func (r *replicator) readStaged(ctx context.Context, m history.Merge, epoch uint
 				}
 				sums[t] = c.sum
 			}
-		}
-		if sums != nil {
-			r.maint.reading = m.Min
 		}
 		return nil
 	})
