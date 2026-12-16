@@ -562,6 +562,43 @@ func TestCrashBeforeDelete(t *testing.T) {
 	sameAs(t, m.cfg, m.name)
 }
 
+// The sweep of the log stops at the floor: a key at or below it that no
+// version names goes, a key after the end of the head stays, as the tail
+// does that the uploader put and no version names yet.
+func TestSweepLogStopsAtFloor(t *testing.T) {
+	m := newMaintained(t, testConfig(t))
+	for i := range 120 {
+		m.commit(i, 20*time.Second)
+	}
+	if err := m.r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.r = newReplica(t, m.name, m.cfg)
+	v := meta(t, m.cfg)
+	if v.Head.Floor == 0 {
+		t.Fatal("the floor is 0")
+	}
+	c, path, err := m.cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := history.Layout{Path: path, Replica: v.Head.Replica}
+	below, after := l.Log(v.Head.Floor), l.Log(v.Head.End.Seq+100)
+	for _, k := range []string{below, after} {
+		if _, err := c.PutObject(context.Background(), k, bytes.NewReader([]byte("x")), 1, s3.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.clock.Add(11 * time.Minute)
+	m.maintain()
+	if _, err := c.Head(context.Background(), below); !errors.Is(err, s3.ErrNotFound) {
+		t.Fatalf("the key at the floor is there after the sweep: %v", err)
+	}
+	if _, err := c.Head(context.Background(), after); err != nil {
+		t.Fatalf("the key after the end: %v", err)
+	}
+}
+
 // A PUT of a level 0 file held back lands after its key was merged, taken
 // off the lists and deleted: the key is never named again, and the sweep
 // of the next process deletes it.
