@@ -1186,6 +1186,12 @@ var closeWindow func()
 // afterFill, when set by a test, runs once fill copied, as a crash there.
 var afterFill func() error
 
+// SetAfterFill has f run once a fill copied the restore into the database,
+// under the write lock of the driver, before the start pins it: an error
+// of f fails the start as a crash there would. It is for the tests of
+// package replica. nil turns it off.
+func SetAfterFill(f func() error) { afterFill = f }
+
 // fillWindow, when set by a test, runs once fill found the database empty
 // and before it copies.
 var fillWindow func()

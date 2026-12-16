@@ -703,11 +703,15 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 			return fail(err)
 		}
 	}
-	// The database went on from the end of the head, or a fill copied it
-	// in, unless capture made a full copy of it instead: the local point
-	// of a fork. A full copy moves it once it counts.
-	if (r.startMode == headcas.Resume || r.startMode == headcas.Fill) && r.c.FullCopies() == 0 {
-		r.com.HeldAt(r.last.TXID)
+	// A fill copied the end of the head in, or the database went on from
+	// it unless capture made a full copy of it instead: the local point of
+	// a fork, in the state file before anything is uploaded. A full copy
+	// after a fill, for a commit of another process, follows a database
+	// that held the end. A full copy moves it once it counts.
+	if r.startMode == headcas.Fill || r.startMode == headcas.Resume && r.c.FullCopies() == 0 {
+		if err := r.com.HeldAtStart(r.last.TXID); err != nil {
+			return fail(err)
+		}
 	}
 	// sqlite.Stats reports Status while the file is attached.
 	if err := replhook.SetStats(r.name, r.stats); err != nil {

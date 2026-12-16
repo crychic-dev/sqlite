@@ -108,6 +108,15 @@ func (c *Committer) HeldAt(txid uint64) {
 	c.endMu.Unlock()
 }
 
+// HeldAtStart is HeldAt for what a start found, before the commit path
+// runs: the state file records it at once, so that a takeover before the
+// next write of the head does not leave the disk with no local point. The
+// objects counted after it are recorded with the writes of the head.
+func (c *Committer) HeldAtStart(txid uint64) error {
+	c.HeldAt(txid)
+	return SaveState(c.cfg.StateFile, c.st)
+}
+
 // Epoch is the epoch of the versions this writer writes.
 func (c *Committer) Epoch() uint64 { return c.epoch }
 
