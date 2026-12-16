@@ -39,10 +39,18 @@ import (
 // remove it, clone their disk, and have twins write the head under them.
 // Their requests are held and land later, or land and lose their answer.
 // After each step the store and the restores are checked against the
-// guarantees (design 3): every version of the head the store took follows
-// the one before (I1, R1, I5), what the head names is there (I3), every
-// start mark restores (I6), a Sync that returned nil restores (I2), and a
-// restore gives a state some machine staged, the same each time (I4, I1).
+// guarantees that show from outside: every version of the head the store
+// took was written over the one before and follows it, its lists taking in
+// a prefix of the log after its end and restoring from each snapshot (I1,
+// I3, I9). The log above the floor is a chain with no gap, and the objects
+// after the end of the head are bounded (I2, I14). What the head names is
+// there (I7), a key is deleted only the grace after a version took it off
+// the lists (I6), every start mark restores (I10), a Sync that returned
+// nil restores (I5), a restore gives a state some machine staged, the same
+// each time (I1, I8), and at the end the replica restores to the database
+// of the machine that writes it (I12). The others are about the code and
+// not what it leaves (I4, I11, I13, I15, I17), or about the staging folder
+// of each disk (I16), and have tests of their own.
 //
 // The normal run takes a few seeds. REPLICA_MODEL_SEEDS runs that many
 // seeds of longer runs, from the clock, as the weekly workflow does, and
@@ -415,7 +423,7 @@ func (m *model) write(mc *machine) {
 }
 
 // sync syncs mc: nil only while replication goes on, and then the state of
-// the database restores at the TXID staged (I2).
+// the database restores at the TXID staged (I5).
 func (m *model) sync(mc *machine) {
 	inc := mc.live
 	stopped := inc.r.stopped.Load() != nil
@@ -770,7 +778,7 @@ func (m *model) checkStore() {
 				t.Fatalf("version %d of the head written over %q, not over the version before (R1)", i, v.IfMatch)
 			}
 			if err := history.CheckNext(m.prev, meta, m.rules(meta, v.Time)); err != nil {
-				t.Fatalf("version %d of the head after the one before (I1, I5): %v\nbefore: %+v\nafter: %+v", i, err, m.prev.Head, meta.Head)
+				t.Fatalf("version %d of the head after the one before (I1, I3, I9): %v\nbefore: %+v\nafter: %+v", i, err, m.prev.Head, meta.Head)
 			}
 			for _, k := range modelNamedFiles(m.prev) {
 				if !slices.Contains(modelNamedFiles(meta), k) {
@@ -780,14 +788,15 @@ func (m *model) checkStore() {
 		}
 		m.prev = meta
 	}
-	// I3: what the head names is there.
+	// I7: what the head names is there.
 	now := meta(t, m.cfg)
 	for k := range named(t, m.cfg, now) {
 		if _, _, ok := m.mem.Object(k); !ok {
-			t.Fatalf("%s, which the head names, is not in the store (I3)", k)
+			t.Fatalf("%s, which the head names, is not in the store (I7)", k)
 		}
 	}
-	// I6: each start mark after the oldest snapshot restores.
+	m.checkLog(now)
+	// I10: each start mark after the oldest snapshot restores.
 	oldest := uint64(0)
 	for _, f := range now.Files() {
 		if f.Level == history.Snapshot && (oldest == 0 || f.Max < oldest) {
@@ -797,28 +806,150 @@ func (m *model) checkStore() {
 	for _, k := range now.Head.Marks {
 		if k.Start != (history.Span{}) && k.TXID >= oldest {
 			if _, err := now.Plan(k.TXID); err != nil {
-				t.Fatalf("the start mark at TXID %d does not restore (I6): %v", k.TXID, err)
+				t.Fatalf("the start mark at TXID %d does not restore (I10): %v", k.TXID, err)
 			}
 		}
 	}
 }
 
-// metaOf is version i of the head, raw, with its manifest.
-func (m *model) metaOf(i int, raw []byte) history.Meta {
+// checkLog checks the log of the replica the head names (I2, I7, I14):
+// above the floor its objects are there one a sequence number, with none
+// after the first one missing, and each goes on from the one before: a
+// data object holds the next TXID, applies to the state before it (a full
+// one to any), and was staged no earlier, and a fence follows the state
+// before it, in an epoch no lower. The objects after the end the head
+// names are no more than a writer counts before it writes the head, with
+// the fences of the takeovers that take them in.
+func (m *model) checkLog(now history.Meta) {
+	t := m.t
+	t.Helper()
+	h := now.Head
+	l := history.Layout{Path: m.path, Replica: h.Replica}
+	last := h.Floor
+	for _, k := range m.mem.Keys() {
+		if !strings.HasPrefix(k, l.Logs()) {
+			continue
+		}
+		key, err := l.Parse(k)
+		if err != nil {
+			t.Fatalf("%s, under the log: %v", k, err)
+		}
+		last = max(last, key.Seq)
+	}
+	var (
+		known bool
+		txid  uint64
+		state lsr.State
+		at    int64
+		epoch uint64
+	)
+	for seq := h.Floor + 1; seq <= last; seq++ {
+		body, _, ok := m.mem.Object(l.Log(seq))
+		if !ok {
+			t.Fatalf("the log object at %d is missing, and the one at %d is there (I2)", seq, last)
+		}
+		if f, err := lsr.DecodeFence(body); err == nil {
+			if known && (f.TXID != txid || f.State != state || f.Epoch < epoch) {
+				t.Fatalf("the fence at %d follows TXID %d %v of epoch %d, after TXID %d %v of epoch %d (I2)", seq, f.TXID, f.State, f.Epoch, txid, state, epoch)
+			}
+			known, txid, state, epoch = true, f.TXID, f.State, f.Epoch
+			continue
+		}
+		hdr, post, err := lsr.ReadEnds(bytes.NewReader(body), int64(len(body)))
+		if err != nil {
+			t.Fatalf("the log object at %d: %v", seq, err)
+		}
+		if known && (hdr.MinTXID != txid+1 || !hdr.Full && hdr.Pre != state || hdr.Time < at) {
+			t.Fatalf("the log object at %d holds TXID %d from %v at %d, after TXID %d %v at %d (I2)", seq, hdr.MinTXID, hdr.Pre, hdr.Time, txid, state, at)
+		}
+		known, txid, state, at = true, hdr.MaxTXID, post, hdr.Time
+	}
+	if n := last - max(h.End.Seq, h.Floor); n > uint64(tailCap+64) {
+		t.Fatalf("%d log objects after the end of the head, at %d (I14)", n, h.End.Seq)
+	}
+}
+
+// checkDelete checks a delete of key, a process of the model sends it,
+// against the versions of the head the store took (I6): a log object is
+// deleted once the floor of a version passed it, and any other key once
+// a version no longer named it, the grace after that version, and never
+// while the head names it. A key no version named, an orphan, is not
+// checked. It runs on the goroutines of the replicator: what it finds is
+// a bug the next step reports.
+func (m *model) checkDelete(key string) {
+	grace := defaultSchedule(m.cfg.Retention).grace
+	now := m.clock.Now()
+	var off time.Time // when the version that took key off was written
+	named, live := false, false
+	for i, v := range m.mem.Versions(m.path + "/head") {
+		h, err := history.DecodeHead(v.Body)
+		if err != nil {
+			m.bug(fmt.Errorf("version %d of the head: %w", i, err))
+			return
+		}
+		l := history.Layout{Path: m.path, Replica: h.Replica}
+		k, err := l.Parse(key)
+		if err != nil {
+			live = false // of another replica
+			continue
+		}
+		if k.Kind == history.KeyLog {
+			live = k.Seq > h.Floor
+		} else {
+			meta, err := m.metaAt(i, v.Body)
+			if err != nil {
+				m.bug(err)
+				return
+			}
+			live = slices.Contains(modelNamedFiles(meta), k)
+		}
+		switch {
+		case live:
+			named, off = true, time.Time{}
+		case (named || k.Kind == history.KeyLog) && off.IsZero():
+			named, off = true, v.Time
+		}
+	}
+	switch {
+	case live:
+		m.bug(fmt.Errorf("%s deleted while the head names it (I6)", key))
+	case named && now.Before(off.Add(grace)):
+		m.bug(fmt.Errorf("%s deleted at %v, %v after a version took it off the lists, before the grace of %v (I6)", key, now, now.Sub(off), grace))
+	}
+}
+
+// metaAt is version i of the head, raw, with its manifest, or an error.
+func (m *model) metaAt(i int, raw []byte) (history.Meta, error) {
 	h, err := history.DecodeHead(raw)
 	if err != nil {
-		m.t.Fatalf("version %d of the head: %v", i, err)
+		return history.Meta{}, fmt.Errorf("version %d of the head: %w", i, err)
 	}
 	meta := history.Meta{Head: h}
 	if r := h.Manifest; r != nil {
 		l := history.Layout{Path: m.path, Replica: h.Replica}
 		vs := m.mem.Versions(l.Manifest(r.Epoch, r.N))
 		if len(vs) == 0 {
-			m.t.Fatalf("version %d of the head names the manifest %s, never written", i, l.Manifest(r.Epoch, r.N))
+			return meta, fmt.Errorf("version %d of the head names the manifest %s, never written", i, l.Manifest(r.Epoch, r.N))
 		}
 		if meta.Manifest, err = history.DecodeManifest(vs[0].Body, r.SHA256); err != nil {
-			m.t.Fatalf("version %d of the head: %v", i, err)
+			return meta, fmt.Errorf("version %d of the head: %w", i, err)
 		}
+	}
+	return meta, nil
+}
+
+// bug notes err, which noteAll reports.
+func (m *model) bug(err error) {
+	m.mu.Lock()
+	m.bugs = append(m.bugs, err)
+	m.mu.Unlock()
+}
+
+// metaOf is version i of the head, raw, with its manifest.
+func (m *model) metaOf(i int, raw []byte) history.Meta {
+	meta, err := m.metaAt(i, raw)
+	if err != nil {
+		m.t.Fatal(err)
 	}
 	return meta
 }
@@ -901,7 +1032,7 @@ func (m *model) checkRestores() {
 // restoreAt restores the state at txid, the latest for 0, and gives it:
 // false when the replica no longer restores to that TXID (a merged file
 // holds it, or it is before the oldest snapshot). A state is one a
-// machine staged (I4), and the same each time (I1).
+// machine staged (I8), and the same each time (I1).
 func (m *model) restoreAt(txid uint64) (string, bool) {
 	t := m.t
 	t.Helper()
@@ -916,7 +1047,7 @@ func (m *model) restoreAt(txid uint64) (string, bool) {
 		return "", false
 	}
 	if err != nil {
-		t.Fatalf("restore at TXID %d (I4, I5): %v", txid, err)
+		t.Fatalf("restore at TXID %d (I8, I5): %v", txid, err)
 	}
 	got := dump(t, out)
 	os.Remove(out)
@@ -926,7 +1057,7 @@ func (m *model) restoreAt(txid uint64) (string, bool) {
 	}
 	m.seen[key] = got
 	if ds := m.staged[key]; len(ds) > 0 && !ds[got] {
-		t.Fatalf("TXID %d restores a state no machine staged there (I4):\n%s", p.TXID, got)
+		t.Fatalf("TXID %d restores a state no machine staged there (I8):\n%s", p.TXID, got)
 	}
 	return got, true
 }
@@ -1087,6 +1218,7 @@ func (a *modelAPI) Delete(ctx context.Context, key string) error {
 	if a.isDead() {
 		return noAnswer("DELETE", key)
 	}
+	a.m.checkDelete(key)
 	return a.mem.Delete(ctx, key)
 }
 

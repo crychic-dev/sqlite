@@ -61,6 +61,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -270,6 +271,8 @@ type replicator struct {
 	dropFill   bool            // the mark of a copy into the database is done with once start succeeds
 	verdict    startVerdict    // what the start does with the database and its staging folder
 	newReplica *headcas.NewReplica
+	// startMode is how the start went on (headcas.Started.Mode).
+	startMode headcas.Mode
 
 	// asideAtStart is the folder a takeover moved staged files into before
 	// its head one, for the error of a start that fails after it.
@@ -514,7 +517,7 @@ func startOutcome(ctx context.Context, db *sql.DB, store Store, opts []Option, n
 	if n, err := links(name, file); err != nil {
 		return nil, err
 	} else if n > 1 {
-		return nil, fmt.Errorf("replica: %s has %d names (hard links): a replicated database has one, remove the others", name, n)
+		return nil, twoNames(name, file, n)
 	}
 	running.Lock()
 	for _, n := range running.dbs {
@@ -679,9 +682,10 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 	switch {
 	case errors.Is(err, replhook.ErrWritten):
 		return errWrittenBefore(r.name)
-	case errors.Is(err, capture.ErrNotEmpty):
-		// Written to while the replica was restored for it.
-		return fmt.Errorf("replica: another program wrote to %s while %s was restored into it: nothing was copied over it. Stop that program, and start again: %w", r.name, r.store.URL, err)
+	case errors.Is(err, capture.ErrNotEmpty), errors.Is(err, capture.ErrChanged):
+		// Written to, or checkpointed, while the replica was restored for
+		// it.
+		return fmt.Errorf("replica: %s changed while %s was restored for it (a program wrote to it, or checkpointed it): the restore was not copied over it. To have the database of the replica, stop the programs that open %s, move it with its -wal and -shm aside, and start again. Started again as it is, a database that holds data becomes the newest state of the replica, as a full copy: %w", r.name, r.store.URL, r.name, err)
 	case errors.As(err, &pse):
 		return pageSizeError(r.name, pse.Fill, pse.Database)
 	case err != nil:
@@ -698,6 +702,12 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 		if err := capture.DropFill(r.name); err != nil {
 			return fail(err)
 		}
+	}
+	// The database went on from the end of the head, or a fill copied it
+	// in, unless capture made a full copy of it instead: the local point
+	// of a fork. A full copy moves it once it counts.
+	if (r.startMode == headcas.Resume || r.startMode == headcas.Fill) && r.c.FullCopies() == 0 {
+		r.com.HeldAt(r.last.TXID)
 	}
 	// sqlite.Stats reports Status while the file is attached.
 	if err := replhook.SetStats(r.name, r.stats); err != nil {
@@ -1422,4 +1432,32 @@ func lossOf(l capture.Loss) Loss {
 		return MaybeLost
 	}
 	return NotLost
+}
+
+// twoNames is the error of Start on the database name, whose file fi has n
+// names (hard links): it lists the other names in the folder of name. A
+// Restore killed after it linked the database to its name leaves the file
+// of the restore under its temporary name there.
+func twoNames(name string, fi os.FileInfo, n uint64) error {
+	var others []string
+	dir := filepath.Dir(name)
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			p := filepath.Join(dir, e.Name())
+			if p == name || !e.Type().IsRegular() {
+				continue
+			}
+			if o, err := os.Lstat(p); err == nil && os.SameFile(o, fi) {
+				others = append(others, p)
+			}
+		}
+	}
+	where := "in other folders"
+	if len(others) > 0 {
+		where = strings.Join(others, ", ")
+		if len(others) < int(n)-1 {
+			where += ", and others in other folders"
+		}
+	}
+	return fmt.Errorf("replica: %s has %d names (hard links): a replicated database has one. Remove the others: %s (a Restore killed as it put the database in place leaves the file of the restore under a name ending in .restoring)", name, n, where)
 }

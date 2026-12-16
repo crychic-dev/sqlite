@@ -26,6 +26,7 @@ import (
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/replhook"
+	"github.com/liustack/sqlite/internal/vfs"
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -132,6 +133,9 @@ type procStatus struct {
 //	start URL           Start, SyncInterval 20ms, credentials from the environment
 //	start-trap URL      Start, with credentials that fail the proc when read
 //	start-hang URL      Start that answers "ok restoring" once it restored the replica, and hangs
+//	start-kill-copy URL Start that kills the proc as it copies the restored replica into the database
+//	start-kill-page1 URL Start that kills the proc once it copied, as it stages page 1
+//	start-kill-first URL Start of a new replica that kills the proc once its head is made, before its first file is in the staging folder
 //	exec SQL            Exec
 //	query SQL           the one value a query gives
 //	sync MS             Sync, with a timeout: "ok TXID"
@@ -142,6 +146,7 @@ type procStatus struct {
 func procHelper() int {
 	ctx := context.Background()
 	var db *sql.DB
+	var opened string // the name of db
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
 		command, arg, _ := strings.Cut(in.Text(), " ")
@@ -150,7 +155,8 @@ func procHelper() int {
 		switch command {
 		case "open":
 			db, err = sqlite.Open(arg)
-		case "start", "start-trap", "start-hang":
+			opened = arg
+		case "start", "start-trap", "start-hang", "start-kill-copy", "start-kill-page1", "start-kill-first":
 			store := Store{URL: arg, AllowHTTP: true}
 			// A new machine, whose empty database takes the replica over.
 			opts := []Option{SyncInterval(20 * time.Millisecond), RestoreIfEmpty()}
@@ -165,6 +171,12 @@ func procHelper() int {
 						time.Sleep(time.Hour)
 					}
 				})
+			case "start-kill-copy":
+				opts = append(opts, func(o *options) { o.restoredHook = func() { killAsItCopies(opened) } })
+			case "start-kill-page1":
+				opts = append(opts, func(o *options) { o.restoredHook = killAsItStages })
+			case "start-kill-first":
+				killAsItPlacesFirst()
 			}
 			err = Start(ctx, db, store, opts...)
 		case "exec":
@@ -1141,4 +1153,55 @@ func TestFollowerClosesLast(t *testing.T) {
 	if n := count(t, cfg, "t"); n != 1 {
 		t.Fatalf("%d rows in the replica", n)
 	}
+}
+
+// killAsItCopies kills the process at the 20th write to the WAL of the
+// database name from now on: as Start copies the replica it restored into
+// the database, before the copy commits.
+func killAsItCopies(name string) {
+	var writes atomic.Int32
+	vfs.SetFault(func(path string, op vfs.Op) int {
+		if op == vfs.OpWrite && strings.HasSuffix(path, filepath.Base(name)+"-wal") && writes.Add(1) == 20 {
+			p, err := os.FindProcess(os.Getpid())
+			if err == nil {
+				err = p.Kill()
+			}
+			panic(fmt.Sprintf("the proc did not die: %v", err))
+		}
+		return vfs.OK
+	})
+}
+
+// killAsItStages kills the process as it makes the next staged file: once
+// Start copied the replica it restored into the database, the file of its
+// page 1.
+func killAsItStages() {
+	capture.SetTrace(func(c capture.Change) {
+		if c.Kind == capture.ChangeCreate {
+			p, err := os.FindProcess(os.Getpid())
+			if err == nil {
+				err = p.Kill()
+			}
+			panic(fmt.Sprintf("the proc did not die: %v", err))
+		}
+	})
+}
+
+// killAsItPlacesFirst kills the process as a start of a new replica syncs
+// the staging folder, its head made, before its first file, in the
+// folder of a new replica, takes its name there.
+func killAsItPlacesFirst() {
+	capture.SetTrace(func(c capture.Change) {
+		if c.Kind != capture.ChangeDirSync || filepath.Base(c.Path) != "stage" {
+			return
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(c.Path), "new", capture.FileName(1, 1))); err != nil {
+			return
+		}
+		p, err := os.FindProcess(os.Getpid())
+		if err == nil {
+			err = p.Kill()
+		}
+		panic(fmt.Sprintf("the proc did not die: %v", err))
+	})
 }

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
@@ -372,4 +373,276 @@ func TestRestoreFileRefusesTakeOver(t *testing.T) {
 	if got := keys(t, cfg); !slices.Equal(got, before) {
 		t.Fatalf("wrote %v, before %v", got, before)
 	}
+}
+
+// Restore with TakeOver on a new machine while the machine that writes
+// the replica uploads: an object it makes after the
+// tail Restore read is adopted at the fence, and Restore goes on, with it
+// in the state it restores. A head the writer moves on as the head one is
+// sent starts the takeover over from the head. Neither touches the path of
+// the database before the head two: it stays empty until Restore puts the
+// restored database there.
+func TestRestoreTakeOverAdopts(t *testing.T) {
+	for _, moves := range []bool{false, true} {
+		t.Run(fmt.Sprintf("head moves %v", moves), func(t *testing.T) {
+			ctx := context.Background()
+			cfg, cnt := countingStore(t, testConfig(t))
+			name := filepath.Join(t.TempDir(), "app.db")
+			setUp(t, name, "INSERT INTO t VALUES (1)")
+			a := newReplica(t, name, cfg)
+			run(t, a.db, "INSERT INTO t VALUES (2)")
+			syncNow(t, a)
+
+			other := filepath.Join(t.TempDir(), "app.db")
+			var heads atomic.Int32
+			var touched atomic.Value // a file at other before the head two
+			hook := func(key string) {
+				if !strings.HasSuffix(key, "/head") {
+					return
+				}
+				n := heads.Add(1)
+				if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+					touched.Store(fmt.Sprintf("head write %d: %v", n, err))
+				}
+				switch {
+				case moves && n == 1:
+					// Before the head one: the writer writes a version of
+					// the head (412 to the head one), and uploads after it.
+					run(t, a.db, "INSERT INTO t VALUES (3)")
+					syncNow(t, a)
+					if err := a.held(ctx, func() error { return a.writeHead(ctx) }); err != nil {
+						t.Error(err)
+					}
+					run(t, a.db, "INSERT INTO t VALUES (4)")
+					syncNow(t, a)
+				case moves && n == 3, !moves && n == 1:
+					// The head one of the takeover that lands: the writer
+					// uploads once more after the tail Restore read.
+					run(t, a.db, "INSERT INTO t VALUES (5)")
+					syncNow(t, a)
+				}
+			}
+			cnt.put.Store(&hook)
+			p, err := Restore(ctx, other, cfg.store(), TakeOver())
+			cnt.put.Store(nil)
+			if err != nil {
+				t.Fatalf("Restore with TakeOver: %v", err)
+			}
+			if v := touched.Load(); v != nil {
+				t.Fatalf("a file at the path before the head two: %v", v)
+			}
+			if want := int32(4); moves && heads.Load() != want {
+				t.Fatalf("%d writes of the head, want %d: the head one, the writer's, the head one again, the head two", heads.Load(), want)
+			}
+			last := a.Status().Uploaded
+			if p.TXID != last {
+				t.Fatalf("Restore restored TXID %d, the writer uploaded to %d", p.TXID, last)
+			}
+			if got, want := dump(t, other), dump(t, name); got != want {
+				t.Fatalf("Restore put\n%s\nthe writer holds\n%s", got, want)
+			}
+			run(t, a.db, "INSERT INTO t VALUES (6)")
+			if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+				t.Fatalf("Sync of the machine taken over: %v, want ErrTakenOver", err)
+			}
+			b := newReplica(t, other, cfg)
+			run(t, b.db, "INSERT INTO t VALUES (7)")
+			syncNow(t, b)
+			if s := b.Status(); s.FullCopies != 0 || s.Restores != 0 {
+				t.Fatalf("Start after Restore: %d full copies, %d restores, want none", s.FullCopies, s.Restores)
+			}
+			sameAs(t, cfg, other)
+		})
+	}
+}
+
+// Restore with TakeOver on a new machine, killed on its way:
+// before the head two, before the database is in place, and once the
+// database has its name and the restore its temporary one still. Each
+// time the writer before is fenced, and what is run next goes on with no
+// person: Restore again with no TakeOver, or Start, which on the empty
+// database a program made meanwhile wants RestoreIfEmpty, and on a
+// database of two names says to remove the temporary one.
+func TestRestoreTakeOverCrashes(t *testing.T) {
+	for _, at := range []string{"head two", "in place", "temporary name"} {
+		t.Run(at, func(t *testing.T) {
+			ctx := context.Background()
+			cfg, cnt := countingStore(t, testConfig(t))
+			name := filepath.Join(t.TempDir(), "app.db")
+			setUp(t, name, "INSERT INTO t VALUES (1)")
+			a := newReplica(t, name, cfg)
+			run(t, a.db, "INSERT INTO t VALUES (2)")
+			syncNow(t, a)
+			want := dump(t, name)
+
+			other := filepath.Join(t.TempDir(), "app.db")
+			var temp string // the second name a kill leaves
+			opts := []RestoreOption{TakeOver()}
+			switch at {
+			case "head two":
+				// The store is down once the fence is in: the head two
+				// is not written.
+				hook := func(key string) {
+					if strings.Contains(key, "/log/") {
+						cnt.down.Store(1)
+					}
+				}
+				cnt.put.Store(&hook)
+			case "in place":
+				// The store is down once the head two is in: the restore
+				// that follows fails.
+				var heads atomic.Int32
+				hook := func(key string) {
+					if strings.HasSuffix(key, "/head") && heads.Add(1) == 2 {
+						cnt.down.Store(1)
+					}
+				}
+				cnt.put.Store(&hook)
+			case "temporary name":
+				// Killed once the database has its name: the file of the
+				// restore keeps its temporary name too.
+				opts = append(opts, func(o *restoreOptions) {
+					o.placing = func(step string) {
+						if step != "linked" {
+							return
+						}
+						made, err := filepath.Glob(other + ".*.restoring")
+						if err != nil || len(made) != 1 {
+							t.Fatalf("the file of the restore: %v %v", made, err)
+						}
+						temp = other + ".0123456789abcdef.restoring"
+						if err := os.Link(made[0], temp); err != nil {
+							t.Fatal(err)
+						}
+					}
+				})
+			}
+			_, err := Restore(ctx, other, cfg.store(), opts...)
+			cnt.put.Store(nil)
+			cnt.down.Store(0)
+			var se *StartError
+			switch {
+			case at == "temporary name":
+				if err != nil {
+					t.Fatalf("Restore: %v", err)
+				}
+			case !errors.As(err, &se) || se.Fenced != HeadWritten:
+				t.Fatalf("Restore killed before %s: %v, want a StartError, head written", at, err)
+			}
+			run(t, a.db, "INSERT INTO t VALUES (3)")
+			if err := a.Sync(ctx); !errors.Is(err, ErrTakenOver) {
+				t.Fatalf("Sync of the machine taken over: %v, want ErrTakenOver", err)
+			}
+
+			switch at {
+			case "head two":
+				if h := head(t, cfg); !h.Runs[len(h.Runs)-1].Open() {
+					t.Fatal("the head two was written")
+				}
+				if _, err := Restore(ctx, other, cfg.store()); err != nil {
+					t.Fatalf("Restore again: %v", err)
+				}
+			case "in place":
+				if h := head(t, cfg); h.Runs[len(h.Runs)-1].Open() {
+					t.Fatal("the head two was not written")
+				}
+				db := openApp(t, other)
+				if err := Start(ctx, db, cfg.store(), cfg.options()...); !errors.Is(err, ErrNeedsRestore) {
+					t.Fatalf("Start on the empty database a program made: %v, want ErrNeedsRestore", err)
+				}
+				r := startOn(t, db, cfg, RestoreIfEmpty())
+				if s := r.Status(); s.Restores != 1 || s.FullCopies != 0 {
+					t.Fatalf("Start with RestoreIfEmpty: %d restores, %d full copies, want a fill", s.Restores, s.FullCopies)
+				}
+				if got := dump(t, other); got != want {
+					t.Fatalf("filled\n%s\nwant\n%s", got, want)
+				}
+				run(t, db, "INSERT INTO t VALUES (4)")
+				syncNow(t, &testReplica{r, db})
+				sameAs(t, cfg, other)
+				return
+			case "temporary name":
+				db := openApp(t, other)
+				err := Start(ctx, db, cfg.store(), cfg.options()...)
+				if err == nil || !strings.Contains(err.Error(), filepath.Base(temp)) {
+					t.Fatalf("Start of a database of two names: %v, want an error that names %s", err, temp)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(temp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := dump(t, other); got != want {
+				t.Fatalf("restored\n%s\nwant\n%s", got, want)
+			}
+			b := newReplica(t, other, cfg)
+			run(t, b.db, "INSERT INTO t VALUES (4)")
+			syncNow(t, b)
+			if s := b.Status(); s.FullCopies != 0 || s.Restores != 0 {
+				t.Fatalf("Start after Restore: %d full copies, %d restores, want none", s.FullCopies, s.Restores)
+			}
+			sameAs(t, cfg, other)
+		})
+	}
+}
+
+// Restore of the latest state on a new disk leaves the object of its end
+// in the staging folder: the next Start goes on from it. A migration run
+// before that Start, which leaves its commits in the WAL, is then staged
+// as the next TXID, not as a full copy.
+func TestRestoreWritesChainStart(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (1)")
+	a := newReplica(t, name, cfg)
+	run(t, a.db, "INSERT INTO t VALUES (2)")
+	syncNow(t, a)
+	end := a.Status().Uploaded
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	other := filepath.Join(t.TempDir(), "app.db")
+	if p, err := Restore(ctx, other, cfg.store(), TakeOver()); err != nil || p.TXID != end {
+		t.Fatalf("Restore: %+v %v, want TXID %d", p, err, end)
+	}
+	if _, err := os.Stat(filepath.Join(stageDir(other), capture.FileName(end, end))); err != nil {
+		t.Fatalf("the staged file of the end after Restore: %v", err)
+	}
+	// The migration leaves the WAL as it is when it closes.
+	raw, err := csqlite.Open(other, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.NoCheckpointOnClose(); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"CREATE TABLE m(x)", "INSERT INTO t VALUES (3)"} {
+		if err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	raw.Close()
+	if _, err := os.Stat(other + "-wal"); err != nil {
+		t.Fatalf("the WAL of the migration: %v", err)
+	}
+
+	var got events
+	b := newReplica(t, other, cfg.with(OnEvent(got.add)))
+	if s := b.Status(); s.Restores != 0 || s.FullCopies != 0 {
+		t.Fatalf("Start after Restore and the migration: %d restores, %d full copies, want none: events %s", s.Restores, s.FullCopies, got.String())
+	}
+	syncNow(t, b)
+	if s := b.Status().Uploaded; s != end+1 {
+		t.Fatalf("uploaded to TXID %d, want the migration at %d", s, end+1)
+	}
+	run(t, b.db, "INSERT INTO t VALUES (4)")
+	syncNow(t, b)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, other)
 }

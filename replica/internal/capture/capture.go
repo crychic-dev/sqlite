@@ -74,7 +74,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -193,7 +192,26 @@ type Local struct {
 	// The files moved are no longer entries of the start. Moved says what
 	// moved, also when it fails half way.
 	MoveAside func(files []Aside) (Moved, error)
+	// New is the file of TXID 1 of a new replica that a start left in
+	// NewDir, read whole and checked, when its head was made and it did not
+	// take its name in the staging folder: the name it takes there is in
+	// File.Name. Plan.New says what becomes of it.
+	New *Entry
 }
+
+// What becomes of Local.New and the other files of NewDir (Plan.New).
+type NewFate int
+
+const (
+	// NewAside moves them into a folder aside, never removed.
+	NewAside NewFate = iota
+	// NewStage puts Local.New into the staging folder, never over a file,
+	// and the other files aside.
+	NewStage
+	// NewDrop removes Local.New, whose bytes the staging folder holds at
+	// its name, and moves the other files aside.
+	NewDrop
+)
 
 // How a Plan goes on.
 type How int
@@ -218,7 +236,9 @@ const (
 	// Plan.At, whose page 1 is Plan.Page1. Before the copy, Open writes a
 	// mark with that state and Page1 (WriteFill), which the caller drops
 	// once Open returned: after a crash, the next Open finds it
-	// (it then stages a full copy). It then goes on as At does.
+	// (it then stages a full copy). It then goes on as At does, but for a
+	// database another process committed to once the copy committed: it
+	// stages a full copy of it (errCommittedAfterFill).
 	Fill
 	// FromSnapshot goes on from the snapshot Local.Snapshot staged.
 	FromSnapshot
@@ -254,11 +274,22 @@ type Plan struct {
 	// from the start, in TXID order: the chain start, when it is the end of
 	// the replica, or the first file of a new replica.
 	Counted []Counted
+	// New says what becomes of Local.New and the other files of NewDir,
+	// NewWhy why they go aside.
+	New    NewFate
+	NewWhy string
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
 // as it copies Plan.Fill into it.
 var ErrNotEmpty = errors.New("capture: the database is not empty")
+
+// ErrChanged is the error of Open when the end of the WAL is no longer the
+// one the start pinned as it copies Plan.Fill into the database: a commit
+// came since (one that leaves the database empty too, such as PRAGMA
+// user_version), or a checkpoint started the WAL over. The copy would
+// write over what came.
+var ErrChanged = errors.New("capture: the database changed since the start read it")
 
 // PageSizeError is the error of Open when Plan.Fill has pages of another
 // size than the database, which is empty: a database in WAL mode cannot
@@ -274,6 +305,10 @@ func (e *PageSizeError) Error() string {
 
 // ErrNotAt is the error of Open when the database is not at Plan.At.
 var ErrNotAt = errors.New("capture: the database is not at the state given")
+
+// errCommittedAfterFill is the reason of the full copy of a fill another
+// process committed after.
+var errCommittedAfterFill = errors.New("another process committed to the database once the restore was copied in")
 
 // ErrFullCopy is under the error reported for a full copy of the database
 // staged because the WAL went on in a way the capturer could not follow, or
@@ -458,10 +493,17 @@ type Capturer struct {
 	hasher  *lsr.Hasher
 	// entries are the files of the staging folder as Open found them.
 	entries []Entry
+	// newEntry is Local.New.
+	newEntry *Entry
 	// resuming is what Open found of the last staged file, for GoOn.
 	resuming *resumption
 	// pinned1 is the database as the start read it pinned.
-	pinned1    pinnedDB
+	pinned1 pinnedDB
+	// s1 is the WAL header the read the start pinned reads (s1Err when it
+	// could not be read): a fill copies only while the WAL still ends
+	// there.
+	s1         csqlite.WALHeader
+	s1Err      error
 	frame      []byte
 	commitPage []byte // the page of the last commit frame scanned (capture)
 	fullCopies int
@@ -628,13 +670,13 @@ func (c *Capturer) open(ctx context.Context) error {
 		return err
 	}
 	// A snapshot left by an earlier process is not uploaded: after a
-	// restart its TXIDs may name other states. Nor is the first file of a
-	// new replica it did not put in place: the store and the database hold
-	// what it holds.
+	// restart its TXIDs may name other states.
 	if err := os.RemoveAll(SnapshotDir(c.path)); err != nil {
 		return err
 	}
-	if err := dropNew(c.path); err != nil {
+	// The first file of a new replica an earlier start did not put in
+	// place is read, for the start to decide on (Local.New).
+	if err := c.readNew(); err != nil {
 		return err
 	}
 	// A writer of the driver does not wait for the start (committed).
@@ -643,6 +685,7 @@ func (c *Capturer) open(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	c.s1, c.s1Err = c.conn.WALHeader()
 	local, err := c.local()
 	if err != nil {
 		return err
@@ -675,6 +718,7 @@ func (c *Capturer) local() (Local, error) {
 		return l, err
 	}
 	c.entries = l.Entries
+	l.New = c.newEntry
 	for _, e := range l.Entries {
 		if e.Err == nil && !e.Kept {
 			l.Staged = append(l.Staged, e.File)
@@ -740,6 +784,9 @@ func (c *Capturer) goesOnFrom(f StagedFile) (bool, error) {
 // those files (design 5.9). Plan FromSnapshot then puts it in place
 // (finishCreate).
 func (c *Capturer) snapshotFirst(replica [16]byte) (StagedFile, error) {
+	if err := c.settleNew(NewAside, "the first file of a new replica begun before"); err != nil {
+		return StagedFile{}, err
+	}
 	dir := NewDir(c.path)
 	if err := os.RemoveAll(dir); err != nil {
 		return StagedFile{}, err
@@ -806,6 +853,86 @@ func (c *Capturer) finishCreate() error {
 	return dropNew(c.path)
 }
 
+// readNew removes the temporary files of NewDir, which a start that ended
+// left, and reads its file of TXID 1 whole (Local.New), unless it does not
+// check: the start moves that aside.
+func (c *Capturer) readNew() error {
+	dir := NewDir(c.path)
+	list, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	for _, e := range list {
+		name := filepath.Join(dir, e.Name())
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			if err := remove(name); err != nil {
+				return err
+			}
+			continue
+		}
+		if e.Name() != FileName(1, 1) {
+			continue
+		}
+		f, sum, bad, err := checkStaged(name)
+		if err != nil {
+			return err
+		}
+		if bad == nil {
+			f.Name = filepath.Join(c.dir, e.Name())
+			c.newEntry = &Entry{Name: e.Name(), File: f, SHA256: sum}
+		}
+	}
+	return nil
+}
+
+// settleNew does what fate says to Local.New, and moves the other files of
+// NewDir aside, for why, never removing one: a complete file there may be
+// the only copy of a database that is gone. Then NewDir goes.
+func (c *Capturer) settleNew(fate NewFate, why string) error {
+	dir := NewDir(c.path)
+	list, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if why == "" {
+		why = "the first file of a new replica the head does not end at"
+	}
+	var aside []Aside
+	for _, e := range list {
+		name := filepath.Join(dir, e.Name())
+		first := c.newEntry != nil && e.Name() == c.newEntry.Name
+		switch {
+		case first && fate == NewStage:
+			if err := place(name, c.newEntry.File.Name); err != nil {
+				return err
+			}
+			if err := syncDir(c.dir); err != nil {
+				return err
+			}
+			c.entries = append(c.entries, *c.newEntry)
+		case first && fate == NewDrop:
+			if err := remove(name); err != nil {
+				return err
+			}
+		default:
+			aside = append(aside, Aside{Name: e.Name(), Why: why})
+		}
+	}
+	c.newEntry = nil
+	m, err := moveAside(c.path, dir, "new", aside, c.opt.Now())
+	if err != nil {
+		return err
+	}
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
+	}
+	return dropNew(c.path)
+}
+
 // dropNew removes NewDir of the database path: a file of a new replica
 // whose head was not confirmed, which no head names, or one a start put in
 // place already.
@@ -863,48 +990,16 @@ func (c *Capturer) readAll() (pinnedDB, error) {
 	return d, nil
 }
 
-// butPage1 says whether d is what a copy of the state s into an empty
-// database leaves (Plan.Fill): s but for page 1, which is page1 in s, and
-// whose page 1 differs from page1 only in the fields SQLite's backup writes,
-// with the values a copy into an empty database in WAL mode leaves them at.
-// It gives the hash of page1.
+// butPage1 says whether d is the state s but for page 1, which is page1 in
+// s: the same page size and page count, and every other page the same. A
+// copy into an empty database (Plan.Fill) leaves that, page 1 changed in
+// the fields SQLite's backup writes. It gives the hash of page1.
 func (d pinnedDB) butPage1(c *Capturer, s lsr.State, page1 []byte) (lsr.Hash, bool) {
-	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize ||
-		!copiedPage1(d.page1, page1, d.state.Pages) {
+	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize {
 		return lsr.Hash{}, false
 	}
 	then := c.hasher.Page(1, page1)
 	return then, d.state.Sum.Sub(d.sums[0]).Add(then) == s.Sum
-}
-
-// copiedPage1 says whether now, page 1 of a database of pages pages, is
-// page1 as SQLite's backup copies it into an empty database in WAL mode
-// (engine/sqlite3.c): the file format versions at offsets 18 and 19 are 2
-// (sqlite3BtreeSetVersion), the page count at 28 is the database's
-// (backupOnePage), the schema cookie at 40 is 1, one more than the empty
-// database's (sqlite3_backup_step), and the commit sets the change counter
-// at 24, the same at 92, and the version number at 96
-// (pager_write_changecounter). Every other byte is page1's: a database whose
-// page 1 differs elsewhere, as one from before a change of the schema or of
-// a header field, is not the copy.
-func copiedPage1(now, page1 []byte, pages uint32) bool {
-	if len(now) != len(page1) || len(now) < 100 {
-		return false
-	}
-	if now[18] != 2 || now[19] != 2 || binary.BigEndian.Uint32(now[28:]) != pages ||
-		binary.BigEndian.Uint32(now[40:]) != 1 || !bytes.Equal(now[92:96], now[24:28]) {
-		return false
-	}
-	for i := range now {
-		switch {
-		case i == 18 || i == 19, i >= 24 && i < 32, i >= 40 && i < 44, i >= 92 && i < 100:
-			continue
-		}
-		if now[i] != page1[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // goLong says a long operation holds mu, until the function it returns.
@@ -993,7 +1088,8 @@ func emptyIn(conn *csqlite.Conn) (bool, error) {
 // fill copies the database p.Fill into the database, which must be empty
 // (Plan.Fill), under the driver's write lock, and pins the database copied
 // before it lets the lock go: no write of this process comes in between.
-// The start's read is not pinned.
+// The read the start pinned is let go once the copy found the WAL ends
+// where that read found it (copyIn).
 func (c *Capturer) fill(ctx context.Context, p Plan) error {
 	unlock, err := replhook.Lock(ctx, c.path)
 	if err != nil {
@@ -1006,20 +1102,22 @@ func (c *Capturer) fill(ctx context.Context, p Plan) error {
 	return c.pinStart()
 }
 
-// copyIn is the copy of fill, under the driver's write lock.
+// copyIn is the copy of fill, under the driver's write lock. It copies
+// on a connection of its own: the one of the start holds
+// its read until the copy holds SQLite's write lock of the database. The
+// check is made there, under that lock, which keeps every other connection
+// from a commit: the database is still empty, and the WAL ends where the
+// read of the start found it (sameEnd). The write lock of the driver keeps
+// this process out, not another program, and Empty does not see a commit
+// of user_version. The read of the start keeps a checkpoint from taking the
+// frames after it out of the WAL, so that its end cannot come back to the
+// one the start read.
 func (c *Capturer) copyIn(p Plan) error {
-	if empty, err := c.empty(); err != nil {
-		return err
-	} else if !empty {
-		return ErrNotEmpty
-	}
 	src, err := csqlite.Open(p.Fill, csqlite.OpenReadOnly|csqlite.OpenNoMutex, "")
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	// After the empty check above: only a database that holds nothing may
-	// be called one that can be deleted.
 	ps, err := pragma(src, "page_size")
 	if err != nil {
 		return err
@@ -1027,27 +1125,35 @@ func (c *Capturer) copyIn(p Plan) error {
 	if n, err := strconv.Atoi(ps); err != nil {
 		return err
 	} else if n != c.pageSize {
+		// The database the start read was empty: only a database that
+		// holds nothing may be called one that can be moved aside.
 		return &PageSizeError{Fill: n, Database: c.pageSize}
 	}
+	to, err := openSide(c.path)
+	if err != nil {
+		return err
+	}
+	defer to.Close()
 	if err := WriteFill(c.path, FillMark{Replica: p.Replica, TXID: p.At.TXID, State: p.At.State, Page1: p.Page1}); err != nil {
 		return err
 	}
 	if fillWindow != nil {
 		fillWindow()
 	}
-	// The write lock of the driver keeps this process out, not another
-	// program: the backup takes SQLite's write lock of the database first,
-	// copying nothing, and another connection makes sure the database is
-	// still empty before it copies. A write that came in between stays.
-	err = c.conn.Backup(src, func() error {
+	err = to.Backup(src, func() error {
 		if empty, err := emptyAt(c.path); err != nil {
 			return err
 		} else if !empty {
 			return ErrNotEmpty
 		}
+		now, err := to.WALHeader()
+		if c.s1Err != nil || err != nil || !sameEnd(c.s1, now) {
+			return ErrChanged
+		}
+		c.unpin()
 		return nil
 	})
-	if errors.Is(err, ErrNotEmpty) {
+	if errors.Is(err, ErrNotEmpty) || errors.Is(err, ErrChanged) {
 		// Nothing was copied: the mark would make the next Open take the
 		// database, which holds what the other writer put there, for the
 		// state copied.
@@ -1059,6 +1165,13 @@ func (c *Capturer) copyIn(p Plan) error {
 		return afterFill()
 	}
 	return nil
+}
+
+// sameEnd says the WAL headers a and b end at the same frame of the same
+// WAL: the last frame, its checksum and both salts. A WAL started over
+// takes a new first salt and a random second one.
+func sameEnd(a, b csqlite.WALHeader) bool {
+	return a.MaxFrame == b.MaxFrame && a.Salt == b.Salt && a.Checksum == b.Checksum
 }
 
 // closeWindow, when set by a test, runs as Close ends, before the
@@ -1112,6 +1225,11 @@ func (c *Capturer) release(hold bool) {
 
 // start goes on as p says.
 func (c *Capturer) start(ctx context.Context, p Plan) error {
+	if p.How != FromSnapshot {
+		if err := c.settleNew(p.New, p.NewWhy); err != nil {
+			return err
+		}
+	}
 	if err := c.settle(p); err != nil {
 		return err
 	}
@@ -1125,10 +1243,6 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 		if err := c.finishCreate(); err != nil {
 			return err
 		}
-	} else if err := dropNew(c.path); err != nil {
-		// A new replica whose head another machine made first: its first
-		// file is of a replica no head names.
-		return err
 	}
 	// Before anything is staged, for the limit.
 	if err := c.countPending(p.Uploaded); err != nil {
@@ -1148,22 +1262,31 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	case Full:
 		c.txid, c.state, c.time = p.At.TXID, p.At.State, p.At.Time
 		return c.fullCopy(p.Why)
-	case At, Fill:
-		d, err := c.pinned1, error(nil)
-		if p.How == Fill {
-			c.unpin()
-			if err := c.fill(ctx, p); err != nil {
-				return err
-			}
-			if d, err = c.readAll(); err != nil {
-				return err
-			}
-		}
-		ok, err := c.at(p.At, p.Page1, d)
+	case At:
+		ok, err := c.at(p.At, p.Page1, c.pinned1)
 		if err == nil && !ok {
 			err = fmt.Errorf("%w: TXID %d", ErrNotAt, p.At.TXID)
 		}
 		return err
+	case Fill:
+		// The read of the start is kept until the fill checked the WAL
+		// still ends where it read it (copyIn).
+		if err := c.fill(ctx, p); err != nil {
+			return err
+		}
+		// fill pinned a read of the database copied: it is staged but
+		// for page 1, or whole when another process committed in
+		// between, in that read.
+		d, err := c.readAll()
+		if err != nil {
+			return err
+		}
+		ok, err := c.at(p.At, p.Page1, d)
+		if err != nil || ok {
+			return err
+		}
+		c.txid, c.state, c.time = p.At.TXID, p.At.State, p.At.Time
+		return c.fullCopy(errCommittedAfterFill)
 	}
 	return fmt.Errorf("capture: a plan of how %d", p.How)
 }
@@ -1526,7 +1649,7 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 		}
 	}
 	// What the cut took of each kind of commit, as far as it can be told.
-	// The cut is recorded only once its Ftruncate returned with no error.
+	// A cut whose Ftruncate returned an error may have taken them or not.
 	tookStaged, tookUnstaged := history.TookNone, history.TookNone
 	var end uint32 // the last frame staged of the generation cut
 	switch {
@@ -1554,11 +1677,11 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 			tookUnstaged = history.TookUnknown
 		}
 	}
-	staged, err := lossOf(tookStaged)
+	staged, err := lossOf(tookStaged, cut.Failed)
 	if err != nil {
 		return err
 	}
-	unstaged, err := lossOf(tookUnstaged)
+	unstaged, err := lossOf(tookUnstaged, cut.Failed)
 	if err != nil {
 		return err
 	}
@@ -1599,8 +1722,8 @@ func (c *Capturer) checkCut(cut vfs.WALCut) error {
 
 // lossOf is how one column of the report of a cut tells what it took
 // (table six).
-func lossOf(took history.Took) (Loss, error) {
-	l, err := history.Decide(history.LossIn{Took: took})
+func lossOf(took history.Took, failed bool) (Loss, error) {
+	l, err := history.Decide(history.LossIn{Took: took, Failed: failed})
 	if err != nil {
 		return LossNone, err
 	}

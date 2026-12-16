@@ -27,9 +27,10 @@ type State struct {
 	// zero for none.
 	URL     string
 	Replica history.ID
-	// Epoch and End are the epoch of the last version of the head of
-	// Replica this disk confirmed and its end, or an end before it: an
-	// end in the history in any case. Zero for none.
+	// Epoch is the epoch of the last version of the head of Replica this
+	// disk confirmed, and End its local point: the last TXID of Replica
+	// the disk shows its database held (HeldAt), recorded with each write
+	// of the head. Zero for none.
 	Epoch uint64
 	End   uint64
 	// Creating is a replica this disk began to make and whose first head

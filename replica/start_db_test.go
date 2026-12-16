@@ -852,7 +852,7 @@ func TestStartRestoreWriteDuringDownload(t *testing.T) {
 		}
 	}
 	_, err := start(context.Background(), db, cfg.store(), append(cfg.options(), hook))
-	if err == nil || !strings.Contains(err.Error(), "another program wrote to") {
+	if err == nil || !strings.Contains(err.Error(), "changed while") {
 		t.Fatalf("Start: %v, want the error of a database written to as it was filled", err)
 	}
 	var tables string

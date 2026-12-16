@@ -230,6 +230,8 @@ type stopped struct {
 	wiped bool
 	// truncated says the cut was made and noted, and only its sync failed.
 	truncated bool
+	// noted says the cut was noted (addCut): its first Ftruncate returned.
+	noted bool
 	// noCut says another process committed since the last good sync: the
 	// WAL is not cut, and opens as it is once no other process has the
 	// database open.
@@ -457,22 +459,31 @@ func (s *stopped) cut(name string, fd, shm int) bool {
 	if none {
 		return true
 	}
-	// As the sync that failed, the cut may not reach the disk.
-	if faultOn(name, OpTruncate) != OK {
+	var c WALCut
+	if !s.noted {
+		var idx *index
+		if s.shared {
+			idx = &s.idx
+		}
+		c = noteCut(name, fd, st.Size, s.at, idx)
+	}
+	// As the sync that failed, the cut may not reach the disk (a fault),
+	// and an Ftruncate that returned an error may have cut the file or not.
+	failed := faultOn(name, OpTruncate) != OK || retry(func() error { return unix.Ftruncate(fd, s.at) }) != nil
+	if !s.noted {
+		// The cut is noted once, as its first Ftruncate returns: when that
+		// one failed, as one that may have cut, and a later one that works
+		// cuts no more than it may have.
+		s.noted = true
+		c.Failed = failed
+		addCut(name, c)
+	}
+	if failed {
 		return false
 	}
-	var idx *index
-	if s.shared {
-		idx = &s.idx
-	}
-	c := noteCut(name, fd, st.Size, s.at, idx)
-	if retry(func() error { return unix.Ftruncate(fd, s.at) }) != nil {
-		return false
-	}
-	// The frames are gone from the file as from the page cache: the cut is
-	// noted now, once, whether its sync works or is tried again.
+	// The frames are gone from the file as from the page cache: only the
+	// sync is left, whether it works or is tried again.
 	s.truncated = true
-	addCut(name, c)
 	// settle then knows the WAL as the cut left it.
 	if unix.Fstat(fd, &s.wal) != nil {
 		return false
@@ -492,6 +503,8 @@ func (s *stopped) cut(name string, fd, shm int) bool {
 // frames that repeat the last frame of a commit up to a sector boundary
 // (psow=0, synchronous=FULL), and wrote the rest after the sync, so the
 // frames cut may be only those repeats.
+// Failed says the Ftruncate of the cut returned an error: the WAL may be
+// cut or not, and a cut made by a later try is not noted again.
 // Seq numbers the cuts of the process, of any WAL, from 1 (WALCutSeq).
 type WALCut struct {
 	Salt     [8]byte
@@ -501,6 +514,7 @@ type WALCut struct {
 	Index    bool
 	MaxFrame uint32
 	Partial  bool
+	Failed   bool
 	Seq      uint64
 }
 

@@ -102,6 +102,11 @@ type ForkPoint struct {
 	// Oldest does.
 	BeforeOldest bool
 	Oldest       uint64
+	// Unknown says the database of this machine never held a state the
+	// replica holds, as far as its disk shows (a new machine that took the
+	// replica over and was taken over before its database held the
+	// replica): there is no fork point to give, and TXID is 0.
+	Unknown bool
 }
 
 // String says the fork point, and that the database of the machine may
@@ -110,6 +115,8 @@ type ForkPoint struct {
 func (f ForkPoint) String() string {
 	var at string
 	switch {
+	case f.Unknown:
+		at = "unknown: the database of this machine never held a state of the replica, as far as its disk shows"
 	case f.BeforeOldest:
 		at = fmt.Sprintf("TXID %d or later, before the oldest snapshot of the replica, at TXID %d, or after it: which cannot be told", f.TXID, f.Oldest)
 	case f.LowerBound:
@@ -124,7 +131,7 @@ func (f ForkPoint) String() string {
 const forkCaveat = "the database of this machine may be before it, after a power loss under synchronous=NORMAL, a failed sync or a database put in its place, and a diff of it against the replica may hold changes backward: do not write such a diff back as it is"
 
 func forkPoint(f headcas.Fork) ForkPoint {
-	return ForkPoint{TXID: f.TXID, LowerBound: f.LowerBound, BeforeOldest: f.BeforeOldest, Oldest: f.Oldest}
+	return ForkPoint{TXID: f.TXID, LowerBound: f.LowerBound, BeforeOldest: f.BeforeOldest, Oldest: f.Oldest, Unknown: f.Unknown}
 }
 
 // An OtherWriterError is the error of Start and Restore when another

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
-	"github.com/liustack/sqlite/replica/internal/lsr"
 	"github.com/liustack/sqlite/replica/internal/s3"
 	"github.com/liustack/sqlite/replica/internal/s3mem"
 )
@@ -269,7 +268,7 @@ func TestWriteTwins(t *testing.T) {
 	e.mustWrite(a, 4)
 	b := cloneCommitter(t, e, a, "b")
 	e.mustWrite(a, 5)
-	_, err := e.write(b, 6)
+	_, err := e.writeUncounted(b, 6)
 	var to *TakenOverError
 	if !errors.As(err, &to) || !to.Fork.LowerBound || to.Fork.TXID != 4 {
 		t.Fatalf("the twin: %v %+v", err, to)
@@ -438,35 +437,34 @@ func TestFork(t *testing.T) {
 		{TXID: 20, State: st(20), Start: history.Span{From: 2, To: 4}},
 		{TXID: 30, State: st(30), Start: history.Span{From: 4, To: 5}},
 	}}
-	sent := func(epoch, end uint64, s lsr.State) []history.Head {
-		return []history.Head{{Epoch: epoch, End: history.Point{TXID: end, State: s}}}
-	}
 	for _, tc := range []struct {
-		epoch, end uint64
-		sent       []history.Head
-		want       Fork
+		epoch, local uint64
+		want         Fork
 	}{
-		// The mark at the end the writer confirmed, or at the end of a
-		// version it sent: exact.
-		{2, 20, nil, Fork{TXID: 20}},
-		{3, 20, nil, Fork{TXID: 20}},
-		{4, 25, sent(4, 30, st(30)), Fork{TXID: 30}},
-		{3, 15, append(sent(3, 17, st(17)), sent(3, 20, st(20))...), Fork{TXID: 20}},
-		// The mark after them: a lower bound.
-		{2, 15, nil, Fork{TXID: 15, LowerBound: true}},
-		{4, 25, sent(4, 28, st(28)), Fork{TXID: 25, LowerBound: true}},
-		{4, 25, sent(4, 30, elsewhere(30)), Fork{TXID: 25, LowerBound: true}},
-		{4, 25, sent(3, 30, st(30)), Fork{TXID: 25, LowerBound: true}},
-		{2, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
+		// The mark at the local point, or before it: exact.
+		{2, 20, Fork{TXID: 20}},
+		{3, 20, Fork{TXID: 20}},
+		{4, 30, Fork{TXID: 30}},
+		{4, 31, Fork{TXID: 30}},
+		// The mark after it: a lower bound. A version the writer sent
+		// that ends at the mark does not move the local point: a takeover
+		// names the objects of the writer before.
+		{2, 15, Fork{TXID: 15, LowerBound: true}},
+		{4, 25, Fork{TXID: 25, LowerBound: true}},
+		{2, 8, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
 		// No mark yet: a twin of the same epoch.
-		{5, 33, nil, Fork{TXID: 33, LowerBound: true}},
-		{5, 33, sent(5, 35, st(35)), Fork{TXID: 33, LowerBound: true}},
-		{5, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
+		{5, 33, Fork{TXID: 33, LowerBound: true}},
+		{5, 8, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
 		// The mark gone with retention.
-		{1, 8, nil, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
+		{1, 8, Fork{TXID: 8, LowerBound: true, BeforeOldest: true, Oldest: 10}},
+		// No local point: the database of the disk never held a state of
+		// the replica (table four, row 1), whatever the marks say.
+		{2, 0, Fork{Unknown: true}},
+		{4, 0, Fork{Unknown: true}},
+		{5, 0, Fork{Unknown: true}},
 	} {
-		if got, err := ForkOf(h, tc.epoch, tc.end, tc.sent); err != nil || got != tc.want {
-			t.Errorf("epoch %d end %d sent %v: %+v %v, want %+v", tc.epoch, tc.end, tc.sent, got, err, tc.want)
+		if got, err := ForkOf(h, tc.epoch, tc.local); err != nil || got != tc.want {
+			t.Errorf("epoch %d local %d: %+v %v, want %+v", tc.epoch, tc.local, got, err, tc.want)
 		}
 	}
 }
@@ -488,7 +486,7 @@ func TestForkLowerBoundBeforeOldestUnknown(t *testing.T) {
 		5, // no mark yet: a twin of the same epoch writes it now
 		1, // the mark gone with retention
 	} {
-		got, err := ForkOf(h, epoch, 8, nil)
+		got, err := ForkOf(h, epoch, 8)
 		if err != nil || got != want {
 			t.Errorf("epoch %d, end 8: %+v %v, want %+v", epoch, got, err, want)
 		}
@@ -746,7 +744,7 @@ func TestWriteTwinsThenTakeOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mustStart("c", local(7), Options{TakeOver: true})
-	_, err := e.write(b, 5)
+	_, err := e.writeUncounted(b, 5)
 	var to *TakenOverError
 	if !errors.As(err, &to) || to.Fork != (Fork{TXID: 4, LowerBound: true}) {
 		t.Fatalf("the twin: %v %+v", err, to)

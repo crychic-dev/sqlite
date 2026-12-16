@@ -42,11 +42,6 @@ type Committer struct {
 	// previous are the writes over base a process of this disk before
 	// sent, from the state file.
 	previous [][]byte
-	// confirmedEnd is the TXID of the last data object of this writer in
-	// the history, by a version it confirmed or its check read (Counted), 0
-	// for none: a lower bound of the fork of a twin.
-	confirmedEnd   uint64
-	confirmedEpoch uint64
 	// dropped is the keys of files and manifests the versions this
 	// process confirmed took off the lists: never named again.
 	dropped map[history.Key]bool
@@ -95,14 +90,13 @@ type Confirmed struct {
 // caller does not change it.
 func (c *Committer) Base() history.Meta { return c.base }
 
-// Counted says the data objects of this writer up to txid are in the
-// history: a confirmed version names them, or each counted by the check
-// read after its PUT. The end the state file records, and the
-// local point of a fork (ForkOf), move on to it, never back.
-func (c *Committer) Counted(txid uint64) {
-	if c.confirmedEpoch != c.epoch || txid > c.confirmedEnd {
-		c.confirmedEnd, c.confirmedEpoch = txid, c.epoch
-	}
+// HeldAt says the database of this disk held the state of the replica at
+// txid: a start went on from it, a fill copied it in, or the object of
+// txid this writer made counted. The local point of a fork (ForkOf),
+// which the state file records with the next write of the head, moves on
+// to it, never back. A version of the head confirmed does not move it.
+func (c *Committer) HeldAt(txid uint64) {
+	c.st.End = max(c.st.End, txid)
 }
 
 // Epoch is the epoch of the versions this writer writes.
@@ -206,12 +200,12 @@ func (c *Committer) takenOver(raw []byte) error {
 // fork is the fork of this writer, read from the head h of a writer after
 // it.
 func (c *Committer) fork(h history.Head) (Fork, error) {
-	sent := make([]history.Head, len(c.pending))
-	for i, a := range c.pending {
-		sent[i] = a.meta.Head
-	}
-	return ForkOf(h, c.epoch, c.confirmedEnd, sent)
+	return ForkOf(h, c.epoch, c.st.End)
 }
+
+// Fork is the fork of this writer, read from the head h of a writer after
+// it.
+func (c *Committer) Fork(h history.Head) (Fork, error) { return c.fork(h) }
 
 type resultKind int
 
@@ -318,9 +312,6 @@ func (c *Committer) track() {
 	c.st.Attempts = slices.Clone(c.previous)
 	for _, a := range c.pending {
 		c.st.Attempts = append(c.st.Attempts, a.raw)
-	}
-	if c.confirmedEnd > 0 {
-		c.st.Epoch, c.st.End = c.confirmedEpoch, c.confirmedEnd
 	}
 }
 
@@ -468,11 +459,9 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 	c.base, c.baseRaw, c.baseETag, c.baseOwned = a.meta, a.raw, etag, true
 	c.pending, c.previous = nil, nil
 	c.refused = 0
-	if e := a.meta.Head.Epoch; e != c.confirmedEpoch || a.meta.Head.End.TXID > c.confirmedEnd {
-		// Never back: the objects counted past a write that landed late
-		// are in the history too.
-		c.confirmedEnd, c.confirmedEpoch = a.meta.Head.End.TXID, e
-	}
+	// The epoch of the last version confirmed: a fork read from the state
+	// file is of it. The local point stays where it is (HeldAt).
+	c.st.Epoch = a.meta.Head.Epoch
 	// Every write over the old base is settled: none can land over the new
 	// one. The state file says so now, not at the next write, so that a
 	// start after a crash finds no write of unknown outcome (design 4.5).

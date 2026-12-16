@@ -7,7 +7,7 @@ read_when:
   - Start 或一次写报了 ErrOtherWriter、ErrNeedsRestore、ErrTakenOver、ErrHeadMissing、ErrBroken 或 ErrStopped
   - 看坏发布之前的数据，把库退回到更早的状态，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 0456c8609238
+translatedFrom: 6daf95a366fd
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -106,7 +106,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 
 副本里有数据而库是空的，库不会自己恢复，`Start` 什么都不写。在新盘上，比如新机器上 `sqlite.Open` 建出的库，`Start` 报 `replica.ErrOtherWriter`，和任何不是最后写副本的机器一样。在写这份副本的机器上，库丢了而暂存目录 `app.db-replica/` 还在时，它报 `replica.ErrNeedsRestore`。跑 `Restore`（最后写副本的是别的机器时带上 `TakeOver()`），或者带 `replica.RestoreIfEmpty()` 启动（见[下文](#没有持久盘的机器)）：这时 `Start` 在返回之前把最新状态恢复进库，做恢复会做的每一项核对。`replica.OnEvent` 会收到一个带 TXID 的 `EventRestored`，`Status` 的 `Restores` 也会加一。
 
-「空」指这是一个新库，连同 WAL 里的内容一起看：`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页，而且它的 schema 从没改过（schema cookie 是 0，`PRAGMA schema_version` 读的就是它）。表全删光的库不算空：那是它自己的一个状态，`Start` 绝不会用副本盖掉它。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。
+「空」指这是一个新库，连同 WAL 里的内容一起看：`sqlite_schema` 里什么都没有（没有表、索引、视图或触发器），除第一页外没有别的页，而且它的 schema 从没改过（schema cookie 是 0，`PRAGMA schema_version` 读的就是它）。表全删光的库不算空：那是它自己的一个状态，`Start` 绝不会用副本盖掉它。`user_version` 和 `application_id` 不算，所以 DSN 可以设它们，每个连接打开时都设也行：恢复出的库用副本里的值。用副本替换它不会丢任何东西。不过 `Start` 开始之后，库里只要有一次提交，哪怕只改了 `user_version`（比如连接池这期间新开的连接，DSN 里设了它），或者别的程序做了一次检查点，`Start` 就在往库里拷任何东西之前失败：先开好连接、调 `Start`，程序再写。SQLite 会让恢复出的库带上新库的 schema 版本和修改计数，所以它的第一页和副本的不同：`Start` 把这一页作为副本的下一个状态上传，而不是整个库。
 
 第一次启动、URL 下还没有副本时，`Start` 建一份：一份整库快照，加上头对象。URL 的路径写错了会指向一个空路径，`Start` 分不清这和第一次启动，会在那里开一份新副本。写过另一份副本的机器会用 `EventNewReplica` 说出来，里面写明旧 URL、旧副本，以及它停在哪个 TXID 或者更晚。桶、endpoint 或凭证写错都会报错。
 
@@ -262,7 +262,9 @@ p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 
 别的机器接手了副本时，这台机器在它下一次上传时得知：复制以 `replica.ErrTakenOver` 停下，`OnEvent` 收到 `EventTakenOver`，从此这个进程里对这个库的每次写都报 `replica.ErrStopped`，`Sync` 也是。读照常。`*replica.TakenOverError` 写明现在是哪台机器在写副本，以及分叉点：副本里有这台机器到那个 TXID 为止的状态，它之后写的只在它自己的盘上。`Status` 也给出分叉点（`Fork`）。
 
-分叉点可能只是一个下界（`ForkPoint.LowerBound`）。运行中的机器在这两种时候拿到下界：别的机器还没启动完，它就得知被接手了，或者别的机器收进了一个它传上去、自己还没算数的文件。带内存克隆出来、用同一个代号写的机器也是这样，被接手之后停下的机器也是，它的盘上记的是它最后写的那版头的末端（头对象大约每分钟写一次）。副本里可能有它之后的一些写。这样的下界比副本留着的最老的快照还早时（`ForkPoint.BeforeOldest`），分叉点可能在那份快照之前，也可能在它之后，分不出来：错误里两个都给。
+分叉点可能只是一个下界（`ForkPoint.LowerBound`）。运行中的机器在这两种时候拿到下界：别的机器还没启动完，它就得知被接手了，或者别的机器收进了一个它传上去、自己还没算数的文件。带内存克隆出来、用同一个代号写的机器也是这样，被接手之后停下的机器也是，它的盘上记的是它最后一次写头时已经传上去的最后一个 TXID（头对象大约每分钟写一次）。副本里可能有它之后的一些写。这样的下界比副本留着的最老的快照还早时（`ForkPoint.BeforeOldest`），分叉点可能在那份快照之前，也可能在它之后，分不出来：错误里两个都给。
+
+分叉点也可能是不知道（`ForkPoint.Unknown`，TXID 是 0）。机器的盘上看不出它的库曾经有过副本的任何一个状态时就是这样：一台新机器接手了副本，在恢复拷进库之前，或者整库副本传上去之前，又被别的机器接手。副本里没有这台机器写的任何东西。它的库里有数据时，拿它和副本的最新状态比，找出它写了什么。
 
 分叉点说的是副本的历史在哪里和这台机器分开，不说它的库现在在哪。`synchronous=NORMAL` 下断电、WAL 同步失败、或者换上了另一个库之后，库可能在分叉点之前，这时它和副本比出来的差异里会有反向的改动。每个分叉点的文字里都写了这一句。
 
