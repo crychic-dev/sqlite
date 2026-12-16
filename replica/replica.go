@@ -288,12 +288,15 @@ type replicator struct {
 	// Under busy: the last object counted, at the end of the
 	// head or of the tail, the objects counted that no confirmed version
 	// names (the tail), in order, and the object made last whose check
-	// read did not count it yet, nil for none. confirmedL0s holds the state
-	// after the data objects of this epoch a confirmed version named, and
-	// the SHA-256 of what went up, by TXID, from confirmedLow.
+	// read did not count it yet, nil for none. sending is the PUT of a
+	// data object whose outcome is not known yet, nil for none: it goes
+	// again, with the same bytes, before anything else. confirmedL0s holds
+	// the state after the data objects of this epoch a confirmed version
+	// named, and the SHA-256 of what went up, by TXID, from confirmedLow.
 	last         history.Point
 	tail         []tailObject
 	made         *tailObject
+	sending      *sending
 	confirmedL0s map[uint64]confirmedL0
 	confirmedLow uint64
 	// n counts the objects of this epoch with a number in their key

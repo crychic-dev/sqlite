@@ -192,8 +192,9 @@ func TestOutage(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	// The retries back off: a second, two, four.
-	if requests > 8 {
+	// The retries back off: a second, two, four. Each try is a PUT and the
+	// HEAD that asks whether it landed.
+	if requests > 16 {
 		t.Fatalf("%d requests in 3s of a store that is down", requests)
 	}
 	if stops.Load() == 0 {
@@ -482,12 +483,12 @@ func TestCloseStagingStopped(t *testing.T) {
 // the next New stages it as a full copy.
 func TestCloseStagingStoppedFails(t *testing.T) {
 	cfg, cnt, r, name := stopStaging(t, testConfig(t))
-	// The first upload of Close fails, with the tries the client of S3
-	// makes again.
+	// The first PUT of Close fails, and the HEAD that would tell whether
+	// it landed, with the tries the client of S3 makes again.
 	if cfg.mem != nil {
-		cnt.fail.Store(1)
+		cnt.fail.Store(2)
 	} else {
-		cnt.fail.Store(3)
+		cnt.fail.Store(6)
 	}
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)
@@ -506,9 +507,9 @@ func TestCloseStagingStoppedFails(t *testing.T) {
 func TestStartReplacedFileStagingStopped(t *testing.T) {
 	cfg, cnt, r, name := stopStaging(t, testConfig(t))
 	if cfg.mem != nil {
-		cnt.fail.Store(1)
+		cnt.fail.Store(2)
 	} else {
-		cnt.fail.Store(3)
+		cnt.fail.Store(6)
 	}
 	if err := r.Close(); !errors.Is(err, ErrStagingFull) {
 		t.Fatalf("Close: %v, want ErrStagingFull", err)

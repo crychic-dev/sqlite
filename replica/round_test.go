@@ -51,6 +51,11 @@ func (s *recStore) note(op, key string) {
 	s.mu.Unlock()
 }
 
+// putsLog says whether reqs hold a PUT to a log key, from memory or not.
+func putsLog(reqs []string) bool {
+	return slices.Contains(reqs, "PUT log") || slices.Contains(reqs, "PUT-BYTES log")
+}
+
 // take gives the requests recorded since the last take.
 func (s *recStore) take() []string {
 	s.mu.Lock()
@@ -83,7 +88,7 @@ func (s *recStore) PutObject(ctx context.Context, key string, body io.ReaderAt, 
 }
 
 func (s *recStore) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
-	s.note("PUT", key)
+	s.note("PUT-BYTES", key)
 	return s.storeAPI.PutBytes(ctx, key, b, opt)
 }
 
@@ -157,7 +162,7 @@ func TestRoundRequests(t *testing.T) {
 	for i := range 5 {
 		run(t, r.db, fmt.Sprintf("INSERT INTO t VALUES (%d)", i))
 		syncNow(t, r)
-		if got, want := s.take(), []string{"PUT log", "GET-IF-NONE-MATCH head"}; !slices.Equal(got, want) {
+		if got, want := s.take(), []string{"PUT-BYTES log", "GET-IF-NONE-MATCH head"}; !slices.Equal(got, want) {
 			t.Fatalf("round %d sent %q, want %q", i, got, want)
 		}
 	}
@@ -239,7 +244,7 @@ func TestUncheckedOnlyRechecks(t *testing.T) {
 	if err := r.Sync(context.Background()); err == nil {
 		t.Fatal("Sync returned nil with the check read failing")
 	}
-	want := []string{"PUT log"}
+	want := []string{"PUT-BYTES log"}
 	for range notConfirmedTries {
 		want = append(want, "GET-IF-NONE-MATCH head")
 	}
@@ -362,7 +367,7 @@ func TestChainCheckBeforePut(t *testing.T) {
 			if err == nil {
 				t.Fatal("Sync returned nil over a staged file that does not go on")
 			}
-			if slices.Contains(s.take(), "PUT log") {
+			if putsLog(s.take()) {
 				t.Fatal("the file that does not go on was put")
 			}
 			if st := r.Status(); st.Phase != PhaseStopped {
@@ -456,7 +461,7 @@ func TestTailCap(t *testing.T) {
 		t.Fatal("Sync returned nil past the cap with every write of the head refused")
 	}
 	reqs := s.take()
-	if slices.Contains(reqs, "PUT log") {
+	if putsLog(reqs) {
 		t.Fatalf("an object went up past the cap: %q", reqs)
 	}
 	if !slices.Contains(reqs, "PUT head") {
@@ -469,6 +474,131 @@ func TestTailCap(t *testing.T) {
 	syncNow(t, r)
 	if h := head(t, cfg); h.End.TXID < capped {
 		t.Fatalf("the head ends at TXID %d, the cap was reached at %d", h.End.TXID, capped)
+	}
+	sameAs(t, cfg, name)
+}
+
+// A PUT of a data object that gets no answer is told by a HEAD of its key:
+// its own bytes there are made, nothing there gets the same bytes at the
+// same key again. One Sync goes through either way, and no key after it
+// is written.
+func TestPutLostAnswerSameSeq(t *testing.T) {
+	for _, landed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("landed=%v", landed), func(t *testing.T) {
+			cfg, cnt := countingStore(t, testConfig(t))
+			cfg.manual = true
+			name := filepath.Join(t.TempDir(), "x.db")
+			r := newReplica(t, name, cfg)
+			run(t, r.db, "CREATE TABLE t(x)")
+			syncNow(t, r)
+			before := r.Status().Uploaded
+			var puts atomic.Int64
+			hook := func(key string) {
+				if strings.Contains(key, "/log/") {
+					puts.Add(1)
+				}
+			}
+			cnt.put.Store(&hook)
+			if landed {
+				cnt.lose.Store(1)
+			} else {
+				cnt.fail.Store(1)
+			}
+			run(t, r.db, "INSERT INTO t VALUES (1)")
+			if err := r.Sync(context.Background()); err != nil {
+				t.Fatalf("Sync with the answer of its PUT lost: %v", err)
+			}
+			cnt.put.Store(nil)
+			if got := r.Status().Uploaded; got != before+1 {
+				t.Fatalf("Latest is TXID %d, want %d", got, before+1)
+			}
+			// The PUT whose answer is lost, and the one that fails, are not
+			// counted: one that landed is not sent again.
+			if want := map[bool]int64{true: 0, false: 1}[landed]; puts.Load() != want {
+				t.Fatalf("%d more PUTs of the log, want %d", puts.Load(), want)
+			}
+			c, _, err := cfg.store().open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Head(context.Background(), logKey(t, cfg, before+2)); !errors.Is(err, s3.ErrNotFound) {
+				t.Fatalf("the key after the object: %v, want nothing there", err)
+			}
+			sameAs(t, cfg, name)
+		})
+	}
+}
+
+// A staged file damaged on the local disk while its PUT has an outcome not
+// known is not staged again: the PUT goes again at the same key with the
+// bytes it sent, it counts, and the replica holds the commit as it was.
+func TestDamagedSkipsPendingSeq(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	// The PUT lands and its answer is lost, and the HEAD that would tell
+	// it fails.
+	headDown := func(key string) bool { return strings.Contains(key, "/log/") }
+	cnt.head.Store(&headDown)
+	cnt.lose.Store(1)
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	want := dump(t, name)
+	if err := r.Sync(context.Background()); err == nil {
+		t.Fatal("Sync returned nil with the outcome of its PUT not known")
+	}
+	cnt.head.Store(nil)
+	txid := r.Status().Staged
+	staged := filepath.Join(capture.StageDir(name), capture.FileName(txid, txid))
+	b, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[lsr.HeaderSize+1] ^= 0xff
+	if err := os.WriteFile(staged, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	syncNow(t, r)
+	if got := r.Status(); got.Uploaded != txid || got.FullCopies != 0 {
+		t.Fatalf("Latest TXID %d, %d full copies: want TXID %d as it went up", got.Uploaded, got.FullCopies, txid)
+	}
+	out, got := rebuild(t, cfg)
+	if got != txid || dump(t, out) != want {
+		t.Fatalf("the replica restores TXID %d, not the commit as it went up", got)
+	}
+}
+
+// A staged file larger than a part goes up in parts, read again as it is
+// sent, the whole checked against the SHA-256 of its first read before
+// the upload completes: an incremental file too, not only a full copy.
+// One that fits a PUT goes from memory, as checked.
+func TestBigIncrementalUpload(t *testing.T) {
+	cfg, s := recordingStore(t, testConfig(t))
+	cfg.manual = true
+	name := filepath.Join(t.TempDir(), "x.db")
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "CREATE TABLE t(x)")
+	syncNow(t, r)
+	s.take()
+	run(t, r.db, "INSERT INTO t VALUES (1)")
+	syncNow(t, r)
+	if got := s.take(); !slices.Equal(got, []string{"PUT-BYTES log", "GET-IF-NONE-MATCH head"}) {
+		t.Fatalf("a small file went up with %q", got)
+	}
+	run(t, r.db, "INSERT INTO t VALUES (randomblob(70 << 20))")
+	syncNow(t, r)
+	txid := r.Status().Uploaded
+	f, err := capture.ReadStaged(name, txid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Header.Full || f.Size <= s3.PartSize(f.Size) {
+		t.Fatalf("the staged file of TXID %d: full %v, %d bytes", txid, f.Header.Full, f.Size)
+	}
+	if got := s.take(); !slices.Equal(got, []string{"PUT log", "GET-IF-NONE-MATCH head"}) {
+		t.Fatalf("a file of %d bytes went up with %q", f.Size, got)
 	}
 	sameAs(t, cfg, name)
 }

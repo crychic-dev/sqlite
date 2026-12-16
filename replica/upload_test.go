@@ -55,6 +55,25 @@ func (s *putHookStore) PutObject(ctx context.Context, key string, body io.Reader
 	return "", err
 }
 
+// PutBytes is seen and changed as PutObject.
+func (s *putHookStore) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	s.mu.Lock()
+	s.puts[key]++
+	f := s.put
+	s.mu.Unlock()
+	send, err := true, error(nil)
+	if f != nil {
+		send, err = f(key)
+	}
+	if send {
+		etag, perr := s.storeAPI.PutBytes(ctx, key, b, opt)
+		if perr != nil || err == nil {
+			return etag, perr
+		}
+	}
+	return "", err
+}
+
 func (s *putHookStore) setPut(f func(key string) (bool, error)) {
 	s.mu.Lock()
 	s.put = f
@@ -297,6 +316,19 @@ func (s *summedStore) PutObject(ctx context.Context, key string, body io.ReaderA
 		}
 	}
 	return s.storeAPI.PutObject(ctx, key, body, size, opt)
+}
+
+// PutBytes checks that the SHA-256 the upload gives is that of the bytes
+// it sends.
+func (s *summedStore) PutBytes(ctx context.Context, key string, b []byte, opt s3.PutOptions) (string, error) {
+	if !strings.Contains(key, "/log/") {
+		return s.storeAPI.PutBytes(ctx, key, b, opt)
+	}
+	if opt.SHA256 == nil || *opt.SHA256 != sha256.Sum256(b) || opt.Metadata[metaSHA256] != hex.EncodeToString(opt.SHA256[:]) {
+		s.t.Errorf("PUT %s: the SHA-256 given is not that of the bytes", key)
+	}
+	s.checked.Add(1)
+	return s.storeAPI.PutBytes(ctx, key, b, opt)
 }
 
 func TestUploadGivesSHA256(t *testing.T) {

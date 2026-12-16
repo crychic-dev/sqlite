@@ -6,6 +6,7 @@
 package replica
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -197,12 +198,20 @@ func (r *replicator) tailDue() bool {
 	return len(r.tail) > 0 && !r.sched.now().Before(r.mergeDue(r.com.Base(), history.L1))
 }
 
-// round is the commit path: the object made last is checked,
-// then each staged file after the last object counted, up to TXID to, is
-// put at the next log key and checked, one after the other. At tailCap
-// objects the head does not name, nothing more goes up until a write of
-// the head lands.
+// round is the commit path: a PUT whose outcome is not known goes again,
+// the object made last is checked, then each staged file after the last
+// object counted, up to TXID to, is put at the next log key and checked,
+// one after the other. At tailCap objects the head does not name, nothing
+// more goes up until a write of the head lands.
 func (r *replicator) round(ctx context.Context, to uint64) error {
+	if r.sending != nil {
+		switch err := r.send(ctx); {
+		case errors.Is(err, errDamaged):
+			return r.restage(ctx, err)
+		case err != nil:
+			return err
+		}
+	}
 	if r.made != nil {
 		if err := r.check(ctx); err != nil {
 			return err
@@ -229,16 +238,12 @@ func (r *replicator) round(ctx context.Context, to uint64) error {
 			return r.halt(err)
 		}
 		seq := r.last.Seq + 1
-		sum, err := r.putFile(ctx, r.com.Layout().Log(seq), f)
-		switch {
-		case errors.Is(err, headcas.ErrTakenOver):
-			return r.halt(err)
+		switch err := r.putLog(ctx, seq, f); {
 		case errors.Is(err, errDamaged):
 			return r.restage(ctx, err)
 		case err != nil:
 			return err
 		}
-		r.made = &tailObject{seq: seq, StagedFile: f, sum: sum}
 		if err := r.check(ctx); err != nil {
 			return err
 		}
@@ -496,7 +501,7 @@ func cloneMeta(m history.Meta) history.Meta {
 }
 
 // errDamaged is the error of a staged file whose bytes are not what was
-// staged (putFile): it is not uploaded.
+// staged (checkStaged): it is not uploaded.
 var errDamaged = errors.New("replica: a staged file is damaged")
 
 // errRestaged is the error of a round that found a staged file damaged and
@@ -505,12 +510,10 @@ var errDamaged = errors.New("replica: a staged file is damaged")
 var errRestaged = errors.New("replica: staged again after a damaged file")
 
 // putFile puts the staged file f at key once (put), and gives its SHA-256.
-// The pass that sums it for the upload also checks it against what was
-// staged: the SHA-256 its trailer holds of the bytes before it, and its
-// size, header and the state after it as they were listed (f). A file
-// that fails is never uploaded: errDamaged. The upload reads the file
-// again only to send it, and the store refuses bytes that changed since:
-// the SHA-256 of this pass is the payload hash of each request (fileSums).
+// The pass that sums it for the upload also checks it (checkStaged): a
+// file that fails is never uploaded. The upload reads the file again only
+// to send it, and the store refuses bytes that changed since: the SHA-256
+// of this pass is the payload hash of each request (fileSums).
 func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFile) (history.Digest, error) {
 	file, err := os.Open(f.Name)
 	if err != nil {
@@ -521,28 +524,174 @@ func (r *replicator) putFile(ctx context.Context, key string, f capture.StagedFi
 	if err != nil {
 		return history.Digest{}, err
 	}
-	size := st.Size()
+	sums, err := checkStaged(file, st.Size(), f)
+	if err != nil {
+		return history.Digest{}, err
+	}
+	return sums.whole, r.put(ctx, key, sums, sums.size, sums.whole)
+}
+
+// checkStaged reads the size bytes of the staged file f from file once,
+// sums them (sumFile) and checks them against what was staged: the
+// SHA-256 its trailer holds of the bytes before it, and its size, header
+// and the state after it as they were listed (f). A file that fails is
+// errDamaged.
+func checkStaged(file io.ReaderAt, size int64, f capture.StagedFile) (*fileSums, error) {
 	damaged := func(format string, args ...any) error {
 		return fmt.Errorf("%w: %s: %s", errDamaged, f.Name, fmt.Sprintf(format, args...))
 	}
 	if size != f.Size || size < lsr.HeaderSize+lsr.TrailerSize {
-		return history.Digest{}, damaged("%d bytes, %d staged", size, f.Size)
+		return nil, damaged("%d bytes, %d staged", size, f.Size)
 	}
 	sums, err := sumFile(file, size)
 	if err != nil {
-		return history.Digest{}, err
+		return nil, err
 	}
 	if sums.inner != sums.tail {
-		return history.Digest{}, damaged("its trailer says SHA-256 %x, its bytes have %x", sums.tail, sums.inner)
+		return nil, damaged("its trailer says SHA-256 %x, its bytes have %x", sums.tail, sums.inner)
 	}
 	hdr, post, err := lsr.ReadEnds(file, size)
 	if err != nil {
-		return history.Digest{}, damaged("%v", err)
+		return nil, damaged("%v", err)
 	}
 	if hdr != f.Header || post != f.Post {
-		return history.Digest{}, damaged("its header and end are not those staged")
+		return nil, damaged("its header and end are not those staged")
 	}
-	return sums.whole, r.put(ctx, key, sums, size, sums.whole)
+	return sums, nil
+}
+
+// A sending is the PUT of a data object at a log key whose outcome is not
+// known yet, sent with the same bytes each time. A file that fits one PUT
+// is held in memory as it was checked. A larger one goes up in parts read
+// again at each send, and the upload completes only when the bytes read
+// have the SHA-256 of its check.
+type sending struct {
+	tailObject
+	body []byte // nil for a file that goes in parts
+	sent bool   // a send went out whose outcome is not known
+}
+
+// putLog makes the data object of the staged file f at the log key seq
+// (send), after it is checked (checkStaged, errDamaged when it fails).
+func (r *replicator) putLog(ctx context.Context, seq uint64, f capture.StagedFile) error {
+	file, err := os.Open(f.Name)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	s := &sending{tailObject: tailObject{StagedFile: f, seq: seq}}
+	var body io.ReaderAt = file
+	size := f.Size
+	if size <= s3.PartSize(size) {
+		// One byte more than staged tells a file that grew.
+		b, err := io.ReadAll(io.LimitReader(file, size+1))
+		if err != nil {
+			return err
+		}
+		s.body, body, size = b, bytes.NewReader(b), int64(len(b))
+	} else if st, err := file.Stat(); err != nil {
+		return err
+	} else {
+		size = st.Size()
+	}
+	sums, err := checkStaged(body, size, f)
+	if err != nil {
+		return err
+	}
+	s.sum = sums.whole
+	r.sending = s
+	return r.send(ctx)
+}
+
+// sendTries is how many times one call of send sends a data object while
+// the key is found empty after each.
+const sendTries = 3
+
+// send sends r.sending until its outcome is known: made (r.made), or
+// another object at the key (ErrTakenOver). A send with no answer, a 5xx,
+// a 429 or a 409, and a 412, are told by a HEAD of the key: its own
+// SHA-256 there is made, another object is another writer's, and nothing
+// there after a send with no outcome gets the same bytes again after a
+// wait. When the HEAD fails, or the key stays empty, the outcome is still
+// not known: send gives the error, and the next round sends again. A
+// refused send made nothing, and goes again in the next round.
+func (r *replicator) send(ctx context.Context) error {
+	s := r.sending
+	key := r.com.Layout().Log(s.seq)
+	sum := [sha256.Size]byte(s.sum)
+	digest := hex.EncodeToString(sum[:])
+	opt := s3.PutOptions{IfNoneMatch: true, SHA256: &sum, Metadata: map[string]string{metaSHA256: digest}}
+	for try := 1; ; try++ {
+		err := r.sendOnce(ctx, key, s, opt)
+		var se *s3.Error
+		// A multipart upload whose completion lost its answer, sent again.
+		lost := errors.As(err, &se) && se.StatusCode == http.StatusNotFound && se.Code == "NoSuchUpload"
+		switch {
+		case err == nil:
+			r.made, r.sending = &s.tailObject, nil
+			return nil
+		case errors.Is(err, s3.ErrBodyChanged) && !s.sent:
+			// Nothing went: the file changed after its check.
+			r.sending = nil
+			return fmt.Errorf("%w: %s: %w", errDamaged, s.Name, err)
+		case errors.Is(err, s3.ErrBodyChanged):
+			return r.halt(fmt.Errorf("replica: the upload of sequence number %d has an outcome not known, and the staged file %s it sends again changed on the local disk: %w", s.seq, s.Name, err))
+		case errors.Is(err, s3.ErrPreconditionFailed):
+		case s3.Retryable(err), lost, ctx.Err() != nil:
+			s.sent = true
+		default:
+			return err
+		}
+		info, herr := r.client.Head(ctx, key)
+		switch {
+		case herr == nil && info.Metadata[metaSHA256] == digest:
+			r.made, r.sending = &s.tailObject, nil
+			return nil
+		case herr == nil, errors.Is(err, s3.ErrPreconditionFailed) && errors.Is(herr, s3.ErrNotFound):
+			// Another object, or a 412 of one that is gone.
+			r.sending = nil
+			return r.halt(r.takenOverAt(ctx, key))
+		case !errors.Is(herr, s3.ErrNotFound):
+			return fmt.Errorf("%w, and reading %s: %w", err, key, herr)
+		case try >= sendTries:
+			return err
+		}
+		wait := 100 * time.Millisecond * time.Duration(try)
+		if errors.As(err, &se) && se.StatusCode == http.StatusTooManyRequests {
+			wait = 1100 * time.Millisecond
+		}
+		if err := sleep(ctx, wait); err != nil {
+			return err
+		}
+	}
+}
+
+// sendOnce sends the bytes of s once: from memory, or the file read again
+// in parts.
+func (r *replicator) sendOnce(ctx context.Context, key string, s *sending, opt s3.PutOptions) error {
+	if s.body != nil {
+		_, err := r.client.PutBytes(ctx, key, s.body, opt)
+		return err
+	}
+	file, err := os.Open(s.Name)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = r.client.PutObject(ctx, key, file, s.Size, opt)
+	return err
+}
+
+// sleep waits d, or until ctx is done.
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // fileSums is a file of the replica to upload and the SHA-256 sumFile
