@@ -6,7 +6,7 @@ read_when:
   - 被问到驱动能不能让 WAL 保持小
   - 要选 journal_size_limit 或 _wal_limit
 audience: users
-translatedFrom: dc3e656d3017
+translatedFrom: 075284c5ff00
 ---
 
 # SQLite 的 -wal 文件越涨越大：原因和让它变小的办法
@@ -17,7 +17,7 @@ WAL 模式下，SQLite 先把每次改动写进数据库旁边的 `-wal` 文件�
 
 ## 驱动做了什么
 
-- **光是写不会让它涨。** 驱动在持有写锁时做检查点，WAL 每长出 `wal_autocheckpoint` 页（默认 1000）做一次，所以 WAL 上没有读者时，不管多少 goroutine 在写，它长到这么长就从头开始写。单个事务比这还大的话，它的所有页仍然会先写进 WAL。linux/amd64 上 64 个 goroutine 连续插入 30 秒，WAL 停在 4 MiB，别的驱动涨到 3.54 到 5.50 GiB（见[基准测试](benchmarks.zh-CN.md#很多写者同时写)）。
+- **光是写不会让它涨。** 驱动在持有写锁时做检查点，WAL 每长出 `wal_autocheckpoint` 页（默认 1000）做一次，所以 WAL 上没有读者时，不管多少 goroutine 在写，它长到这么长就从头开始写。单个事务比这还大的话，它的所有页仍然会先写进 WAL。linux/amd64 上 64 个 goroutine 连续插入 30 秒，WAL 停在 4 MiB，别的驱动涨到 3.69 到 5.80 GiB（见[基准测试](benchmarks.zh-CN.md#很多写者同时写)）。
 - **过了 64 MiB 就等读者。** WAL 一旦超过 `_wal_limit`（默认 64 MiB），交还写锁的那个连接最多等 100 ms 让 WAL 的读者结束，下一个写者就从头开始写。没等到的话，等 WAL 再涨上限的四分之一时再试一次。细节见 [architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)。
 
 ## 什么情况下还是会涨

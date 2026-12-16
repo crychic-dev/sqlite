@@ -1,4 +1,4 @@
-<!-- translatedFrom: e84d57bd3c2b -->
+<!-- translatedFrom: 84ce956e8181 -->
 # Go SQLite 驱动基准测试：mattn、modernc、ncruces
 
 [English](benchmarks.md) · 简体中文
@@ -21,71 +21,73 @@
 `GOMAXPROCS=1`，绑在一个核上。并发场景的 goroutine 在上面轮流跑。
 
 <!-- bench:linux-amd64-1thread -->
-提交 `3c2a8c7`，Go 1.27.4，AMD EPYC 7B13，Linux 7.0.0-1018-gcp x86_64，GOMAXPROCS 1，共 1 个线程，2026-12-13。取 6 轮的中位数，± 是它的 95% 置信区间。负载（1、5、15 分钟）开始前 0.34 0.13 0.57，结束后 1.30 1.23 1.04。
+提交 `e6b1daf`，Go 1.27.4，AMD EPYC 7B13，Linux 7.0.0-1018-gcp x86_64，GOMAXPROCS 1，共 1 个线程，2026-12-16。取 6 轮的中位数，± 是它的 95% 置信区间。负载（1、5、15 分钟）开始前 0.41 1.55 2.12，结束后 1.12 1.20 1.50。
 
 每次操作的耗时，越低越好：
 
 | 基准 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Insert | 23.1 µs ±27% | **22.8 µs** ±1% | 25.9 µs ±2% | 23.8 µs ±1% |
-| InsertTx | **1.45 ms** ±2% | 1.60 ms ±2% | 2.15 ms ±2% | 1.81 ms ±1% |
-| Point | **3.77 µs** ±1% | 7.30 µs ±1% | 9.21 µs ±1% | 7.00 µs ±0% |
-| Scan | **33.1 ms** ±2% | 77.2 ms ±3% | 74.1 ms ±2% | 54.1 ms ±0% |
-| Aggregate | 2.81 ms ±1% | 2.83 ms ±1% | 4.83 ms ±10% | 4.74 ms ±1% |
-| PointParallel | **3.77 µs** ±1% | 7.16 µs ±2% | 9.19 µs ±1% | 7.03 µs ±1% |
-| InsertParallel/g=1 | 23.0 µs ±1% | 22.7 µs ±1% | 25.8 µs ±2% | 23.7 µs ±2% |
-| InsertParallel/g=8 | 23.4 µs ±2% | **21.2 µs** ±15% | 26.3 µs ±3% | 24.6 µs ±3% |
-| InsertParallel/g=64 | 21.2 µs ±3% | 21.0 µs ±7% | 28.6 µs ±11% | 30.1 µs ±5% |
-| InsertParallelFull/g=1 | 1.19 ms ±7% | 1.23 ms ±6% | 1.19 ms ±5% | 1.21 ms ±11% |
-| InsertParallelFull/g=8 | **306 µs** ±7% | 3.02 ms ±15% | 2.48 ms ±29% | 1.22 ms ±4% |
-| InsertParallelFull/g=64 | **26.3 µs** ±13% | 4.33 ms ±20% | 6.44 ms ±127% | 1.33 ms ±4% |
-| DirectPoint | **3.60 µs** ±2% | 11.9 µs ±1% | 16.3 µs ±0% | 13.1 µs ±1% |
-| DirectReadTx | **10.5 µs** ±2% | 30.4 µs ±2% | 43.3 µs ±1% | 39.0 µs ±1% |
-| DirectInsert | **23.5 µs** ±3% | 25.4 µs ±2% | 30.9 µs ±2% | 28.9 µs ±2% |
-| Real/insert | **1.54 ms** ±1% | 1.72 ms ±1% | 2.20 ms ±1% | 2.04 ms ±2% |
-| Real/query | **460 µs** ±1% | 862 µs ±0% | 1.09 ms ±1% | 817 µs ±4% |
-| Many/n=10 | **8.73 µs** ±2% | 16.1 µs ±1% | 17.5 µs ±0% | 14.1 µs ±0% |
-| Many/n=100 | **57.9 µs** ±2% | 104 µs ±1% | 102 µs ±0% | 82.1 µs ±1% |
-| Many/n=1000 | **571 µs** ±3% | 996 µs ±1% | 946 µs ±1% | 779 µs ±1% |
-| Large/size=50k | 2.23 ms ±1% | **2.05 ms** ±2% | 2.35 ms ±3% | 2.31 ms ±5% |
-| Large/size=200k | 8.91 ms ±2% | 8.16 ms ±12% | 9.05 ms ±5% | 9.04 ms ±5% |
-| Readers/g=2 | **33.7 ms** ±1% | 80.5 ms ±2% | 75.6 ms ±1% | 54.4 ms ±1% |
-| Readers/g=4 | **33.7 ms** ±1% | 80.0 ms ±2% | 75.6 ms ±1% | 54.7 ms ±0% |
-| Readers/g=8 | **33.9 ms** ±1% | 81.2 ms ±1% | 76.7 ms ±1% | 55.1 ms ±1% |
-| ReadWrite | **2.74 µs** ±3% | 4.25 µs ±8% | 6.33 µs ±4% | 8.08 µs ±1% |
-| Like | 9.11 ms ±5% | **8.25 ms** ±1% | 19.4 ms ±1% | 20.6 ms ±1% |
-| NameIndex | **5.86 µs** ±2% | 9.07 µs ±1% | 11.1 µs ±1% | 9.63 µs ±1% |
-| 几何平均 | 209 µs | 393 µs | 471 µs | 384 µs |
+| Insert | 23.0 µs ±1% | 22.8 µs ±3% | 25.9 µs ±2% | 23.5 µs ±1% |
+| InsertTx | **1.40 ms** ±1% | 1.59 ms ±1% | 2.12 ms ±0% | 1.81 ms ±1% |
+| Point | **3.78 µs** ±1% | 7.32 µs ±2% | 9.39 µs ±2% | 7.03 µs ±1% |
+| Scan | **34.5 ms** ±1% | 80.3 ms ±3% | 80.2 ms ±4% | 54.0 ms ±1% |
+| Aggregate | 2.84 ms ±1% | 2.82 ms ±1% | 4.90 ms ±1% | 4.71 ms ±1% |
+| PointParallel | **3.77 µs** ±1% | 7.22 µs ±1% | 9.24 µs ±4% | 7.05 µs ±1% |
+| InsertParallel/g=1 | 22.9 µs ±1% | 22.7 µs ±3% | 25.6 µs ±2% | 23.5 µs ±2% |
+| InsertParallel/g=8 | 23.4 µs ±3% | 19.3 µs ±23% | 25.9 µs ±6% | 24.2 µs ±5% |
+| InsertParallel/g=64 | 21.0 µs ±1% | 21.1 µs ±11% | 30.1 µs ±9% | 29.3 µs ±3% |
+| InsertParallelFull/g=1 | 1.18 ms ±16% | 1.17 ms ±12% | 1.22 ms ±3% | 1.17 ms ±5% |
+| InsertParallelFull/g=8 | **300 µs** ±6% | 2.57 ms ±21% | 2.90 ms ±15% | 1.19 ms ±3% |
+| InsertParallelFull/g=64 | **26.9 µs** ±10% | 3.99 ms ±19% | 9.44 ms ±36% | 1.35 ms ±7% |
+| DirectPoint | **3.61 µs** ±1% | 12.1 µs ±1% | 16.1 µs ±1% | 13.2 µs ±1% |
+| DirectReadTx | **9.76 µs** ±1% | 31.1 µs ±3% | 43.3 µs ±2% | 39.7 µs ±2% |
+| DirectInsert | **23.0 µs** ±2% | 25.8 µs ±3% | 30.9 µs ±2% | 28.7 µs ±2% |
+| DirectWriteTx | **24.2 µs** ±3% | 28.0 µs ±2% | 34.8 µs ±2% | 31.8 µs ±1% |
+| Real/insert | **1.51 ms** ±1% | 1.74 ms ±1% | 2.19 ms ±1% | 2.05 ms ±1% |
+| Real/query | **480 µs** ±3% | 869 µs ±1% | 1.10 ms ±3% | 820 µs ±1% |
+| Many/n=10 | **8.79 µs** ±2% | 16.1 µs ±1% | 18.2 µs ±4% | 14.0 µs ±0% |
+| Many/n=100 | **59.1 µs** ±2% | 105 µs ±2% | 109 µs ±4% | 80.6 µs ±1% |
+| Many/n=1000 | **580 µs** ±1% | 1.00 ms ±2% | 1.02 ms ±5% | 767 µs ±1% |
+| Large/size=50k | 2.27 ms ±7% | **2.06 ms** ±6% | 2.36 ms ±13% | 2.27 ms ±2% |
+| Large/size=200k | 9.00 ms ±5% | **8.02 ms** ±4% | 9.16 ms ±4% | 9.10 ms ±2% |
+| Readers/g=2 | **34.5 ms** ±2% | 81.7 ms ±4% | 80.7 ms ±1% | 54.8 ms ±1% |
+| Readers/g=4 | **34.5 ms** ±4% | 83.3 ms ±1% | 80.7 ms ±2% | 54.9 ms ±1% |
+| Readers/g=8 | **34.7 ms** ±2% | 84.3 ms ±1% | 81.9 ms ±1% | 55.4 ms ±1% |
+| ReadWrite | **2.67 µs** ±4% | 4.27 µs ±7% | 6.68 µs ±6% | 7.99 µs ±1% |
+| Like | 9.30 ms ±2% | **8.79 ms** ±1% | 20.6 ms ±1% | 20.7 ms ±0% |
+| NameIndex | **5.91 µs** ±2% | 9.00 µs ±2% | 11.1 µs ±2% | 9.50 µs ±1% |
+| 几何平均 | 195 µs | 357 µs | 448 µs | 351 µs |
 
 速率，越高越好：
 
 | 基准 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Large/size=50k | 2246 MB/s ±1% | **2438 MB/s** ±2% | 2126 MB/s ±3% | 2168 MB/s ±5% |
-| Large/size=200k | 2245 MB/s ±2% | 2452 MB/s ±11% | 2210 MB/s ±5% | 2213 MB/s ±5% |
-| ReadWrite | 6991 writes/s ±16% | 4467 writes/s ±53% | 6608 writes/s ±32% | 4994 writes/s ±22% |
+| Large/size=50k | 2203 MB/s ±6% | **2422 MB/s** ±5% | 2120 MB/s ±12% | 2198 MB/s ±2% |
+| Large/size=200k | 2221 MB/s ±5% | **2495 MB/s** ±4% | 2185 MB/s ±4% | 2199 MB/s ±2% |
+| ReadWrite | 6079 writes/s ±17% | 4192 writes/s ±28% | 7954 writes/s ±17% | 4821 writes/s ±10% |
 
 每次操作的内存分配次数，越低越好：
 
 | 基准 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| Insert | 6 | 6 | 7 | **5** |
-| InsertTx | 6.50k | 6.51k | 7.50k | **4.76k** |
+| Insert | **5** | 6 | 7 | **5** |
+| InsertTx | 5.50k | 6.51k | 7.50k | **4.76k** |
 | Point | **15** | 19 | 31 | 18 |
 | Scan | **400k** | 800k | 800k | **400k** |
 | Aggregate | **1.01k** | 2.00k | 2.01k | **1.01k** |
 | PointParallel | **14** | 18 | 30 | 18 |
-| InsertParallel/g=1 | 6 | **5** | 6 | **5** |
-| InsertParallel/g=8 | **6** | **6** | 7 | **6** |
-| InsertParallel/g=64 | **6** | **6** | 7 | 7 |
-| InsertParallelFull/g=1 | **5** | **5** | 6 | **5** |
-| InsertParallelFull/g=8 | 10 | **6** | 7 | 15 |
-| InsertParallelFull/g=64 | **11** | 19 | 31 | 100 |
+| InsertParallel/g=1 | **5** | **5** | 6 | **5** |
+| InsertParallel/g=8 | **5** | 6 | 7 | 6 |
+| InsertParallel/g=64 | **5** | 6 | 7 | 7 |
+| InsertParallelFull/g=1 | **4** | 5 | 6 | 5 |
+| InsertParallelFull/g=8 | 9 | **6** | 7 | 15 |
+| InsertParallelFull/g=64 | **10** | 19 | 37 | 104 |
 | DirectPoint | **13** | 34 | 30 | 20 |
 | DirectReadTx | **62** | 131 | 115 | 85 |
-| DirectInsert | **6** | 8 | 7 | 7 |
-| Real/insert | 4.63k | 4.63k | 5.04k | **2.95k** |
-| Real/query | **4.41k** | 7.90k | 7.93k | 4.44k |
+| DirectInsert | **4** | 8 | 7 | 7 |
+| DirectWriteTx | **12** | 22 | 17 | 14 |
+| Real/insert | 4.21k | 4.63k | 5.04k | **2.95k** |
+| Real/query | **4.41k** | 7.91k | 7.93k | 4.44k |
 | Many/n=10 | **58** | 78 | 90 | 67 |
 | Many/n=100 | **508** | 708 | 720 | 517 |
 | Many/n=1000 | **5.75k** | 8.50k | 8.51k | 5.76k |
@@ -105,42 +107,42 @@
 机器上没有别的任务。只跑用多个 goroutine 的场景。
 
 <!-- bench:linux-amd64-4threads -->
-提交 `3c2a8c7`，Go 1.27.4，AMD EPYC 7B13，Linux 7.0.0-1018-gcp x86_64，GOMAXPROCS 4，共 4 个线程，2026-12-13。取 12 轮的中位数，± 是它的 95% 置信区间。负载（1、5、15 分钟）开始前 1.50 1.03 0.99，结束后 2.11 2.68 3.22。
+提交 `e6b1daf`，Go 1.27.4，AMD EPYC 7B13，Linux 7.0.0-1018-gcp x86_64，GOMAXPROCS 4，共 4 个线程，2026-12-16。取 12 轮的中位数，± 是它的 95% 置信区间。负载（1、5、15 分钟）开始前 0.33 1.66 2.64，结束后 1.87 2.10 2.34。
 
 每次操作的耗时，越低越好：
 
 | 基准 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| PointParallel | **1.68 µs** ±17% | 2.54 µs ±22% | 3.82 µs ±5% | 2.63 µs ±19% |
-| InsertParallel/g=1 | 23.2 µs ±1% | 23.0 µs ±1% | 24.6 µs ±1% | 22.9 µs ±2% |
-| InsertParallel/g=8 | **10.5 µs** ±4% | 21.4 µs ±9% | 26.2 µs ±2% | 23.6 µs ±3% |
-| InsertParallel/g=64 | **3.57 µs** ±4% | 22.4 µs ±4% | 30.3 µs ±3% | 28.8 µs ±3% |
-| InsertParallelFull/g=1 | 1.31 ms ±5% | 1.32 ms ±8% | 1.29 ms ±2% | 1.30 ms ±8% |
-| InsertParallelFull/g=8 | **324 µs** ±6% | 1.97 ms ±9% | 1.81 ms ±6% | 1.29 ms ±4% |
-| InsertParallelFull/g=64 | **28.6 µs** ±10% | 23.5 ms ±17% | 21.0 ms ±36% | 1.34 ms ±4% |
-| Readers/g=2 | **16.2 ms** ±2% | 39.2 ms ±3% | 37.4 ms ±3% | 28.1 ms ±1% |
-| Readers/g=4 | **9.34 ms** ±6% | 20.9 ms ±3% | 21.7 ms ±4% | 14.9 ms ±3% |
-| Readers/g=8 | **9.14 ms** ±7% | 20.8 ms ±3% | 20.3 ms ±6% | 14.9 ms ±2% |
-| ReadWrite | **2.61 µs** ±9% | 4.47 µs ±9% | 7.10 µs ±14% | 4.35 µs ±11% |
-| 几何平均 | 118 µs | 443 µs | 494 µs | 309 µs |
+| PointParallel | **1.32 µs** ±6% | 2.05 µs ±5% | 3.61 µs ±10% | 2.10 µs ±7% |
+| InsertParallel/g=1 | 23.2 µs ±0% | 23.0 µs ±0% | 24.7 µs ±1% | 22.9 µs ±1% |
+| InsertParallel/g=8 | **9.93 µs** ±5% | 21.8 µs ±7% | 25.3 µs ±3% | 23.1 µs ±2% |
+| InsertParallel/g=64 | **3.33 µs** ±8% | 22.3 µs ±4% | 29.7 µs ±3% | 27.7 µs ±3% |
+| InsertParallelFull/g=1 | 1.22 ms ±4% | 1.21 ms ±5% | 1.24 ms ±7% | 1.21 ms ±4% |
+| InsertParallelFull/g=8 | **294 µs** ±4% | 1.71 ms ±3% | 1.72 ms ±6% | 1.23 ms ±5% |
+| InsertParallelFull/g=64 | **26.7 µs** ±2% | 23.4 ms ±9% | 19.1 ms ±29% | 1.28 ms ±5% |
+| Readers/g=2 | **16.4 ms** ±1% | 38.7 ms ±1% | 39.8 ms ±1% | 28.0 ms ±1% |
+| Readers/g=4 | **8.67 ms** ±2% | 21.1 ms ±5% | 21.5 ms ±9% | 14.5 ms ±2% |
+| Readers/g=8 | **8.58 ms** ±4% | 20.8 ms ±3% | 20.9 ms ±5% | 14.6 ms ±3% |
+| ReadWrite | **2.23 µs** ±14% | 3.67 µs ±25% | 6.72 µs ±15% | 3.54 µs ±12% |
+| 几何平均 | 109 µs | 419 µs | 482 µs | 290 µs |
 
 速率，越高越好：
 
 | 基准 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| ReadWrite | **41198 writes/s** ±7% | 15178 writes/s ±7% | 4424 writes/s ±10% | 27364 writes/s ±3% |
+| ReadWrite | **41139 writes/s** ±3% | 14681 writes/s ±6% | 4826 writes/s ±9% | 27479 writes/s ±3% |
 
 每次操作的内存分配次数，越低越好：
 
 | 基准 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
 | PointParallel | **14** | 18 | 30 | 19 |
-| InsertParallel/g=1 | 6 | **5** | 6 | **5** |
-| InsertParallel/g=8 | 10 | **6** | 7 | **6** |
-| InsertParallel/g=64 | 11 | **6** | 7 | 7 |
-| InsertParallelFull/g=1 | **5** | **5** | 6 | **5** |
-| InsertParallelFull/g=8 | 10 | **6** | 7 | 15 |
-| InsertParallelFull/g=64 | **11** | 44 | 54 | 96 |
+| InsertParallel/g=1 | **5** | **5** | 6 | **5** |
+| InsertParallel/g=8 | 9 | **6** | 7 | **6** |
+| InsertParallel/g=64 | 10 | **6** | 7 | 7 |
+| InsertParallelFull/g=1 | **4** | 5 | 6 | 5 |
+| InsertParallelFull/g=8 | 9 | **6** | 7 | 15 |
+| InsertParallelFull/g=64 | **10** | 44 | 54 | 90 |
 | Readers/g=2 | **400k** | 800k | 800k | **400k** |
 | Readers/g=4 | **400k** | 800k | 800k | **400k** |
 | Readers/g=8 | **400k** | 800k | 800k | **400k** |
@@ -235,51 +237,51 @@
 `bench/contention_test.go` 里的 `TestContention` 让 64 或 256 个 goroutine 同时写，每个驱动每项跑 30 秒，每个驱动的 `busy_timeout` 都是 5 秒，数一数有多少次写报了 `database is locked`。转账是一个事务，先读两行再改它们。事务里做的事，是程序拿着写锁在事务里花的时间，就像程序在两条语句之间算点东西。每一项都检查余额加起来没变。`benchrun contention` 在每个驱动上跑它（见 [bench/README.md](../bench/README.md)）。
 
 <!-- bench:contention-linux-amd64 -->
-提交 `3c2a8c7`，Go 1.27.4，cgo with gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0，AMD EPYC 7B13，Linux 7.0.0-1018-gcp x86_64，GOMAXPROCS 4，共 4 个线程，2026-12-13。负载（1、5、15 分钟）开始前 2.05 1.93 1.48，结束后 2.95 2.42 1.99。
+提交 `e6b1daf`，Go 1.27.4，cgo with gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0，AMD EPYC 7B13，Linux 7.0.0-1018-gcp x86_64，GOMAXPROCS 4，共 4 个线程，2026-12-16。负载（1、5、15 分钟）开始前 5.60 4.82 4.37，结束后 3.20 2.63 3.07。
 
 **最慢的一次写**（一个事务，或一条自动提交的语句），以及每项 30 秒里有多少次写报 `database is locked`：
 
 | 负载 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| 64 个 goroutine 同时各插入一行 | 20.8 ms | 4.13 s | 2.83 s | 91.4 ms |
-| 事务，64 个 goroutine，deferred | 649 ms，5586621 次锁错误 | 2.00 s，3509567 次锁错误 | 56.4 ms，1740620 次锁错误 | 1.14 s，2579386 次锁错误 |
-| 事务，64 个 goroutine，`_txlock=immediate` | 18.8 ms | 4.83 s | 4.53 s | 157 ms |
-| 事务，64 个 goroutine，immediate，每个事务里做 2 ms 的事 | 163 ms | 5.01 s，80 次锁错误 | 5.01 s，132 次锁错误 | 1.79 s |
-| 事务，64 个 goroutine，deferred，第一条就写，每个事务里做 2 ms 的事 | 160 ms | 5.01 s，64 次锁错误 | 5.01 s，24 次锁错误 | 1.97 s |
-| 事务，64 个 goroutine，immediate，`synchronous=FULL` | 93.9 ms | 5.01 s，251 次锁错误 | 5.01 s，235 次锁错误 | 3.49 s |
-| 事务，256 个 goroutine，immediate，每个事务里做 1 ms 的事 | 321 ms | 5.01 s，254 次锁错误 | 5.01 s，208 次锁错误 | 4.14 s，1 次锁错误 |
+| 64 个 goroutine 同时各插入一行 | 12.9 ms | 4.87 s | 2.93 s | 86.0 ms |
+| 事务，64 个 goroutine，deferred | 1.40 s，6565565 次锁错误 | 1.26 s，3844451 次锁错误 | 50.2 ms，2056443 次锁错误 | 1.30 s，2639583 次锁错误 |
+| 事务，64 个 goroutine，`_txlock=immediate` | 19.0 ms | 4.83 s | 4.03 s | 152 ms |
+| 事务，64 个 goroutine，immediate，每个事务里做 2 ms 的事 | 157 ms | 5.01 s，74 次锁错误 | 5.02 s，29 次锁错误 | 1.90 s |
+| 事务，64 个 goroutine，deferred，第一条就写，每个事务里做 2 ms 的事 | 156 ms | 4.94 s，34 次锁错误 | 5.01 s，38 次锁错误 | 1.98 s |
+| 事务，64 个 goroutine，immediate，`synchronous=FULL` | 93.9 ms | 5.01 s，243 次锁错误 | 5.01 s，259 次锁错误 | 4.30 s |
+| 事务，256 个 goroutine，immediate，每个事务里做 1 ms 的事 | 313 ms | 5.01 s，245 次锁错误 | 5.08 s，213 次锁错误 | 4.35 s |
 
 **每秒完成的写**，所有 goroutine 加起来：
 
 | 负载 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| 64 个 goroutine 同时各插入一行 | 316k writes/s | 47336 writes/s | 33757 writes/s | 30437 writes/s |
-| 事务，64 个 goroutine，deferred | 6511 writes/s | 2845 writes/s | 1693 writes/s | 1312 writes/s |
-| 事务，64 个 goroutine，`_txlock=immediate` | 18612 writes/s | 13691 writes/s | 9558 writes/s | 9784 writes/s |
-| 事务，64 个 goroutine，immediate，每个事务里做 2 ms 的事 | 435 writes/s | 382 writes/s | 386 writes/s | 347 writes/s |
-| 事务，64 个 goroutine，deferred，第一条就写，每个事务里做 2 ms 的事 | 433 writes/s | 382 writes/s | 374 writes/s | 338 writes/s |
-| 事务，64 个 goroutine，immediate，`synchronous=FULL` | 1947 writes/s | 799 writes/s | 823 writes/s | 1938 writes/s |
-| 事务，256 个 goroutine，immediate，每个事务里做 1 ms 的事 | 870 writes/s | 693 writes/s | 725 writes/s | 637 writes/s |
+| 64 个 goroutine 同时各插入一行 | 346k writes/s | 49899 writes/s | 35659 writes/s | 31738 writes/s |
+| 事务，64 个 goroutine，deferred | 3809 writes/s | 2516 writes/s | 1835 writes/s | 1515 writes/s |
+| 事务，64 个 goroutine，`_txlock=immediate` | 20233 writes/s | 14019 writes/s | 9890 writes/s | 9813 writes/s |
+| 事务，64 个 goroutine，immediate，每个事务里做 2 ms 的事 | 444 writes/s | 382 writes/s | 376 writes/s | 350 writes/s |
+| 事务，64 个 goroutine，deferred，第一条就写，每个事务里做 2 ms 的事 | 442 writes/s | 376 writes/s | 379 writes/s | 341 writes/s |
+| 事务，64 个 goroutine，immediate，`synchronous=FULL` | 1933 writes/s | 818 writes/s | 782 writes/s | 1876 writes/s |
+| 事务，256 个 goroutine，immediate，每个事务里做 1 ms 的事 | 881 writes/s | 698 writes/s | 731 writes/s | 693 writes/s |
 
 **WAL 最大到多大**。WAL 一直涨，说明检查点拷回去的比写进来的少，剩下那部分写入还没付出代价：
 
 | 负载 | liustack/sqlite | mattn | modernc | ncruces |
 | :-- | --: | --: | --: | --: |
-| 64 个 goroutine 同时各插入一行 | 3.95 MiB | 5.50 GiB | 3.92 GiB | 3.54 GiB |
-| 事务，64 个 goroutine，deferred | 192 MiB | 538 MiB | 321 MiB | 241 MiB |
-| 事务，64 个 goroutine，`_txlock=immediate` | 3.93 MiB | 2.54 GiB | 1.78 GiB | 1.82 GiB |
-| 事务，64 个 goroutine，immediate，每个事务里做 2 ms 的事 | 3.93 MiB | 57.8 MiB | 32.5 MiB | 67.1 MiB |
-| 事务，64 个 goroutine，deferred，第一条就写，每个事务里做 2 ms 的事 | 3.94 MiB | 51.6 MiB | 77.2 MiB | 105 MiB |
-| 事务，64 个 goroutine，immediate，`synchronous=FULL` | 3.93 MiB | 4.94 MiB | 4.74 MiB | 4.01 MiB |
-| 事务，256 个 goroutine，immediate，每个事务里做 1 ms 的事 | 3.93 MiB | 129 MiB | 139 MiB | 123 MiB |
+| 64 个 goroutine 同时各插入一行 | 3.96 MiB | 5.80 GiB | 4.14 GiB | 3.69 GiB |
+| 事务，64 个 goroutine，deferred | 204 MiB | 476 MiB | 348 MiB | 277 MiB |
+| 事务，64 个 goroutine，`_txlock=immediate` | 3.93 MiB | 2.60 GiB | 1.84 GiB | 1.83 GiB |
+| 事务，64 个 goroutine，immediate，每个事务里做 2 ms 的事 | 3.93 MiB | 61.6 MiB | 37.0 MiB | 67.6 MiB |
+| 事务，64 个 goroutine，deferred，第一条就写，每个事务里做 2 ms 的事 | 3.94 MiB | 101 MiB | 63.8 MiB | 106 MiB |
+| 事务，64 个 goroutine，immediate，`synchronous=FULL` | 3.93 MiB | 5.76 MiB | 4.23 MiB | 4.01 MiB |
+| 事务，256 个 goroutine，immediate，每个事务里做 1 ms 的事 | 3.93 MiB | 134 MiB | 141 MiB | 134 MiB |
 
 <!-- /bench:contention-linux-amd64 -->
 
 - **先读后写的 deferred 事务**在每个驱动上大多数都失败。WAL 模式下这种事务不能等写锁：别的写者一提交，它读到的快照就旧了。这种事务用 `_txlock=immediate` 开始。
-- **用 `_txlock=immediate`，或者第一条语句就写**，本驱动没有一次写报 `database is locked`，最慢的一次 18.8 到 321 ms。同一个进程里的写者按到达顺序排队，一次写只等排在它前面的写。别的驱动里写者去抢 SQLite 的锁，两次尝试之间睡得越来越久：大多数写很快就过去了，少数几次一输再输，直到 busy timeout。5 个这样的场景里 mattn 有 4 个出现写这样失败，modernc 只有一个场景没有，ncruces 有一次（256 个 goroutine 时 1 次写），而大多数写只等了几毫秒。
-- **等待分得均匀**，所以写者排队时本驱动的中位数更长：每个事务里做 2 ms 的事时，中位数 147 ms，mattn 和 modernc 4.6 到 5.8 ms，第 99 百分位 161 ms，它们 2.5 到 2.6 秒。
-- **每秒完成的写**：事务比 mattn 多 13% 到 36%，`synchronous=FULL` 下是 2.4 倍，自动提交的插入是 6.7 倍，因为组提交把它们合成一次提交。
-- **别的驱动的 WAL 涨到了几 GB**，在这台机器上 30 秒内：mattn 自动提交插入时 5.50 GiB，`_txlock=immediate` 时 2.54 GiB，modernc 和 ncruces 1.78 到 3.92 GiB。SQLite 只在没有连接读 WAL 的那一刻把它从头写，而它们的 64 个写者全在 SQLite 里面，要么在事务中，要么在 busy handler 里重试，这一刻等不来。数据不会丢，但负载停了文件也不缩，一直占着磁盘。这样插入 30 秒后崩溃，再打开时第一次读，mattn 的库在 WAL 已进页缓存时要 2.2 秒，不在时 33 秒，modernc 是 1.7 秒和 19 秒，本驱动是 2.3 ms 和 63 ms（`TestReopenAfterCrash`，见 [bench/README.md](../bench/README.md)）。本驱动在写者进 SQLite 之前就让它们排队，每 1000 帧把 WAL 从头写：WAL 一直不到 4 MiB，deferred 事务时到了 192 MiB，因为 64 个叠在一起的读占满了 SQLite 的读者槽，到 64 MiB 上限时从头写可能失败（见 [architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)）。在 10 核的 Apple M4 上 mattn 的 WAL 只到 12 MiB，所以涨到多大取决于机器。
+- **用 `_txlock=immediate`，或者第一条语句就写**，本驱动没有一次写报 `database is locked`，最慢的一次 19.0 到 313 ms。同一个进程里的写者按到达顺序排队，一次写只等排在它前面的写。别的驱动里写者去抢 SQLite 的锁，两次尝试之间睡得越来越久：大多数写很快就过去了，少数几次一输再输，直到 busy timeout。5 个这样的场景里 mattn 有 4 个出现写这样失败，modernc 只有一个场景没有，ncruces 一次也没有，而大多数写只等了几毫秒。
+- **等待分得均匀**，所以写者排队时本驱动的中位数更长：每个事务里做 2 ms 的事时，中位数 143 ms，mattn 和 modernc 5.9 到 6.1 ms，第 99 百分位 156 ms，它们 2.4 到 2.8 秒。
+- **每秒完成的写**：事务比 mattn 多 16% 到 44%，`synchronous=FULL` 下是 2.4 倍，自动提交的插入是 6.9 倍，因为组提交把它们合成一次提交。
+- **别的驱动的 WAL 涨到了几 GB**，在这台机器上 30 秒内：mattn 自动提交插入时 5.80 GiB，`_txlock=immediate` 时 2.60 GiB，modernc 和 ncruces 1.83 到 4.14 GiB。SQLite 只在没有连接读 WAL 的那一刻把它从头写，而它们的 64 个写者全在 SQLite 里面，要么在事务中，要么在 busy handler 里重试，这一刻等不来。数据不会丢，但负载停了文件也不缩，一直占着磁盘。这样插入 30 秒后崩溃，再打开时第一次读，mattn 的库在 WAL 已进页缓存时要 2.2 秒，不在时 33 秒，modernc 是 1.7 秒和 19 秒，本驱动是 2.3 ms 和 63 ms（`TestReopenAfterCrash`，见 [bench/README.md](../bench/README.md)）。本驱动在写者进 SQLite 之前就让它们排队，每 1000 帧把 WAL 从头写：WAL 一直不到 4 MiB，deferred 事务时到了 204 MiB，因为 64 个叠在一起的读占满了 SQLite 的读者槽，到 64 MiB 上限时从头写可能失败（见 [architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)）。在 10 核的 Apple M4 上 mattn 的 WAL 只到 12 MiB，所以涨到多大取决于机器。
 
 ### 在 Windows 上
 
@@ -368,7 +370,7 @@
 <!-- /bench:contention-windows-arm64 -->
 
 - **用 `_txlock=immediate`，或者第一条语句就写**，本驱动在 x64 和 Arm 上都没有一次写报 `database is locked`，最慢的一次 35.0 到 434 ms。mattn 和 modernc 在每一项这样的场景里都有写因此失败，ncruces 有三项：x64 上 256 个 goroutine 时（14 次），每个事务里做 2 ms 的事时（x64 上 4 次，Arm 上两项各 209 次）。
-- **短事务在 Windows 上比 mattn 慢。**用 `_txlock=immediate` 且事务里不做事时，本驱动在 x64 上每秒 10834 次，Arm 上 9636 次，mattn 是 14911 和 13784 次，而在 linux 上本驱动比 mattn 多（18612 对 13691）。本驱动的写者按顺序轮流拿锁，所以几乎每个事务都在一个没做上一次提交的连接上跑，SQLite 会丢掉这个连接的页缓存，把页重新读一遍，这在 Windows 上比 linux 上贵。用 mattn 时，刚提交的连接接着写，别的连接在 SQLite 的 busy handler 里睡着，所以它的缓存一直是热的，它在 x64 上有 107 次写、Arm 上有 145 次写报了 `database is locked`。事务里做 1 或 2 ms 的事时几个驱动持平：x64 上本驱动每秒 389 到 641 次写，mattn 394 到 634 次，Arm 上 402 到 660 次对 400 到 663 次。
+- **短事务在 Windows 上比 mattn 慢。**用 `_txlock=immediate` 且事务里不做事时，本驱动在 x64 上每秒 10834 次，Arm 上 9636 次，mattn 是 14911 和 13784 次，而在 linux 上本驱动比 mattn 多（20233 对 14019）。本驱动的写者按顺序轮流拿锁，所以几乎每个事务都在一个没做上一次提交的连接上跑，SQLite 会丢掉这个连接的页缓存，把页重新读一遍，这在 Windows 上比 linux 上贵。用 mattn 时，刚提交的连接接着写，别的连接在 SQLite 的 busy handler 里睡着，所以它的缓存一直是热的，它在 x64 上有 107 次写、Arm 上有 145 次写报了 `database is locked`。事务里做 1 或 2 ms 的事时几个驱动持平：x64 上本驱动每秒 389 到 641 次写，mattn 394 到 634 次，Arm 上 402 到 660 次对 400 到 663 次。
 - **自动提交的插入**由组提交合并，仍然最多：x64 上每秒 253k 次，Arm 上 274k 次，mattn 是 41790 和 40096 次。
 - **别的驱动的 WAL** 在插入用例里到了 12.2 到 29.0 MiB，本驱动 4 MiB：这一轮这两台 runner 的盘都快，上面 linux 那台机器上同一用例到了几 GB。用 deferred 事务时，本驱动的 WAL 在 x64 上到了 224 MiB，在 Arm 上到了 143 MiB，别的驱动 218 到 844 MiB（见 [wal-growth.zh-CN.md](wal-growth.zh-CN.md)）。
 
@@ -376,27 +378,27 @@
 
 [复制](replication.zh-CN.md)在程序里复制每次提交，所以 CPU 花在程序自己的进程里。`replica` 里的 `BenchmarkGroupCommit` 让 8 个或 64 个 goroutine 同时插入，每次一行（WAL，`synchronous=NORMAL`），分别关掉和打开复制。存储是同一台机器另一个核上的 MinIO，它的开销不落在基准的核上，就像存储在别的机器上时一样。
 
-Go 1.27.4，AMD EPYC 7B13（4 核，没有超线程），Linux 7.0.0-1018-gcp。两组都是提交 `dbc106d`，2026-12-13，一组接着一组跑。负载开始前和结束后：单核 0.19 和 1.15，三核 1.15 和 1.68。每组跑 6 轮，用 benchstat 比较（`~` 表示和噪声分不开）。原始输出在 [bench/published/replica/](../bench/published/replica/)。
+Go 1.27.4，AMD EPYC 7B13（4 核，没有超线程），Linux 7.0.0-1018-gcp。两组都是提交 `e6b1daf`，2026-12-16，一组接着一组跑，在 GCP B 上，数据库放在它的均衡型持久化磁盘（SSD）上。负载开始前和结束后：单核 0.40 和 1.53，三核 1.53 和 2.12。每组跑 6 轮，用 benchstat 比较（`~` 表示和噪声分不开）。原始输出在 [bench/published/replica/](../bench/published/replica/)。
 
 单核（`GOMAXPROCS=1`，在核 0 上，MinIO 在核 3）：
 
 ```
               关复制          开复制
-g=8           24.09µ ± 7%    24.49µ ± 1%        ~ (p=0.065 n=6)
-g=64          22.92µ ± 8%    23.08µ ± 1%        ~ (p=0.485 n=6)
-geomean       23.50µ         23.77µ        +1.16%
+g=8           23.64µ ± 1%    24.14µ ± 1%   +2.14% (p=0.002 n=6)
+g=64          22.02µ ± 0%    23.12µ ± 1%   +5.00% (p=0.002 n=6)
+geomean       22.81µ         23.63µ        +3.56%
 ```
 
 三核（`GOMAXPROCS=3`，在核 0 到 2 上，MinIO 在核 3）：
 
 ```
               关复制          开复制
-g=8           10.28µ ± 8%    11.01µ ± 6%   +7.09% (p=0.026 n=6)
-g=64          3.276µ ± 3%    3.636µ ± 7%  +11.01% (p=0.002 n=6)
-geomean       5.804µ         6.328µ        +9.03%
+g=8           10.25µ ± 3%    10.72µ ± 2%   +4.59% (p=0.002 n=6)
+g=64          3.339µ ± 6%    3.546µ ± 3%   +6.18% (p=0.026 n=6)
+geomean       5.849µ         6.164µ        +5.39%
 ```
 
-也就是说，所有活都在一个核上时，开复制后每次插入花的时间一样（差别没有大到 benchstat 能和噪声分开），三核上多花 7% 到 11%。用 MinIO 二进制自己跑一遍，把它绑在基准以外的核上（linux 上 `MINIO` 可以指向一个执行 `taskset -c 3 minio "$@"` 的脚本，测试本身用 `taskset -c 0` 跑）：
+也就是说，所有活都在一个核上时，开复制后每次插入多花 2% 到 5% 的时间，三核上多花 5% 到 6%。用 MinIO 二进制自己跑一遍，把它绑在基准以外的核上（linux 上 `MINIO` 可以指向一个执行 `taskset -c 3 minio "$@"` 的脚本，测试本身用 `taskset -c 0` 跑）：
 
 ```sh
 MINIO=<minio> go test ./replica -run '^$' -bench GroupCommit -benchtime 3s -count 6
@@ -409,37 +411,37 @@ MINIO=<minio> go test ./replica -run '^$' -bench GroupCommit -benchtime 3s -coun
 ### linux/amd64
 
 <!-- bench:native-linux-amd64 -->
-提交 `3c2a8c7`，Go 1.27.4，clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1)，AMD EPYC 7B13，Linux 7.0.0-1018-gcp x86_64，GOMAXPROCS 4，共 4 个线程，2026-12-13。取 10 轮的中位数，± 是它的 95% 置信区间。负载（1、5、15 分钟）开始前 1.28 1.80 1.80，结束后 4.60 4.42 3.88。
+提交 `e6b1daf`，Go 1.27.4，clang version 22.1.8 (https://github.com/llvm/llvm-project ca7933e47d3a3451d81e72ac174dcb5aa28b59d1)，AMD EPYC 7B13，Linux 7.0.0-1018-gcp x86_64，GOMAXPROCS 4，共 4 个线程，2026-12-16。取 10 轮的中位数，± 是它的 95% 置信区间。负载（1、5、15 分钟）开始前 2.58 2.42 1.85，结束后 5.60 4.82 4.37。
 
 **引擎计算速度**：每项工作在一条连接、`:memory:` 上花的时间，越短越好。最后一列是 liustack/sqlite 比 C 多花的时间：
 
 | 基准 | SQLite(C) | liustack/sqlite | 比 C 慢 |
 | :-- | --: | --: | --: |
-| 一条语句插入 100 万行 | **464 ms** ±2% | 521 ms ±2% | +12% |
-| 给 100 万个文本建索引 | **393 ms** ±1% | 400 ms ±4% | +2% |
-| 排序 100 万个文本 | **3.92 s** ±3% | 4.49 s ±2% | +15% |
-| 100 万行分 1000 组求平均 | **312 ms** ±0% | 378 ms ±4% | +21% |
-| 30 万行按主键连 100 万行的表 | **75.2 ms** ±1% | 87.4 ms ±3% | +16% |
-| 递归 CTE 走 200 万步 | **464 ms** ±3% | 487 ms ±5% | +5% |
-| 100 万个文本做 LIKE 和字符串函数 | **85.1 ms** ±1% | 92.7 ms ±1% | +9% |
-| 生成并读取 30 万个 JSON 对象 | **417 ms** ±2% | 490 ms ±1% | +17% |
-| 100 万个数算 sqrt、sin、log、pow | **165 ms** ±2% | 196 ms ±0% | +19% |
-| 20 万篇文档里做 4 次 FTS5 搜索 | **2.94 ms** ±1% | 3.41 ms ±1% | +16% |
-| 几何平均 | 205 ms | 232 ms | +13% |
+| 一条语句插入 100 万行 | **460 ms** ±2% | 525 ms ±2% | +14% |
+| 给 100 万个文本建索引 | **392 ms** ±0% | 399 ms ±1% | +2% |
+| 排序 100 万个文本 | **3.85 s** ±1% | 4.38 s ±1% | +14% |
+| 100 万行分 1000 组求平均 | **310 ms** ±0% | 377 ms ±2% | +22% |
+| 30 万行按主键连 100 万行的表 | **72.5 ms** ±6% | 86.0 ms ±5% | +19% |
+| 递归 CTE 走 200 万步 | **447 ms** ±1% | 492 ms ±2% | +10% |
+| 100 万个文本做 LIKE 和字符串函数 | **85.1 ms** ±1% | 93.4 ms ±0% | +10% |
+| 生成并读取 30 万个 JSON 对象 | **414 ms** ±1% | 511 ms ±1% | +23% |
+| 100 万个数算 sqrt、sin、log、pow | **164 ms** ±3% | 196 ms ±1% | +20% |
+| 20 万篇文档里做 4 次 FTS5 搜索 | **2.92 ms** ±2% | 3.42 ms ±1% | +17% |
+| 几何平均 | 203 ms | 233 ms | +15% |
 
 **吞吐量**：所有线程加起来每秒完成多少次读或写，文件是 WAL 模式、10 万行，越高越好：
 
 | 基准 | SQLite(C) | liustack/sqlite(直接调用) | liustack/sqlite(database/sql) | mattn(database/sql) |
 | :-- | --: | --: | --: | --: |
-| 1 个线程，每次按主键读一行 | 195k reads/s ±1% | **381k reads/s** ±3% | 290k reads/s ±2% | 104k reads/s ±2% |
-| 8 个线程，每次按主键读一行 | 1177k reads/s ±6% | **1310k reads/s** ±5% | 1006k reads/s ±4% | 447k reads/s ±6% |
-| 64 个线程，每次按主键读一行 | 1072k reads/s ±6% | **1327k reads/s** ±4% | 945k reads/s ±4% | 438k reads/s ±7% |
-| 1 个线程，每次按主键读一行，整个文件在缓存里 | 245k reads/s ±2% | **763k reads/s** ±6% | 487k reads/s ±6% | 117k reads/s ±3% |
-| 8 个线程，每次按主键读一行，整个文件在缓存里 | 1526k reads/s ±13% | **2463k reads/s** ±5% | 1501k reads/s ±7% | 466k reads/s ±9% |
-| 64 个线程，每次按主键读一行，整个文件在缓存里 | 1351k reads/s ±9% | **2153k reads/s** ±4% | 1286k reads/s ±5% | 328k reads/s ±6% |
-| 8 个线程照上面读，同时另有 8 个线程在写 | 1008k reads/s ±8% | 1015k reads/s ±7% | 657k reads/s ±3% | 167k reads/s ±2% |
-| 8 个线程，每次插入一行，同时另有 8 个线程在读 | 2399 writes/s ±25% | 19134 writes/s ±23% | **27809 writes/s** ±8% | 15404 writes/s ±5% |
-| 64 个线程，每次插入一行，`synchronous=FULL` | 863 writes/s ±3% | 59579 writes/s ±2% | 58820 writes/s ±4% | 886 writes/s ±7% |
+| 1 个线程，每次按主键读一行 | 194k reads/s ±1% | **389k reads/s** ±1% | 298k reads/s ±1% | 107k reads/s ±1% |
+| 8 个线程，每次按主键读一行 | 1294k reads/s ±11% | 1341k reads/s ±5% | 1060k reads/s ±10% | 492k reads/s ±8% |
+| 64 个线程，每次按主键读一行 | 1117k reads/s ±10% | **1368k reads/s** ±6% | 980k reads/s ±4% | 495k reads/s ±7% |
+| 1 个线程，每次按主键读一行，整个文件在缓存里 | 246k reads/s ±2% | **828k reads/s** ±4% | 523k reads/s ±3% | 122k reads/s ±1% |
+| 8 个线程，每次按主键读一行，整个文件在缓存里 | 1776k reads/s ±1% | **2536k reads/s** ±6% | 1463k reads/s ±15% | 530k reads/s ±7% |
+| 64 个线程，每次按主键读一行，整个文件在缓存里 | 1496k reads/s ±10% | **2239k reads/s** ±8% | 1431k reads/s ±12% | 370k reads/s ±5% |
+| 8 个线程照上面读，同时另有 8 个线程在写 | 1243k reads/s ±11% | 1135k reads/s ±8% | 714k reads/s ±10% | 176k reads/s ±4% |
+| 8 个线程，每次插入一行，同时另有 8 个线程在读 | 2290 writes/s ±23% | 16661 writes/s ±10% | **29007 writes/s** ±10% | 16224 writes/s ±6% |
+| 64 个线程，每次插入一行，`synchronous=FULL` | 886 writes/s ±6% | 59754 writes/s ±2% | 59569 writes/s ±3% | 905 writes/s ±8% |
 
 <!-- /bench:native-linux-amd64 -->
 
@@ -482,23 +484,23 @@ MINIO=<minio> go test ./replica -run '^$' -bench GroupCommit -benchtime 3s -coun
 
 从表里能看出：
 
-- **引擎内部的计算**在 linux 上最多比 C 多花 21% 的时间，在 darwin 上最多 46%，几何平均分别是 13% 和 21%，建索引和 `LIKE` 与 C 相差不超过 9%：C 编成的 Go 汇编接近 clang 为本机生成的代码，但不如它。引擎用的还是 musl 的字符串和数学函数，数学函数编译时不开 fused multiply-add，这样每个平台算出的每一位都相同，而 C 程序用的是系统自带的。
-- **单个读者**比 C 快：liustack/sqlite(直接调用) 每秒读的行数是 C 的 1.6 到 3.1 倍。C 里每次读都要用一次 `fcntl` 拿 WAL 的读锁，再用一次还回去，除非进程里另一个连接正拿着。liustack/sqlite 在最后一个读者离开后把锁多留约一毫秒，下一次读就不用系统调用（见 `internal/vfs`）。linux 虚拟机上系统调用最贵。
-- **多个读者**在 linux 上读的行数比 C 多：liustack/sqlite(直接调用) 是 C 的 1.1 到 1.6 倍。这时 C 的读者之间共用读锁，也不用系统调用，所以单个读者时的优势少了一部分。darwin 上领先得更多，是 C 的 1.7 到 2.8 倍：那里 C 的读者约一半时间在等进程里管 WAL 锁的那把 pthread 互斥锁，几个线程一抢，macOS 就让它们进内核睡眠。liustack/sqlite 的读者只用一步原子操作加入进程已经拿着的锁，不等任何互斥锁。
-- **通过 `database/sql`** 读比 liustack/sqlite(直接调用) 最多多花 67% 的时间，darwin 上 8 个以上读者时差不多，差的是 `database/sql` 自己的开销，linux 上 8 个以上读者时这让 liustack/sqlite 是 C 的 85% 到 98%。mattn 也要付这份开销，外加一次 cgo 调用。连接会留着读查询的语句，所以每次查询不用重新编译（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md#查询的语句留着复用)）。用 `*sql.Stmt` 的话每次查询都要拿 `*sql.DB` 的锁，在 `*sql.Conn` 上准备的也一样，所以基准里不用它。
-- **读者旁边有写者**时，直接调用 liustack/sqlite 读出的行数和 C 差不多（linux 上是 C 的 101%，两边的区间有重叠，darwin 上 97%），通过 `database/sql` 在 linux 上是 65%，darwin 上 96%。旁边的写者插入的行数在 linux 上是 C 的 8.0 到 12 倍，darwin 上 4.2 到 4.5 倍。写者提交得越多，读者读得越少，换哪个驱动都一样：读者看到新的提交，就把手上的页丢掉重新读（见 [busy-cores.zh-CN.md](busy-cores.zh-CN.md#6-怎么量)）。mattn 同样通过 `database/sql`，在 linux 上插入的行数约是本驱动的一半，读的行数约四分之一。
-- **写**是组提交起作用的地方：一次提交带上很多次插入，所以 64 个写者加 `synchronous=FULL` 时（C 的每个写者都要等自己的 fsync），liustack/sqlite 插入的行数是 C 的 28 到 69 倍。有读者在旁边时是 C 的 4.2 到 12 倍。
+- **引擎内部的计算**在 linux 上最多比 C 多花 23% 的时间，在 darwin 上最多 46%，几何平均分别是 15% 和 21%，建索引和 `LIKE` 与 C 相差不超过 10%：C 编成的 Go 汇编接近 clang 为本机生成的代码，但不如它。引擎用的还是 musl 的字符串和数学函数，数学函数编译时不开 fused multiply-add，这样每个平台算出的每一位都相同，而 C 程序用的是系统自带的。
+- **单个读者**比 C 快：liustack/sqlite(直接调用) 每秒读的行数是 C 的 1.6 到 3.4 倍。C 里每次读都要用一次 `fcntl` 拿 WAL 的读锁，再用一次还回去，除非进程里另一个连接正拿着。liustack/sqlite 在最后一个读者离开后把锁多留约一毫秒，下一次读就不用系统调用（见 `internal/vfs`）。linux 虚拟机上系统调用最贵。
+- **多个读者**在 linux 上读的行数比 C 多：liustack/sqlite(直接调用) 是 C 的 1.0 到 1.5 倍。这时 C 的读者之间共用读锁，也不用系统调用，所以单个读者时的优势少了一部分。darwin 上领先得更多，是 C 的 1.7 到 2.8 倍：那里 C 的读者约一半时间在等进程里管 WAL 锁的那把 pthread 互斥锁，几个线程一抢，macOS 就让它们进内核睡眠。liustack/sqlite 的读者只用一步原子操作加入进程已经拿着的锁，不等任何互斥锁。
+- **通过 `database/sql`** 读比 liustack/sqlite(直接调用) 最多多花 72% 的时间，darwin 上 8 个以上读者时差不多，差的是 `database/sql` 自己的开销，linux 上 8 个以上读者时这让 liustack/sqlite 是 C 的 82% 到 96%。mattn 也要付这份开销，外加一次 cgo 调用。连接会留着读查询的语句，所以每次查询不用重新编译（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md#查询的语句留着复用)）。用 `*sql.Stmt` 的话每次查询都要拿 `*sql.DB` 的锁，在 `*sql.Conn` 上准备的也一样，所以基准里不用它。
+- **读者旁边有写者**时，直接调用 liustack/sqlite 读出的行数在 linux 上是 C 的 91%（两边的区间有重叠），darwin 上 97%，通过 `database/sql` 在 linux 上是 57%，darwin 上 96%。旁边的写者插入的行数在 linux 上是 C 的 7.3 到 13 倍，darwin 上 4.2 到 4.5 倍。写者提交得越多，读者读得越少，换哪个驱动都一样：读者看到新的提交，就把手上的页丢掉重新读（见 [busy-cores.zh-CN.md](busy-cores.zh-CN.md#6-怎么量)）。mattn 同样通过 `database/sql`，在 linux 上插入的行数约是本驱动的一半，读的行数约四分之一。
+- **写**是组提交起作用的地方：一次提交带上很多次插入，所以 64 个写者加 `synchronous=FULL` 时（C 的每个写者都要等自己的 fsync），liustack/sqlite 插入的行数是 C 的 28 到 67 倍。有读者在旁边时是 C 的 4.2 到 13 倍。
 
 ## 数字说明了什么
 
-- **读**比 cgo 快：按主键读一行用一半左右的时间（linux 上 3.77 µs，别的驱动 7.00 到 9.21 µs），读 10 万行 33 ms，别的 54 到 77 ms，查一个用户和他的 400 条评论 460 µs，别的 817 µs 到 1.09 ms。调用引擎就是普通的 Go 调用，不用跨 cgo，而且同进程里另一个读正在进行或刚结束时，读事务不在内核里加锁（见 `internal/vfs`）。
-- **多个写者**是组提交显出效果的地方：从 8 个写者起，一次提交带上许多条插入。64 个写者时每条插入 3.57 µs，别的驱动 22.4 到 30.3 µs（4 线程）。`synchronous=FULL` 下提交越贵差距越大：64 个写者时每条插入 28.6 µs，别的驱动 1.34 到 23.5 ms。在 Mac 上，modernc 在 64 个写者时把时间花在 SQLite 的忙等处理里，写者等得越久，它每次睡得越长。一个文件的写入不够用时，[scaling.zh-CN.md](scaling.zh-CN.md) 讲了是什么限制了它，以及多个文件能带来什么。
-- **写者旁边的读者**（ReadWrite，4 线程）：本驱动给读者的服务最快（每次读 2.61 µs，别的 4.35 到 7.10 µs），写者也写得最多（每秒 4.12 万次，ncruces 2.74 万次，mattn 1.52 万次）。
+- **读**比 cgo 快：按主键读一行用一半左右的时间（linux 上 3.78 µs，别的驱动 7.03 到 9.39 µs），读 10 万行 34 ms，别的 54 到 80 ms，查一个用户和他的 400 条评论 480 µs，别的 820 µs 到 1.10 ms。调用引擎就是普通的 Go 调用，不用跨 cgo，而且同进程里另一个读正在进行或刚结束时，读事务不在内核里加锁（见 `internal/vfs`）。
+- **多个写者**是组提交显出效果的地方：从 8 个写者起，一次提交带上许多条插入。64 个写者时每条插入 3.33 µs，别的驱动 22.3 到 29.7 µs（4 线程）。`synchronous=FULL` 下提交越贵差距越大：64 个写者时每条插入 26.7 µs，别的驱动 1.28 到 23.4 ms。在 Mac 上，modernc 在 64 个写者时把时间花在 SQLite 的忙等处理里，写者等得越久，它每次睡得越长。一个文件的写入不够用时，[scaling.zh-CN.md](scaling.zh-CN.md) 讲了是什么限制了它，以及多个文件能带来什么。
+- **写者旁边的读者**（ReadWrite，4 线程）：本驱动给读者的服务最快（每次读 2.23 µs，别的 3.54 到 6.72 µs），写者也写得最多（每秒 4.11 万次，ncruces 2.75 万次，mattn 1.47 万次）。
 - **单个写者**（Insert）两台机器上都和 mattn 接近。时间花在写 WAL 和 SQLite 协议要求的加锁上，每个驱动的系统调用都一样。
 - **连表加分组**（Aggregate）全是引擎内部的计算，在 linux 上和 cgo 用时一样，在 darwin 上多用 12%：引擎是同一份 C，由 LLVM 编译，变成的 Go 汇编接近 clang 为本机生成的代码，但还不如它。
-- **大文本**在 linux 上比 mattn 慢 9%（100 行 200 KB 的文本 8.91 ms，mattn 8.16 ms），和 modernc、ncruces 差不多。darwin 上 mattn 读得快 6%，本驱动和 ncruces 一样快，比 modernc 快。
+- **大文本**在 linux 上比 mattn 慢 12%（100 行 200 KB 的文本 9.00 ms，mattn 8.02 ms），和 modernc、ncruces 差不多。darwin 上 mattn 读得快 6%，本驱动和 ncruces 一样快，比 modernc 快。
 - **内存分配**：数字直接拷进 `Scan` 的目标（`driver.RowsColumnScanner`，Go 1.27），不装进接口，所以扫描的分配次数是 mattn 和 modernc 的一半。
-- **和 C 版 SQLite 比**，引擎内部的计算几何平均多花 13%（linux）和 21%（darwin）的时间。单个读者比 C 快，因为读不用为锁做系统调用。linux 上多个读者直接调用 liustack/sqlite 时读的行数比 C 多，通过 `database/sql` 是 C 的 85% 到 98%。64 个写者靠组提交插入的行数是 C 的 28 到 69 倍。linux 上读者旁边有写者时，直接调用读的行数是 C 的 101%，通过 `database/sql` 是 65%，写者插入的行数是 C 的 8.0 到 12 倍。
+- **和 C 版 SQLite 比**，引擎内部的计算几何平均多花 15%（linux）和 21%（darwin）的时间。单个读者比 C 快，因为读不用为锁做系统调用。linux 上多个读者直接调用 liustack/sqlite 时读的行数比 C 多，通过 `database/sql` 是 C 的 82% 到 96%。64 个写者靠组提交插入的行数是 C 的 28 到 67 倍。linux 上读者旁边有写者时，直接调用读的行数是 C 的 91%，通过 `database/sql` 是 57%，写者插入的行数是 C 的 7.3 到 13 倍。
 - **linux 上的 Point** 每次查询都含一次 `fstat`，每个驱动都一样：WAL 为空时（夹具刚拷出来就是这样），SQLite 在每次读开始时读一次数据库文件的大小。这台虚拟机上一次系统调用约 0.8 µs，这一行 linux 和 darwin 的差距大半来自这里。
 
 ## 自己再跑一遍
