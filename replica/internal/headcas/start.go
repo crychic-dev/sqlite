@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -192,7 +193,7 @@ func Start(ctx context.Context, cfg Config, l Local, opt Options, create Create)
 	if out == nil {
 		out = new(Outcome)
 	}
-	s := &starter{c: &Committer{cfg: cfg, st: st, dropped: map[history.Key]bool{}}, local: l, opt: opt, create: create, out: out}
+	s := &starter{c: &Committer{cfg: cfg, st: st, endMu: new(sync.Mutex), dropped: map[history.Key]bool{}}, local: l, opt: opt, create: create, out: out}
 	defer func() {
 		// What this start sent and did not settle is pending.
 		out.Sent = len(s.c.pending) > 0

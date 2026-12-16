@@ -862,6 +862,28 @@ func TestForkTakeOverClearsLocal(t *testing.T) {
 	e.check()
 }
 
+// The work on the replica reads the fork of the writer (an upload that
+// finds another object at its key) while the uploads count objects
+// (HeldAt): both may run at once.
+func TestForkWhileHeldAt(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	h := a.Base().Head
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range uint64(1000) {
+			a.HeldAt(i)
+		}
+	}()
+	for range 1000 {
+		if _, err := a.Fork(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-done
+}
+
 // A write confirmed settles every write over its base: the state file
 // says so at once, not at the next write, so that a start after a crash
 // finds no write whose outcome it does not know (design 4.5 and 6.6, item

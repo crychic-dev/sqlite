@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -22,11 +23,17 @@ import (
 
 // Committer writes the versions of the head of one epoch, one at a time.
 // It is not safe for concurrent use: the commit path alone writes the
-// head.
+// head. Fork may run beside it (an upload of the work on the replica that
+// finds another object at its key).
 type Committer struct {
 	cfg    Config
 	layout history.Layout
 	st     State // as the state file has it, or will before the next write
+	// endMu guards st.End where the commit path moves it on (HeldAt) and
+	// where another goroutine reads it (Fork). The commit path reads it
+	// without. A pointer, so that a test may copy a Committer as a machine
+	// cloned with its memory.
+	endMu *sync.Mutex
 
 	// The confirmed version: what the next version is written over.
 	base     history.Meta
@@ -96,7 +103,9 @@ func (c *Committer) Base() history.Meta { return c.base }
 // which the state file records with the next write of the head, moves on
 // to it, never back. A version of the head confirmed does not move it.
 func (c *Committer) HeldAt(txid uint64) {
+	c.endMu.Lock()
 	c.st.End = max(c.st.End, txid)
+	c.endMu.Unlock()
 }
 
 // Epoch is the epoch of the versions this writer writes.
@@ -200,7 +209,10 @@ func (c *Committer) takenOver(raw []byte) error {
 // fork is the fork of this writer, read from the head h of a writer after
 // it.
 func (c *Committer) fork(h history.Head) (Fork, error) {
-	return ForkOf(h, c.epoch, c.st.End)
+	c.endMu.Lock()
+	end := c.st.End
+	c.endMu.Unlock()
+	return ForkOf(h, c.epoch, end)
 }
 
 // Fork is the fork of this writer, read from the head h of a writer after
