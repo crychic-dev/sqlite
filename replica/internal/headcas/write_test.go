@@ -833,6 +833,35 @@ func TestForkRestartLosesEpoch(t *testing.T) {
 	e.check()
 }
 
+// A disk that wrote the replica up to 10 was taken over, then took it back
+// to fill an empty database in its place, and stopped before the fill was
+// copied in. Another machine took over after it. The database of the disk
+// never held a state of the replica since its takeover: the local point of
+// the epoch before is not its own, and the fork is unknown (table four,
+// row 1), not 10 or later.
+func TestForkTakeOverClearsLocal(t *testing.T) {
+	e := newEnv(t)
+	a := e.mustStart("a", local(1), Options{})
+	e.mustWrite(a, 10)
+	var ow *OtherWriterError
+	if _, err := e.start("b", local(10), Options{}); !errors.As(err, &ow) {
+		t.Fatal(err)
+	}
+	e.mustStart("b", local(10), Options{TakeOver: true})
+	// No HeldAt: the fill never got copied in.
+	s, err := Start(context.Background(), e.config("a"), local(0), Options{RestoreIfEmpty: true}, e.create)
+	if err != nil || !s.TookOver || s.Mode != Fill {
+		t.Fatalf("the takeover to fill: %v %+v", err, s)
+	}
+	e.noteConfirmed(s.Committer.baseRaw)
+	e.mustStart("c", local(10), Options{TakeOver: true})
+	_, err = e.start("a", local(0), Options{})
+	if !errors.As(err, &ow) || ow.Fork == nil || *ow.Fork != (Fork{Unknown: true}) {
+		t.Fatalf("Start of a: %v %+v", err, ow)
+	}
+	e.check()
+}
+
 // A write confirmed settles every write over its base: the state file
 // says so at once, not at the next write, so that a start after a crash
 // finds no write whose outcome it does not know (design 4.5 and 6.6, item

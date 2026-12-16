@@ -737,6 +737,12 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		c.st.Epoch = h.Epoch
 		c.st.Attempts = nil
 	}
+	if tookOver {
+		// The database of a takeover is new or empty: it holds no state
+		// of the replica until a restore or a fill is in it (HeldAt). The
+		// local point of an epoch before is of another database.
+		c.st.End = 0
+	}
 	if landed {
 		c.settleOthers()
 	}
@@ -816,7 +822,9 @@ func (s *starter) decide(ctx context.Context, raw []byte, etag string) (*Started
 		case history.StopOther:
 			return nil, c.notHere(c.base.Head, two.Head.End, true, unheld)
 		case history.GoOnTakeOver:
+			// As at S6, before the head two.
 			tookOver = true
+			c.st.End = 0
 		}
 		if mode, err = s.local.Decide(ctx, two, tookOver); err != nil {
 			return nil, err
