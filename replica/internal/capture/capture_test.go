@@ -2784,3 +2784,119 @@ func checkCopy(t *testing.T, f StagedFile) {
 		}
 	}
 }
+
+// The folder aside a start or Damaged moves staged files into is made and
+// synced in the folder above it before the first file moves, and the files
+// moved are on disk, synced with the folders they left, before the move is
+// told (Options.OnMoved): a power loss never leaves a moved file under no
+// name. A move at the same time and for the same reason as one before
+// takes a folder of its own, never the one told before.
+func TestAsideEventDirNeverReused(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "x.db")
+	opt := testOptions(t)
+	fixed := time.UnixMilli(1_700_000_000_000)
+	opt.Now = func() time.Time { return fixed }
+	var mu sync.Mutex
+	var moves []Moved
+	var ops []string
+	opt.OnMoved = func(m Moved) {
+		mu.Lock()
+		moves = append(moves, m)
+		ops = append(ops, "told "+m.Dir)
+		mu.Unlock()
+	}
+	SetTrace(func(c Change) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch c.Kind {
+		case ChangeDirSync:
+			ops = append(ops, "sync "+c.Path)
+		case ChangeRename:
+			ops = append(ops, "move "+c.To)
+		}
+	})
+	defer SetTrace(nil)
+	// Every start moves every staged file aside, and copies the database
+	// whole.
+	asideAll := func(l Local) (Plan, error) {
+		last := l.Staged[len(l.Staged)-1]
+		p := Plan{How: Full, Replica: last.Header.Replica, At: Point{TXID: last.TXID(), State: last.Post}, Why: errors.New("a full copy for the test")}
+		for _, e := range l.Entries {
+			p.Aside = append(p.Aside, Aside{Name: e.Name, Why: "for the test"})
+		}
+		return p, nil
+	}
+	c := open(t, name, opt)
+	db := openApp(t, name)
+	run(t, db, "CREATE TABLE t(x)")
+	step(t, c)
+	stageAndClose := func() {
+		run(t, db, "INSERT INTO t VALUES (1)")
+		step(t, c)
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stageAndClose()
+	opt.Start = asideAll
+	for range 2 {
+		c = open(t, name, opt)
+		stageAndClose()
+	}
+	c = open(t, name, opt)
+	for range 2 {
+		for range 3 {
+			run(t, db, "INSERT INTO t VALUES (2)")
+			step(t, c)
+		}
+		files, err := c.StagedFiles()
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev := files[len(files)-3]
+		if err := c.Damaged(context.Background(), Point{TXID: prev.TXID(), State: prev.Post, Time: prev.Header.Time}, errors.New("damaged")); err != nil {
+			t.Fatalf("Damaged: %v", err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(moves) != 5 {
+		t.Fatalf("%d moves told, want 3 by starts and 2 by Damaged: %v", len(moves), moves)
+	}
+	aside, top := AsideDir(c.path), c.path+"-replica"
+	seen := map[string]bool{}
+	for _, m := range moves {
+		if seen[m.Dir] {
+			t.Errorf("the folder %s is told twice", m.Dir)
+		}
+		seen[m.Dir] = true
+		// The files told are still there.
+		for _, f := range m.Files {
+			if _, err := os.Stat(filepath.Join(m.Dir, f.Name)); err != nil {
+				t.Errorf("a file moved aside: %v", err)
+			}
+		}
+		first, last := -1, -1
+		for i, op := range ops {
+			if strings.HasPrefix(op, "move "+m.Dir+string(filepath.Separator)) {
+				if first < 0 {
+					first = i
+				}
+				last = i
+			}
+		}
+		told := slices.Index(ops, "told "+m.Dir)
+		if first < 0 || told < last {
+			t.Fatalf("%s: moves %d to %d, told at %d: %v", m.Dir, first, last, told, ops)
+		}
+		if !slices.Contains(ops[:first], "sync "+aside) {
+			t.Errorf("%s: no sync of %s before the first move", m.Dir, aside)
+		}
+		for _, d := range []string{m.Dir, top, c.dir} {
+			if !slices.Contains(ops[last:told], "sync "+d) {
+				t.Errorf("%s: no sync of %s between the last move and the move told: %v", m.Dir, d, ops[last:told])
+			}
+		}
+	}
+}
