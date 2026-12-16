@@ -192,7 +192,26 @@ type Local struct {
 	// The files moved are no longer entries of the start. Moved says what
 	// moved, also when it fails half way.
 	MoveAside func(files []Aside) (Moved, error)
+	// New is the file of TXID 1 of a new replica that a start left in
+	// NewDir, read whole and checked, when its head was made and it did not
+	// take its name in the staging folder: the name it takes there is in
+	// File.Name. Plan.New says what becomes of it.
+	New *Entry
 }
+
+// What becomes of Local.New and the other files of NewDir (Plan.New).
+type NewFate int
+
+const (
+	// NewAside moves them into a folder aside, never removed.
+	NewAside NewFate = iota
+	// NewStage puts Local.New into the staging folder, never over a file,
+	// and the other files aside.
+	NewStage
+	// NewDrop removes Local.New, whose bytes the staging folder holds at
+	// its name, and moves the other files aside.
+	NewDrop
+)
 
 // How a Plan goes on.
 type How int
@@ -255,6 +274,10 @@ type Plan struct {
 	// from the start, in TXID order: the chain start, when it is the end of
 	// the replica, or the first file of a new replica.
 	Counted []Counted
+	// New says what becomes of Local.New and the other files of NewDir,
+	// NewWhy why they go aside.
+	New    NewFate
+	NewWhy string
 }
 
 // ErrNotEmpty is the error of Open when the database is no longer empty
@@ -470,6 +493,8 @@ type Capturer struct {
 	hasher  *lsr.Hasher
 	// entries are the files of the staging folder as Open found them.
 	entries []Entry
+	// newEntry is Local.New.
+	newEntry *Entry
 	// resuming is what Open found of the last staged file, for GoOn.
 	resuming *resumption
 	// pinned1 is the database as the start read it pinned.
@@ -645,13 +670,13 @@ func (c *Capturer) open(ctx context.Context) error {
 		return err
 	}
 	// A snapshot left by an earlier process is not uploaded: after a
-	// restart its TXIDs may name other states. Nor is the first file of a
-	// new replica it did not put in place: the store and the database hold
-	// what it holds.
+	// restart its TXIDs may name other states.
 	if err := os.RemoveAll(SnapshotDir(c.path)); err != nil {
 		return err
 	}
-	if err := dropNew(c.path); err != nil {
+	// The first file of a new replica an earlier start did not put in
+	// place is read, for the start to decide on (Local.New).
+	if err := c.readNew(); err != nil {
 		return err
 	}
 	// A writer of the driver does not wait for the start (committed).
@@ -693,6 +718,7 @@ func (c *Capturer) local() (Local, error) {
 		return l, err
 	}
 	c.entries = l.Entries
+	l.New = c.newEntry
 	for _, e := range l.Entries {
 		if e.Err == nil && !e.Kept {
 			l.Staged = append(l.Staged, e.File)
@@ -758,6 +784,9 @@ func (c *Capturer) goesOnFrom(f StagedFile) (bool, error) {
 // those files (design 5.9). Plan FromSnapshot then puts it in place
 // (finishCreate).
 func (c *Capturer) snapshotFirst(replica [16]byte) (StagedFile, error) {
+	if err := c.settleNew(NewAside, "the first file of a new replica begun before"); err != nil {
+		return StagedFile{}, err
+	}
 	dir := NewDir(c.path)
 	if err := os.RemoveAll(dir); err != nil {
 		return StagedFile{}, err
@@ -820,6 +849,86 @@ func (c *Capturer) finishCreate() error {
 	}
 	if err := syncDir(c.dir); err != nil {
 		return err
+	}
+	return dropNew(c.path)
+}
+
+// readNew removes the temporary files of NewDir, which a start that ended
+// left, and reads its file of TXID 1 whole (Local.New), unless it does not
+// check: the start moves that aside.
+func (c *Capturer) readNew() error {
+	dir := NewDir(c.path)
+	list, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	for _, e := range list {
+		name := filepath.Join(dir, e.Name())
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			if err := remove(name); err != nil {
+				return err
+			}
+			continue
+		}
+		if e.Name() != FileName(1, 1) {
+			continue
+		}
+		f, sum, bad, err := checkStaged(name)
+		if err != nil {
+			return err
+		}
+		if bad == nil {
+			f.Name = filepath.Join(c.dir, e.Name())
+			c.newEntry = &Entry{Name: e.Name(), File: f, SHA256: sum}
+		}
+	}
+	return nil
+}
+
+// settleNew does what fate says to Local.New, and moves the other files of
+// NewDir aside, for why, never removing one: a complete file there may be
+// the only copy of a database that is gone. Then NewDir goes.
+func (c *Capturer) settleNew(fate NewFate, why string) error {
+	dir := NewDir(c.path)
+	list, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if why == "" {
+		why = "the first file of a new replica the head does not end at"
+	}
+	var aside []Aside
+	for _, e := range list {
+		name := filepath.Join(dir, e.Name())
+		first := c.newEntry != nil && e.Name() == c.newEntry.Name
+		switch {
+		case first && fate == NewStage:
+			if err := place(name, c.newEntry.File.Name); err != nil {
+				return err
+			}
+			if err := syncDir(c.dir); err != nil {
+				return err
+			}
+			c.entries = append(c.entries, *c.newEntry)
+		case first && fate == NewDrop:
+			if err := remove(name); err != nil {
+				return err
+			}
+		default:
+			aside = append(aside, Aside{Name: e.Name(), Why: why})
+		}
+	}
+	c.newEntry = nil
+	m, err := moveAside(c.path, dir, "new", aside, c.opt.Now())
+	if err != nil {
+		return err
+	}
+	if len(m.Files) > 0 && c.opt.OnMoved != nil {
+		c.opt.OnMoved(m)
 	}
 	return dropNew(c.path)
 }
@@ -1116,6 +1225,11 @@ func (c *Capturer) release(hold bool) {
 
 // start goes on as p says.
 func (c *Capturer) start(ctx context.Context, p Plan) error {
+	if p.How != FromSnapshot {
+		if err := c.settleNew(p.New, p.NewWhy); err != nil {
+			return err
+		}
+	}
 	if err := c.settle(p); err != nil {
 		return err
 	}
@@ -1129,10 +1243,6 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 		if err := c.finishCreate(); err != nil {
 			return err
 		}
-	} else if err := dropNew(c.path); err != nil {
-		// A new replica whose head another machine made first: its first
-		// file is of a replica no head names.
-		return err
 	}
 	// Before anything is staged, for the limit.
 	if err := c.countPending(p.Uploaded); err != nil {

@@ -742,7 +742,8 @@ func TestCreateKeepsForeignStaged(t *testing.T) {
 // replica over (RestoreIfEmpty). Its staging folder was not touched before
 // the head of its replica was confirmed, so what the start decides holds
 // to the files there: the old file goes aside once, as of another replica,
-// and no file of the replica that was never made is left (item 21).
+// and the first file of the replica that was never made goes aside too,
+// never removed: it may be the only copy of the database (item 21).
 func TestCreateRaceKeepsStage(t *testing.T) {
 	cfg := testConfig(t)
 	name := filepath.Join(t.TempDir(), "app.db")
@@ -793,7 +794,7 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 		}
 		return h.Replica
 	}
-	var aside int
+	var aside, unmade int
 	err = filepath.WalkDir(capture.AsideDir(name), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -802,8 +803,10 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(b, old) {
-			t.Errorf("aside: %s, of replica %x, not the file staged before", path, replicaOf(path))
+		if r := replicaOf(path); !bytes.Equal(b, old) && (r == first || r == other) {
+			t.Errorf("aside: %s, of replica %x, not the file staged before", path, r)
+		} else if !bytes.Equal(b, old) {
+			unmade++
 		}
 		aside++
 		return nil
@@ -811,8 +814,8 @@ func TestCreateRaceKeepsStage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if aside != 1 {
-		t.Errorf("%d files aside, want the one staged before", aside)
+	if aside != 2 || unmade != 1 {
+		t.Errorf("%d files aside, %d of the replica never made, want the one staged before and the first of the replica never made", aside, unmade)
 	}
 	list, err := os.ReadDir(stageDir(name))
 	if err != nil {
