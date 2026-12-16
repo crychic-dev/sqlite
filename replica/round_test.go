@@ -518,8 +518,13 @@ func TestPutLostAnswerSameSeq(t *testing.T) {
 				t.Fatalf("Latest is TXID %d, want %d", got, before+1)
 			}
 			// The PUT whose answer is lost, and the one that fails, are not
-			// counted: one that landed is not sent again.
-			if want := map[bool]int64{true: 0, false: 1}[landed]; puts.Load() != want {
+			// counted: one that landed is not sent again. A client of S3
+			// sends a PUT with no answer again by itself, and gets 412.
+			want := map[bool]int64{true: 0, false: 1}[landed]
+			if landed && cfg.mem == nil {
+				want = 1
+			}
+			if puts.Load() != want {
 				t.Fatalf("%d more PUTs of the log, want %d", puts.Load(), want)
 			}
 			c, _, err := cfg.store().open()
