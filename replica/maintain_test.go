@@ -878,15 +878,21 @@ func TestIdle(t *testing.T) {
 	}
 	// Retention keeps one snapshot before the end: the newest snapshot is
 	// of the end, whose level 0 file stays named, and the files after the
-	// floor need one before them.
-	snaps := 0
-	for _, f := range v.Files() {
-		if f.Level == history.Snapshot && f.Max < v.Head.End.TXID {
-			snaps++
+	// floor need one before them. What came due after the last version
+	// written stays named on an idle database, until the next version a
+	// write brings: the lists, as that version would take them, hold one.
+	snapsBefore := func(m history.Meta) int {
+		n := 0
+		for _, f := range m.Files() {
+			if f.Level == history.Snapshot && f.Max < m.Head.End.TXID {
+				n++
+			}
 		}
+		return n
 	}
-	if snaps != 1 {
-		t.Fatalf("%d snapshots before the end %d kept", snaps, v.Head.End.TXID)
+	trimmed, _ := v.Trim(r.sched.rules(r.sched.now()), r.c.Durable())
+	if n, kept := snapsBefore(trimmed), snapsBefore(v); n != 1 || kept < n {
+		t.Fatalf("%d snapshots before the end %d kept, %d once what is due comes off", kept, v.Head.End.TXID, n)
 	}
 	deleted := 0
 	cnt.puts.Range(func(k, _ any) bool {
