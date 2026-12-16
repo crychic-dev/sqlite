@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica/internal/capture"
 	"github.com/liustack/sqlite/replica/internal/history"
 	"github.com/liustack/sqlite/replica/internal/lsr"
@@ -962,4 +963,90 @@ func TestNewReplicaDamagedOldStaged(t *testing.T) {
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A staging folder removed while the database file was checkpointed to
+// the end of the replica, and its WAL still holds the frames of that end
+// and of a commit after it: the file of the end is gone, and with it what
+// says where in the WAL the end is. Nothing proves the database goes on
+// from the end, and it goes after it as a full copy, not as the frames of
+// the WAL from its start.
+func TestNoProofWithoutFileAtT(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name)
+	r := newReplica(t, name, cfg)
+	run(t, r.db, "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)")
+	syncNow(t, r)
+	end := r.Status().Uploaded
+	// A reader of the end keeps the WAL from starting over: the
+	// checkpoint of Close copies it into the database file, and the
+	// commit after goes on in the same WAL.
+	reader, err := csqlite.Open(name, csqlite.OpenReadWrite|csqlite.OpenNoMutex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := beginRead(reader); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := head(t, cfg).End.TXID; got != end {
+		t.Fatalf("the end is TXID %d, want %d", got, end)
+	}
+	before := walFrames(t, name)
+	outside(t, name, "INSERT INTO t VALUES (3)")
+	after := walFrames(t, name)
+	keep := saveDB(t, name)
+	if err := reader.Exec("ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	reader.Close()
+	keep()
+	if before == 0 || after <= before {
+		t.Fatalf("the WAL holds %d frames, then %d after the commit: want the frames of the end, and more", before, after)
+	}
+	at, _ := restoreTo(t, cfg, restoreAt{TXID: end})
+	if a, b := readFile(t, at), readFile(t, name); !bytes.Equal(a, b) {
+		t.Fatalf("the database file (%d bytes) is not the end of the replica (%d bytes)", len(b), len(a))
+	}
+	if err := os.RemoveAll(stageDir(name)); err != nil {
+		t.Fatal(err)
+	}
+
+	var got events
+	r = newReplica(t, name, cfg.with(OnEvent(got.add)))
+	if n := r.c.FullCopies(); n != 1 {
+		t.Errorf("%d full copies, want 1: events %v", n, got.String())
+	}
+	syncNow(t, r)
+	if s := r.Status().Uploaded; s != end+1 {
+		t.Errorf("uploaded to TXID %d, want the full copy at %d", s, end+1)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sameAs(t, cfg, name)
+}
+
+// walFrames is the number of frames in the WAL of the database name.
+func walFrames(t *testing.T, name string) int64 {
+	t.Helper()
+	st, err := os.Stat(name + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return (st.Size() - 32) / (4096 + 24)
+}
+
+// readFile is the content of the file name.
+func readFile(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
