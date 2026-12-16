@@ -40,6 +40,36 @@ func TestStatementJournalChunkIsClassed(t *testing.T) {
 	release(p)
 }
 
+// Memory counts a block from the time it is mapped until it goes back: a
+// block given back leaves what SQLite holds, and the most SQLite held takes
+// it in on top of the spans mapped beside it. No timer of the heap comes in
+// these tests (init), so nothing else goes back to the system meanwhile.
+func TestMemoryHighWater(t *testing.T) {
+	q := alloc(100) // a span stays mapped beside the block
+	if q == 0 {
+		t.Fatal("alloc(100) failed")
+	}
+	defer release(q)
+	inUse, high := Memory()
+	if inUse < int64(spanBytes[classOf[(100+header+15)/16]]) {
+		t.Fatalf("SQLite holds %d with a span mapped", inUse)
+	}
+	// Larger than any block that fits under the mark.
+	n := uintptr(high-inUse) + 1<<20
+	size := int64(roundUp(n+header, pageSize))
+	p := alloc(n)
+	if p == 0 {
+		t.Fatalf("alloc(%d) failed", n)
+	}
+	if now, _ := Memory(); now != inUse+size {
+		t.Errorf("SQLite holds %d with a block of %d mapped, it held %d before", now, size, inUse)
+	}
+	release(p)
+	if now, most := Memory(); now != inUse || most != inUse+size {
+		t.Errorf("SQLite holds %d and held at most %d, it held %d and then a block of %d it gave back", now, most, inUse, size)
+	}
+}
+
 // Every size up to the largest class gets a class that holds it, and no
 // class is more than about a quarter larger than what it holds.
 func TestClassOf(t *testing.T) {

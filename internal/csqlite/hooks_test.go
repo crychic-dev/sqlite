@@ -222,3 +222,35 @@ func TestHookReadStartInExclusiveModeHoldsNoReserve(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// The most SQLite held takes in every total it held, also when a block goes
+// back between the mapping of another and the raise of the mark: here the
+// block a goes back after b is counted, and a and b were held together.
+func TestHookHighWaterBesideAnUnmap(t *testing.T) {
+	inUse, high := Memory()
+	n := uintptr(high-inUse) + 1<<20 // a alone takes the mark past high
+	a := alloc(n)
+	if a == 0 {
+		t.Fatalf("alloc(%d) failed", n)
+	}
+	var once atomic.Bool
+	setMappedHook(func() {
+		if once.CompareAndSwap(false, true) {
+			release(a)
+		}
+	})
+	defer setMappedHook(nil)
+	const m = 1 << 20
+	b := alloc(m)
+	if b == 0 {
+		t.Fatalf("alloc(%d) failed", m)
+	}
+	defer release(b)
+	if !once.Load() {
+		t.Fatal("the hook did not run")
+	}
+	sizeA, sizeB := int64(roundUp(n+header, pageSize)), int64(roundUp(m+header, pageSize))
+	if now, most := Memory(); now != inUse+sizeB || most != inUse+sizeA+sizeB {
+		t.Errorf("SQLite holds %d and held at most %d, it held %d, then %d and %d together, then gave the first back", now, most, inUse, sizeA, sizeB)
+	}
+}
