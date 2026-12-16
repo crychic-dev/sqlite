@@ -85,3 +85,33 @@ func TestNewReplicaCrashBeforeStageRename(t *testing.T) {
 	syncNow(t, tr)
 	sameAs(t, cfg, name)
 }
+
+// The same kill, and another process commits and checkpoints meanwhile:
+// nothing proves that the database goes on from the first file, and the
+// start stages a full copy. Going on from the first file would upload a
+// state the database never had.
+func TestNewReplicaCheckpointedByOtherFullCopy(t *testing.T) {
+	cfg := multiConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	killedAfterCreate(t, cfg, name)
+	outside(t, name, "INSERT INTO t VALUES (2)", "PRAGMA wal_checkpoint(TRUNCATE)")
+
+	db := openApp(t, name)
+	var got events
+	r := startOn(t, db, cfg, OnEvent(got.add))
+	if s := r.Status(); s.FullCopies != 1 || s.Restores != 0 {
+		t.Fatalf("Start after the kill and the checkpoint: %d full copies, %d restores, want one full copy", s.FullCopies, s.Restores)
+	}
+	got.wait(t, EventFullCopy)
+	if _, err := os.Stat(capture.NewDir(name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the folder of the first file after the start: %v", err)
+	}
+	tr := &testReplica{r, db}
+	syncNow(t, tr)
+	if txid := sameAs(t, cfg, name); txid != 2 {
+		t.Fatalf("the replica ends at %d, want the full copy at 2", txid)
+	}
+	run(t, db, "INSERT INTO t VALUES (3)")
+	syncNow(t, tr)
+	sameAs(t, cfg, name)
+}
