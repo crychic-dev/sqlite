@@ -74,7 +74,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -218,7 +217,9 @@ const (
 	// Plan.At, whose page 1 is Plan.Page1. Before the copy, Open writes a
 	// mark with that state and Page1 (WriteFill), which the caller drops
 	// once Open returned: after a crash, the next Open finds it
-	// (it then stages a full copy). It then goes on as At does.
+	// (it then stages a full copy). It then goes on as At does, but for a
+	// database another process committed to once the copy committed: it
+	// stages a full copy of it (errCommittedAfterFill).
 	Fill
 	// FromSnapshot goes on from the snapshot Local.Snapshot staged.
 	FromSnapshot
@@ -281,6 +282,10 @@ func (e *PageSizeError) Error() string {
 
 // ErrNotAt is the error of Open when the database is not at Plan.At.
 var ErrNotAt = errors.New("capture: the database is not at the state given")
+
+// errCommittedAfterFill is the reason of the full copy of a fill another
+// process committed after.
+var errCommittedAfterFill = errors.New("another process committed to the database once the restore was copied in")
 
 // ErrFullCopy is under the error reported for a full copy of the database
 // staged because the WAL went on in a way the capturer could not follow, or
@@ -876,48 +881,16 @@ func (c *Capturer) readAll() (pinnedDB, error) {
 	return d, nil
 }
 
-// butPage1 says whether d is what a copy of the state s into an empty
-// database leaves (Plan.Fill): s but for page 1, which is page1 in s, and
-// whose page 1 differs from page1 only in the fields SQLite's backup writes,
-// with the values a copy into an empty database in WAL mode leaves them at.
-// It gives the hash of page1.
+// butPage1 says whether d is the state s but for page 1, which is page1 in
+// s: the same page size and page count, and every other page the same. A
+// copy into an empty database (Plan.Fill) leaves that, page 1 changed in
+// the fields SQLite's backup writes. It gives the hash of page1.
 func (d pinnedDB) butPage1(c *Capturer, s lsr.State, page1 []byte) (lsr.Hash, bool) {
-	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize ||
-		!copiedPage1(d.page1, page1, d.state.Pages) {
+	if len(page1) != c.pageSize || len(d.sums) == 0 || d.state.Pages != s.Pages || d.state.PageSize != s.PageSize {
 		return lsr.Hash{}, false
 	}
 	then := c.hasher.Page(1, page1)
 	return then, d.state.Sum.Sub(d.sums[0]).Add(then) == s.Sum
-}
-
-// copiedPage1 says whether now, page 1 of a database of pages pages, is
-// page1 as SQLite's backup copies it into an empty database in WAL mode
-// (engine/sqlite3.c): the file format versions at offsets 18 and 19 are 2
-// (sqlite3BtreeSetVersion), the page count at 28 is the database's
-// (backupOnePage), the schema cookie at 40 is 1, one more than the empty
-// database's (sqlite3_backup_step), and the commit sets the change counter
-// at 24, the same at 92, and the version number at 96
-// (pager_write_changecounter). Every other byte is page1's: a database whose
-// page 1 differs elsewhere, as one from before a change of the schema or of
-// a header field, is not the copy.
-func copiedPage1(now, page1 []byte, pages uint32) bool {
-	if len(now) != len(page1) || len(now) < 100 {
-		return false
-	}
-	if now[18] != 2 || now[19] != 2 || binary.BigEndian.Uint32(now[28:]) != pages ||
-		binary.BigEndian.Uint32(now[40:]) != 1 || !bytes.Equal(now[92:96], now[24:28]) {
-		return false
-	}
-	for i := range now {
-		switch {
-		case i == 18 || i == 19, i >= 24 && i < 32, i >= 40 && i < 44, i >= 92 && i < 100:
-			continue
-		}
-		if now[i] != page1[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // goLong says a long operation holds mu, until the function it returns.
@@ -1179,23 +1152,31 @@ func (c *Capturer) start(ctx context.Context, p Plan) error {
 	case Full:
 		c.txid, c.state, c.time = p.At.TXID, p.At.State, p.At.Time
 		return c.fullCopy(p.Why)
-	case At, Fill:
-		d, err := c.pinned1, error(nil)
-		if p.How == Fill {
-			// The read of the start is kept until the fill checked the
-			// WAL still ends where it read it (copyIn).
-			if err := c.fill(ctx, p); err != nil {
-				return err
-			}
-			if d, err = c.readAll(); err != nil {
-				return err
-			}
-		}
-		ok, err := c.at(p.At, p.Page1, d)
+	case At:
+		ok, err := c.at(p.At, p.Page1, c.pinned1)
 		if err == nil && !ok {
 			err = fmt.Errorf("%w: TXID %d", ErrNotAt, p.At.TXID)
 		}
 		return err
+	case Fill:
+		// The read of the start is kept until the fill checked the WAL
+		// still ends where it read it (copyIn).
+		if err := c.fill(ctx, p); err != nil {
+			return err
+		}
+		// fill pinned a read of the database copied: it is staged but
+		// for page 1, or whole when another process committed in
+		// between, in that read.
+		d, err := c.readAll()
+		if err != nil {
+			return err
+		}
+		ok, err := c.at(p.At, p.Page1, d)
+		if err != nil || ok {
+			return err
+		}
+		c.txid, c.state, c.time = p.At.TXID, p.At.State, p.At.Time
+		return c.fullCopy(errCommittedAfterFill)
 	}
 	return fmt.Errorf("capture: a plan of how %d", p.How)
 }

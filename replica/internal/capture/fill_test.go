@@ -9,8 +9,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -318,5 +320,88 @@ func TestSameEnd(t *testing.T) {
 		if sameEnd(a, b) {
 			t.Fatalf("%+v ends where %+v does", b, a)
 		}
+	}
+}
+
+// Another process commits once the copy of a fill committed and before the
+// capturer pins the database it copied: page 1 staged
+// alone would make a state the database never had, the other pages of the
+// copy and page 1 of the commit, unless the commit changed page 1 alone.
+// A row, or a table (page 1 and a page at the end), gives a full copy of
+// the database as pinned. A user_version alone gives page 1.
+func TestFillConcurrentCommitFullCopy(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		queries []string
+		full    bool
+	}{
+		{"a row and user_version", []string{"PRAGMA user_version = 5", "INSERT INTO t VALUES (9)"}, true},
+		{"a table", []string{"CREATE TABLE u(x)"}, true},
+		{"user_version", []string{"PRAGMA user_version = 5"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := fillSource(t, dir)
+			name := filepath.Join(dir, "app.db")
+			app := openApp(t, name)
+			if err := app.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			afterFill = func() error {
+				runOutside(t, name, c.queries...)
+				return nil
+			}
+			defer func() { afterFill = nil }()
+			opt := testOptions(t)
+			opt.Start = func(Local) (Plan, error) { return p, nil }
+			cp := open(t, name, opt)
+			staged, err := stagedFiles(cp.Dir())
+			if err != nil || len(staged) != 1 {
+				t.Fatalf("staged %+v %v, want one file", staged, err)
+			}
+			f := staged[0]
+			if f.TXID() != p.At.TXID+1 || f.Header.Full != c.full || cp.FullCopies() != map[bool]int{true: 1}[c.full] {
+				t.Fatalf("staged TXID %d, full %v, %d full copies, want TXID %d, full %v", f.TXID(), f.Header.Full, cp.FullCopies(), p.At.TXID+1, c.full)
+			}
+			if pages := pagesIn(t, f.Name); !c.full && (f.Header.Pre != p.At.State || !slices.Equal(pages, []uint32{1})) {
+				t.Fatalf("staged pages %v after %v, want page 1 alone after %v", pages, f.Header.Pre, p.At.State)
+			}
+			if err := cp.Close(); err != nil {
+				t.Fatal(err)
+			}
+			app.Close()
+			db, err := os.Open(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if got := fileState(t, db, 4096); got != f.Post {
+				t.Fatalf("the database is %v, the staged file leaves %v", got, f.Post)
+			}
+		})
+	}
+}
+
+// pagesIn lists the page numbers of the staged file name, in order.
+func pagesIn(t *testing.T, name string) []uint32 {
+	t.Helper()
+	r, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	dec, err := lsr.NewDecoder(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pages []uint32
+	for {
+		p, err := dec.Next()
+		if errors.Is(err, io.EOF) {
+			return pages
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		pages = append(pages, p.Pgno)
 	}
 }
