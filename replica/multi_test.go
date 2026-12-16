@@ -134,6 +134,7 @@ type procStatus struct {
 //	start-trap URL      Start, with credentials that fail the proc when read
 //	start-hang URL      Start that answers "ok restoring" once it restored the replica, and hangs
 //	start-kill-copy URL Start that kills the proc as it copies the restored replica into the database
+//	start-kill-page1 URL Start that kills the proc once it copied, as it stages page 1
 //	exec SQL            Exec
 //	query SQL           the one value a query gives
 //	sync MS             Sync, with a timeout: "ok TXID"
@@ -154,7 +155,7 @@ func procHelper() int {
 		case "open":
 			db, err = sqlite.Open(arg)
 			opened = arg
-		case "start", "start-trap", "start-hang", "start-kill-copy":
+		case "start", "start-trap", "start-hang", "start-kill-copy", "start-kill-page1":
 			store := Store{URL: arg, AllowHTTP: true}
 			// A new machine, whose empty database takes the replica over.
 			opts := []Option{SyncInterval(20 * time.Millisecond), RestoreIfEmpty()}
@@ -171,6 +172,8 @@ func procHelper() int {
 				})
 			case "start-kill-copy":
 				opts = append(opts, func(o *options) { o.restoredHook = func() { killAsItCopies(opened) } })
+			case "start-kill-page1":
+				opts = append(opts, func(o *options) { o.restoredHook = killAsItStages })
 			}
 			err = Start(ctx, db, store, opts...)
 		case "exec":
@@ -1163,5 +1166,20 @@ func killAsItCopies(name string) {
 			panic(fmt.Sprintf("the proc did not die: %v", err))
 		}
 		return vfs.OK
+	})
+}
+
+// killAsItStages kills the process as it makes the next staged file: once
+// Start copied the replica it restored into the database, the file of its
+// page 1.
+func killAsItStages() {
+	capture.SetTrace(func(c capture.Change) {
+		if c.Kind == capture.ChangeCreate {
+			p, err := os.FindProcess(os.Getpid())
+			if err == nil {
+				err = p.Kill()
+			}
+			panic(fmt.Sprintf("the proc did not die: %v", err))
+		}
 	})
 }

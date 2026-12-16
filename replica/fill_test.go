@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
 // bigHistory writes a replica of a database of a hundred pages or so from
@@ -63,4 +65,43 @@ func TestFillKilledDuringCopyRestarts(t *testing.T) {
 	if n := r.c.FullCopies(); n != 0 {
 		t.Fatalf("%d full copies", n)
 	}
+}
+
+// A new machine whose Start with RestoreIfEmpty is killed once the copy
+// into its empty database committed, before page 1 is staged (design
+// 5.4): the database is no longer empty, and is not the end of the replica
+// (SQLite gave page 1 the counters of the database). Nothing proves it
+// goes on from the end, the mark of the fill neither: the next Start makes
+// a full copy, with no person, and the replica holds the database.
+func TestFillKilledBeforePage1FullCopy(t *testing.T) {
+	cfg := multiConfig(t)
+	want := bigHistory(t, cfg)
+	end := head(t, cfg).End.TXID
+	name := filepath.Join(t.TempDir(), "app.db")
+	p := startProc(t, cfg)
+	p.must("open " + name)
+	if out, err := p.do("start-kill-page1 " + cfg.URL); err == nil || !strings.Contains(err.Error(), "the proc ended") {
+		t.Fatalf("Start killed as it stages page 1: %q %v", out, err)
+	}
+	p.kill()
+	if _, ok, err := capture.ReadFill(realPath(t, name)); !ok || err != nil {
+		t.Fatalf("the mark of the fill after the kill: %v %v", ok, err)
+	}
+	if got := dump(t, name); got != want {
+		t.Fatalf("the database after the kill\n%s\nwant the copy\n%s", got, want)
+	}
+	db := openApp(t, name)
+	var got events
+	r := startOn(t, db, cfg, OnEvent(got.add))
+	if s := r.Status(); s.FullCopies != 1 || s.Restores != 0 {
+		t.Fatalf("Start after the kill: %d full copies, %d restores, want one full copy", s.FullCopies, s.Restores)
+	}
+	got.wait(t, EventFullCopy)
+	syncNow(t, &testReplica{r, db})
+	if txid := sameAs(t, cfg, name); txid != end+1 {
+		t.Fatalf("the replica ends at %d, want the full copy after the end %d", txid, end)
+	}
+	run(t, db, "INSERT INTO t VALUES (1)")
+	syncNow(t, &testReplica{r, db})
+	sameAs(t, cfg, name)
 }
