@@ -174,6 +174,10 @@ type Local struct {
 	// is pinned, with the WAL.
 	PageSize int
 	State    lsr.State
+	// WALSalt is the salt of the WAL as it is pinned, which changes each
+	// time the WAL starts over: a staged file of another salt was staged
+	// from a WAL before (lsr.Header.WALSalt).
+	WALSalt [8]byte
 	// GoesOn says the database is where the last staged file ends, from
 	// its file and the frames of the WAL up to where that file stopped
 	// (Plan.GoOn stages the frames after).
@@ -688,6 +692,7 @@ func (c *Capturer) local() (Local, error) {
 		return l, err
 	}
 	l.State = all.state
+	l.WALSalt = all.wal.Salt
 	c.pinned1 = all
 	l.GoesOnFrom = c.goesOnFrom
 	// A full copy owed when the process before ended is not written down:
