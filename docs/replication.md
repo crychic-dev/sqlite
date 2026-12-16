@@ -3,7 +3,7 @@ summary: 'How to keep a copy of a database in S3-compatible storage with the rep
 read_when:
   - Setting up replication of a database, or restoring one
   - Asked what the replicator guarantees, or what happens while the store is down
-  - Asked what a lost machine means for the data, or what replication costs on R2
+  - Asked what a lost machine means for the data, or what replication costs on R2 or S3
   - Start or a write failed with ErrOtherWriter, ErrNeedsRestore, ErrTakenOver, ErrHeadMissing, ErrBroken or ErrStopped
   - Looking at the data before a bad deploy, rolling the database back, replacing the local database, or moving a replicated database to another machine
   - Changing the user-facing behavior of replica
@@ -84,6 +84,59 @@ Options of `Start` you may want to change:
 | `replica.StagingLimit(n)` | 1 GiB | Staging stops once staged changes not uploaded pass this size (for example, while the store is down). The last full copy of the database among them does not count |
 | `replica.OnEvent(f)` | none | Gets what replication does on its own (a restore, a full copy, a stop) and the errors of its work in the background, as they happen ([health](#health)) |
 | `replica.RestoreIfEmpty()` | off | Restores the replica into the database when the database is empty and the replica holds data, and takes the replica over from the machine that wrote it last: only for a machine with no disk that lasts ([below](#a-machine-with-no-disk-that-lasts)) |
+
+## What it costs
+
+The store bills requests and storage. Requests are most of the bill, and they follow how often the database is written, not how large it is.
+
+### The most it costs
+
+A database written every second of every day, with an R2 account (or an S3 bucket) of its own, pays this each month for requests:
+
+| | Requests a month | R2 | S3 |
+| --- | --- | --- | --- |
+| Default: a copy each second | about 2.7 million writes and 2.6 million reads | about $9 | about $14.50 |
+
+Storage comes on top. R2 keeps 10 GB free, S3 bills about $0.023 per GB a month, and a database of 1 GB keeps about 2 to 3 GB in the bucket.
+
+### What makes it cost more
+
+The table above is the usual most for small writes, not a hard limit. These cost more:
+
+- A WAL that grows by more than about 16 MB between two uploads: each 16 MB is an upload of its own.
+- A change of more than 64 MiB: it goes up in parts, three requests or more.
+- Calls of `replica.Sync`: each one that finds new commits uploads them at once, an upload of its own.
+- Merges that cannot use the files still on the disk, after a restart for example: they download each upload once more, a read for each upload. With the default that is up to about 5.2 million reads a month in all, still free on R2 and about $1 more on S3.
+- Other databases or other use of R2 in the same account: the free requests of R2 are for the account, not for one bucket.
+- Each `Start`: a few requests more, to check the store and read the replica.
+
+### What your database costs
+
+Most databases are not written every second. The bill follows the seconds in which something was committed:
+
+    writes a month = about seconds with a commit + 2 x minutes with a commit + 6,000
+    reads a month  = about seconds with a commit
+
+Each second with a commit is one upload and one read of the head after it. Each minute with a commit adds a merged file and a write of the head, and the merges of each hour, the snapshots of a database of 1 GB and the listings of the replica add about 6,000 a month. The merges read the files still on the disk, and download nothing on the usual path.
+
+R2 bills $4.50 for each million writes, or part of one, after the first million each month, and $0.36 for each million reads, or part of one, after the first 10 million ([R2 pricing](https://developers.cloudflare.com/r2/pricing/)). S3 bills $5 a million writes and $0.40 a million reads, with none free.
+
+| The database is written | Writes a month | R2 | S3 |
+| --- | --- | --- | --- |
+| Every second, all month | about 2.7 million | about $9 | about $14.50 |
+| Every second, 8 hours a working day | about 660,000 | $0 | about $3.60 |
+| In 5 seconds of each minute, all month | about 310,000 | $0 | about $1.60 |
+
+### Choosing
+
+| | Writes a lost machine takes with it | Cost if written every second |
+| --- | --- | --- |
+| Default | about the last second | about $9 on R2, $14.50 on S3 |
+| `SyncInterval(10 * time.Second)` | about the last 10 seconds | $0 on R2, about $1.90 on S3 |
+
+To have a write in the store before you answer the request, call `replica.Sync` ([below](#how-far-behind-the-copy-is)): each call is an upload of its own.
+
+Every row restores the same way, and `db.Close` uploads the last writes in each. The numbers are counts of the requests each upload makes, at the prices of December 2026.
 
 ## A new machine
 
@@ -225,10 +278,6 @@ For comparison, managed Postgres in its default setup:
 - **A synchronous standby** (RDS Multi-AZ) requires a second instance and slows commits, and still loses commits when replication falls back to asynchronous or a wait is cut short ([MySQL](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html), [PostgreSQL](https://postgresql.org/message-id/FDE157D7-3F35-450D-B927-7EC2F82DB1D6%40amazon.com)).
 
 When a write must not be lost even then, call `replica.Sync` before you answer the request: once it returns without an error, the write is in the store.
-
-### What it costs on R2
-
-An active database makes one round of uploads a second while writes happen and nothing while idle. A round is one upload, the staged file, and one read of the head, which is written about once a minute. R2 counts each upload as a Class A operation: 1 million a month are free, then $4.50 per million, with free downloads ([R2 pricing](https://developers.cloudflare.com/r2/pricing)). The merges add about 1,500 uploads a day: each merged file, which the next head names, and once or twice an hour a new list of every merged file and snapshot the replica keeps (the manifest, about 550 KB with the default settings). A database written to every second of a 30-day month makes at most about 5.3 million uploads, costing at most about $19. `replica.SyncInterval(6 * time.Second)` keeps a database in the free tier, making the window about 6 s, as long as it rarely calls `Sync` and its WAL does not grow by 4000 frames (about 16 MB) within 6 s: each of those starts a round of its own. Each `Start` adds a few small writes to check the store.
 
 ## While the store is down
 
