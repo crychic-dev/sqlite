@@ -231,10 +231,11 @@ func restoreAgain(ctx context.Context, cfg Config, target Target) (*Result, hist
 }
 
 // read is a file of the version a restore planned from that it read: a
-// file of the manifest, or the level 0 file of TXID txid of epoch.
+// file of the manifest, or the data object of TXID txid at the log key
+// seq.
 type read struct {
-	file        *history.File
-	epoch, txid uint64
+	file      *history.File
+	seq, txid uint64
 }
 
 // stillNamed says whether now, the head read again, names each file of
@@ -250,9 +251,9 @@ func stillNamed(cfg Config, m, now history.Meta, used []read) (string, bool) {
 			continue
 		}
 		if !same || !slices.ContainsFunc(now.Head.Runs, func(run history.Run) bool {
-			return run.Epoch == r.epoch && run.Has(r.txid)
+			return run.Has(r.txid) && run.Lo+r.txid-run.TXID == r.seq
 		}) {
-			return l.L0(r.epoch, r.txid), false
+			return l.Log(r.seq), false
 		}
 	}
 	return "", true
@@ -284,9 +285,9 @@ func plan(ctx context.Context, cfg Config, m history.Meta, target Target, used *
 		return m.Plan(target.txid)
 	case !target.at.IsZero():
 		l := cfg.layout(m.Head.Replica)
-		return m.PlanTime(target.at, func(epoch, _, txid uint64) (int64, error) {
-			key := l.L0(epoch, txid)
-			*used = append(*used, read{epoch: epoch, txid: txid})
+		return m.PlanTime(target.at, func(_, seq, txid uint64) (int64, error) {
+			key := l.Log(seq)
+			*used = append(*used, read{seq: seq, txid: txid})
 			h, err := readHeader(ctx, cfg, key)
 			if err != nil {
 				return 0, err
@@ -316,9 +317,9 @@ func readHeader(ctx context.Context, cfg Config, key string) (lsr.Header, error)
 
 // job is a file of a plan.
 type job struct {
-	key         string
-	file        *history.File // a file of the manifest, nil for a level 0 file
-	epoch, txid uint64        // of a level 0 file
+	key       string
+	file      *history.File // a file of the manifest, nil for a data object
+	seq, txid uint64        // of a data object
 	// full says a level 0 file must be full: a full mark is before it.
 	full bool
 	// dir and name are where it was downloaded.
@@ -377,7 +378,8 @@ func jobs(l history.Layout, m history.Meta, p history.Plan) []*job {
 			out = append(out, &job{key: l.Key(f.Key()), file: &f})
 		case history.StepL0:
 			for t := s.From; t <= s.To; t++ {
-				out = append(out, &job{key: l.L0(s.Epoch, t), epoch: s.Epoch, txid: t, full: full[t-1]})
+				seq := s.Lo + t - s.From
+				out = append(out, &job{key: l.Log(seq), seq: seq, txid: t, full: full[t-1]})
 			}
 		}
 		out[len(out)-1].end = s
@@ -403,7 +405,7 @@ func restoreMeta(ctx context.Context, cfg Config, m history.Meta, target Target)
 	}
 	js := jobs(cfg.layout(m.Head.Replica), m, p)
 	for _, j := range js {
-		used = append(used, read{file: j.file, epoch: j.epoch, txid: j.txid})
+		used = append(used, read{file: j.file, seq: j.seq, txid: j.txid})
 	}
 	res, err := restoreJobs(ctx, cfg, m, target, p, js)
 	return res, used, err

@@ -59,7 +59,9 @@ func TestLatest(t *testing.T) {
 	}
 	// The merged file, not the level 0 files it holds.
 	l := e.b.Layout()
-	if f := e.b.Meta().Manifest.Files[1]; !res.read[l.Key(f.Key())] || res.read[l.L0(1, 3)] || !res.read[l.L0(1, 7)] {
+	k3, _ := e.b.LogKey(3)
+	k7, _ := e.b.LogKey(7)
+	if f := e.b.Meta().Manifest.Files[1]; !res.read[l.Key(f.Key())] || res.read[k3] || !res.read[k7] {
 		t.Errorf("read %v", res.read)
 	}
 	if len(e.left()) != 1 {
@@ -235,7 +237,7 @@ func rejectEnv(t *testing.T) *env {
 
 func TestRejects(t *testing.T) {
 	type damage func(e *env) error
-	l0 := func(e *env, txid uint64) string { k, _ := e.b.L0Key(txid); return k }
+	l0 := func(e *env, txid uint64) string { k, _ := e.b.LogKey(txid); return k }
 	l1 := func(e *env) (string, history.File) {
 		f := e.b.Meta().Manifest.Files[1]
 		return e.b.Layout().Key(f.Key()), f
@@ -339,7 +341,7 @@ func TestGone(t *testing.T) {
 		var once sync.Once
 		var hookErr error
 		h.onGet = func(key string) error {
-			if !strings.Contains(key, "/0/") {
+			if !strings.Contains(key, "/log/") {
 				return nil
 			}
 			once.Do(func() {
@@ -363,7 +365,7 @@ func TestGone(t *testing.T) {
 		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12)))
 		h := &hooked{Store: e.store}
 		e.cfg.Store = h
-		gone, _ := e.b.L0Key(3)
+		gone, _ := e.b.LogKey(3)
 		h.onGet = func(key string) error {
 			if key == gone {
 				return notFound("GET", key)
@@ -401,7 +403,7 @@ func TestFill(t *testing.T) {
 	// Another writer took over and deleted what this one confirmed.
 	h := &hooked{Store: e.store}
 	e.cfg.Store = h
-	gone, _ := e.b.L0Key(3)
+	gone, _ := e.b.LogKey(3)
 	h.onGet = func(key string) error {
 		if key == gone {
 			return notFound("GET", key)
@@ -499,7 +501,7 @@ func TestTwinLatePut(t *testing.T) {
 		d := syn(512, 3, 0)
 		e := newEnv(t, d).synthetic()
 		must(t, e.b.Commit(with(d, 1, 10), with(d, 2, 11), with(d, 3, 12), with(d, 5, 13), with(d, 4, 14), with(d, 1, 15), with(d, 2, 16)))
-		key, _ := e.b.L0Key(4)
+		key, _ := e.b.LogKey(4)
 		twin := twinFile(e, 4, 4, with(e.b.DB(3), 2, 999))
 		h := &hooked{Store: e.store}
 		e.cfg.Store = h

@@ -23,7 +23,7 @@ func TestStartCrashAfterFenceMark(t *testing.T) {
 		e := newEnv(t)
 		a := e.mustStart("a", local(1), Options{})
 		if end == 2 {
-			e.put(a.Layout().L0(a.Epoch(), 2), []byte("the level 0 file of TXID 2"))
+			e.put(a.Layout().Log(e.head().End.Seq+1), []byte("the data object of TXID 2"))
 			e.mustWrite(a, 2)
 		}
 		epoch := e.head().Epoch

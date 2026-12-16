@@ -85,7 +85,7 @@ func testVerify(t *testing.T, list bool) {
 	})
 	t.Run("gone and named", func(t *testing.T) {
 		e := verifyEnv(t)
-		key, _ := e.b.L0Key(3)
+		key, _ := e.b.LogKey(3)
 		must(t, e.store.Delete(ctx, key))
 		_, err := Verify(ctx, e.cfg)
 		if !errors.Is(err, ErrMissing) || !strings.Contains(err.Error(), key) {
@@ -127,7 +127,7 @@ func testVerify(t *testing.T, list bool) {
 	})
 	t.Run("damaged", func(t *testing.T) {
 		e := verifyEnv(t)
-		key, _ := e.b.L0Key(7)
+		key, _ := e.b.LogKey(7)
 		raw := append([]byte(nil), e.b.Object(key)...)
 		raw[len(raw)-1] ^= 1
 		must(t, e.b.Replace(key, raw))
@@ -235,7 +235,7 @@ func TestVerifyStaleList(t *testing.T) {
 		e := verifyEnv(t)
 		h := &hooked{Store: e.store}
 		e.cfg.Store, e.cfg.ListsDeletes = h, trust
-		key, _ := e.b.L0Key(3)
+		key, _ := e.b.LogKey(3)
 		info, err := e.store.Head(ctx, key)
 		must(t, err)
 		must(t, e.store.Delete(ctx, key))

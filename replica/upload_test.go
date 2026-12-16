@@ -93,7 +93,7 @@ func TestMultipartNoSuchUpload(t *testing.T) {
 			var once sync.Once
 			s.setPut(func(key string) (bool, error) {
 				fire := false
-				if strings.Contains(key, "/0/") {
+				if strings.Contains(key, "/log/") {
 					once.Do(func() { fire = true })
 				}
 				if !fire {
@@ -102,7 +102,7 @@ func TestMultipartNoSuchUpload(t *testing.T) {
 				return landed, &s3.Error{Op: "PUT", Key: key, StatusCode: http.StatusNotFound, Code: "NoSuchUpload"}
 			})
 			syncNow(t, r)
-			key := l0Key(t, cfg, r.Status().Uploaded)
+			key := logKey(t, cfg, r.Status().Uploaded)
 			want := 1
 			if !landed {
 				want = 2
@@ -140,7 +140,7 @@ func TestNoReupload(t *testing.T) {
 		t.Fatalf("the replica ends at TXID %d", end)
 	}
 	for txid := uint64(2); txid <= end; txid++ {
-		if key := l0Key(t, cfg, txid); s.count(key) != 1 {
+		if key := logKey(t, cfg, txid); s.count(key) != 1 {
 			t.Errorf("%s put %d times", key, s.count(key))
 		}
 	}
@@ -273,7 +273,7 @@ type summedStore struct {
 }
 
 func (s *summedStore) PutObject(ctx context.Context, key string, body io.ReaderAt, size int64, opt s3.PutOptions) (string, error) {
-	if strings.Contains(key, "/e/") && strings.HasSuffix(key, ".lsr") || strings.Contains(key, "/m/") {
+	if strings.Contains(key, "/e/") && strings.HasSuffix(key, ".lsr") || strings.Contains(key, "/log/") || strings.Contains(key, "/m/") {
 		sb, ok := body.(s3.Summed)
 		if !ok {
 			s.t.Errorf("PUT %s: the body gives no SHA-256", key)
@@ -378,7 +378,7 @@ func TestPutBodyBound(t *testing.T) {
 	staged := stagedName(name, r.c.Durable())
 	var changed atomic.Bool
 	cnt.put.Store(new(func(key string) {
-		if strings.HasSuffix(key, ".lsr") && changed.CompareAndSwap(false, true) {
+		if strings.Contains(key, "/log/") && changed.CompareAndSwap(false, true) {
 			b, err := os.ReadFile(staged)
 			if err != nil {
 				t.Error(err)

@@ -292,7 +292,7 @@ func (s *sim) write(next Meta, app []Appended) {
 		s.t.Fatalf("at %v: %v", s.now, err)
 	}
 	for _, k := range removedOf(prev, next) {
-		if k.Epoch == next.Head.Epoch && k.Kind != KeyL0 {
+		if k.Epoch == next.Head.Epoch && k.Kind != KeyLog {
 			s.dropped[k] = true
 		}
 	}

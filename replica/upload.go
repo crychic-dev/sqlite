@@ -225,8 +225,8 @@ func (r *replicator) restage(ctx context.Context, at history.Point, why error) e
 }
 
 // commitFiles uploads files, the staged files right after the end of the
-// confirmed version of the head, as level 0 files of this epoch (those
-// not uploaded before), and writes a version that appends them. n is how
+// confirmed version of the head, as data objects at the log keys after
+// its end (those not uploaded before), and writes a version that appends them. n is how
 // many the version confirmed holds: all, or fewer when a write of the head
 // sent before for fewer landed late. The version also names what the work
 // on the replica made, and takes off the lists what is due (maintain.go):
@@ -236,7 +236,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		return 0, st
 	}
 	base := r.com.Base()
-	layout, epoch := r.com.Layout(), r.com.Epoch()
+	layout := r.com.Layout()
 	next := cloneHead(base)
 	h := &next.Head
 	appended := make([]history.Appended, 0, len(files))
@@ -255,8 +255,14 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 		if up.Header.Pre != h.End.State {
 			return 0, fmt.Errorf("replica: the staged file %s goes on from the state %v, and the replica is at %v", f.Name, up.Header.Pre, h.End.State)
 		}
+		// The data object of t goes at the log key after the end: the
+		// sequence numbers of the version confirmed go on one a TXID.
+		seq := h.End.Seq + 1
+		if uploaded && u.seq != seq {
+			return 0, r.halt(fmt.Errorf("%w: TXID %d went up at sequence number %d, and the replica goes on at %d", headcas.ErrCheck, t, u.seq, seq))
+		}
 		if !uploaded {
-			sum, err := r.putFile(ctx, layout.L0(epoch, t), f)
+			sum, err := r.putFile(ctx, layout.Log(seq), f)
 			if err != nil {
 				switch {
 				case errors.Is(err, headcas.ErrTakenOver):
@@ -268,7 +274,7 @@ func (r *replicator) commitFiles(ctx context.Context, files []capture.StagedFile
 				}
 				return 0, err
 			}
-			r.uploaded[t] = uploadedL0{up, sum}
+			r.uploaded[t] = uploadedL0{up, seq, sum}
 		}
 		if up.Header.Full {
 			marks, err := history.AddMark(h.Marks, history.Mark{TXID: h.End.TXID, State: h.End.State, Full: true})
@@ -359,9 +365,11 @@ func (r *replicator) noteConfirmed(from uint64, m history.Meta) {
 }
 
 // An uploadedL0 is a level 0 file this epoch uploaded, as it was checked
-// and uploaded, and the SHA-256 of what went up.
+// and uploaded, the sequence number of its log key, and the SHA-256 of
+// what went up.
 type uploadedL0 struct {
 	capture.StagedFile
+	seq uint64
 	sum history.Digest
 }
 

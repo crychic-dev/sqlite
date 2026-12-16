@@ -257,7 +257,7 @@ func TestNoHeadListsBeforeCreate(t *testing.T) {
 		t.Fatalf("Start a: %v", err)
 	}
 	b := e.mustStart("b", local(1), Options{})
-	e.put(b.Layout().L0(b.Epoch(), 2), []byte("the level 0 file of TXID 2"))
+	e.put(b.Layout().Log(e.head().End.Seq+1), []byte("the data object of TXID 2"))
 	e.mustWrite(b, 2)
 	if err := e.store.Delete(context.Background(), testPath+"/head"); err != nil {
 		t.Fatal(err)

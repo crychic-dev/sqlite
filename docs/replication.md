@@ -443,7 +443,8 @@ A file leaves the replica first: the next version of the head no longer names it
 The replica at `s3://bucket/path` keeps its files in a format of its own:
 
 - `path/head`: the head. It names the replica (a random ID), the epochs of its writers, the runs of files of each, the marks where each writer started, and the list of files (the manifest) a restore starts from. Each writer writes it with a conditional write, and its version goes up by one each time.
-- `path/<replica>/e/<epoch>/`: the files of one epoch, one writer's start. `0/` holds one file per copy into staging, named by its TXID, `1/` the merged files of a minute, `2/` the merged files of an hour, `9/` the snapshots, and `m/` the manifests.
+- `path/<replica>/log/`: the log, one object for each sequence number, shared by every epoch: the file of each copy into staging, as it was staged, and a small object where each start of a writer begins.
+- `path/<replica>/e/<epoch>/`: the files made in one epoch, one writer's start. `1/` holds the merged files of a minute, `2/` the merged files of an hour, `9/` the snapshots, and `m/` the manifests.
 - `path/probe/`: what the checks of the store left, for a moment.
 
 Every file is written once, and each object has one piece of metadata: its SHA-256. A first `Start` that crashes before it wrote the head leaves a replica folder that no head names. The driver does not delete it (it cannot tell it from one being made by a machine started from an image of this disk). Once the head names another replica ID, delete it with the store's tools.

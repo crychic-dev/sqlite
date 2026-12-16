@@ -450,7 +450,7 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 	a := c.pending[i]
 	removed := removedKeys(c.base, a.meta)
 	for _, k := range removed {
-		if k.Kind != history.KeyL0 {
+		if k.Kind != history.KeyLog {
 			c.dropped[k] = true
 		}
 	}
@@ -471,7 +471,7 @@ func (c *Committer) confirm(i int, etag string) Confirmed {
 }
 
 // removedKeys is the keys prev names and next does not: its manifest,
-// files of its manifest, and level 0 files of its runs.
+// files of its manifest, and the log objects of its runs: fences and data.
 func removedKeys(prev, next history.Meta) []history.Key {
 	var out []history.Key
 	if a, b := prev.Head.Manifest, next.Head.Manifest; a != nil && (b == nil || a.Epoch != b.Epoch || a.N != b.N) {
@@ -486,17 +486,23 @@ func removedKeys(prev, next history.Meta) []history.Key {
 			out = append(out, f.Key())
 		}
 	}
-	runs := map[uint64]history.Run{}
-	for _, r := range next.Head.Runs {
-		runs[r.Epoch] = r
-	}
 	for _, r := range prev.Head.Runs {
-		n, ok := runs[r.Epoch]
-		for t := r.First(); t <= r.Last(); t++ {
-			if !ok || !n.Has(t) {
-				out = append(out, history.Key{Kind: history.KeyL0, Epoch: r.Epoch, Min: t, Max: t})
+		for s := r.FLo; s <= r.Hi && !r.Open(); s++ {
+			if !namesLog(next.Head, s) {
+				out = append(out, history.Key{Kind: history.KeyLog, Seq: s})
 			}
 		}
 	}
 	return out
+}
+
+// namesLog says a run of h names the log object, a fence or data, at the
+// sequence number seq.
+func namesLog(h history.Head, seq uint64) bool {
+	for _, r := range h.Runs {
+		if !r.Open() && r.FLo <= seq && seq <= r.Hi {
+			return true
+		}
+	}
+	return false
 }

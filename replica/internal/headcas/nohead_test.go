@@ -163,7 +163,7 @@ func TestStartNoHeadBranches(t *testing.T) {
 			return s3mem.Fault{Before: func() {
 				e.store.SetFault(nil)
 				b := e.mustStart("b", local(1), Options{})
-				e.put(b.Layout().L0(b.Epoch(), 2), []byte("the level 0 file of TXID 2"))
+				e.put(b.Layout().Log(e.head().End.Seq+1), []byte("the data object of TXID 2"))
 				e.mustWrite(b, 2)
 			}}
 		})
@@ -187,7 +187,7 @@ func TestStartNoHeadOwnCreateWentOn(t *testing.T) {
 	}
 	e.put(testPath+"/head", st.Attempts[0]) // the write lands late
 	b := e.mustStart("b", local(1), Options{TakeOver: e.token("b", local(1))})
-	e.put(b.Layout().L0(b.Epoch(), 2), []byte("the level 0 file of TXID 2"))
+	e.put(b.Layout().Log(e.head().End.Seq+1), []byte("the data object of TXID 2"))
 	e.mustWrite(b, 2)
 	if err := e.store.Delete(context.Background(), testPath+"/head"); err != nil {
 		t.Fatal(err)

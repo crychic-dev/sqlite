@@ -92,7 +92,6 @@ func TestManifestDelta(t *testing.T) {
 		"gone twice":              func(m *Meta) { m.Head.Gone = []Key{l1.Key(), l1.Key()} },
 		"gone a log key":          func(m *Meta) { m.Head.Gone = []Key{{Kind: KeyLog, Seq: 3}} },
 		"gone a manifest":         func(m *Meta) { m.Head.Gone = []Key{{Kind: KeyManifest, Epoch: 1, N: 3}} },
-		"gone a level 0 key":      func(m *Meta) { m.Head.Gone = []Key{{Kind: KeyL0, Epoch: 1, Min: 2, Max: 2}} },
 		"recent level 0":          func(m *Meta) { m.Head.Recent = []File{l0} },
 		"recent of a later epoch": func(m *Meta) { m.Head.Recent = []File{late} },
 		"recent past the end":     func(m *Meta) { m.Head.Recent = []File{past} },

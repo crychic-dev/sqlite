@@ -741,16 +741,21 @@ func (s *countedStore) GetRange(ctx context.Context, key string, off, n int64) (
 	return s.storeAPI.GetRange(ctx, key, off, n)
 }
 
-// l0Key is the key of the level 0 file of txid in the replica of cfg.
-func l0Key(t *testing.T, cfg config, txid uint64) string {
+// logKey is the log key of the data object of txid that the head of the
+// replica of cfg names.
+func logKey(t *testing.T, cfg config, txid uint64) string {
 	t.Helper()
-	suffix := fmt.Sprintf("/0/%016x.lsr", txid)
-	for _, k := range keys(t, cfg) {
-		if strings.HasSuffix(k, suffix) {
-			return k
+	h := head(t, cfg)
+	_, path, err := cfg.store().open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range h.Runs {
+		if r.Has(txid) {
+			return history.Layout{Path: path, Replica: h.Replica}.Log(r.Lo + txid - r.TXID)
 		}
 	}
-	t.Fatalf("no level 0 file of TXID %d", txid)
+	t.Fatalf("the head names no data object of TXID %d", txid)
 	return ""
 }
 

@@ -28,14 +28,14 @@ type Verified struct {
 // cfg.Beside, with every check, and removes it. Then it reads the head
 // and its manifest again and looks for each object that version names and
 // the restore did not read: a file of the manifest must have its size, a
-// level 0 file must be there. When the store's listings show each delete
-// (cfg.ListsDeletes) and there are more of these objects than HEAD
-// requests that cost as much as the listing (headsPerPage), it lists the
-// files of the replica once and asks with HEAD only for an object the
-// listing did not give. Otherwise it asks for each with HEAD. Either way
-// an object counts as there only when the store said so after the head
-// was read. An object that is gone fails Verify with ErrMissing unless
-// the head, read again, no longer names it.
+// log object (a data object or a fence) must be there. When the store's
+// listings show each delete (cfg.ListsDeletes) and there are more of
+// these objects than HEAD requests that cost as much as the listing
+// (headsPerPage), it lists the objects of the replica once and asks with
+// HEAD only for an object the listing did not give. Otherwise it asks
+// for each with HEAD. Either way an object counts as there only when the
+// store said so after the head was read. An object that is gone fails
+// Verify with ErrMissing unless the head, read again, no longer names it.
 // A manifest gone or another as it is read, with the head moved on, makes
 // it read the head again and go on from the new version.
 func Verify(ctx context.Context, cfg Config) (*Verified, error) {
@@ -60,7 +60,7 @@ func Verify(ctx context.Context, cfg Config) (*Verified, error) {
 	}
 	sizes := map[string]int64{}
 	if cfg.ListsDeletes && len(unread) > headsPerPage*(len(files)/1000+1) {
-		for o, err := range cfg.Store.List(ctx, cfg.layout(m.Head.Replica).Epochs(), "") {
+		for o, err := range cfg.Store.List(ctx, cfg.layout(m.Head.Replica).Prefix(), "") {
 			if err != nil {
 				return nil, fmt.Errorf("restore: list the replica: %w", err)
 			}
@@ -139,7 +139,7 @@ send:
 }
 
 // look looks for the object at key, f its entry in the manifest or nil for
-// a level 0 file. Gone, it reads the head again: skipped says the head no
+// a log object. Gone, it reads the head again: skipped says the head no
 // longer names it.
 func look(ctx context.Context, cfg Config, key string, f *history.File, again *sync.Mutex) (skipped bool, err error) {
 	info, err := cfg.Store.Head(ctx, key)
@@ -164,7 +164,7 @@ func look(ctx context.Context, cfg Config, key string, f *history.File, again *s
 }
 
 // named is the data files m names, with their entries in the manifest,
-// nil for a level 0 file.
+// nil for a log object.
 func named(cfg Config, m history.Meta) map[string]*history.File {
 	l := cfg.layout(m.Head.Replica)
 	out := map[string]*history.File{}
@@ -173,8 +173,8 @@ func named(cfg Config, m history.Meta) map[string]*history.File {
 		out[l.Key(f.Key())] = f
 	}
 	for _, r := range m.Head.Runs {
-		for t := r.First(); t <= r.Last() && t >= r.First(); t++ {
-			out[l.L0(r.Epoch, t)] = nil
+		for s := r.FLo; s <= r.Hi && !r.Open(); s++ {
+			out[l.Log(s)] = nil
 		}
 	}
 	return out

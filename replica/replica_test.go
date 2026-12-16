@@ -63,7 +63,7 @@ func TestReplicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.busy <- struct{}{}
-	_, err = r.putFile(context.Background(), r.com.Layout().L0(r.com.Epoch(), txid), f)
+	_, err = r.putFile(context.Background(), logKey(t, cfg, txid), f)
 	<-r.busy
 	if err != nil {
 		t.Fatalf("a second upload of TXID %d: %v", txid, err)

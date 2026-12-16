@@ -846,7 +846,7 @@ func TestStartKeptFilesHeads(t *testing.T) {
 			}
 			for _, run := range h.Runs {
 				if run.Has(txid) {
-					staged[layout.L0(run.Epoch, txid)] = filepath.Base(file)
+					staged[layout.Log(run.Lo+txid-run.TXID)] = filepath.Base(file)
 				}
 			}
 		}

@@ -633,7 +633,7 @@ func onePage(t *testing.T, cfg config, txid uint64) int {
 			}
 		}
 	} else {
-		key = l0Key(t, cfg, txid)
+		key = logKey(t, cfg, txid)
 	}
 	body, err := c.Get(context.Background(), key, 0, -1)
 	if err != nil {
@@ -1263,7 +1263,7 @@ func TestVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Delete(ctx, l0Key(t, cfg, points[2].txid)); err != nil {
+	if err := c.Delete(ctx, logKey(t, cfg, points[2].txid)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Verify(ctx, cfg.store()); err == nil {
@@ -1769,7 +1769,7 @@ func TestStartFillTakenOver(t *testing.T) {
 	run(t, a.db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
 	syncNow(t, a)
 	cfg.mem.SetFault(func(r s3mem.Request) s3mem.Fault {
-		if r.Op == "GET" && strings.Contains(r.Key, "/0/") && strings.HasSuffix(r.Key, ".lsr") {
+		if r.Op == "GET" && strings.Contains(r.Key, "/log/") {
 			return s3mem.Fault{Action: s3mem.Fail, Status: 404, Code: "NoSuchKey"}
 		}
 		return s3mem.Fault{}

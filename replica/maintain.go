@@ -432,7 +432,7 @@ func (r *replicator) merge(ctx context.Context, base history.Meta, m history.Mer
 			})
 		}
 		for t := m.Min; t <= m.Max; t++ {
-			in := input{key: layout.L0(m.Epoch, t)}
+			in := input{key: layout.Log(m.Lo + t - m.Min)}
 			if sum, ok := sums[t]; ok {
 				staged := filepath.Join(capture.StageDir(r.name), capture.FileName(t, t))
 				in.sum, in.local = &sum, []string{capture.KeptName(staged), staged}
@@ -755,8 +755,8 @@ func (r *replicator) deleteDue(ctx context.Context, ds []deletion) error {
 	return errors.Join(errs...)
 }
 
-// sweepOrphans deletes the objects of the epochs before this one that no
-// version names (design 6.9 (ii)): those of a writer that stopped before
+// sweepOrphans deletes the objects of the epochs before this one, and the
+// log keys at or below the floor, that no version names (design 6.9 (ii)): those of a writer that stopped before
 // it named them or before it deleted them, and those a late PUT made
 // again. Only keys that parse as keys of this replica go. A key a version
 // took off the lists less than the grace ago is in the table of deletes,
@@ -765,8 +765,10 @@ func (r *replicator) sweepOrphans(ctx context.Context, now time.Time) error {
 	layout, epoch := r.com.Layout(), r.com.Epoch()
 	var named map[string]bool
 	var pending map[string]bool
+	var floor uint64
 	err := r.held(ctx, func() error {
-		named = namedKeys(layout, r.com.Base())
+		base := r.com.Base()
+		named, floor = namedKeys(layout, base), base.Head.Floor
 		pending = map[string]bool{}
 		for _, d := range r.maint.deletes {
 			pending[d.key] = true
@@ -793,6 +795,25 @@ func (r *replicator) sweepOrphans(ctx context.Context, now time.Time) error {
 		}
 		errs = append(errs, r.client.Delete(ctx, o.Key))
 	}
+	// The log keys at or below the floor that the head does not name: no
+	// reader reads them (I15). A key above the floor is the history or its
+	// tail, and stays.
+	for o, err := range r.client.List(ctx, layout.Logs(), "") {
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		k, err := layout.Parse(o.Key)
+		if err == nil && k.Seq > floor {
+			// In the order of the keys, of 16 hex digits: none after it is
+			// at or below the floor.
+			break
+		}
+		if err != nil || named[o.Key] || pending[o.Key] {
+			continue
+		}
+		errs = append(errs, r.client.Delete(ctx, o.Key))
+	}
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
@@ -803,7 +824,7 @@ func (r *replicator) sweepOrphans(ctx context.Context, now time.Time) error {
 }
 
 // namedKeys is the keys m names: its manifest, the files of the manifest
-// and the level 0 files of its runs.
+// and the log objects of its runs.
 func namedKeys(l history.Layout, m history.Meta) map[string]bool {
 	out := map[string]bool{}
 	if ref := m.Head.Manifest; ref != nil {
@@ -813,8 +834,8 @@ func namedKeys(l history.Layout, m history.Meta) map[string]bool {
 		out[l.Key(f.Key())] = true
 	}
 	for _, run := range m.Head.Runs {
-		for t := run.First(); t <= run.Last(); t++ {
-			out[l.L0(run.Epoch, t)] = true
+		for s := run.FLo; s <= run.Hi && !run.Open(); s++ {
+			out[l.Log(s)] = true
 		}
 	}
 	return out

@@ -790,32 +790,33 @@ func (m *model) metaOf(i int, raw []byte) history.Meta {
 func (m *model) rules(next history.Meta, now time.Time) history.Rules {
 	h := next.Head
 	l := history.Layout{Path: m.path, Replica: h.Replica}
-	ends := func(t uint64) (lsr.Header, lsr.State, bool) {
-		vs := m.mem.Versions(l.L0(h.Epoch, t))
+	// ends reads the data object at seq, which holds TXID t.
+	ends := func(seq, t uint64) (lsr.Header, lsr.State, bool) {
+		vs := m.mem.Versions(l.Log(seq))
 		if len(vs) == 0 {
 			return lsr.Header{}, lsr.State{}, false
 		}
 		hdr, post, err := lsr.ReadEnds(bytes.NewReader(vs[0].Body), int64(len(vs[0].Body)))
-		if err != nil {
-			m.t.Fatalf("the level 0 file of TXID %d of epoch %d: %v", t, h.Epoch, err)
+		if err != nil || hdr.MinTXID != t {
+			m.t.Fatalf("the data object of TXID %d at %d: %+v %v", t, seq, hdr, err)
 		}
 		return hdr, post, true
 	}
-	// Each sequence number the version appends holds a fence at its log
-	// key, or else the level 0 file of the next TXID.
+	// Each sequence number the version appends holds a fence, or else the
+	// data object of the next TXID.
 	var appended []history.Appended
 	t := m.prev.Head.End.TXID
 	for seq := m.prev.Head.End.Seq + 1; seq <= h.End.Seq; seq++ {
-		if vs := m.mem.Versions(l.Log(seq)); len(vs) > 0 {
-			f, err := lsr.DecodeFence(vs[0].Body)
-			if err != nil {
-				m.t.Fatalf("the log object at %d: %v", seq, err)
-			}
+		vs := m.mem.Versions(l.Log(seq))
+		if len(vs) == 0 {
+			m.t.Fatalf("version %d of the head appends sequence number %d, never written (I3)", h.Version, seq)
+		}
+		if f, err := lsr.DecodeFence(vs[0].Body); err == nil {
 			appended = append(appended, history.Appended{Fence: &history.Fence{Replica: f.Replica, Epoch: f.Epoch, TXID: f.TXID, State: f.State}})
 			continue
 		}
 		t++
-		hdr, post, ok := ends(t)
+		hdr, post, ok := ends(seq, t)
 		if !ok {
 			m.t.Fatalf("version %d of the head appends TXID %d of epoch %d, never written (I3)", h.Version, t, h.Epoch)
 		}
@@ -826,8 +827,20 @@ func (m *model) rules(next history.Meta, now time.Time) history.Rules {
 	r.Appended = appended
 	r.Dropped = func(k history.Key) bool { return m.gone[k] }
 	r.Confirmed = func(t uint64) (lsr.State, bool) {
-		_, post, ok := ends(t)
-		return post, ok
+		// The data objects of this epoch go on one a sequence number from
+		// its run, also before the TXIDs the run still names.
+		for _, run := range h.Runs {
+			if run.Open() || run.Epoch != h.Epoch || t > run.Last() || run.Lo+t <= run.TXID {
+				continue
+			}
+			vs := m.mem.Versions(l.Log(run.Lo + t - run.TXID))
+			if len(vs) == 0 {
+				return lsr.State{}, false
+			}
+			hdr, post, err := lsr.ReadEnds(bytes.NewReader(vs[0].Body), int64(len(vs[0].Body)))
+			return post, err == nil && hdr.MinTXID == t && hdr.MaxTXID == t
+		}
+		return lsr.State{}, false
 	}
 	return r
 }

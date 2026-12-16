@@ -270,7 +270,7 @@ func namedSumOf(ctx context.Context, client storeAPI, path string, m history.Met
 			continue
 		}
 		layout := history.Layout{Path: path, Replica: m.Head.Replica}
-		info, err := client.Head(ctx, layout.L0(run.Epoch, txid))
+		info, err := client.Head(ctx, layout.Log(run.Lo+txid-run.TXID))
 		if errors.Is(err, s3.ErrNotFound) {
 			return history.Digest{}, false, nil
 		} else if err != nil {

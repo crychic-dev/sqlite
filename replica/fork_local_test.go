@@ -10,6 +10,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -146,9 +147,11 @@ func TestForkDuringUncountedAccept(t *testing.T) {
 	}
 	putBack()
 	release := make(chan struct{})
+	var logs atomic.Int32
 	cnt.put.Store(new(func(key string) {
 		// The full copy is not uploaded until the other machine took over.
-		if strings.Contains(key, "/e/") {
+		// The first log object is the fence of the start.
+		if strings.Contains(key, "/log/") && logs.Add(1) > 1 {
 			<-release
 		}
 	}))

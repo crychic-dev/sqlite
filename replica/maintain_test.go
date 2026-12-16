@@ -104,8 +104,8 @@ func named(t *testing.T, cfg config, m history.Meta) map[string]bool {
 		out[l.Key(f.Key())] = true
 	}
 	for _, r := range m.Head.Runs {
-		for x := r.First(); x <= r.Last(); x++ {
-			out[l.L0(r.Epoch, x)] = true
+		for s := r.FLo; s <= r.Hi && !r.Open(); s++ {
+			out[l.Log(s)] = true
 		}
 	}
 	return out
@@ -575,7 +575,7 @@ func TestLatePutRecreates(t *testing.T) {
 	var hold atomic.Bool
 	hold.Store(true)
 	cfg.mem.SetFault(func(q s3mem.Request) s3mem.Fault {
-		if q.Op == "PUT" && strings.Contains(q.Key, "/0/") && hold.CompareAndSwap(true, false) {
+		if q.Op == "PUT" && strings.Contains(q.Key, "/log/") && hold.CompareAndSwap(true, false) {
 			return s3mem.Fault{Action: s3mem.Late}
 		}
 		return s3mem.Fault{}
@@ -1177,7 +1177,7 @@ func TestMergesReadLocal(t *testing.T) {
 	mu.Lock()
 	for k := range gets {
 		switch {
-		case strings.Contains(k, "/0/"):
+		case strings.Contains(k, "/log/"):
 			l0 = append(l0, k)
 		case strings.Contains(k, "/1/"):
 			l1 = append(l1, k)

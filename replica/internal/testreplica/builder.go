@@ -160,19 +160,19 @@ func (b *Builder) Advance(d time.Duration) { b.now = b.now.Add(d) }
 // Object is the bytes of an object the builder put at key.
 func (b *Builder) Object(key string) []byte { return b.objects[key] }
 
-// L0Key is the key of the level 0 file of TXID t the head names, and
+// LogKey is the log key of the data object of TXID t the head names, and
 // false when it names none.
-func (b *Builder) L0Key(t uint64) (string, bool) {
+func (b *Builder) LogKey(t uint64) (string, bool) {
 	for _, r := range b.meta.Head.Runs {
 		if r.Has(t) {
-			return b.layout.L0(r.Epoch, t), true
+			return b.layout.Log(r.Lo + t - r.TXID), true
 		}
 	}
 	return "", false
 }
 
 // Named is every key the head names but the head's own: the manifest, its
-// files, the fences and the level 0 files of the runs.
+// files, and the fences and data objects of the runs.
 func (b *Builder) Named() []string {
 	m := b.meta
 	var out []string
@@ -183,11 +183,8 @@ func (b *Builder) Named() []string {
 		out = append(out, b.layout.Key(f.Key()))
 	}
 	for _, r := range m.Head.Runs {
-		for s := r.FLo; s <= r.FHi && !r.Open(); s++ {
+		for s := r.FLo; s <= r.Hi && !r.Open(); s++ {
 			out = append(out, b.layout.Log(s))
-		}
-		for t := r.First(); t <= r.Last() && t >= r.First(); t++ {
-			out = append(out, b.layout.L0(r.Epoch, t))
 		}
 	}
 	return out
@@ -340,7 +337,7 @@ func (b *Builder) commit(full bool, dbs []DB) error {
 		if err != nil {
 			return err
 		}
-		if err := b.put(b.layout.L0(b.epoch, t), raw); err != nil {
+		if err := b.putLog(h.End.Seq+1, raw); err != nil {
 			return err
 		}
 		app = append(app, history.Appended{Header: fh, Post: s.Post})
@@ -380,7 +377,7 @@ func (b *Builder) Merge(level int, min, max uint64) error {
 	switch level {
 	case history.L1:
 		for t := min; t <= max; t++ {
-			key, ok := b.L0Key(t)
+			key, ok := b.LogKey(t)
 			if !ok {
 				return fmt.Errorf("testreplica: the head names no level 0 file of TXID %d", t)
 			}

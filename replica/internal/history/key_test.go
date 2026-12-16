@@ -23,7 +23,7 @@ func TestKeysBuild(t *testing.T) {
 		got, want string
 	}{
 		{testLayout.Head(), "db/app/head"},
-		{testLayout.L0(1, 2), "db/app/" + rid + "/e/0000000000000001/0/0000000000000002.lsr"},
+		{testLayout.Log(2), "db/app/" + rid + "/log/0000000000000002"},
 		{testLayout.File(3, 1, 2, 0x120, 7), "db/app/" + rid + "/e/0000000000000003/1/0000000000000002-0000000000000120.0000000000000007.lsr"},
 		{testLayout.File(3, 9, 1, 0xff, 0), "db/app/" + rid + "/e/0000000000000003/9/0000000000000001-00000000000000ff.0000000000000000.lsr"},
 		{testLayout.Manifest(2, 0xab), "db/app/" + rid + "/e/0000000000000002/m/00000000000000ab.json"},
@@ -43,8 +43,7 @@ func TestParseKey(t *testing.T) {
 		key  string
 		want Key
 	}{
-		{base + "0000000000000001/0/0000000000000002.lsr", Key{Kind: KeyL0, Epoch: 1, Min: 2, Max: 2}},
-		{base + "ffffffffffffffff/0/ffffffffffffffff.lsr", Key{Kind: KeyL0, Epoch: 1<<64 - 1, Min: 1<<64 - 1, Max: 1<<64 - 1}},
+		{"db/app/" + rid + "/log/0000000000000002", Key{Kind: KeyLog, Seq: 2}},
 		{base + "0000000000000003/1/0000000000000002-0000000000000120.0000000000000007.lsr", Key{Kind: KeyFile, Epoch: 3, Level: 1, Min: 2, Max: 0x120, N: 7}},
 		{base + "0000000000000003/2/0000000000000005-0000000000000005.0000000000000000.lsr", Key{Kind: KeyFile, Epoch: 3, Level: 2, Min: 5, Max: 5}},
 		{base + "0000000000000003/9/0000000000000001-00000000000000ff.0000000000000001.lsr", Key{Kind: KeyFile, Epoch: 3, Level: 9, Min: 1, Max: 0xff, N: 1}},
@@ -77,8 +76,10 @@ func TestParseKey(t *testing.T) {
 		base + "000000000000001/0/0000000000000002.lsr",   // 15 digits
 		base + "00000000000000001/0/0000000000000002.lsr", // 17 digits
 		base + "0000000000000000/0/0000000000000002.lsr",  // epoch 0
-		base + "0000000000000001/0/0000000000000000.lsr",  // TXID 0
-		base + "0000000000000001/0/000000000000000A.lsr",  // upper case
+		base + "0000000000000001/0/0000000000000002.lsr",  // level 0 keys are gone: data is in the log
+		base + "ffffffffffffffff/0/ffffffffffffffff.lsr",
+		base + "0000000000000001/0/0000000000000000.lsr", // TXID 0
+		base + "0000000000000001/0/000000000000000A.lsr", // upper case
 		base + "0000000000000001/0/000000000000000g.lsr",
 		base + "0000000000000001/0/0000000000000002.ltx",
 		base + "0000000000000001/0/0000000000000002.lsr.tmp",

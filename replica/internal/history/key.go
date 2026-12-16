@@ -15,7 +15,6 @@ import (
 // The keys of a replica at <path> are
 //
 //	<path>/head                                              the head
-//	<path>/<replica>/e/<epoch>/0/<TXID>.lsr                  a level 0 file
 //	<path>/<replica>/e/<epoch>/<level>/<min>-<max>.<n>.lsr   a merged file (level 1, 2) or a snapshot (9)
 //	<path>/<replica>/e/<epoch>/m/<n>.json                    a manifest
 //	<path>/<replica>/log/<seq>                               a log object (data or fence), of every epoch
@@ -67,8 +66,7 @@ type KeyKind uint8
 
 // Kinds of keys.
 const (
-	KeyL0       KeyKind = iota + 1 // a level 0 file
-	KeyFile                        // a merged file or a snapshot
+	KeyFile     KeyKind = iota + 1 // a merged file or a snapshot
 	KeyManifest                    // a manifest
 	KeyLog                         // a log object
 )
@@ -77,8 +75,8 @@ const (
 type Key struct {
 	Kind  KeyKind
 	Epoch uint64
-	Level int    // 0 for a level 0 file, 1, 2 or 9 for a file, 0 for a manifest
-	Min   uint64 // the TXIDs of a file, both the TXID of a level 0 file
+	Level int    // 1, 2 or 9 for a file, 0 for a manifest
+	Min   uint64 // the TXIDs of a file
 	Max   uint64
 	N     uint64 // of a file of level 1 and up, or of a manifest
 	Seq   uint64 // of a log object, the only field of its key
@@ -88,6 +86,9 @@ func hex16(v uint64) string { return fmt.Sprintf("%016x", v) }
 
 // Head is the key of the head.
 func (l Layout) Head() string { return l.Path + "/head" }
+
+// Prefix is the prefix of every object of the replica but the head.
+func (l Layout) Prefix() string { return l.Path + "/" + l.Replica.String() + "/" }
 
 // Epochs is the prefix of every data file and manifest of the replica.
 func (l Layout) Epochs() string { return l.Path + "/" + l.Replica.String() + "/e/" }
@@ -100,9 +101,6 @@ func (l Layout) Logs() string { return l.Path + "/" + l.Replica.String() + "/log
 // Log is the key of the log object of sequence number seq.
 func (l Layout) Log(seq uint64) string { return l.Logs() + hex16(seq) }
 
-// L0 is the key of the level 0 file of TXID txid of epoch e.
-func (l Layout) L0(e, txid uint64) string { return l.epoch(e) + "0/" + hex16(txid) + ".lsr" }
-
 // File is the key of a merged file or a snapshot.
 func (l Layout) File(e uint64, level int, min, max, n uint64) string {
 	return fmt.Sprintf("%s%d/%s-%s.%s.lsr", l.epoch(e), level, hex16(min), hex16(max), hex16(n))
@@ -114,8 +112,6 @@ func (l Layout) Manifest(e, n uint64) string { return l.epoch(e) + "m/" + hex16(
 // Key is the key k says.
 func (l Layout) Key(k Key) string {
 	switch k.Kind {
-	case KeyL0:
-		return l.L0(k.Epoch, k.Min)
 	case KeyFile:
 		return l.File(k.Epoch, k.Level, k.Min, k.Max, k.N)
 	case KeyManifest:
@@ -152,13 +148,6 @@ func (l Layout) Parse(key string) (Key, error) {
 	}
 	name := parts[2]
 	switch parts[1] {
-	case "0":
-		v, ok := strings.CutSuffix(name, ".lsr")
-		txid, okn := parseHex16(v)
-		if !ok || !okn || txid == 0 {
-			return bad("level 0 name")
-		}
-		return Key{Kind: KeyL0, Epoch: e, Min: txid, Max: txid}, nil
 	case "1", "2", "9":
 		v, ok := strings.CutSuffix(name, ".lsr")
 		// <min>-<max>.<n>: 16+1+16+1+16
@@ -227,8 +216,6 @@ func (k Key) String() string {
 	switch k.Kind {
 	case KeyLog:
 		return fmt.Sprintf("log/%d", k.Seq)
-	case KeyL0:
-		return fmt.Sprintf("e%d/0/%d", k.Epoch, k.Min)
 	case KeyManifest:
 		return fmt.Sprintf("e%d/m/%d", k.Epoch, k.N)
 	}
