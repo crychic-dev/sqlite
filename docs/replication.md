@@ -97,9 +97,9 @@ A database written every second of every day, with an R2 account (or an S3 bucke
 | | Requests a month | R2 | S3 |
 | --- | --- | --- | --- |
 | Default: a copy each second | about 2.7 million writes and 2.6 million reads | about $9 | about $14.50 |
-| `SyncCommit()`: each commit waits for the store | about 13 million writes and 13 million reads | about $60 | about $70 |
+| `SyncCommit()`: each commit waits for the store | about 6.5 million writes and 6.5 million reads | about $27 | about $38 |
 
-The `SyncCommit()` row is for commits that never stop, on a server whose round trip to the store takes 0.1 seconds. Commits made while an upload is under way share the next upload, so a server further from the store makes fewer uploads and pays less. At 0.05 seconds it pays about $123 on R2 and $140 on S3. This row is worked out from the requests each upload makes, not measured yet.
+The `SyncCommit()` row is for commits that never stop, measured from a cloud server to R2: about 2.5 uploads a second, as many with 64 goroutines committing as with one. Commits made while an upload is under way share the next upload, so more writers do not make more uploads, and a server further from the store makes fewer uploads and pays less.
 
 Storage comes on top. R2 keeps 10 GB free, S3 bills about $0.023 per GB a month, and a database of 1 GB keeps about 2 to 3 GB in the bucket.
 
@@ -138,9 +138,9 @@ With `SyncCommit()`, count uploads in place of seconds: each commit is an upload
 | --- | --- | --- | --- |
 | Default | about the last second | the local disk | about $9 on R2, $14.50 on S3 |
 | `SyncInterval(10 * time.Second)` | about the last 10 seconds | the local disk | $0 on R2, about $1.90 on S3 |
-| `SyncCommit()` | none of the commits that returned | the local disk, then usually two to four requests to the store one after another, about 0.2 to 1 second | about $60 on R2, $70 on S3 |
+| `SyncCommit()` | none of the commits that returned | the local disk, then usually two to four requests to the store one after another, about 0.4 seconds, under 1.2 seconds for 99 in 100 | about $27 on R2, $38 on S3 |
 
-The wait of `SyncCommit()` is worked out from the requests it makes, like its cost, and not measured yet ([waiting until a write is in the store](#waiting-until-a-write-is-in-the-store)).
+The wait and the cost of `SyncCommit()` are measured from a cloud server to R2 with `TestSyncCommitWait` ([bench/README.md](../bench/README.md)), see [waiting until a write is in the store](#waiting-until-a-write-is-in-the-store).
 
 Every row restores the same way, and `db.Close` uploads the last writes in each. The numbers are counts of the requests each upload makes, at the prices of December 2026.
 
@@ -238,7 +238,7 @@ Do not retry a call whose outcome is not known blindly: it may write twice. Retr
 
 What it changes:
 
-- A commit waits for the local disk, then usually two to four requests to the store one after another: about 0.2 to 1 second on a server close to the store, worked out from the requests and not measured yet. It waits after the write lock is let go: other writes commit meanwhile, and the commits made during one upload share the next one. It waits longer when the WAL grows by more than about 16 MB between two uploads, when uploads are behind, and for a change of more than 64 MiB. A change of more than 64 MiB that takes over 10 seconds to upload makes other writes fail with `replica.ErrBackupUnavailable` meanwhile, as a store that is down does.
+- A commit waits for the local disk, then usually two to four requests to the store one after another: measured from a cloud server to R2, half the commits waited under 0.42 seconds, 99 in 100 under 1.2 seconds, and the longest 1.5 seconds. It waits after the write lock is let go: other writes commit meanwhile, and the commits made during one upload share the next one. It waits longer when the WAL grows by more than about 16 MB between two uploads, when uploads are behind, and for a change of more than 64 MiB. A change of more than 64 MiB that takes over 10 seconds to upload makes other writes fail with `replica.ErrBackupUnavailable` meanwhile, as a store that is down does.
 - Each call that waits holds a connection of the pool until it returns.
 - A write with rows (`INSERT ... RETURNING`) reads all its rows into memory before it waits.
 - Reads never wait, and may see commits whose calls still wait. The error of a read (a query that writes nothing) comes as it is.
