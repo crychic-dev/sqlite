@@ -1,33 +1,33 @@
-== start Wed Dec 16 15:33:41 UTC 2026
- 15:33:41 up 13 days,  7:25,  5 users,  load average: 1.53, 1.23, 1.03
+== start Thu Dec 17 16:51:13 UTC 2026
+ 16:51:13 up 14 days,  8:43,  5 users,  load average: 0.48, 1.06, 1.45
 goos: linux
 goarch: amd64
 pkg: github.com/liustack/sqlite/replica
 cpu: AMD EPYC 7B13
-BenchmarkGroupCommit/replica=false/g=8-3         	  353619	     10291 ns/op
-BenchmarkGroupCommit/replica=false/g=64-3        	 1075795	      3438 ns/op
-BenchmarkGroupCommit/replica=true/g=8-3          	  430141	     10583 ns/op
-BenchmarkGroupCommit/replica=true/g=64-3         	  971413	      3521 ns/op
-BenchmarkGroupCommit/replica=false/g=8-3         	  355736	     10265 ns/op
-BenchmarkGroupCommit/replica=false/g=64-3        	 1024032	      3333 ns/op
-BenchmarkGroupCommit/replica=true/g=8-3          	  437382	     10694 ns/op
-BenchmarkGroupCommit/replica=true/g=64-3         	  984628	      3590 ns/op
-BenchmarkGroupCommit/replica=false/g=8-3         	  296464	     10225 ns/op
-BenchmarkGroupCommit/replica=false/g=64-3        	 1114231	      3330 ns/op
-BenchmarkGroupCommit/replica=true/g=8-3          	  443976	     10893 ns/op
-BenchmarkGroupCommit/replica=true/g=64-3         	 1000000	      3570 ns/op
-BenchmarkGroupCommit/replica=false/g=8-3         	  306402	     10400 ns/op
-BenchmarkGroupCommit/replica=false/g=64-3        	 1053579	      3542 ns/op
-BenchmarkGroupCommit/replica=true/g=8-3          	  416917	     10713 ns/op
-BenchmarkGroupCommit/replica=true/g=64-3         	  991280	      3432 ns/op
-BenchmarkGroupCommit/replica=false/g=8-3         	  354495	      9891 ns/op
-BenchmarkGroupCommit/replica=false/g=64-3        	 1057909	      3345 ns/op
-BenchmarkGroupCommit/replica=true/g=8-3          	  438451	     10718 ns/op
-BenchmarkGroupCommit/replica=true/g=64-3         	  912145	      3481 ns/op
-BenchmarkGroupCommit/replica=false/g=8-3         	  344840	     10010 ns/op
-BenchmarkGroupCommit/replica=false/g=64-3        	 1127542	      3292 ns/op
-BenchmarkGroupCommit/replica=true/g=8-3          	  445452	     10817 ns/op
-BenchmarkGroupCommit/replica=true/g=64-3         	  971778	      3611 ns/op
+BenchmarkGroupCommit/replica=false/g=8-3         	  353462	     10086 ns/op
+BenchmarkGroupCommit/replica=false/g=8-3         	  357573	     10051 ns/op
+BenchmarkGroupCommit/replica=false/g=8-3         	  353721	      9929 ns/op
+BenchmarkGroupCommit/replica=false/g=8-3         	  349903	     10385 ns/op
+BenchmarkGroupCommit/replica=false/g=8-3         	  350704	     10009 ns/op
+BenchmarkGroupCommit/replica=false/g=8-3         	  347004	      9956 ns/op
+BenchmarkGroupCommit/replica=false/g=64-3        	 1107183	      3352 ns/op
+BenchmarkGroupCommit/replica=false/g=64-3        	 1000000	      3386 ns/op
+BenchmarkGroupCommit/replica=false/g=64-3        	 1000000	      3272 ns/op
+BenchmarkGroupCommit/replica=false/g=64-3        	 1123126	      3193 ns/op
+BenchmarkGroupCommit/replica=false/g=64-3        	 1000000	      3197 ns/op
+BenchmarkGroupCommit/replica=false/g=64-3        	 1000000	      3200 ns/op
+BenchmarkGroupCommit/replica=true/g=8-3          	  419319	     10787 ns/op
+BenchmarkGroupCommit/replica=true/g=8-3          	  443718	     10717 ns/op
+BenchmarkGroupCommit/replica=true/g=8-3          	  445278	     11044 ns/op
+BenchmarkGroupCommit/replica=true/g=8-3          	  441650	     10749 ns/op
+BenchmarkGroupCommit/replica=true/g=8-3          	  445932	     10876 ns/op
+BenchmarkGroupCommit/replica=true/g=8-3          	  436921	     10672 ns/op
+BenchmarkGroupCommit/replica=true/g=64-3         	  967842	      3925 ns/op
+BenchmarkGroupCommit/replica=true/g=64-3         	 1000000	      3519 ns/op
+BenchmarkGroupCommit/replica=true/g=64-3         	  981554	      3528 ns/op
+BenchmarkGroupCommit/replica=true/g=64-3         	  946576	      3492 ns/op
+BenchmarkGroupCommit/replica=true/g=64-3         	 1000000	      3446 ns/op
+BenchmarkGroupCommit/replica=true/g=64-3         	 1000000	      3631 ns/op
 PASS
-== end Wed Dec 16 15:37:40 UTC 2026
- 15:37:40 up 13 days,  7:29,  6 users,  load average: 2.12, 1.74, 1.29
+== end Thu Dec 17 16:53:04 UTC 2026
+ 16:53:04 up 14 days,  8:45,  5 users,  load average: 2.01, 1.41, 1.53
