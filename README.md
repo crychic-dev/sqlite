@@ -188,7 +188,7 @@ p, err := replica.RestoreFile(ctx, "before.db", replica.Store{URL: url}, replica
 - **Writes never wait for the upload.** A slow or unreachable store never slows a write or makes it fail. Changes wait on disk next to the database and go up once the store answers.
 - **Nothing else to deploy.** It is a package in your program, so the deploy stays one binary, with no other process beside it.
 - **Every file is checked on restore**, then `PRAGMA integrity_check` runs, and a database already there is never written over.
-- **`replica.Sync(ctx, db)` waits until what you committed is in the store**, for the writes that must be safe before you go on.
+- **`replica.SyncCommit()` makes each write wait until it is in the store**, for programs whose writes must be safe before they answer.
 
 Settings, earlier states, moving to another machine, how far behind the copy is, and its limits: [Replication](docs/replication.md).
 

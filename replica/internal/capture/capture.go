@@ -142,6 +142,17 @@ type Options struct {
 	// was staged. A snapshot has the time of its last TXID. Nil is the
 	// machine's.
 	Now func() time.Time
+	// Gate, when not nil, is the gate the driver asks before a call that
+	// committed to the database returns (replhook.AttachGated), from the
+	// moment Open attached it.
+	Gate *replhook.Gate
+}
+
+// A Mark is the TXID of the last file staged and the numbering it is of
+// (Numbering), as one value.
+type Mark struct {
+	TXID      uint64
+	Numbering int
 }
 
 // A Point is a TXID, the state of the database there, and when it was
@@ -478,6 +489,10 @@ type Capturer struct {
 	numbering int
 	// numberingNow is numbering, for Numbering.
 	numberingNow atomic.Int64
+	// lastMark is the TXID of the last file staged and its numbering, for
+	// Last, and renumbering says Damaged runs.
+	lastMark    atomic.Pointer[Mark]
+	renumbering atomic.Bool
 	// ends is where each TXID staged from the WAL generation endsGen
 	// ends in it, in order, so that a cut tells which commits it took. A
 	// generation holds at most a few thousand commits unless a read keeps
@@ -685,7 +700,7 @@ func (c *Capturer) open(ctx context.Context) error {
 	}
 	// A writer of the driver does not wait for the start (committed).
 	defer c.goLong()()
-	c.detach, err = replhook.AttachOpen(ctx, c.path, c.committed, c.pinStart)
+	c.detach, err = replhook.AttachGated(ctx, c.path, c.committed, c.pinStart, c.opt.Gate)
 	if err != nil {
 		return err
 	}
@@ -709,7 +724,29 @@ func (c *Capturer) open(ctx context.Context) error {
 		return err
 	}
 	c.setDurable(c.txid)
+	c.publish()
 	return c.countPending(plan.Uploaded)
+}
+
+// publish makes the TXID of the last file staged and its numbering what
+// Last gives. c.mu is held, or Open runs.
+func (c *Capturer) publish() {
+	c.lastMark.Store(&Mark{TXID: c.txid, Numbering: c.numbering})
+}
+
+// Last is the TXID of the last file staged and the numbering it is of, as
+// the last step, Damaged or Open left them, ok false before Open staged
+// and while Damaged gives TXIDs out again. It takes no lock: a call that
+// commits reads it as it begins.
+func (c *Capturer) Last() (m Mark, ok bool) {
+	if c.renumbering.Load() {
+		return Mark{}, false
+	}
+	p := c.lastMark.Load()
+	if p == nil {
+		return Mark{}, false
+	}
+	return *p, true
 }
 
 // local is what the start found, for Options.Start, read in the read
@@ -1398,6 +1435,7 @@ func (c *Capturer) run() {
 		}
 		c.mu.Lock()
 		err := c.step()
+		c.publish()
 		later := c.later
 		c.later = nil
 		c.mu.Unlock()
@@ -1431,22 +1469,31 @@ func (c *Capturer) report(err error) {
 // Sync stages what was committed up to now. ctx bounds the wait for the
 // capturer, and so does Close. It does not wait for the driver's write lock.
 func (c *Capturer) Sync(ctx context.Context) error {
+	_, err := c.SyncMark(ctx)
+	return err
+}
+
+// SyncMark is Sync, which also gives the TXID of the last file staged
+// once it staged, and the numbering it is of, read as its step ended.
+func (c *Capturer) SyncMark(ctx context.Context) (Mark, error) {
 	ctx, cancel := c.bind(ctx)
 	defer cancel()
 	if err := c.mu.LockCtx(ctx); err != nil {
-		return err
+		return Mark{}, err
 	}
 	defer c.mu.Unlock()
 	if c.closed {
-		return errors.New("capture: closed")
+		return Mark{}, errors.New("capture: closed")
 	}
-	if err := c.step(); err != nil {
-		return err
+	err := c.step()
+	c.publish()
+	if err != nil {
+		return Mark{}, err
 	}
 	if c.full {
-		return c.lost
+		return Mark{}, c.lost
 	}
-	return nil
+	return Mark{TXID: c.txid, Numbering: c.numbering}, nil
 }
 
 // bind gives ctx, ended too when Close starts.
@@ -3399,7 +3446,12 @@ func (c *Capturer) Damaged(ctx context.Context, at Point, why error) error {
 	if err := c.mu.LockCtx(ctx); err != nil {
 		return err
 	}
+	// The TXIDs after at may be given out again: Last says nothing
+	// meanwhile.
+	c.renumbering.Store(true)
 	err := c.damaged(at, why)
+	c.publish()
+	c.renumbering.Store(false)
 	later := c.later
 	c.later = nil
 	c.mu.Unlock()

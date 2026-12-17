@@ -556,3 +556,41 @@ func TestAuthErrStaysInItsCall(t *testing.T) {
 	}
 	notBoom("Step, then a Step group commit refused", err, nil)
 }
+
+// Synchronous reads what PRAGMA synchronous reads without asking the
+// authorizer, which denies or ignores every PRAGMA here, and the
+// authorizer is asked again after it.
+func TestSynchronousUnasked(t *testing.T) {
+	c := open(t, filepath.Join(t.TempDir(), "x.db"))
+	if err := c.Exec("PRAGMA synchronous=NORMAL"); err != nil {
+		t.Fatal(err)
+	}
+	for _, answer := range []int{authDeny, authIgnore} {
+		if err := c.SetAuthorizer(func(op int, a, b, db, trigger string) (int, error) {
+			if op == 19 { // SQLITE_PRAGMA
+				return answer, nil
+			}
+			return authOK, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := c.Synchronous(); err != nil || n != 1 {
+			t.Fatalf("answer %d: synchronous %d, %v", answer, n, err)
+		}
+		if answer == authDeny {
+			if s, _, err := c.Prepare("PRAGMA synchronous"); err == nil {
+				s.Finalize()
+				t.Fatal("the authorizer was not asked after Synchronous")
+			}
+		}
+	}
+	if err := c.SetAuthorizer(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Exec("PRAGMA synchronous=FULL"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.Synchronous(); err != nil || n != 2 {
+		t.Fatalf("synchronous %d, %v", n, err)
+	}
+}

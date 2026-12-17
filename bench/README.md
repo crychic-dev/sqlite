@@ -172,3 +172,13 @@ LOST=10s LOST_RATE=1000 LOST_ROUNDS=5 \
   LOST_URL='s3://bucket/lost?endpoint=https://<account>.r2.cloudflarestorage.com&region=auto' \
   go test -tags liustack -run '^TestLostOnKill$' -v
 ```
+
+## What a commit waits for under SyncCommit
+
+`TestSyncCommitWait` (`synccommit_test.go`, liustack only) measures what `replica.SyncCommit()` costs on a real store. It opens a database with `synchronous=FULL`, replicates it to a path of its own under `SYNCCOMMIT_URL`, and runs two loads for `SYNCCOMMIT` each: one goroutine inserting a row in a loop (commits that never stop, one writer), and `SYNCCOMMIT_G` goroutines (64) doing the same (many writers share a round). For each load it prints one line, `synccommit-result`, with the commits a second, the wait of an insert (p50, p90, p99, max, measured around the Exec), and the signed requests a second to the store. The requests are the signed requests of the replicator (one signature for each attempt), counted by the provider of credentials the test hands it, so the transport is the program's own and the count is one total, not split by kind. The credentials of the store come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. `SYNCCOMMIT_PAD` sets the bytes of each row (100):
+
+```sh
+SYNCCOMMIT=60s \
+  SYNCCOMMIT_URL='s3://bucket/synccommit?endpoint=https://<account>.r2.cloudflarestorage.com&region=auto' \
+  go test -tags liustack -run '^TestSyncCommitWait$' -v -count=3
+```

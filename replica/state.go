@@ -46,6 +46,10 @@ type stateFile struct {
 	// uploaded.
 	Oldest  int64 `json:"oldest_ms,omitempty"`
 	Pending int64 `json:"pending,omitempty"`
+
+	// SyncCommit says the process replicates with SyncCommit, which needs
+	// it alone: no other process of the machine follows it.
+	SyncCommit bool `json:"sync_commit,omitempty"`
 }
 
 // The phases of the holder.

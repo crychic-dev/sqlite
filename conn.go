@@ -17,6 +17,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
+	"github.com/liustack/sqlite/internal/replhook"
 	"github.com/liustack/sqlite/internal/vfs"
 )
 
@@ -129,6 +130,18 @@ type conn struct {
 	// of another connection took it (clock), 0 when none did.
 	tracking      bool
 	waited, taken time.Duration
+
+	// gate is the gate of the file (replica.SyncCommit, gate.go), nil for
+	// none, as the connection last set itself up for its file or took its
+	// write lock, and call what the call that runs now did while it is on.
+	// syncFull says synchronous was read FULL or more since the
+	// connection last changed.
+	gate     *replhook.Gate
+	call     gatedCall
+	syncFull bool
+	// bufs holds the rows of each query of c read before it returned
+	// (rows.buffer), until the rows close.
+	bufs map[*rows]*rowBuf
 }
 
 var (
@@ -354,7 +367,16 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 	if err := c.checkReplication(); err != nil {
 		return nil, c.noteErr(err)
 	}
+	if c.gate != nil {
+		c.beginCall()
+	}
 	t, err := c.beginTx(ctx, opts)
+	if c.call.on {
+		// A BEGIN commits nothing: this only says a refusal.
+		if err = c.endCall(ctx, err); err != nil {
+			t = nil
+		}
+	}
 	return t, c.noteErr(err)
 }
 
@@ -370,7 +392,7 @@ func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		// authorizer ignored would leave the program in it.
 		return nil, errTxOpen
 	}
-	t := &tx{c: c, readOnly: opts.ReadOnly}
+	t := &tx{c: c, readOnly: opts.ReadOnly, ctx: ctx}
 	begin := c.begin
 	if opts.ReadOnly {
 		begin = "BEGIN"
@@ -429,6 +451,9 @@ var errBeginIgnored = errors.New("sqlite: BeginTx: the authorizer ignored BEGIN,
 type tx struct {
 	c        *conn
 	readOnly bool
+	// ctx is the context of BeginTx, which the Commit of a transaction on
+	// a gated file waits with (gate.go).
+	ctx context.Context
 	// setQueryOnly says BeginTx turned query_only on, for the transaction.
 	setQueryOnly bool
 }
@@ -464,9 +489,23 @@ func (t *tx) end(sql string) error {
 		}
 		return err
 	}
+	if c.call.on && sql == "COMMIT" && c.c.InWrite() {
+		if serr := c.wl.stoppedErr(); serr != nil {
+			// The writes to the file stopped while the transaction ran:
+			// it rolls back, and nothing of it committed.
+			c.call.refused = true
+			t.end("ROLLBACK")
+			return serr
+		}
+	}
+	held := c.writing
 	start := time.Now()
 	err := c.execTx(sql)
 	c.runTime = time.Since(start)
+	if c.call.on && held && sql == "COMMIT" && c.c.AutoCommit() {
+		// The write transaction ended with COMMIT: it may have committed.
+		c.call.wait = true
+	}
 	if !c.c.AutoCommit() {
 		if err == nil && sql == "COMMIT" {
 			err = errCommitIgnored
@@ -533,7 +572,15 @@ func (t *tx) restore() error {
 	return nil
 }
 
-func (t *tx) Commit() error { return t.c.noteErr(t.end("COMMIT")) }
+func (t *tx) Commit() error {
+	c := t.c
+	if c.gate == nil {
+		return c.noteErr(t.end("COMMIT"))
+	}
+	c.beginCall()
+	err := t.end("COMMIT")
+	return c.noteErr(c.endCall(t.ctx, err))
+}
 
 func (t *tx) Rollback() error { return t.c.noteErr(t.end("ROLLBACK")) }
 
@@ -551,7 +598,15 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	if err := c.checkReplication(); err != nil {
 		return nil, c.noteErr(err)
 	}
+	if c.gate != nil {
+		c.beginCall()
+	}
 	r, err := c.execAll(ctx, query, args)
+	if c.call.on {
+		if err = c.endCall(ctx, err); err != nil {
+			r = nil
+		}
+	}
 	return r, c.noteErr(err)
 }
 
@@ -645,9 +700,20 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	}
 	st, err := c.queryStmt(ctx, query)
 	if err != nil {
+		if c.gate != nil {
+			// Not known to be a read: it committed nothing (gate.go).
+			c.beginCall()
+			err = c.endCall(ctx, err)
+		}
 		return nil, c.noteErr(err)
 	}
+	if c.gate != nil && !st.s.CannotCommit() {
+		c.beginCall()
+	}
 	r, err := st.query(ctx, args)
+	if c.call.on {
+		r, err = c.endQuery(ctx, r, err)
+	}
 	if err != nil {
 		if st.kept != "" {
 			c.dropQuery(st)

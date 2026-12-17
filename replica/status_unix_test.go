@@ -28,7 +28,7 @@ func TestStatusStagingFails(t *testing.T) {
 	setUp(t, name)
 	db := openApp(t, name)
 	r := startOn(t, db, cfg)
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	dir := r.c.Dir()
@@ -46,7 +46,7 @@ func TestStatusStagingFails(t *testing.T) {
 		}
 	}
 	os.Chmod(dir, 0o755)
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {

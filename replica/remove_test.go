@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -107,7 +108,7 @@ func TestRemoveLocalReplicaDamaged(t *testing.T) {
 	db := openApp(t, name)
 	startOn(t, db, cfg)
 	run(t, db, "INSERT INTO t VALUES (2)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -997,5 +998,35 @@ func TestRemoveLocalIntentOnlyMoves(t *testing.T) {
 	}
 	if left := localFiles(name); len(left) != 0 {
 		t.Fatalf("left at the path: %v", left)
+	}
+}
+
+// Two RemoveLocal calls within one tick of the clock, as on windows, each
+// move the database aside into a folder of its own.
+func TestRemoveSameTick(t *testing.T) {
+	at := time.Date(2026, 12, 17, 11, 3, 29, 399394300, time.UTC)
+	removeNow = func() time.Time { return at }
+	defer func() { removeNow = time.Now }()
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "app.db")
+	setUp(t, name, "INSERT INTO t VALUES (4)")
+	opened := sqliteName(t, name)
+	first, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || first.MovedTo == "" {
+		t.Fatalf("the first RemoveLocal: %+v %v", first, err)
+	}
+	outside(t, name, "CREATE TABLE n(x)", "INSERT INTO n VALUES (7)")
+	second, err := RemoveLocal(context.Background(), name, cfg.store())
+	if err != nil || second.MovedTo == "" || second.MovedTo == first.MovedTo {
+		t.Fatalf("the second RemoveLocal: %+v %v, want a folder of its own", second, err)
+	}
+	if got := dump(t, filepath.Join(first.MovedTo, filepath.Base(opened))); !strings.Contains(got, "t 34") {
+		t.Fatalf("the first move:\n%s", got)
+	}
+	if got := dump(t, filepath.Join(second.MovedTo, filepath.Base(opened))); !strings.Contains(got, "n 37") {
+		t.Fatalf("the second move:\n%s", got)
+	}
+	if _, err := os.Lstat(intentName(name)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the note of the move: %v", err)
 	}
 }

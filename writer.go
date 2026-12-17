@@ -23,6 +23,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // One database file has one writer inside the driver. A connection takes the
@@ -169,6 +170,10 @@ type writeLock struct {
 	// process (replhook.Stop), nil while they go on. It is set with l.mu
 	// held, and read without it.
 	stopped atomic.Pointer[error]
+	// gate is the gate of the file (replhook.AttachGated), nil for none. It
+	// changes only while the write lock is held, with l.mu held too: read
+	// under l.mu, or by the holder of the lock.
+	gate *replhook.Gate
 }
 
 // batchStats counts what group commit does on one file, for the benchmarks
@@ -230,9 +235,10 @@ type request struct {
 	// track says its caller counts it for TrackSQL: the connection that runs
 	// it counts what SQLite did for it.
 	track bool
-	// effects says the statement called a Go function that may have side
-	// effects (one not marked Innocuous): its batch commits after it.
-	effects bool
+	// flags holds reqEffects, and what a batch on a gated file did with
+	// the statement (reqGated and after). One byte, so that a request keeps
+	// its size.
+	flags reqFlags
 	// state says which came first once the request left the queue: the
 	// driver, which starts the statement or hands the lock to the caller
 	// (reqTaken), or the caller, which leaves as its context ends (reqLeft).
@@ -240,6 +246,24 @@ type request struct {
 	// caller that came second waits for its answer.
 	state atomic.Int32
 }
+
+// The flags of a request.
+type reqFlags uint8
+
+const (
+	// reqEffects says the statement called a Go function that may have
+	// side effects (one not marked Innocuous): its batch commits after it.
+	reqEffects reqFlags = 1 << iota
+	// reqGated says the file had a gate as the batch that ran the
+	// statement began (gate.go). Then reqCommitted says the COMMIT of that
+	// batch succeeded, reqChanged that the statement changed rows its
+	// SAVEPOINT kept, and reqUnknown that the COMMIT failed of an I/O error
+	// or a full disk (replhook.Call).
+	reqGated
+	reqCommitted
+	reqChanged
+	reqUnknown
+)
 
 // The states of a request.
 const (
@@ -307,8 +331,9 @@ func dropSignal(ws weak.Pointer[queuehook.Signal]) {
 // asked for. writeLocks is held.
 func newWriteLock(file os.FileInfo, path string) *writeLock {
 	l := &writeLock{file: file, path: path, freed: make(chan struct{}, 1)}
-	if err := stoppedOf(path, file); err != nil {
+	if gate, err := stoppedWith(path, file); err != nil {
 		l.stop(err)
+		l.gate = gate
 	}
 	if s := findSignal(file); s != nil {
 		l.signal.Store(s)
@@ -693,6 +718,7 @@ func (l *writeLock) submit(ctx context.Context, c *conn, s *stmt, args []driver.
 	if !l.held {
 		l.held = true
 		l.mu.Unlock()
+		c.gateHeld()
 		return c.runHeld(ctx, s, args)
 	}
 	if c.busyTimeout <= 0 {
@@ -771,16 +797,33 @@ func (l *writeLock) waited(start time.Duration, req *request) time.Duration {
 // the lock back.
 func (c *conn) runHeld(ctx context.Context, s *stmt, args []driver.NamedValue) (*result, error) {
 	c.hold()
+	if err := c.heldSyncFull(); err != nil {
+		c.endWrite()
+		return nil, err
+	}
+	var changes int64
+	if c.call.on {
+		changes = c.c.TotalChanges()
+	}
 	start := time.Now()
-	r, err := s.run(ctx, args)
+	r, stepped, err := s.run(ctx, args)
 	c.runTime = time.Since(start)
 	c.endWrite()
+	if c.call.on {
+		c.noteRun(s, true, stepped, changes, true, err)
+	}
 	return r, err
 }
 
 // answered is the result of a request of c once it is done.
 func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, error) {
 	if req.handed {
+		c.gateHeld()
+		if err := c.heldSyncFull(); err != nil {
+			c.hold()
+			c.endWrite()
+			return nil, err
+		}
 		if req.wake {
 			c.wake = true // c has the lock and runs the statement, or gives the lock back
 		}
@@ -818,6 +861,9 @@ func (c *conn) answered(ctx context.Context, s *stmt, req *request) (*result, er
 		c.endWrite()
 	} else {
 		c.taken = req.taken // a batch of another connection ran it, for TrackSQL
+	}
+	if req.flags&reqGated != 0 {
+		c.noteRequest(req)
 	}
 	c.c.SetLastInsertRowID(req.lastID)
 	if req.err != nil {
@@ -876,14 +922,27 @@ func (c *conn) beginWrite(ctx context.Context, readOnly bool) error {
 			return nil
 		}
 	}
+	if c.call.on {
+		if err := c.refuseWrite(); err != nil {
+			return err
+		}
+	}
 	timeout := c.busyTimeout
 	if c.c.InTx() {
 		timeout = 0
 	}
 	if err := c.wl.acquireWrite(ctx, timeout, &c.waited); err != nil {
+		if c.call.on && c.refusedStop(err) {
+			c.call.refused = true
+		}
 		return err
 	}
 	c.hold()
+	c.gateHeld()
+	if err := c.heldSyncFull(); err != nil {
+		c.endWrite()
+		return err
+	}
 	return nil
 }
 
@@ -965,6 +1024,12 @@ func (c *conn) runBatch(batch []*request) (back []*request) {
 	if len(batch) == 0 {
 		return nil
 	}
+	// The gate of the file, which c holds the lock of (gate.go).
+	if c.wl.gate != nil {
+		for _, r := range batch {
+			r.flags |= reqGated
+		}
+	}
 	changes := c.c.TotalChanges()
 	if err := c.execCached("BEGIN IMMEDIATE"); err != nil {
 		answer(batch, err)
@@ -993,7 +1058,7 @@ func (c *conn) runBatch(batch []*request) (back []*request) {
 			return append(back, batch[i+1:]...)
 		}
 		ran = append(ran, r)
-		if r.effects {
+		if r.flags&reqEffects != 0 {
 			// Its Go functions did something outside the database: commit
 			// now, so that no later statement can roll it back. The rest
 			// wait for the next batch.
@@ -1003,8 +1068,17 @@ func (c *conn) runBatch(batch []*request) (back []*request) {
 	}
 	start := time.Now()
 	if err := c.execCached("COMMIT"); err != nil {
+		if ioClass(err) {
+			// It may have reached the WAL (replhook.Call.Unknown).
+			for _, r := range ran {
+				r.flags |= reqUnknown
+			}
+		}
 		answer(ran, c.abandon(err))
 		return back
+	}
+	for _, r := range ran {
+		r.flags |= reqCommitted
 	}
 	commit := time.Since(start)
 	c.wl.stats.commits.Add(1)
@@ -1058,7 +1132,7 @@ const (
 // ended it also gives what ended it, as SQLite said it: an interrupt is not
 // the error of the context of the others.
 func (c *conn) runOne(r *request) (outcome, error) {
-	r.effects = false
+	r.flags &^= reqEffects
 	if r.err = r.ctx.Err(); r.err != nil {
 		return skipped, nil
 	}
@@ -1159,12 +1233,22 @@ func (c *conn) runOne(r *request) (outcome, error) {
 	if r.track {
 		t = s.arm() // SQLite counts for its caller from here
 	}
+	var changes int64
+	gated := r.flags&reqGated != 0
+	if gated {
+		changes = c.c.TotalChanges()
+	}
 	c.c.SetMerging(true)
 	res, stepped, err := s.step(r.ctx)
+	if gated {
+		changes = c.c.TotalChanges() - changes
+	}
 	if t != nil {
 		s.countWork(t) // under the text of its caller, on this connection
 	}
-	r.effects = c.c.RanEffects()
+	if c.c.RanEffects() {
+		r.flags |= reqEffects
+	}
 	if c.c.SetMerging(false) {
 		// SQLite prepared the statement again and it is no longer
 		// mergeable: its prepare failed, so it did nothing, also when the
@@ -1257,6 +1341,9 @@ func (c *conn) runOne(r *request) (outcome, error) {
 	if e := c.execCached("RELEASE merge"); e != nil {
 		r.err = c.abandon(e)
 		return ended, r.err
+	}
+	if !undo && changes > 0 {
+		r.flags |= reqChanged
 	}
 	r.err = ctxErr(r.ctx, err)
 	if err == nil {

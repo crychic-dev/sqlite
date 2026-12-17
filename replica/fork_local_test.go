@@ -263,12 +263,21 @@ func TestForkNewDisk(t *testing.T) {
 // on the disk fails with ErrOtherWriter at that fork point, not unknown.
 // With a commit of another process right after the copy, which Start
 // stages as a full copy, the database still held the end of the fill.
+// A fill stages the database as the TXID after the end (page 1, or the
+// full copy): once that file counts, it is the fork point.
 func TestForkFillTakenOverBeforeHead(t *testing.T) {
 	if testConfig(t).mem == nil {
 		t.Skip("fails requests of the store in memory")
 	}
-	for _, after := range []bool{false, true} {
-		t.Run(map[bool]string{false: "fill", true: "fill and a commit after it"}[after], func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		after, synced bool
+	}{
+		{name: "fill"},
+		{name: "fill and a commit after it", after: true},
+		{name: "fill and its file counted", synced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig(t)
 			ctx := context.Background()
 			a := newReplica(t, filepath.Join(t.TempDir(), "a.db"), cfg)
@@ -281,7 +290,7 @@ func TestForkFillTakenOverBeforeHead(t *testing.T) {
 			end := head(t, cfg).End.TXID
 
 			name := filepath.Join(t.TempDir(), "b.db")
-			if after {
+			if tc.after {
 				capture.SetAfterFill(func() error {
 					outside(t, name, "INSERT INTO t VALUES (3)")
 					return nil
@@ -289,13 +298,25 @@ func TestForkFillTakenOverBeforeHead(t *testing.T) {
 				t.Cleanup(func() { capture.SetAfterFill(nil) })
 			}
 			db := openApp(t, name)
-			r, err := start(ctx, db, cfg.store(), append(cfg.options(), RestoreIfEmpty()))
+			// Nothing uploads in the background: the file the fill staged
+			// after the end counts only when the test syncs it.
+			r, err := start(ctx, db, cfg.store(), append(cfg.options(), RestoreIfEmpty(), func(o *options) { o.manual = true }))
 			if err != nil {
 				t.Fatal(err)
 			}
 			capture.SetAfterFill(nil)
-			if n := r.c.FullCopies(); n != map[bool]int{true: 1}[after] {
+			if n := r.c.FullCopies(); n != map[bool]int{true: 1}[tc.after] {
 				t.Fatalf("%d full copies", n)
+			}
+			want := end
+			if tc.synced {
+				p, err := syncDB(ctx, db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want = end + 1; p.TXID != want {
+					t.Fatalf("the sync after the fill counted TXID %d, want %d", p.TXID, want)
+				}
 			}
 			// No version of the head written since the fill: the store
 			// takes nothing more, and the close uploads nothing.
@@ -320,8 +341,8 @@ func TestForkFillTakenOverBeforeHead(t *testing.T) {
 			if !errors.As(err, &ow) {
 				t.Fatalf("Start after the takeover: %v, want ErrOtherWriter", err)
 			}
-			if f := ow.Fork; f == nil || *f != (ForkPoint{TXID: end}) {
-				t.Fatalf("fork point %v of a disk whose database held TXID %d, want it", f, end)
+			if f := ow.Fork; f == nil || *f != (ForkPoint{TXID: want}) {
+				t.Fatalf("fork point %v of a disk whose database held TXID %d, want it", f, want)
 			}
 		})
 	}

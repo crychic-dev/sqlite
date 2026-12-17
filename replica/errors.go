@@ -40,8 +40,10 @@ var (
 	ErrHeadMissing = errors.New("replica: the head of the replica is missing")
 	// ErrStopped is under the error of each write to a database whose
 	// replicator stopped in this process (ErrTakenOver, ErrHeadMissing,
-	// ErrNoConditionalWrites), and of Sync. Reads go on. Only a new
-	// process ends it. The error is a *StoppedError, under which is why.
+	// ErrNoConditionalWrites). Reads go on. Only a new process ends it.
+	// The error is a *StoppedError, under which is why. With SyncCommit it
+	// is also under the refusal of a write once db.Close or a failed Start
+	// ended replication, until the next Start, under no *StoppedError.
 	ErrStopped = errors.New("replica: writes to this database are stopped in this process")
 	// ErrNoConditionalWrites is under the error of Start, and of a
 	// replicator that stops, on a store that does not keep conditional
@@ -75,11 +77,11 @@ var (
 	// ErrStagingFull is under Status.Err, and of EventStagingFull, while
 	// staging is stopped at StagingLimit.
 	ErrStagingFull = errors.New("replica: staging stopped at StagingLimit")
-	// ErrNotReplicator is the error of Sync in a process that follows
-	// another process of the machine, which uploads the writes of both:
-	// call Sync in the process that replicates the database
-	// (State.Replicator).
-	ErrNotReplicator = errors.New("replica: another process of this machine replicates the database: call Sync in that process")
+	// ErrNotReplicator is under the error of Start with SyncCommit when
+	// another process of the machine replicates the database, and of Start
+	// in another process while one replicates it with SyncCommit:
+	// SyncCommit needs the one process that writes the database.
+	ErrNotReplicator = errors.New("replica: another process of this machine replicates the database")
 	// ErrOtherReplica is under the error of Start when another process of
 	// the machine replicates the database to another replica.
 	ErrOtherReplica = errors.New("replica: another process replicates the database to another replica")

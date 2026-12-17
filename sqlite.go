@@ -115,6 +115,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/queuehook"
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 func init() {
@@ -283,6 +284,13 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err := c.activate(ctx, conn); err != nil {
 		return nil, err
 	}
+	if conn.gate != nil && conn.c.TakeCommitted() {
+		// A PRAGMA of the DSN, or the init, committed: the connection goes
+		// to the program once that is in the replica (gate.go).
+		if err := conn.gate.Done(ctx, replhook.Call{Wait: true}); err != nil {
+			return nil, err
+		}
+	}
 	conn.alone = alone || c.opts.alone()
 	ok = true
 	return conn, nil
@@ -309,7 +317,12 @@ func (c *Connector) setUp(conn *conn) (alone bool, err error) {
 		conn.wl.probe(path)
 		conn.wl.mu.Lock()
 		attached, conn.replGen = conn.wl.keepWAL, conn.wl.replGen.Load()
+		gate := conn.wl.gate
 		conn.wl.mu.Unlock()
+		if gate != nil {
+			// A PRAGMA of the DSN that commits makes Connect wait (gate.go).
+			conn.setGate(gate)
+		}
 		cc.SetBusy(conn.busyWait, conn.noteLock)
 		cc.SetSleep(conn.sleepRead)
 	} else {

@@ -221,6 +221,9 @@ jobs:
         run: |
           GOBIN="$RUNNER_TEMP/bin" go install github.com/minio/minio@RELEASE.2025-09-07T16-13-09Z
           echo "MINIO=$RUNNER_TEMP/bin/minio" >> "$GITHUB_ENV"
-      - run: go test -count=1 -race ./replica/...
+      # The replica package takes about 450s here under -race, and a slow
+      # runner makes every package 1.2 to 1.7 times slower, so the default
+      # 10 minutes is too close. The timeout only catches a test that hangs.
+      - run: go test -count=1 -race -timeout 20m ./replica/...
         env:
           CGO_ENABLED: "1"

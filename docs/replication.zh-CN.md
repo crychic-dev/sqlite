@@ -4,10 +4,11 @@ read_when:
   - 给数据库配复制，或者恢复数据库
   - 被问到复制器保证什么，或者存储断开时会怎样
   - 被问到机器没了数据会怎样，或者复制在 R2 或 S3 上花多少钱
-  - Start 或一次写报了 ErrOtherWriter、ErrNeedsRestore、ErrTakenOver、ErrHeadMissing、ErrBroken 或 ErrStopped
+  - Start 或一次写报了 ErrOtherWriter、ErrNeedsRestore、ErrTakenOver、ErrHeadMissing、ErrBroken、ErrStopped、ErrOutcomeUnknown 或 ErrNotCommitted
+  - 一次写必须先进存储，程序才能回复（SyncCommit）
   - 看坏发布之前的数据，把库退回到更早的状态，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 79eecac6149a
+translatedFrom: ed41ced97d8a
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -21,8 +22,8 @@ translatedFrom: 79eecac6149a
 它管的是一份永远不坏的备份。它承诺：
 
 - 恢复出来的是数据库真实有过的某个状态，只来自一条历史，绝不是两条历史拼起来的。
-- `Sync` 没报错地返回，数据就已经在存储里的这条历史中了。
-- 机器丢了，只丢没有 `Sync` 等过的写：大约最后一秒。
+- 开了 `SyncCommit()`，一次写没报错地返回，它就已经在存储里的这条历史中了。
+- 机器丢了，只丢大约最后一秒的写，`SyncCommit()` 下没报错返回的写一条不丢。
 
 它不管自动切换机器，也不管跨机器不停机。机器丢了，由人在另一台机器上启动程序，程序从备份恢复。复制器永远不拿备份的正确去换不停机或不用人管。如果程序要在丢一台机器时也一条写都不丢，而且不要人插手，它需要的是分布式数据库，不是备份。
 
@@ -96,6 +97,9 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 | | 每月的请求 | R2 | S3 |
 | --- | --- | --- | --- |
 | 默认：每秒一份拷贝 | 约 270 万次写和 260 万次读 | 约 9 美元 | 约 14.50 美元 |
+| `SyncCommit()`：每次提交都等存储 | 约 650 万次写和 650 万次读 | 约 27 美元 | 约 38 美元 |
+
+`SyncCommit()` 这一行说的是提交从不停的情形，从一台云服务器到 R2 实测：每秒约 2.5 次上传，64 个 goroutine 提交和一个提交时一样多。一次上传进行中做的提交共用下一次上传，所以写的人多了上传不会变多，离存储越远的服务器上传得越少，花得也越少。
 
 存储另算。R2 免费 10 GB，S3 每 GB 每月约 0.023 美元，1 GB 的库在桶里约占 2 到 3 GB。
 
@@ -105,8 +109,7 @@ s3://my-bucket/app.db?endpoint=https://<account>.r2.cloudflarestorage.com&region
 
 - 两次上传之间 WAL 长了超过约 16 MB：每 16 MB 单独算一次上传。
 - 一次改动超过 64 MiB：分块上传，要四个或更多请求。
-- 调用 `replica.Sync`：每次调用遇到新的提交，就马上把它们传上去，单独算一次上传。
-- 合并用不上还在盘上的文件时，比如重启之后：每次上传要再下载一遍，每次上传多一次读。按默认设置，每月一共最多约 520 万次读，在 R2 上仍然免费，在 S3 上多约 1 美元。
+- 合并用不上还在盘上的文件时，比如重启之后：每次上传要再下载一遍，每次上传多一次读。按默认设置，每月一共最多约 520 万次读，在 R2 上仍然免费，在 S3 上多约 1 美元。开了 `SyncCommit()`、来回 0.1 秒时约 2600 万次读，R2 多约 4.30 美元，S3 多约 5.20 美元。
 - 同一个账户里还有别的库，或者 R2 的别的用途：R2 的免费请求按账户算，不按桶算。
 - 每次 `Start`：多几个请求，用来核对存储、读副本。
 
@@ -127,14 +130,17 @@ R2 每月前 100 万次写免费，之后每一百万次写 4.50 美元，不满
 | 工作日每天 8 小时、每秒都写 | 约 66 万 | 0 美元 | 约 3.60 美元 |
 | 整月每分钟里有 5 秒在写 | 约 31 万 | 0 美元 | 约 1.60 美元 |
 
+开了 `SyncCommit()` 时，把有提交的秒数换成上传的次数来算：每次提交单独一次上传，只是一次上传进行中做的提交共用下一次。一分钟只写几次的库，花的钱和默认差不多。
+
 ### 怎么选
 
-| | 机器没了会带走的写 | 每秒都写时的花费 |
-| --- | --- | --- |
-| 默认 | 约最后一秒 | R2 约 9 美元，S3 约 14.50 美元 |
-| `SyncInterval(10 * time.Second)` | 约最后 10 秒 | R2 0 美元，S3 约 1.90 美元 |
+| | 机器没了会带走的写 | 一次提交等什么 | 每秒都写时的花费 |
+| --- | --- | --- | --- |
+| 默认 | 约最后一秒 | 本地盘 | R2 约 9 美元，S3 约 14.50 美元 |
+| `SyncInterval(10 * time.Second)` | 约最后 10 秒 | 本地盘 | R2 0 美元，S3 约 1.90 美元 |
+| `SyncCommit()` | 返回了的提交一条都不带走 | 本地盘，然后通常是一个接一个的两到四个存储请求，约 0.4 秒，100 次里 99 次不到 1.2 秒 | R2 约 27 美元，S3 约 38 美元 |
 
-要让一次写先到存储再回复请求，调用 `replica.Sync`（见[下文](#副本落后多少)）：每次调用单独算一次上传。
+`SyncCommit()` 等多久和花多少，是从一台云服务器到 R2 用 `TestSyncCommitWait` 实测的（[bench/README.md](../bench/README.md)），见[等到写入进了存储](#等到写入进了存储)。
 
 每一行恢复的方式都一样，`db.Close` 在每一行下都会把最后的写传上去。这些数按每次上传发出的请求数算，价格是 2026 年 12 月的。
 
@@ -194,7 +200,7 @@ err := replica.Start(ctx, db, store, replica.RestoreIfEmpty())
 
 ## 对你的程序有什么变化
 
-- **写入从不等 S3。** 提交先复制进数据库旁边的暂存目录（`app.db-replica/`），再在后台上传。存储慢了或断了，写入既不变慢也不会失败。
+- **写入从不等 S3**，除非用 `SyncCommit()` 启动（见[下文](#等到写入进了存储)）。提交先复制进数据库旁边的暂存目录（`app.db-replica/`），再在后台上传。存储慢了或断了，写入既不变慢也不会失败。
 - **数据库保持 WAL 模式，检查点由复制器来做。** 复制运行期间，`PRAGMA wal_checkpoint`、设置 `wal_autocheckpoint`、WAL 以外的 `journal_mode` 和 `locking_mode=EXCLUSIVE` 都会报错，`Start` 之前就打开的连接和之前准备好的语句也一样。WAL 每增长 4000 帧（4 KiB 页约 16 MB），复制器做一次检查点。WAL 超过 `_wal_limit`（默认 64 MiB）后，检查点最多等读者 100 ms，好让 WAL 从头开始，和驱动对没开复制的数据库做的一样（[architecture.zh-CN.md](architecture.zh-CN.md#wal-长度的上限)）。读事务还在用的帧会留着，所以一个永远不结束的读会让 WAL 变长。复制器自己从这一次读 WAL 到下一次读之间一直开着一个读事务，这样帧在暂存之前不会离开 WAL。WAL 超过 `_wal_limit`、要等读者时，等所有帧都写回库文件，它把这个读事务换成一个只读库文件的读事务，暂存停下期间也不开，所以它不会挡着 WAL 从头开始。做整库拷贝时复制器会像别的读者一样把整个库读一遍，这期间的写入会让 WAL 变长。
 - **别的程序做检查点也丢不了变化。** 别的进程（比如 sqlite3 命令行或别的程序）的写入会和别的一起暂存、上传。因为复制器开着那个读事务，它们做的检查点只能把复制器已经暂存的帧写回库文件，WAL 也只有在里面的内容全都暂存过时才能从头开始。所以在那边跑 `PRAGMA wal_checkpoint(TRUNCATE)` 或 `(RESTART)` 通常会报 busy。只有复制器刚把整个 WAL 写回库文件、之后还没有新的写入时它才会成功，这时什么都不会丢：WAL 里的每个变化都已经暂存过了。如果复制器还是发现 WAL 的变化有它没看到的，它会暂存一份整库，并报告出来（`EventFullCopy`）。数据不会丢，但整个文件得重新上传一次。即便这样，也不要让别的程序对复制中的库做检查点：在一种很少见的先后顺序下，别的进程的检查点可能让复制器暂存一个从没存在过的状态。
 - **WAL 或数据库同步失败要传一份整库。** 在 linux 和 darwin 上，两种失败都会停掉 WAL（[architecture.zh-CN.md](architecture.zh-CN.md#wal-或数据库同步失败时)）。`synchronous=NORMAL` 下 WAL 同步失败时，驱动把上次同步成功之后的提交从 WAL 里截掉，和断电一样：`synchronous=NORMAL` 允许丢掉最后几次提交，`FULL` 不会，因为每次提交返回前都已经同步过。库现在的样子仍然算数：WAL 恢复后，复制器把它作为一份整库暂存在已经暂存的文件后面，写入和复制照常继续。截掉了提交时，`OnEvent` 收到 `EventFullCopy`，带一个 `*replica.CutError`，`Status.Err` 也给出它，直到下一次上传。它的 `Staged` 说截掉的提交里有没有已经暂存的：有的话副本里有它们，在 `Retention` 保留期内可以按 TXID（`From` 到 `To`）恢复。它的 `Unstaged` 说有没有截掉还没暂存的提交，这些哪个副本里都没有。哪一项驱动分不出截掉了什么，哪一项就是 `replica.MaybeLost`。`Replica` 和 `Generation` 说这些 TXID 是哪个副本、哪一套编号的：暂存文件坏了、驱动把它和之后的 TXID 重新分给新暂存的内容时（见下一条），`Generation` 加一。它只在进程的一次运行里数：进程启动时是 0，所以两次运行各自的报告可能 `Generation` 相同，同样的 TXID 却是不同的状态。windows 上驱动保留 SQLite 自己的做法，不会停掉 WAL。
@@ -210,17 +216,36 @@ err := replica.Start(ctx, db, store, replica.RestoreIfEmpty())
 
 存储正常、没有积压时，副本通常比最后一次提交晚 `SyncInterval` 加一轮上传。一轮把上一轮之后暂存的每个文件传到它自己的键上，每传一个就读一次头对象：读到的头对象还是这台机器写的那一版，这个文件才算进了副本。头对象本身大约每分钟随合并写一次，把这之间传上去的收进去。
 
-如果某次写入必须先落到存储才能继续，调用 `replica.Sync`：它没有报错地返回时，调用之前提交的内容都已经在副本的历史里了。它返回的 `Point` 指的就是这个状态：
+`replica.Status(db).Latest` 是副本里最新的状态，一个 `Point`。`Point` 有 `TXID` 和 `Time`。TXID 给副本里的文件编号：每复制进暂存目录一次就占一个 TXID，装着上一次复制之后的全部提交。恢复点落在文件边界上，不是逐次提交。`replica.AtTXID(p.TXID)` 至少在 30 分钟内能精确恢复一个 `Point` 的状态。过了这段时间，副本只留每分钟的末尾，再往后只留每小时的末尾，对落在中间的状态调用 `AtTXID` 会报错，错误里给出它之前最近的、能恢复的那个（见[存储里有什么](#存储里有什么)）。之后的每个状态照样都含有它的提交。
+
+## 等到写入进了存储
+
+要让每次写都先进存储再回复请求，用 `replica.SyncCommit()` 启动复制：
 
 ```go
-p, err := replica.Sync(ctx, db)
+err := replica.Start(ctx, db, replica.Store{URL: url}, replica.SyncCommit())
 ```
 
-`Point` 有 `TXID` 和 `Time`。TXID 给副本里的文件编号：每复制进暂存目录一次就占一个 TXID，装着上一次复制之后的全部提交。恢复点落在文件边界上，不是逐次提交。`replica.AtTXID(p.TXID)` 至少在 30 分钟内能精确恢复一个 `Point` 的状态。过了这段时间，副本只留每分钟的末尾，再往后只留每小时的末尾，对落在中间的状态调用 `AtTXID` 会报错，错误里给出它之前最近的、能恢复的那个（见[存储里有什么](#存储里有什么)）。之后的每个状态照样都含有这次 `Sync` 等过的提交。
+这样每次提交的调用（`Exec`、`tx.Commit`、会写的 `Query`）返回之前，都先等它的提交进了副本。一次调用返回什么：
 
-`synchronous=NORMAL` 下，WAL 同步失败可能把提交从库里截掉。截短发生在 `Sync` 运行期间、又截掉了提交时，这次 `Sync` 失败，返回的 `*replica.CutError` 写明是哪些：副本的最新状态里不再有它们，只能按 TXID 找回。调用之前就被截掉的提交由 `EventFullCopy` 和 `Status` 报，不让它失败。
+- **nil**：这次调用提交的，和它开始等之前任何提交，都已经在副本里。这台机器丢了，恢复出来的库里有它。
+- **事务之外跑过的写自己的错误**，比如约束冲突，原样返回。它也等过同样的一轮，对它之前提交了的那些，承诺一样成立。
+- **满足 `errors.Is(err, replica.ErrNotCommitted)` 的错误**：这次调用什么都没提交。它在跑之前就被拒了，或者在能提交之前就失败了：SQL 编译不过，等写锁时 context 结束了或者 busy timeout 到了，或者事务里的一条语句失败了。它自己的错误在下面，`errors.Is` 和 `errors.As` 照样找得到。可以重试。最老的那个在等的调用等满 10 秒，或者暂存停在 `StagingLimit` 时，写会这样被拒（`replica.ErrBackupUnavailable`），复制停下或结束之后也一样（`replica.ErrStopped`）。
+- **驱动给的其余错误都满足 `errors.Is(err, replica.ErrOutcomeUnknown)`**，是一个 `*replica.OutcomeUnknownError`：这次调用可能整个或者部分提交了，也可能还不在存储里。可能是等的时候它的 context 结束了，别的机器接手了副本，复制结束了，或者 SQLite 自己说不清一次提交成没成（提交时的 IO 错误）。没有哪个错误同时满足这两个。
+- **`database/sql` 自己的错误**，原样返回：调用拿到连接池里的连接之前 context 就结束了，或者事务的 context 在 `Commit` 之前结束了，得到 `sql.ErrTxDone`。这次调用没到驱动，什么都没跑。
 
-`Sync` 失败只说明这些提交不确定在副本里。存储收下了一个暂存文件但回应丢了，或者传完之后读头对象失败了，它们可能其实已经在了：自己动手重写之前，先用 `replica.RestoreFile` 看一眼。
+结果不知道的调用，不要盲目重试：可能写两次。重试一个跑两次也无妨的写，比如 `INSERT ... ON CONFLICT DO NOTHING`：重试返回 nil 时，第一次如果提交了，也已经在存储里。或者对这个错误调用 `Wait`，它在这次调用提交的内容进了存储时返回 true，这台机器被接手或者复制结束时返回 false。不要用读去查：读可能看到还没进存储的提交。错误里留着 SQLite 的错误，`errors.Is` 和 `errors.As` 照样找得到。驱动能证明这次调用有一部分在本机盘上提交了时，`Committed` 为 true，只是一部分，不是全部。为 false 什么都说明不了。等待结束之前已经有一次暂存盖住了这次调用时，`TXID` 是它可能提交进的最后一个状态：`Status(db).Latest.TXID` 到了它，这次调用就在副本里了。没有暂存盖住这次调用时，`TXID` 是 0：用 `Wait`。被接手以后，`Fork` 是分叉点，`Lo` 和 `Hi` 框住这次调用的提交的 TXID：大于 `Lo`，不超过 `Hi`。分叉点不是下界时，分叉点在 `Hi` 或之后，这次调用就在副本里，在 `Lo` 或之前就不在。别的情况，恢复分叉点那个状态去查（见[被接手](#被接手)）。
+
+它带来的变化：
+
+- 一次提交先等本地盘，然后通常是一个接一个的两到四个存储请求：从一台云服务器到 R2 实测，一半的提交等不到 0.42 秒，100 次里 99 次不到 1.2 秒，最长 1.5 秒。它在写锁交还之后才等：别的写这期间照常提交，一次上传进行中做的提交共用下一次上传。两次上传之间 WAL 长了超过约 16 MB、上传落在后面、一次改动超过 64 MiB 时，等得更久。一次超过 64 MiB 的改动上传要超过 10 秒时，上传期间别的写会报 `replica.ErrBackupUnavailable`，和存储断了时一样。
+- 每个在等的调用占着连接池里的一个连接，直到它返回。
+- 带行的写（`INSERT ... RETURNING`）在等之前先把所有行读进内存。
+- 读从不等，可能看到还在等的调用提交的内容。读（不写任何东西的查询）的错误原样返回。
+- 它要求 `synchronous=FULL`，也就是驱动的默认：低于它 `Start` 会失败，之后被设得低于它的连接上的写也会失败。
+- 它要求这台机器上只有一个进程复制这个库：别的进程在复制这个库时，带它的 `Start` 报 `replica.ErrNotReplicator`，这个进程在复制时，别的进程的 `Start` 也一样报错（见[几个进程](#同一台机器上的几个进程)）。
+- `db.Close` 结束复制以后，这个进程里还开着的这个文件的连接拒绝写。
+- 每次提交单独一次上传，只是一次上传进行中做的提交共用下一次（见[花多少钱](#花多少钱)）。
 
 ## 健康
 
@@ -235,7 +260,7 @@ if err != nil || s.Err != nil || s.Lag > time.Minute {
 
 没有东西拖住副本时 `s.Err` 是 nil。否则它是最近一次上传的错误，暂存停下时是匹配 `replica.ErrStagingFull` 的错误，复制永久停下时是一个 `*replica.StoppedError`（这时 `Phase` 是 `replica.PhaseStopped`，错误同时匹配停下的原因：`replica.ErrTakenOver`、`replica.ErrHeadMissing`），或者最近一次往暂存目录复制失败的错误（比如目录写不进去），直到有一次成功。`sqlite.Stats()` 在 `Replica` 里给出同样的数字，适合整页的状态页（[stats.zh-CN.md](stats.zh-CN.md)）。
 
-这个包什么都不打印，也不写日志。复制自己做的事，在你给了 `replica.OnEvent` 时，发生的当下交给它：一次恢复（`EventRestored`），一份整库和原因（`EventFullCopy`），上传失败（`EventUploadFailed`，第一次失败一条，之后每分钟最多一条）和上传恢复（`EventUploadsResumed`），暂存停下（`EventStagingFull`），别的机器接手了副本（`EventTakenOver`），复制因别的原因停下（`EventStopped`），写过另一份副本的机器在空路径上开了新副本（`EventNewReplica`），从本机另一个进程接手（`EventTookOver`），这种接手失败（`EventTakeoverFailed`，第一次失败一条，之后每分钟最多一条），以及挪到旁边的暂存文件，写明目录和每个文件的原因（`EventMovedAside`）。`OnEvent` 在它自己的 goroutine 里运行，一次一个事件，调用时不持有复制的任何锁，所以它可以调 `Sync` 或 `Status`。它没返回时，每种事件只留最新的一条等它，但 `EventRestored`、`EventFullCopy`、`EventNewReplica` 和 `EventMovedAside` 每条都留着，因为每条说的都是只发生一次的事，`db.Close` 等它收完这些才返回。`Event` 能作为一组属性交给 `log/slog`，想要日志的程序写一行就够：
+这个包什么都不打印，也不写日志。复制自己做的事，在你给了 `replica.OnEvent` 时，发生的当下交给它：一次恢复（`EventRestored`），一份整库和原因（`EventFullCopy`），上传失败（`EventUploadFailed`，第一次失败一条，之后每分钟最多一条）和上传恢复（`EventUploadsResumed`），暂存停下（`EventStagingFull`），别的机器接手了副本（`EventTakenOver`），复制因别的原因停下（`EventStopped`），写过另一份副本的机器在空路径上开了新副本（`EventNewReplica`），从本机另一个进程接手（`EventTookOver`），这种接手失败（`EventTakeoverFailed`，第一次失败一条，之后每分钟最多一条），以及挪到旁边的暂存文件，写明目录和每个文件的原因（`EventMovedAside`）。`OnEvent` 在它自己的 goroutine 里运行，一次一个事件，调用时不持有复制的任何锁，所以它可以调 `Status`。它没返回时，每种事件只留最新的一条等它，但 `EventRestored`、`EventFullCopy`、`EventNewReplica` 和 `EventMovedAside` 每条都留着，因为每条说的都是只发生一次的事，`db.Close` 等它收完这些才返回。`Event` 能作为一组属性交给 `log/slog`，想要日志的程序写一行就够：
 
 ```go
 replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
@@ -243,7 +268,7 @@ replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
 }))
 ```
 
-这个函数在复制器的 goroutine 里运行，或者在 `Start` 和 `db.Close` 里：它应当很快返回，不能调 `db.Close`，也不能等某次写入。`Start`、`Sync`、写入和 `db.Close` 返回的错误把细节放在字段里，用 `errors.As` 取：`*replica.OtherWriterError`、`*replica.TakenOverError`、`*replica.HeadMissingError`、`*replica.StoppedError`、`*replica.OtherReplicaError` 和 `*replica.CloseError`。
+这个函数在复制器的 goroutine 里运行，或者在 `Start` 和 `db.Close` 里：它应当很快返回，不能调 `db.Close`，也不能等某次写入。`Start`、写入和 `db.Close` 返回的错误把细节放在字段里，用 `errors.As` 取：`*replica.OtherWriterError`、`*replica.TakenOverError`、`*replica.HeadMissingError`、`*replica.StoppedError`、`*replica.OtherReplicaError`、`*replica.OutcomeUnknownError` 和 `*replica.CloseError`。
 
 ## 关停
 
@@ -254,7 +279,7 @@ srv.Shutdown(ctx) // 先停止接请求
 db.Close()        // 复制跟着结束，上传剩下的
 ```
 
-来不及上传的留在暂存目录，`db.Close` 的错误会写明还剩多少字节，下次 `Start` 先传它们。如果暂存曾因 `StagingLimit` 停下，`db.Close` 先上传已暂存的文件，再把之后提交的内容作为整库暂存，并在这同样的 10 秒内上传。如果存储仍然连不上，错误匹配 `replica.ErrStagingFull`，下次 `Start` 再暂存并上传这份整库。`db.Close` 时还在用的连接照常能用，但它们之后提交的内容不在复制之内。`db.Close` 运行时其中有连接拿着写事务的，下一个调用 `Start` 的进程会上传一份整库，里面有这些提交。否则 SQLite 把这些提交挪进库文件以后（最后一个连接关闭时就会这样做），下次 `Start` 也上传一份整库。在 `db.Close` 之前用完每一个连接。
+来不及上传的留在暂存目录，`db.Close` 的错误会写明还剩多少字节，下次 `Start` 先传它们。如果暂存曾因 `StagingLimit` 停下，`db.Close` 先上传已暂存的文件，再把之后提交的内容作为整库暂存，并在这同样的 10 秒内上传。如果存储仍然连不上，错误匹配 `replica.ErrStagingFull`，下次 `Start` 再暂存并上传这份整库。`db.Close` 时还在用的连接照常能用，但它们之后提交的内容不在复制之内。`db.Close` 运行时其中有连接拿着写事务的，下一个调用 `Start` 的进程会上传一份整库，里面有这些提交。否则 SQLite 把这些提交挪进库文件以后（最后一个连接关闭时就会这样做），下次 `Start` 也上传一份整库。在 `db.Close` 之前用完每一个连接。开了 `SyncCommit()` 时，`db.Close` 运行之后这些连接拒绝写，`db.Close` 运行时提交的调用，只有它最后一次上传收下了这次提交才得到 nil，否则得到 `ErrOutcomeUnknown`。
 
 关掉同一个文件的另一个 `*sql.DB` 不会结束复制：只有交给 `Start` 的那个会。
 
@@ -277,11 +302,13 @@ db.Close()        // 复制跟着结束，上传剩下的
 - **Supabase** 每天备份一次，除非另付钱开时间点恢复，那时最坏丢 2 分钟（[Supabase](https://supabase.com/docs/guides/platform/backups)）。
 - **同步备机**（RDS 多可用区）需要多一台实例且提交更慢，复制退回异步或者等待被中途打断时仍然会丢提交（[MySQL](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html)、[PostgreSQL](https://postgresql.org/message-id/FDE157D7-3F35-450D-B927-7EC2F82DB1D6%40amazon.com)）。
 
-某次写入连这种情况也不能丢时，回复请求之前调用 `replica.Sync`：它没有报错地返回时，这次写入已经在存储里了。
+某次写入连这种情况也不能丢时，用 `replica.SyncCommit()` 启动复制（见[上文](#等到写入进了存储)）：没报错地返回的写已经在存储里了。
 
 ## 存储断开时
 
 写入照常进行，变更在暂存目录里累积。遇到临时错误（无响应、5xx、429）的请求会在一两秒内最多重试两次，存储偶尔断连接或短暂回 503 不会让任务失败。写头对象的请求不这样重试：复制器读一次头对象，看它写进去没有，下一版放到之后的一轮再写。只有新建副本的那次写会原样再发，存储最多收下一次。之后整项任务会拉长间隔重试，每次失败后等得更久，最长间隔一分钟。第一次失败时 `OnEvent` 收到 `EventUploadFailed`，之后每分钟最多一条，上传恢复时收到 `EventUploadsResumed`。
+
+开了 `SyncCommit()` 时，提交了的调用这期间都在等，各自等到自己的 context 结束。最老的那个等满 10 秒后，新的写在跑之前就被拒，错误满足 `replica.ErrNotCommitted` 和 `replica.ErrBackupUnavailable`。存储收下这些提交以后，写照常进行。
 
 机器的时钟和存储差得太远时，存储也会拒绝每个请求：上传照样失败，`Status.Err` 写明原因。让机器的时钟由 NTP 校准。
 
@@ -297,7 +324,7 @@ db.Close()        // 复制跟着结束，上传剩下的
 p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 ```
 
-`replica.At(t)` 选在 `t` 或更早最后暂存的那个状态，`replica.AtTXID(p.TXID)` 选一个 `Point` 的状态（比如 `Sync` 返回的），前提是副本还留着它（见[存储里有什么](#存储里有什么)）。用任何 SQLite 工具读这份拷贝，把要的数据经程序作为新的写入写回数据库。对这份拷贝调用 `Start` 会报 `ErrOtherWriter`。
+`replica.At(t)` 选在 `t` 或更早最后暂存的那个状态，`replica.AtTXID(p.TXID)` 选一个 `Point` 的状态（比如 `Status(db).Latest`），前提是副本还留着它（见[存储里有什么](#存储里有什么)）。用任何 SQLite 工具读这份拷贝，把要的数据经程序作为新的写入写回数据库。对这份拷贝调用 `Start` 会报 `ErrOtherWriter`。
 
 要让库回到更早的一个状态（回退），在写副本的那台机器上：停掉程序，把库和它的 `-wal`、`-shm` 移到旁边，跑 `replica.Restore(ctx, "app.db", store, replica.AtTXID(n))`，再启动程序。`Start` 把恢复出的状态作为副本的最新状态上传，接在副本已有的每个状态之后，这些状态仍能按 TXID 恢复。
 
@@ -309,7 +336,7 @@ p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 
 ## 被接手
 
-别的机器接手了副本时，这台机器在它下一次上传时得知：复制以 `replica.ErrTakenOver` 停下，`OnEvent` 收到 `EventTakenOver`，从此这个进程里对这个库的每次写都报 `replica.ErrStopped`，`Sync` 也是。读照常。`*replica.TakenOverError` 写明现在是哪台机器在写副本，以及分叉点：副本里有这台机器到那个 TXID 为止的状态，它之后写的只在它自己的盘上。`Status` 也给出分叉点（`Fork`）。
+别的机器接手了副本时，这台机器在它下一次上传时得知：复制以 `replica.ErrTakenOver` 停下，`OnEvent` 收到 `EventTakenOver`，从此这个进程里对这个库的每次写都报 `replica.ErrStopped`。读照常。开了 `SyncCommit()` 时，在等的调用得到 `ErrOutcomeUnknown`，`Fork` 里是分叉点，之后的写也满足 `ErrNotCommitted`。`*replica.TakenOverError` 写明现在是哪台机器在写副本，以及分叉点：副本里有这台机器到那个 TXID 为止的状态，它之后写的只在它自己的盘上。`Status` 也给出分叉点（`Fork`）。
 
 分叉点可能只是一个下界（`ForkPoint.LowerBound`）。运行中的机器在这两种时候拿到下界：别的机器还没启动完，它就得知被接手了，或者别的机器收进了一个它传上去、自己还没算数的文件。带内存克隆出来、用同一个代号写的机器也是这样，被接手之后停下的机器也是，它的盘上记的是它最后一次写头时已经传上去的最后一个 TXID（头对象大约每分钟写一次）。副本里可能有它之后的一些写。这样的下界比副本留着的最老的快照还早时（`ForkPoint.BeforeOldest`），分叉点可能在那份快照之前，也可能在它之后，分不出来：错误里两个都给。
 
@@ -407,7 +434,7 @@ rm, err := replica.RemoveLocal(ctx, "app.db", store)
 
 - **拿到锁的进程**照本页说的做：核对副本，带 `RestoreIfEmpty()` 时把副本恢复进新库，上传。它把自己的情况写进 `app.db-replica/state`，给别的进程看。启动期间它还持有 `app.db-replica/start`，就绪后持有 `app.db-replica/ready` 直到放锁，所以别的进程不会把之前某个进程留下的状态文件当成它的，正在启动的进程失败或被杀时也不会。
 - **没拿到锁的进程**不向存储发任何请求，也不读凭证，`Start` 里、写入时、`db.Close` 时都是。`Start` 核对持锁进程复制到的是同一个桶和路径（不是就报 `replica.ErrOtherReplica`，写明那个进程和两个 URL），等那个进程就绪（新机器上带 `RestoreIfEmpty()` 时，就是等它把副本恢复完），然后返回。之后这个进程的连接不做检查点，会做检查点的 PRAGMA 也被拒绝，所以它的写入留在 WAL 里，由持锁进程连同自己的一起上传。锁空出来后一秒之内，它在后台拿到锁，从此由它上传，从暂存目录接着走，不传整库。它的接手就是这台机器的一次 `Start`：读头对象，再写一次。这期间别的机器写过副本，它什么都不传，`Status.Err` 和 `OnEvent`（`EventTakeoverFailed`）会说明原因。存储连不上时它过一会再试。`Start` 在这种进程里也会核对不用发请求就能核对的设置，比如另一台主机上的 `http://` 端点没设 `AllowHTTP`，这类设置马上报错，而不是等到接手时。
-- **这种进程里的 `Status`** 只读状态文件：给出持锁进程的数字，`Phase` 是 `replica.PhaseFollowing`，`Replicator` 是它的 pid。这种进程里的 `Sync` 立即返回 `replica.ErrNotReplicator`：要在负责复制的进程里调用，也就是 `Replicator` 指的那个。
+- **这种进程里的 `Status`** 只读状态文件：给出持锁进程的数字，`Phase` 是 `replica.PhaseFollowing`，`Replicator` 是它的 pid。带 `SyncCommit()` 的 `Start` 不跟随：它立即报 `replica.ErrNotReplicator`。有进程带 `SyncCommit()` 复制时，任何进程的 `Start` 也这样报错。
 - **本驱动的连接不会对别的进程正在复制的文件做检查点**，在哪个进程里都一样：驱动自己的检查点、`PRAGMA wal_checkpoint`（会返回 busy）、经 ATTACH 的数据库做的检查点，以及库的最后一个连接关闭时 SQLite 做的检查点，都不会：只要有进程持锁（复制器自己的进程也算），这个连接就把 WAL 原样留下，由复制器之后暂存。所以从不调 `Start` 的进程在别的进程持锁时同样不做检查点地写，之前就打开的连接也一样。暂存目录在的时候，它也不做检查点，直到 WAL 超过 `_wal_limit`，所以停服务和启动服务之间跑的迁移不用调 `Start`：下一次 `Start` 从 WAL 里暂存它的写入。WAL 一超过 `_wal_limit` 就从头开始，下一次 `Start` 会上传一份整库（见[上文](#库和副本走岔了时)）：大的迁移在它的 DSN 里把 `_wal_limit` 调大，或者在迁移里调 `Start`。暂存目录在的时候，`_wal_limit=0` 按 64 MiB 算，因为没有别的东西会让 WAL 从头开始。
 - **服务在跑时启动的定时任务或迁移**跟着服务走。如果服务先停（比如发布），任务接手上传，直到它的 `db.Close`，然后新服务再接手。新机器上先跑 `Restore`，再启动它们（见[新机器](#新机器)）。改用 `RestoreIfEmpty()`、任务里也调了 `Start` 时，不用管启动顺序：谁先启动谁恢复副本，别的进程等它。
 
@@ -474,7 +501,7 @@ for _, name := range []string{"app.db", "events.db"} {
 - 没有客户端加密。数据走 HTTPS，静态加密用存储桶自己的。
 - 没有只读副本，不支持别的存储类型，没有命令行工具。
 - 没有自动故障转移：在另一台机器上接手副本的是人，用 `Restore` 和 `TakeOver()`。
-- 复制是异步的：提交在到达存储之前就返回了。
+- 复制默认是异步的：提交在到达存储之前就返回了，除非用 `SyncCommit()` 启动复制。
 - 别的程序关掉锁打开这个库（比如 SQLite URI 里的 `nolock=1`、`immutable=1`）时不设防：它绕过了驱动和复制器去写。
 - 对有桶写权限的人不设防。恢复读到的文件被删了、或者里面的字节被改了，它会靠 SHA-256 和前后的状态发现并报错，但找不回来。`Verify` 只读最新状态要用的文件，其余的只核对它们在不在，所以一个只有更早的状态才用到的文件，里面被改了也能通过它。整个换成另一个能接上的 0 级文件，两者都可能发现不了。桶的密钥只给程序用。
 - 核对库能不能接上副本，是为了发现意外和 bug，不防有意的攻击：能写库文件的人可以做出另一个能通过核对的库。

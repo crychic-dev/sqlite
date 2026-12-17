@@ -189,13 +189,30 @@ func lostWrite(t *testing.T) {
 	g, rate, pad := envInt(t, "LOST_G", 64), envInt(t, "LOST_RATE", 0), envInt(t, "LOST_PAD", 100)
 	db.SetMaxOpenConns(g)
 	db.SetMaxIdleConns(g)
+	before, err := replica.Status(db)
+	if err != nil {
+		fmt.Println("error:", err)
+		os.Exit(1)
+	}
 	if _, err := db.Exec(`CREATE TABLE log(g INTEGER, at INTEGER, pad BLOB)`); err != nil {
 		fmt.Println("error:", err)
 		os.Exit(1)
 	}
-	if _, err := replica.Sync(context.Background(), db); err != nil {
-		fmt.Println("error:", err)
-		os.Exit(1)
+	// The table is in the replica once a state after the one before it
+	// counts.
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
+		s, err := replica.Status(db)
+		if err != nil {
+			fmt.Println("error:", err)
+			os.Exit(1)
+		}
+		if s.Latest.TXID > before.Latest.TXID {
+			break
+		}
+		if time.Now().After(deadline) {
+			fmt.Println("error: the table did not reach the replica in a minute:", s.Err)
+			os.Exit(1)
+		}
 	}
 	fmt.Println("ready")
 	var acked atomic.Int64

@@ -103,7 +103,7 @@ func write(ctx context.Context, db *sql.DB, x string) (replica.Point, error) {
 	if _, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS t(x); INSERT INTO t VALUES (?)", x); err != nil {
 		return replica.Point{}, err
 	}
-	p, err := replica.Sync(ctx, db)
+	p, err := replica.SyncNow(ctx, db)
 	return p, err
 }
 
@@ -223,7 +223,7 @@ func TestDocAlwaysByHand(t *testing.T) {
 	}
 	byHand.Close()
 	err = runApp(ctx, url, func(db *sql.DB) error {
-		_, err := replica.Sync(ctx, db)
+		_, err := replica.SyncNow(ctx, db)
 		return err
 	})
 	if err != nil {
@@ -424,7 +424,7 @@ func TestDocDriverOptions(t *testing.T) {
 	if _, err := db.ExecContext(ctx, "CREATE TABLE t(x); CREATE INDEX t_x ON t(x COLLATE fold); INSERT INTO t VALUES ('B'), ('a')"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := replica.Sync(ctx, db); err != nil {
+	if _, err := replica.SyncNow(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -686,7 +686,7 @@ func TestDocAccept(t *testing.T) {
 		}
 	}
 	err = runApp(ctx, url, func(db *sql.DB) error {
-		_, err := replica.Sync(ctx, db)
+		_, err := replica.SyncNow(ctx, db)
 		return err
 	})
 	if err != nil {
@@ -697,5 +697,36 @@ func TestDocAccept(t *testing.T) {
 	}
 	if got := rowsOf(t, "copy.db"); got != "mine" {
 		t.Fatalf("the replica holds %q", got)
+	}
+}
+
+// startSyncCommit is the start of the docs that makes each write wait
+// until it is in the store.
+func startSyncCommit(ctx context.Context, db *sql.DB, url string) error {
+	err := replica.Start(ctx, db, replica.Store{URL: url}, replica.SyncCommit())
+	return err
+}
+
+// With SyncCommit, a write that returned is in the store: a copy made right
+// after, with the program still running, holds it.
+func TestDocSyncCommit(t *testing.T) {
+	ctx := t.Context()
+	url, store := docStore(t)
+	db, err := sqlite.Open("app.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := startSyncCommit(ctx, db, url); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "CREATE TABLE t(x); INSERT INTO t VALUES ('a')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replica.RestoreFile(ctx, "copy.db", store); err != nil {
+		t.Fatal(err)
+	}
+	if got := rowsOf(t, "copy.db"); got != "a" {
+		t.Fatalf("the copy holds %q", got)
 	}
 }

@@ -161,8 +161,8 @@ func RemoveLocal(ctx context.Context, name string, store Store, opts ...RestoreO
 	// check and the removal, also once db is closed where an open file
 	// cannot be removed, and files a removal or a move left half way are
 	// never opened as a database of their own.
-	dir = fmt.Sprintf("%s.removed-%s", name, time.Now().UTC().Format("20060102T150405.000000000Z"))
-	if err := writeIntent(name, dir); err != nil {
+	dir, err = writeNewIntent(name)
+	if err != nil {
 		if db != nil {
 			db.Close()
 		}
@@ -485,6 +485,10 @@ var (
 	intentHook, allowHook func()
 )
 
+// removeNow is the clock the folder of a removal is named after. Tests
+// pin it.
+var removeNow = time.Now
+
 // intentName is the file that holds the folder a move aside of the
 // database name goes into, until the move ended.
 func intentName(name string) string { return replhook.RemovingFile(name) }
@@ -503,6 +507,43 @@ func readIntent(name string) (dir string, ok bool, err error) {
 		return "", false, fmt.Errorf("replica: %s is damaged: it names no folder beside %s", intentName(name), name)
 	}
 	return filepath.Join(filepath.Dir(name), base), true, nil
+}
+
+// writeNewIntent names the folder of a new removal of the database name
+// after removeNow, and writes it as the one its move aside goes into
+// (writeIntent). Two removals within one tick of the clock, as on windows,
+// get the same time: a name taken gets a number after it, as a move aside
+// of the capturer does. RemoveLocal holds the lock of the staging, so no
+// other removal takes a name meanwhile, and no note was there before.
+func writeNewIntent(name string) (string, error) {
+	base := fmt.Sprintf("%s.removed-%s", name, removeNow().UTC().Format("20060102T150405.000000000Z"))
+	for i := 0; ; i++ {
+		dir := base
+		if i > 0 {
+			dir = fmt.Sprintf("%s-%d", base, i)
+		}
+		_, err := os.Lstat(dir)
+		switch {
+		case err == nil:
+			err = fs.ErrExist
+		case errors.Is(err, fs.ErrNotExist):
+			err = writeIntent(name, dir)
+		}
+		if err == nil {
+			return dir, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+		if i == 1000 {
+			// The note may name a folder of another removal: it goes, and
+			// the folders stay.
+			if rerr := os.Remove(intentName(name)); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				return "", errors.Join(err, rerr)
+			}
+			return "", errors.Join(err, capture.SyncDir(filepath.Dir(name)))
+		}
+	}
 }
 
 // writeIntent writes the folder dir, beside the database name, as the one

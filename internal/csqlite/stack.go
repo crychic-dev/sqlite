@@ -119,6 +119,10 @@ type stack struct {
 	auth     Authorizer
 	authErr  error
 	authFunc bool
+	// unasked says a statement of the driver's own runs (Conn.Synchronous):
+	// the authorizer is not asked about it, and allows. Only the goroutine
+	// that runs the C touches it.
+	unasked bool
 	// wake is the tables of the queues of the file of the connection
 	// (SetWakeTables), nil for none.
 	wake WakeTables
