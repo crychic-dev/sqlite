@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.10.0 (2026-12-17)
 
 - **A replica reads its head after each upload and writes it about once a minute: a database written every second pays about $9 a month on R2 and $14.50 on S3, and one written less often pays less.** Each upload is a PUT of the staged file to a key of its own, then a conditional read of the head, which counts the file only while the head is still this machine's. For a database written every second that is about 2.7 million writes a month, against about 2.6 million with v0.9.0, and 2.6 million reads, which are new: free on R2 up to 10 million a month, and about $1 a month on S3. On R2, which bills requests by the million rounded up, the bill is the one of v0.9.0. The merges read the files still on the disk and download nothing on the usual path. What a database written less often pays follows the seconds in which it commits: see [docs/replication.md](docs/replication.md#what-it-costs).
 - **A commit made while `Start` restores the replica into a new database is no longer written over without an error.** Before it copied the restored replica in, `Start` checked only that the database still held no table, so a commit of `user_version` alone, such as by a connection the pool opened meanwhile whose DSN sets it, was copied over after it had returned nil. `Start` now fails, copying nothing, when anything was committed since it began, or a checkpoint started the WAL over, and its error says how to go on. A commit of another process right after the copy made `Start` fail: it now goes after the restored state as a full copy, told by `EventFullCopy`.
