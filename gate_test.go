@@ -56,13 +56,13 @@ func (g *testGate) take() []replhook.Call {
 
 // gated opens a database whose file has the gate of g, as replica.Start
 // with SyncCommit gives it.
-func gated(t *testing.T, dsn string) (*sql.DB, *testGate) {
+func gated(t *testing.T, dsn string, opts ...sqlite.Option) (*sql.DB, *testGate) {
 	t.Helper()
 	name := filepath.Join(t.TempDir(), "g.db")
 	if err := os.WriteFile(name, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sqlite.Open(name + dsn)
+	db, err := sqlite.Open(name+dsn, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,5 +318,37 @@ func TestGateNotRun(t *testing.T) {
 	notRun("a write whose busy timeout passed", err, se)
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The check of synchronous on a gated file is the driver's own read: the
+// program's authorizer is not asked about it. One that denies or ignores
+// the PRAGMAs of the program lets its writes go, and one that ignores them
+// does not make a connection below FULL read as FULL.
+func TestGateAuthorizer(t *testing.T) {
+	for _, answer := range []sqlite.AuthResult{sqlite.AuthDeny, sqlite.AuthIgnore} {
+		auth := func(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite.AuthResult, error) {
+			if action == sqlite.ActionPragma && !sqlite.NeededByDriver(action, arg3, arg4) {
+				return answer, nil
+			}
+			return sqlite.AuthAllow, nil
+		}
+		db, g := gated(t, "", sqlite.WithAuthorizer(auth))
+		if _, err := db.Exec("CREATE TABLE t(x)"); err != nil {
+			t.Fatalf("%v: %v", answer, err)
+		}
+		if c := g.take(); len(c) != 1 || !c[0].Wait || c[0].Refused {
+			t.Fatalf("%v: %+v", answer, c)
+		}
+		if answer != sqlite.AuthIgnore {
+			continue
+		}
+		low, g := gated(t, "?_pragma=synchronous(NORMAL)", sqlite.WithAuthorizer(auth))
+		if _, err := low.Exec("CREATE TABLE t(x)"); err == nil {
+			t.Fatal("a write under synchronous=NORMAL ran")
+		}
+		if c := g.take(); len(c) != 1 || !c[0].Refused {
+			t.Fatalf("the refusal: %+v", c)
+		}
 	}
 }

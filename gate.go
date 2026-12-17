@@ -149,12 +149,13 @@ var errNotFull = errors.New("sqlite: replica.SyncCommit needs synchronous=FULL (
 // checkSyncFull says whether c has synchronous FULL or EXTRA, which a
 // gated file needs: below it, a failed sync of the WAL could take back
 // commits whose calls returned. It reads it once, and again after each
-// statement that changes c.
+// statement that changes c, as the driver's own read: the authorizer of
+// the program is not asked.
 func (c *conn) checkSyncFull() error {
 	if c.syncFull {
 		return nil
 	}
-	n, err := pragmaInt(c.c, "synchronous")
+	n, err := c.c.Synchronous()
 	if err != nil {
 		return fmt.Errorf("%w: reading it: %w", errNotFull, err)
 	}

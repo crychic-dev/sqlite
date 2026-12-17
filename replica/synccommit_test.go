@@ -403,6 +403,42 @@ func TestSyncCommitStress(t *testing.T) {
 	}
 }
 
+// A *sql.DB of the file with an authorizer (the notesOnly rules of
+// docs/untrusted-sql.md) writes what its rules let it write while the
+// program's db replicates the file with SyncCommit, and the write waits
+// like any other.
+func TestSyncCommitAuthorizer(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "db")
+	r := openSync(t, name, cfg)
+	run(t, r.db, "CREATE TABLE notes(x)")
+	notesOnly := func(action sqlite.AuthAction, arg3, arg4, schema, trigger string) (sqlite.AuthResult, error) {
+		switch action {
+		case sqlite.ActionSelect, sqlite.ActionRead, sqlite.ActionFunction:
+			return sqlite.AuthAllow, nil
+		case sqlite.ActionInsert, sqlite.ActionUpdate, sqlite.ActionDelete:
+			if schema == "main" && arg3 == "notes" {
+				return sqlite.AuthAllow, nil
+			}
+		}
+		if sqlite.NeededByDriver(action, arg3, arg4) {
+			return sqlite.AuthAllow, nil
+		}
+		return sqlite.AuthDeny, nil
+	}
+	adb, err := sqlite.Open(name, sqlite.WithAuthorizer(notesOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adb.Close()
+	if _, err := adb.Exec("INSERT INTO notes VALUES (1)"); err != nil {
+		t.Fatalf("a write through the authorizer: %v", err)
+	}
+	if n := countInReplica(t, cfg, "notes"); n != 1 {
+		t.Fatalf("the replica has %d notes", n)
+	}
+}
+
 // INSERT OR FAIL that keeps the rows before its conflict: the error of the
 // constraint comes back as it is once those rows are in the replica, and
 // inside an OutcomeUnknownError with Committed when the wait ends first. A
