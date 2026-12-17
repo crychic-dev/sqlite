@@ -552,9 +552,13 @@ func (c *Conn) prepare(sql string) (s *Stmt, tail string, err error) {
 		kind &^= writesMain
 		writes = false
 	}
+	// A statement SQLite counts read-only that gives columns ends no
+	// transaction (COMMIT, END and RELEASE give none): none of its calls
+	// commits on the connection.
+	noCommit := !writes && int32(sqlite3_column_count(a.top, p)) > 0
 	asks := c.st.auth != nil
 	begins := beginsWrite(sql)
-	return &Stmt{c: c, p: p, kind: kind, gen: gen, writes: writes, asks: asks, slow: asks || kind&readsWALAuto != 0,
+	return &Stmt{c: c, p: p, kind: kind, gen: gen, writes: writes, noCommit: noCommit, asks: asks, slow: asks || kind&readsWALAuto != 0,
 		begins: begins, writesMain: begins || kind&writesMain != 0}, tail, nil
 }
 
@@ -862,8 +866,11 @@ type Stmt struct {
 	// writes says the statement is not read-only. paused says it stopped
 	// at a row, when the connection had rolled back rollbacks
 	// transactions.
-	writes    bool
-	paused    bool
+	writes bool
+	paused bool
+	// noCommit says no call of the statement commits on the connection
+	// (CannotCommit): WatchCommits does not watch them.
+	noCommit  bool
 	rollbacks uint32
 	// again says Reprepares was seen above zero (PreparedAgain).
 	again bool
@@ -1077,7 +1084,7 @@ func (s *Stmt) Finalize() error {
 		return err
 	}
 	pw := int64(-1)
-	if s.c.watch {
+	if s.c.watch && !s.noCommit {
 		pw = s.c.pagesWritten()
 	}
 	r := sqlite3_finalize(s.c.sp, s.p)
@@ -1095,7 +1102,7 @@ func (s *Stmt) Reset() error {
 	}
 	lost := s.lost()
 	pw := int64(-1)
-	if s.c.watch {
+	if s.c.watch && !s.noCommit {
 		pw = s.c.pagesWritten()
 	}
 	// A statement stopped before its end finishes its write here.
@@ -1160,7 +1167,7 @@ func (s *Stmt) Step() (bool, error) {
 		s.c.st.writesMain = true
 	}
 	pw := int64(-1)
-	if s.c.watch {
+	if s.c.watch && !s.noCommit {
 		pw = s.c.pagesWritten()
 	}
 	r := int32(sqlite3_step(s.c.sp, s.p))
@@ -1238,6 +1245,11 @@ func (s *Stmt) Kept() bool { return s.kept }
 // ReadOnly says whether the statement writes nothing: SQLite counts it as
 // read-only, or it is an EXPLAIN.
 func (s *Stmt) ReadOnly() bool { return !s.writes }
+
+// CannotCommit says no step, reset or finalize of the statement commits on
+// the connection: SQLite counts it read-only, or it is an EXPLAIN, and it
+// gives columns, which no statement that ends a transaction does.
+func (s *Stmt) CannotCommit() bool { return s.noCommit }
 
 // ParamCount is the number of the largest parameter.
 func (s *Stmt) ParamCount() int { return int(int32(sqlite3_bind_parameter_count(s.c.sp, s.p))) }

@@ -60,7 +60,8 @@ import (
 // four requests to the store one after another (docs/replication.md,
 // "What it costs"). A write with rows (INSERT ... RETURNING) reads them all
 // into memory before it waits. Reads never wait, and may see commits whose
-// calls still wait.
+// calls still wait. The error of a read (a query that writes nothing)
+// comes as it is.
 //
 // SyncCommit needs synchronous=FULL, the default of the driver: Start
 // fails below it, and so does a write on a connection set below it. It

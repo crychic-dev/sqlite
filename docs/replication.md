@@ -241,7 +241,7 @@ What it changes:
 - A commit waits for the local disk, then usually two to four requests to the store one after another: about 0.2 to 1 second on a server close to the store, worked out from the requests and not measured yet. It waits after the write lock is let go: other writes commit meanwhile, and the commits made during one upload share the next one. It waits longer when the WAL grows by more than about 16 MB between two uploads, when uploads are behind, and for a change of more than 64 MiB.
 - Each call that waits holds a connection of the pool until it returns.
 - A write with rows (`INSERT ... RETURNING`) reads all its rows into memory before it waits.
-- Reads never wait, and may see commits whose calls still wait.
+- Reads never wait, and may see commits whose calls still wait. The error of a read (a query that writes nothing) comes as it is.
 - It needs `synchronous=FULL`, the default of the driver: `Start` fails below it, and so does a write on a connection set below it later.
 - It needs the one process of the machine that replicates the database: `Start` with it fails with `replica.ErrNotReplicator` while another process replicates the database, and `Start` in another process fails the same way while this one does ([several processes](#several-processes-on-one-machine)).
 - Once `db.Close` ended replication, the connections of the file still open in this process refuse writes.

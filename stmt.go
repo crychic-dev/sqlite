@@ -306,7 +306,7 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 	if err := s.c.checkReplication(); err != nil {
 		return nil, s.c.noteErr(err)
 	}
-	if s.c.gate != nil {
+	if s.c.gate != nil && (s.s == nil || !s.s.CannotCommit()) {
 		s.c.beginCall()
 	}
 	r, err := s.query(ctx, args)
@@ -752,10 +752,11 @@ func (r *rows) NextRow() error {
 		return io.EOF
 	}
 	c := r.s.c
-	gated := c.gate != nil
+	gated := c.gate != nil && !r.s.s.CannotCommit()
 	if gated {
 		// A step of a query that took no write lock commits only a write
-		// SQLite runs inside it: the call waits for it then.
+		// SQLite runs inside it: the call waits for it then. A read commits
+		// nothing, and costs nothing more.
 		c.beginCall()
 	}
 	row, err := r.s.s.Step()

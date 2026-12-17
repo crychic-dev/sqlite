@@ -698,15 +698,17 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	if err := c.checkReplication(); err != nil {
 		return nil, c.noteErr(err)
 	}
-	if c.gate != nil {
-		c.beginCall()
-	}
 	st, err := c.queryStmt(ctx, query)
 	if err != nil {
-		if c.call.on {
+		if c.gate != nil {
+			// Not known to be a read: it committed nothing (gate.go).
+			c.beginCall()
 			err = c.endCall(ctx, err)
 		}
 		return nil, c.noteErr(err)
+	}
+	if c.gate != nil && !st.s.CannotCommit() {
+		c.beginCall()
 	}
 	r, err := st.query(ctx, args)
 	if c.call.on {

@@ -287,6 +287,11 @@ func TestGateNotRun(t *testing.T) {
 		t.Fatalf("prepare: %v", err)
 	}
 	notRun("a write that does not prepare", err, se)
+	_, err = db.Query("INSERT INTO nope VALUES (1) RETURNING *")
+	if !errors.As(err, &se) {
+		t.Fatalf("prepare: %v", err)
+	}
+	notRun("a query that does not prepare", err, se)
 
 	tx, err := db.Begin()
 	if err != nil {
@@ -350,5 +355,51 @@ func TestGateAuthorizer(t *testing.T) {
 		if c := g.take(); len(c) != 1 || !c[0].Refused {
 			t.Fatalf("the refusal: %+v", c)
 		}
+	}
+}
+
+// A read on a gated file asks the gate about nothing, row after row, and a
+// COMMIT sent as a query still waits.
+func TestGateReads(t *testing.T) {
+	ctx := context.Background()
+	db, g := gated(t, "")
+	if _, err := db.Exec("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2), (3)"); err != nil {
+		t.Fatal(err)
+	}
+	g.take()
+	rows, err := db.Query("SELECT x FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	if err := rows.Close(); err != nil || n != 3 {
+		t.Fatalf("%d rows, %v", n, err)
+	}
+	if c := g.take(); len(c) != 0 {
+		t.Fatalf("a read asked the gate %+v", c)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN; INSERT INTO t VALUES (4)"); err != nil {
+		t.Fatal(err)
+	}
+	if c := g.take(); len(c) != 0 {
+		t.Fatalf("a write in a transaction asked the gate %+v", c)
+	}
+	rows, err = conn.QueryContext(ctx, "COMMIT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c := g.take(); len(c) != 1 || !c[0].Wait {
+		t.Fatalf("a COMMIT as a query: %+v", c)
 	}
 }
