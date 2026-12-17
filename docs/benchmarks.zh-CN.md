@@ -1,4 +1,4 @@
-<!-- translatedFrom: 84ce956e8181 -->
+<!-- translatedFrom: 672b40911bdf -->
 # Go SQLite 驱动基准测试：mattn、modernc、ncruces
 
 [English](benchmarks.md) · 简体中文
@@ -486,7 +486,7 @@ MINIO=<minio> go test ./replica -run '^$' -bench GroupCommit -benchtime 3s -coun
 
 - **引擎内部的计算**在 linux 上最多比 C 多花 23% 的时间，在 darwin 上最多 46%，几何平均分别是 15% 和 21%，建索引和 `LIKE` 与 C 相差不超过 10%：C 编成的 Go 汇编接近 clang 为本机生成的代码，但不如它。引擎用的还是 musl 的字符串和数学函数，数学函数编译时不开 fused multiply-add，这样每个平台算出的每一位都相同，而 C 程序用的是系统自带的。
 - **单个读者**比 C 快：liustack/sqlite(直接调用) 每秒读的行数是 C 的 1.6 到 3.4 倍。C 里每次读都要用一次 `fcntl` 拿 WAL 的读锁，再用一次还回去，除非进程里另一个连接正拿着。liustack/sqlite 在最后一个读者离开后把锁多留约一毫秒，下一次读就不用系统调用（见 `internal/vfs`）。linux 虚拟机上系统调用最贵。
-- **多个读者**在 linux 上读的行数比 C 多：liustack/sqlite(直接调用) 是 C 的 1.0 到 1.5 倍。这时 C 的读者之间共用读锁，也不用系统调用，所以单个读者时的优势少了一部分。darwin 上领先得更多，是 C 的 1.7 到 2.8 倍：那里 C 的读者约一半时间在等进程里管 WAL 锁的那把 pthread 互斥锁，几个线程一抢，macOS 就让它们进内核睡眠。liustack/sqlite 的读者只用一步原子操作加入进程已经拿着的锁，不等任何互斥锁。
+- **多个读者**在 linux 上读的行数和 C 一样多或更多：liustack/sqlite(直接调用) 是 C 的 1.0 到 1.5 倍。这时 C 的读者之间共用读锁，也不用系统调用，所以单个读者时的优势少了一部分。darwin 上领先得更多，是 C 的 1.7 到 2.8 倍：那里 C 的读者约一半时间在等进程里管 WAL 锁的那把 pthread 互斥锁，几个线程一抢，macOS 就让它们进内核睡眠。liustack/sqlite 的读者只用一步原子操作加入进程已经拿着的锁，不等任何互斥锁。
 - **通过 `database/sql`** 读比 liustack/sqlite(直接调用) 最多多花 72% 的时间，darwin 上 8 个以上读者时差不多，差的是 `database/sql` 自己的开销，linux 上 8 个以上读者时这让 liustack/sqlite 是 C 的 82% 到 96%。mattn 也要付这份开销，外加一次 cgo 调用。连接会留着读查询的语句，所以每次查询不用重新编译（见 [docs/architecture.zh-CN.md](architecture.zh-CN.md#查询的语句留着复用)）。用 `*sql.Stmt` 的话每次查询都要拿 `*sql.DB` 的锁，在 `*sql.Conn` 上准备的也一样，所以基准里不用它。
 - **读者旁边有写者**时，直接调用 liustack/sqlite 读出的行数在 linux 上是 C 的 91%（两边的区间有重叠），darwin 上 97%，通过 `database/sql` 在 linux 上是 57%，darwin 上 96%。旁边的写者插入的行数在 linux 上是 C 的 7.3 到 13 倍，darwin 上 4.2 到 4.5 倍。写者提交得越多，读者读得越少，换哪个驱动都一样：读者看到新的提交，就把手上的页丢掉重新读（见 [busy-cores.zh-CN.md](busy-cores.zh-CN.md#6-怎么量)）。mattn 同样通过 `database/sql`，在 linux 上插入的行数约是本驱动的一半，读的行数约四分之一。
 - **写**是组提交起作用的地方：一次提交带上很多次插入，所以 64 个写者加 `synchronous=FULL` 时（C 的每个写者都要等自己的 fsync），liustack/sqlite 插入的行数是 C 的 28 到 67 倍。有读者在旁边时是 C 的 4.2 到 13 倍。
@@ -500,7 +500,7 @@ MINIO=<minio> go test ./replica -run '^$' -bench GroupCommit -benchtime 3s -coun
 - **连表加分组**（Aggregate）全是引擎内部的计算，在 linux 上和 cgo 用时一样，在 darwin 上多用 12%：引擎是同一份 C，由 LLVM 编译，变成的 Go 汇编接近 clang 为本机生成的代码，但还不如它。
 - **大文本**在 linux 上比 mattn 慢 12%（100 行 200 KB 的文本 9.00 ms，mattn 8.02 ms），和 modernc、ncruces 差不多。darwin 上 mattn 读得快 6%，本驱动和 ncruces 一样快，比 modernc 快。
 - **内存分配**：数字直接拷进 `Scan` 的目标（`driver.RowsColumnScanner`，Go 1.27），不装进接口，所以扫描的分配次数是 mattn 和 modernc 的一半。
-- **和 C 版 SQLite 比**，引擎内部的计算几何平均多花 15%（linux）和 21%（darwin）的时间。单个读者比 C 快，因为读不用为锁做系统调用。linux 上多个读者直接调用 liustack/sqlite 时读的行数比 C 多，通过 `database/sql` 是 C 的 82% 到 96%。64 个写者靠组提交插入的行数是 C 的 28 到 67 倍。linux 上读者旁边有写者时，直接调用读的行数是 C 的 91%，通过 `database/sql` 是 57%，写者插入的行数是 C 的 7.3 到 13 倍。
+- **和 C 版 SQLite 比**，引擎内部的计算几何平均多花 15%（linux）和 21%（darwin）的时间。单个读者比 C 快，因为读不用为锁做系统调用。linux 上多个读者直接调用 liustack/sqlite 时读的行数和 C 一样多或更多，通过 `database/sql` 是 C 的 82% 到 96%。64 个写者靠组提交插入的行数是 C 的 28 到 67 倍。linux 上读者旁边有写者时，直接调用读的行数是 C 的 91%，通过 `database/sql` 是 57%，写者插入的行数是 C 的 7.3 到 13 倍。
 - **linux 上的 Point** 每次查询都含一次 `fstat`，每个驱动都一样：WAL 为空时（夹具刚拷出来就是这样），SQLite 在每次读开始时读一次数据库文件的大小。这台虚拟机上一次系统调用约 0.8 µs，这一行 linux 和 darwin 的差距大半来自这里。
 
 ## 自己再跑一遍
