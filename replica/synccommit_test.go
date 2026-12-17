@@ -282,11 +282,12 @@ func TestSyncCommitNoStaging(t *testing.T) {
 		}
 	}()
 
+	// The first call waits until the second returned: its wait ends then.
 	staged := make(chan error, 1)
+	first, endFirst := context.WithCancel(context.Background())
+	defer endFirst()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, err := db.ExecContext(ctx, "INSERT INTO t VALUES (1)")
+		_, err := db.ExecContext(first, "INSERT INTO t VALUES (1)")
 		staged <- err
 	}()
 	<-blocked // the round of that call staged it, and its upload waits
@@ -297,6 +298,7 @@ func TestSyncCommitNoStaging(t *testing.T) {
 	if !errors.As(err, &early) || !early.Committed || early.TXID != 0 || early.Lo != 0 || early.Hi != 0 {
 		t.Fatalf("a call no staging covered: %v (%+v)", err, early)
 	}
+	endFirst()
 	err = <-staged
 	var late *OutcomeUnknownError
 	if !errors.As(err, &late) || !late.Committed || late.TXID == 0 || late.Hi != late.TXID || late.Lo >= late.Hi {
