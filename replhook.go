@@ -25,11 +25,14 @@ import (
 )
 
 func init() {
+	replhook.AttachGated = attachOpen
 	vfs.CheckpointGuard = replhook.CheckpointGuard
 	vfs.OpenGuard = replhook.OpenGuard
 	vfs.LockGuard = replhook.OpenGuard
 	vfs.ExclusiveGuard = replhook.ExclusiveGuard
-	replhook.AttachOpen = attachOpen
+	replhook.AttachOpen = func(ctx context.Context, path string, committed func(frames, salt uint32, limit int64), held func() error) (func(), error) {
+		return attachOpen(ctx, path, committed, held, nil)
+	}
 	replhook.Bind = bind
 	replhook.Lock = lockFile
 	replhook.TryLock = tryLockFile
@@ -41,8 +44,8 @@ func init() {
 	replhook.Stopped = stoppedErr
 }
 
-// attachOpen is replhook.AttachOpen.
-func attachOpen(ctx context.Context, path string, committed func(frames, salt uint32, limit int64), held func() error) (detach func(), err error) {
+// attachOpen is replhook.AttachGated, and replhook.AttachOpen with no gate.
+func attachOpen(ctx context.Context, path string, committed func(frames, salt uint32, limit int64), held func() error, gate *replhook.Gate) (detach func(), err error) {
 	file, err := fileOf(path)
 	if err != nil {
 		return nil, err
@@ -86,6 +89,11 @@ func attachOpen(ctx context.Context, path string, committed func(frames, salt ui
 		if committed != nil {
 			l.committed.Store(&committed)
 		}
+		// With the lock held (writeLock.gate): each connection takes it as
+		// it next takes the lock, or sets itself up (setRepl). The gate of
+		// a replication before stays until then: once it ended, it refuses
+		// the writes, which no replication would take.
+		l.gate = gate
 		l.setRepl()
 	}
 	l.mu.Unlock()
@@ -271,8 +279,11 @@ func (c *conn) checkReplication() error {
 	}
 	l := c.wl
 	l.mu.Lock()
-	on, gen := l.keepWAL, l.replGen.Load()
+	on, gen, gate := l.keepWAL, l.replGen.Load(), l.gate
 	l.mu.Unlock()
+	if gate != c.gate {
+		c.setGate(gate)
+	}
 	if on != c.replicated {
 		if err := c.replicate(on); err != nil {
 			return err

@@ -635,11 +635,20 @@ func (c *conn) queryTracked(ctx context.Context, query string, args []driver.Nam
 	if err := c.checkReplication(); err != nil {
 		return nil, c.noteErr(err)
 	}
+	if c.gate != nil {
+		c.beginCall()
+	}
 	st, err := c.queryStmt(ctx, query)
 	if err != nil {
+		if c.call.on {
+			err = c.endCall(ctx, err)
+		}
 		return nil, c.noteErr(err)
 	}
 	r, err := st.queryCounted(ctx, start, args)
+	if c.call.on {
+		r, err = c.endQuery(ctx, r, err)
+	}
 	if err != nil {
 		if st.kept != "" {
 			c.dropQuery(st)
@@ -658,7 +667,13 @@ func (s *stmt) queryTracked(ctx context.Context, args []driver.NamedValue) (driv
 	if err := s.c.checkReplication(); err != nil {
 		return nil, s.c.noteErr(err)
 	}
+	if s.c.gate != nil {
+		s.c.beginCall()
+	}
 	r, err := s.queryCounted(ctx, start, args)
+	if s.c.call.on {
+		r, err = s.c.endQuery(ctx, r, err)
+	}
 	if err != nil {
 		return nil, s.c.noteErr(err)
 	}

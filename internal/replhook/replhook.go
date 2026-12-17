@@ -61,6 +61,67 @@ const WALWait = 100 * time.Millisecond
 // driver leaves that to committed.
 var AttachOpen func(ctx context.Context, path string, committed func(frames, salt uint32, limit int64), held func() error) (detach func(), err error)
 
+// AttachGated is AttachOpen with gate, when not nil, the gate of the file
+// from the moment it is attached: every call of the program that may
+// commit to it waits before it returns (replica.SyncCommit). The gate stays
+// with the file once it is detached, until it is attached again, and once
+// its writes stop (Stop), until the process ends: it then says what became
+// of a call.
+var AttachGated func(ctx context.Context, path string, committed func(frames, salt uint32, limit int64), held func() error, gate *Gate) (detach func(), err error)
+
+// A Gate makes each call of the program that may have committed to a file
+// wait, before it returns, until what it committed is in the replica
+// (replica.SyncCommit). The driver calls it on the goroutine of the call,
+// with no lock of its own held.
+type Gate struct {
+	// Refuse is the error of a write about to start in a call that
+	// committed nothing yet, nil to let it run. It satisfies what
+	// Done says of a refusal.
+	Refuse func() error
+	// Lo is the mark of the last state staged as a call starts: its
+	// commits are staged after it. ok is false while there is none: then
+	// only lo.Cut says something.
+	Lo func() (lo Mark, ok bool)
+	// Done is what the call c gives its caller: it waits first when the
+	// call may have committed (c.Wait), for the commits made before.
+	Done func(ctx context.Context, c Call) error
+}
+
+// A Mark is a TXID staged and the numbering it is of: the TXIDs after a
+// damaged staged file are given out again, in the next numbering.
+type Mark struct {
+	TXID      uint64
+	Numbering int
+	// Cut is the number of the last cut of a WAL the process made
+	// (vfs.WALCutSeq), for a check that no cut after took the commits.
+	Cut uint64
+}
+
+// A Call is what a call of the program did, for Gate.Done.
+type Call struct {
+	// Err is the error of the call, nil for none.
+	Err error
+	// Refused says Err is a refusal: Gate.Refuse, a stop of the writes to
+	// the file (Stop), or a connection whose synchronous is below FULL.
+	// The statement it is of did not run.
+	Refused bool
+	// Wait says the call may have committed: a call into SQLite of it
+	// committed, it gave the write lock back in autocommit after a
+	// statement ran, or a batch that ran a statement of it committed.
+	Wait bool
+	// Changed says a statement of the call changed rows that committed
+	// on this disk, as SQLite counts them: run alone in autocommit, with no
+	// error or one whose rows SQLite kept, or in a batch whose COMMIT
+	// succeeded, not undone by its SAVEPOINT.
+	Changed bool
+	// Unknown says SQLite could not tell whether a commit of the call
+	// went through: an I/O error, or a full disk, as it committed.
+	Unknown bool
+	// Lo is Gate.Lo as the call started, when LoOK.
+	Lo   Mark
+	LoOK bool
+}
+
 // ErrWritten is under the error of AttachOpen when a statement of this
 // process wrote to the file before it.
 var ErrWritten = errors.New("sqlite: written before replication started")

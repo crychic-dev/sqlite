@@ -131,6 +131,55 @@ type Conn struct {
 	// stmts counts the statements of Prepare not yet finalized
 	// (SetAuthorizer).
 	stmts int
+	// watch says the calls into SQLite that may commit note whether they
+	// did (WatchCommits), and saw that one did since TakeCommitted.
+	watch, saw bool
+}
+
+// WatchCommits makes each call into SQLite that may commit (a step, a
+// reset, a finalize, an Exec) note whether it committed, until it is
+// turned off: a call after which the connection wrote pages to its files
+// and has no write transaction open. Every commit in WAL mode writes a
+// frame, also one with no page changed (it writes page 1), and the pager
+// counts each frame it writes for the connection that writes it
+// (SQLITE_DBSTATUS_CACHE_WRITE), so no commit of the connection goes
+// unseen. A write transaction that spilled pages and is still open is no
+// commit. One that spilled and then rolled back in the same call counts as
+// one: a wait too many, never one too few. Writes of the temporary or an
+// attached database count too. Off, each such call costs a test of a
+// field. It clears what was seen.
+func (c *Conn) WatchCommits(on bool) { c.watch, c.saw = on, false }
+
+// TakeCommitted says whether a call into SQLite committed on the
+// connection since WatchCommits or the last TakeCommitted, as WatchCommits
+// says, and clears it.
+func (c *Conn) TakeCommitted() bool {
+	saw := c.saw
+	c.saw = false
+	return saw
+}
+
+// pagesWritten is the count of pages the connection wrote to its files
+// (SQLITE_DBSTATUS_CACHE_WRITE), or -1 on a broken connection.
+func (c *Conn) pagesWritten() int64 {
+	if c.brokenErr() != nil {
+		return -1
+	}
+	a := c.args()
+	cur, hi := a.word(), a.word()
+	sqlite3_db_status64(a.top, c.db, 9, cur, hi, 0) // SQLITE_DBSTATUS_CACHE_WRITE
+	return *(*int64)(at(cur))
+}
+
+// noteCommit notes a call into SQLite that committed (WatchCommits), given
+// the pages written before it.
+func (c *Conn) noteCommit(before int64) {
+	if before < 0 || c.brokenErr() != nil {
+		return
+	}
+	if c.pagesWritten() != before && !c.InWrite() {
+		c.saw = true
+	}
 }
 
 // args builds the strings and out-parameters of one call on the shadow
@@ -391,6 +440,9 @@ func (c *Conn) Close() error {
 func (c *Conn) Exec(sql string) error {
 	if err := c.brokenErr(); err != nil {
 		return err
+	}
+	if c.watch {
+		defer c.noteCommit(c.pagesWritten())
 	}
 	if len(sql) > big {
 		p := stageAlloc(uintptr(len(sql) + 1))
@@ -1024,8 +1076,15 @@ func (s *Stmt) Finalize() error {
 		s.p = 0
 		return err
 	}
+	pw := int64(-1)
+	if s.c.watch {
+		pw = s.c.pagesWritten()
+	}
 	r := sqlite3_finalize(s.c.sp, s.p)
 	s.p = 0
+	if pw >= 0 {
+		s.c.noteCommit(pw)
+	}
 	return s.err(r)
 }
 
@@ -1035,8 +1094,15 @@ func (s *Stmt) Reset() error {
 		return err
 	}
 	lost := s.lost()
+	pw := int64(-1)
+	if s.c.watch {
+		pw = s.c.pagesWritten()
+	}
 	// A statement stopped before its end finishes its write here.
 	err := s.err(sqlite3_reset(s.c.sp, s.p))
+	if pw >= 0 {
+		s.c.noteCommit(pw)
+	}
 	if lost && err == nil {
 		err = ErrRolledBack
 	}
@@ -1093,9 +1159,16 @@ func (s *Stmt) Step() (bool, error) {
 	if s.writesMain {
 		s.c.st.writesMain = true
 	}
+	pw := int64(-1)
+	if s.c.watch {
+		pw = s.c.pagesWritten()
+	}
 	r := int32(sqlite3_step(s.c.sp, s.p))
 	if s.writesMain {
 		s.c.st.stepped()
+	}
+	if pw >= 0 {
+		s.c.noteCommit(pw)
 	}
 	if queues && *(*int32)(at(cw + wakesOffset)) != 0 {
 		s.kind |= wakes

@@ -227,7 +227,7 @@ func TestWALLimitReplicated(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	detach, err := attachOpen(context.Background(), path, nil, nil)
+	detach, err := attachOpen(context.Background(), path, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,6 +13,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/liustack/sqlite/internal/replhook"
 )
 
 // stopped holds the files whose writes stopped in this process
@@ -28,6 +30,9 @@ var stopped struct {
 type stoppedFile struct {
 	id  fileID
 	err error
+	// gate is the gate the file had (writeLock.gate), which says what
+	// became of a call refused, nil for none.
+	gate *replhook.Gate
 }
 
 // stopFile is replhook.Stop.
@@ -37,16 +42,23 @@ func stopFile(path string, err error) error {
 		return ferr
 	}
 	id := identify(path, file)
+	writeLocks.Lock()
+	defer writeLocks.Unlock()
+	l := findWriteLock(file)
+	var gate *replhook.Gate
+	if l != nil {
+		l.mu.Lock()
+		gate = l.gate
+		l.mu.Unlock()
+	}
 	stopped.Lock()
 	if i := slices.IndexFunc(stopped.files, func(s stoppedFile) bool { return s.id.same(id) }); i >= 0 {
 		err = stopped.files[i].err
 	} else {
-		stopped.files = append(stopped.files, stoppedFile{id, err})
+		stopped.files = append(stopped.files, stoppedFile{id, err, gate})
 	}
 	stopped.Unlock()
-	writeLocks.Lock()
-	defer writeLocks.Unlock()
-	if l := findWriteLock(file); l != nil {
+	if l != nil {
 		l.stop(err)
 	}
 	return nil
@@ -65,6 +77,12 @@ func stoppedErr(path string) error {
 // writes did not stop. It reads the file system only when a stopped file
 // is the same file by its identity, for its birth time.
 func stoppedOf(path string, file os.FileInfo) error {
+	_, err := stoppedWith(path, file)
+	return err
+}
+
+// stoppedWith is stoppedOf, and the gate the file had as it stopped.
+func stoppedWith(path string, file os.FileInfo) (*replhook.Gate, error) {
 	stopped.Lock()
 	var match []stoppedFile
 	for _, s := range stopped.files {
@@ -74,15 +92,15 @@ func stoppedOf(path string, file os.FileInfo) error {
 	}
 	stopped.Unlock()
 	if len(match) == 0 {
-		return nil
+		return nil, nil
 	}
 	id := identify(path, file)
 	for _, s := range match {
 		if s.id.same(id) {
-			return s.err
+			return s.gate, s.err
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // stop stops the writes to l with err: it sets the flag every take of the
