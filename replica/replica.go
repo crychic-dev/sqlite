@@ -134,9 +134,10 @@ type options struct {
 	stagingLimit   int64
 	onEvent        func(Event)
 	restoreIfEmpty bool
+	syncCommit     bool
 
 	checkpointFrames uint32              // set by tests: capture.Options.CheckpointFrames
-	manual           bool                // set by tests: nothing runs in the background, only Sync and Close upload
+	manual           bool                // set by tests: nothing runs in the background, only a sync and Close upload
 	onError          func(error)         // set by tests: gets each error of the background as it is reported
 	restoredHook     func()              // set by tests: runs once Start restored the replica beside the database
 	takeoverHook     func() error        // set by tests: runs once a process that waited took the lock, before it opens the staging, and its error fails the takeover
@@ -264,6 +265,8 @@ type replicator struct {
 	db     *sql.DB
 	// events gives OnEvent its events.
 	events *notifier
+	// gate makes the calls that commit wait, with SyncCommit, nil without.
+	gate *gate
 
 	// What start found and did.
 	com        *headcas.Committer
@@ -368,6 +371,8 @@ type node struct {
 	events *notifier
 	// outcome is what the Start of n did to the head, for its error.
 	outcome *headcas.Outcome
+	// gate is the gate of SyncCommit, nil without it.
+	gate *gate
 
 	stop   context.Context // done once db.Close starts
 	cancel context.CancelFunc
@@ -504,6 +509,11 @@ func startOutcome(ctx context.Context, db *sql.DB, store Store, opts []Option, n
 	if err := replhook.Stopped(name); err != nil {
 		return nil, fmt.Errorf("replica: %s: writes to it stopped in this process, and only a new process starts its replication again: %w", name, err)
 	}
+	if o.syncCommit {
+		if err := checkFull(ctx, db, name); err != nil {
+			return nil, err
+		}
+	}
 	file, err := os.Stat(name)
 	if err != nil {
 		return nil, err
@@ -530,6 +540,9 @@ func startOutcome(ctx context.Context, db *sql.DB, store Store, opts []Option, n
 		return nil, fmt.Errorf("replica: %s is replicated already, through another sql.DB: call replica.Start once for each database file", name)
 	}
 	n := &node{db: db, name: name, schema: schema, file: file, store: store, opt: o, outcome: out, waited: make(chan struct{}), setup: make(chan struct{})}
+	if o.syncCommit {
+		n.gate = newGate(name)
+	}
 	n.stop, n.cancel = context.WithCancel(context.Background())
 	if o.boundHook != nil {
 		o.boundHook()
@@ -548,6 +561,10 @@ func startOutcome(ctx context.Context, db *sql.DB, store Store, opts []Option, n
 	n.unbind = unbind
 	n.mu.Unlock()
 	if err := n.begin(ctx); err != nil {
+		if n.gate != nil {
+			// The calls that committed as Start ran wait no more.
+			n.gate.end(fmt.Errorf("%w: replica.Start failed: %w", ErrStopped, err))
+		}
 		unbind()
 		close(n.waited)
 		close(n.setup)
@@ -599,6 +616,13 @@ func (n *node) begin(ctx context.Context) error {
 		n.mu.Lock()
 		n.r = r
 		n.mu.Unlock()
+		if g := n.gate; g != nil {
+			// The calls that committed as Start ran wait from here.
+			g.r.Store(r)
+			go g.run(r.stop, r)
+		}
+	case errors.Is(err, capture.ErrStagedElsewhere) && n.opt.syncCommit:
+		return fmt.Errorf("%w: %s, and SyncCommit needs the process that replicates the database alone", ErrNotReplicator, n.name)
 	case errors.Is(err, capture.ErrStagedElsewhere):
 		if err := n.follow(ctx); err != nil {
 			return err
@@ -627,7 +651,7 @@ func errWrittenBefore(name string) error {
 func (n *node) newReplicator() *replicator {
 	r := &replicator{opt: n.opt, store: n.store, name: n.name, schema: n.schema, file: n.file, db: n.db, id: newID(), events: n.events,
 		done: make(chan struct{}), busy: make(chan struct{}, 1), confirmedL0s: map[uint64]confirmedL0{},
-		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{}),
+		sched: defaultSchedule(n.opt.retention), wake: make(chan struct{}, 1), maintDone: make(chan struct{}), gate: n.gate,
 		maint: maintenance{numbering: map[history.Key]int{}, times: map[uint64]int64{}}}
 	if n.opt.schedule != nil {
 		n.opt.schedule(&r.sched)
@@ -674,6 +698,7 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 			return r.plan(ctx, l)
 		},
 		OnMoved: r.movedAside,
+		Gate:    r.gateHook(),
 	})
 	if r.restored != nil {
 		r.restored.Remove()
@@ -773,6 +798,10 @@ func (n *node) follow(ctx context.Context) error {
 			if !sameReplica(st.URL, n.store.URL) {
 				unfollow()
 				return &OtherReplicaError{Path: n.name, PID: st.PID, HolderURL: st.URL, URL: n.store.URL}
+			}
+			if st.SyncCommit {
+				unfollow()
+				return fmt.Errorf("%w: %s, with SyncCommit, which needs it alone (pid %d)", ErrNotReplicator, n.name, st.PID)
 			}
 			n.unfollow = unfollow
 			return nil
@@ -951,22 +980,14 @@ func find(ctx context.Context, db *sql.DB) (*node, error) {
 	return nil, fmt.Errorf("replica: %s is not replicated: call replica.Start after opening the database", name)
 }
 
-// Sync stages what db committed up to now and uploads it. Once it returns
-// nil, every commit made before the call is in the replica: the object
-// that holds it went up, and a read of the head after it found the head
-// still this machine's, so no restore of the replica ever gives a
-// state without them. Use it before answering a request whose write must
-// not be lost with the machine.
-//
-// With synchronous=NORMAL, a failed sync of the WAL while Sync runs that
-// cut commits from the database fails it with a *CutError: the latest
-// state of the replica no longer holds them. Commits a cut took before
-// the call are told by EventFullCopy and Status.Err.
-//
-// Sync runs in the process that replicates the database. In a process that
-// follows another of the machine, it fails at once with ErrNotReplicator.
-// Once replication stopped, it fails with ErrStopped.
-func Sync(ctx context.Context, db *sql.DB) (p Point, err error) {
+// syncDB stages what db committed up to now and uploads it, for the tests.
+// Once it returns nil, every commit made before the call is in the
+// replica: the object that holds it went up, and a read of the head after
+// it found the head still this machine's. A failed sync of the WAL while
+// it runs that cut commits from the database fails it with a *CutError.
+// In a process that follows another of the machine, it fails at once with
+// ErrNotReplicator, and once replication stopped with ErrStopped.
+func syncDB(ctx context.Context, db *sql.DB) (p Point, err error) {
 	since := capture.CutSeq()
 	n, err := find(ctx, db)
 	if err != nil {
@@ -975,7 +996,7 @@ func Sync(ctx context.Context, db *sql.DB) (p Point, err error) {
 	return n.sync(ctx, since)
 }
 
-// sync is Sync for n, which began after the cut numbered since.
+// sync is syncDB for n, which began after the cut numbered since.
 func (n *node) sync(ctx context.Context, since uint64) (Point, error) {
 	r := n.holder()
 	if r == nil {
@@ -1063,7 +1084,7 @@ func (r *replicator) stateWritten(err error) {
 }
 
 func (r *replicator) writeStateHeld() error {
-	s := stateFile{PID: os.Getpid(), ID: r.id, Phase: r.phase, URL: r.store.URL}
+	s := stateFile{PID: os.Getpid(), ID: r.id, Phase: r.phase, URL: r.store.URL, SyncCommit: r.opt.syncCommit}
 	var st State
 	if r.c != nil {
 		st = r.Status()
@@ -1202,6 +1223,14 @@ func (r *replicator) setStatus(f func(*State)) {
 }
 
 // Status is where replication is now.
+// gateHook is the gate of r for the driver, nil without SyncCommit.
+func (r *replicator) gateHook() *replhook.Gate {
+	if r.gate == nil {
+		return nil
+	}
+	return &r.gate.hook
+}
+
 func (r *replicator) Status() State {
 	r.mu.Lock()
 	s := r.status
@@ -1304,16 +1333,26 @@ func (r *replicator) close() error {
 }
 
 func (r *replicator) closeNow() error {
+	if r.gate != nil {
+		// Writes that come now would not be replicated.
+		r.gate.startClose()
+	}
 	r.cancel()
 	<-r.done
 	<-r.maintDone
 	ctx, cancel := context.WithTimeout(context.Background(), closeTime)
 	defer cancel()
-	// As a Sync: staging stopped at StagingLimit goes on only once what is
+	// As a sync: staging stopped at StagingLimit goes on only once what is
 	// staged is uploaded, and the capturer stages nothing as it closes
 	// then. The errors that matter come again below: the one of the
 	// capturer, when staging is still stopped, and the one of the upload.
-	r.sync(ctx, noCutCheck)
+	// The calls of SyncCommit that wait as it begins count once it went
+	// through. The others get errClosed.
+	if r.gate != nil {
+		r.gate.closeRound(func() error { return r.sync(ctx, noCutCheck) })
+	} else {
+		r.sync(ctx, noCutCheck)
+	}
 	err := fromCapture(r.c.CloseBy(ctx))
 	if r.opt.closeHook != nil {
 		r.opt.closeHook()

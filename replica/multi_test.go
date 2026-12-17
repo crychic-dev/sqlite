@@ -138,7 +138,7 @@ type procStatus struct {
 //	start-kill-first URL Start of a new replica that kills the proc once its head is made, before its first file is in the staging folder
 //	exec SQL            Exec
 //	query SQL           the one value a query gives
-//	sync MS             Sync, with a timeout: "ok TXID"
+//	sync MS             the sync of the tests (syncDB), with a timeout: "ok TXID"
 //	status              Status, as JSON of procStatus
 //	probe MS            opens a connection again and again for MS milliseconds
 //	remove-hang NAME    RemoveLocal with the store down, hangs as it moves the WAL: "ok moving"
@@ -190,7 +190,7 @@ func procHelper() int {
 			ms, _ := strconv.Atoi(arg)
 			sctx, cancel := context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
 			var p Point
-			p, err = Sync(sctx, db)
+			p, err = syncDB(sctx, db)
 			cancel()
 			out = fmt.Sprint(p.TXID)
 		case "status":
@@ -365,7 +365,7 @@ func TestStartNonHolderNoNetwork(t *testing.T) {
 	b.must("exec INSERT INTO b VALUES (1), (2)")
 	b.must("close")
 	b.exit()
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if n := count(t, cfg, "b"); n != 2 {
@@ -408,7 +408,7 @@ func TestNonHolderStatus(t *testing.T) {
 	db := openApp(t, name)
 	startOn(t, db, cfg)
 	run(t, db, "CREATE TABLE t(x)")
-	p, err := Sync(context.Background(), db)
+	p, err := syncDB(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,29 +424,6 @@ func TestNonHolderStatus(t *testing.T) {
 	}
 	if mine, err := Status(db); err != nil || mine.Replicator != os.Getpid() {
 		t.Fatalf("Status of the holder: %+v %v", mine, err)
-	}
-}
-
-// Sync in a process that does not hold the lock fails at once with
-// ErrNotReplicator, which says to call it where the database is
-// replicated, and makes no request.
-func TestNonHolderSync(t *testing.T) {
-	cfg := multiConfig(t)
-	name := filepath.Join(t.TempDir(), "app.db")
-	db := openApp(t, name)
-	startOn(t, db, cfg)
-	run(t, db, "CREATE TABLE t(x)")
-	b := startProc(t, cfg)
-	b.must("open " + name)
-	b.must("start " + cfg.URL)
-	b.must("exec CREATE TABLE b(x)")
-	start := time.Now()
-	_, err := b.do("sync 10000")
-	if err == nil || !strings.Contains(err.Error(), ErrNotReplicator.Error()) {
-		t.Fatalf("Sync in the process that follows: %v", err)
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("Sync waited %v", d)
 	}
 }
 
@@ -475,7 +452,7 @@ func TestTakeoverAfterClose(t *testing.T) {
 	r := holderOf(t, db, 5*time.Second)
 	run(t, db, "INSERT INTO b VALUES (2)")
 	got.wait(t, EventTookOver)
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if n := r.c.FullCopies(); n != 0 {
@@ -508,7 +485,7 @@ func TestTakeoverAfterKill(t *testing.T) {
 	a.kill()
 	holderOf(t, db, 5*time.Second)
 	run(t, db, "INSERT INTO b VALUES (2)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if a, b := count(t, cfg, "a"), count(t, cfg, "b"); a != 2 || b != 2 {
@@ -550,7 +527,7 @@ func TestTakeoverStoreDown(t *testing.T) {
 	}
 	cnt.down.Store(0)
 	holderOf(t, db, 30*time.Second)
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if n := count(t, cfg, "b"); n != 1 {
@@ -587,7 +564,7 @@ func TestTakeoverDiverged(t *testing.T) {
 	odb := openApp(t, other)
 	startOn(t, odb, cfg)
 	run(t, odb, "CREATE TABLE theirs(x)")
-	p, err := Sync(context.Background(), odb)
+	p, err := syncDB(context.Background(), odb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -752,7 +729,7 @@ func TestUnstartedProcessFollows(t *testing.T) {
 		t.Fatalf("the process that does not replicate checkpointed: %v", err)
 	}
 	c.must("close")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if n := r.c.FullCopies(); n != 0 {
@@ -810,7 +787,7 @@ func TestHolderSyncAfterMergedWrite(t *testing.T) {
 				errs <- err
 				return
 			}
-			p, err := Sync(context.Background(), db)
+			p, err := syncDB(context.Background(), db)
 			txids[i] = p.TXID
 			errs <- err
 		}()
@@ -943,7 +920,7 @@ func TestTakeoverEmptyStaging(t *testing.T) {
 	a.exit()
 	holderOf(t, db, 5*time.Second)
 	run(t, db, "INSERT INTO t VALUES (2)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatalf("Sync after taking over: %v", err)
 	}
 	if n := count(t, cfg, "t"); n != 2 {
@@ -966,7 +943,7 @@ func TestStateWrittenAgain(t *testing.T) {
 	r := startOn(t, db, cfg, OnEvent(got.add))
 	tmp := blockStateFile(t, r)
 	run(t, db, "INSERT INTO t VALUES (1)")
-	p, err := Sync(context.Background(), db)
+	p, err := syncDB(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1067,7 +1044,7 @@ func TestTakeoverStagesAsItChecks(t *testing.T) {
 	a.must("close")
 	a.exit()
 	holderOf(t, db, 5*time.Second)
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatalf("Sync after taking over: %v", err)
 	}
 	if !hooked.Load() {
@@ -1144,7 +1121,7 @@ func TestFollowerClosesLast(t *testing.T) {
 	b.exit()
 	db = openApp(t, name)
 	startOn(t, db, cfg)
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := Status(db); s.FullCopies != 0 {

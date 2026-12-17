@@ -107,7 +107,7 @@ func TestRemoveLocalReplicaDamaged(t *testing.T) {
 	db := openApp(t, name)
 	startOn(t, db, cfg)
 	run(t, db, "INSERT INTO t VALUES (2)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {

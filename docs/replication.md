@@ -4,7 +4,8 @@ read_when:
   - Setting up replication of a database, or restoring one
   - Asked what the replicator guarantees, or what happens while the store is down
   - Asked what a lost machine means for the data, or what replication costs on R2 or S3
-  - Start or a write failed with ErrOtherWriter, ErrNeedsRestore, ErrTakenOver, ErrHeadMissing, ErrBroken or ErrStopped
+  - Start or a write failed with ErrOtherWriter, ErrNeedsRestore, ErrTakenOver, ErrHeadMissing, ErrBroken, ErrStopped, ErrOutcomeUnknown or ErrNotCommitted
+  - A write must be in the store before the program answers (SyncCommit)
   - Looking at the data before a bad deploy, rolling the database back, replacing the local database, or moving a replicated database to another machine
   - Changing the user-facing behavior of replica
 audience: users
@@ -21,8 +22,8 @@ The `replica` package keeps a copy of a database in S3-compatible storage (AWS S
 It is for a backup that never breaks. What it promises:
 
 - A restore gives back a state the database really had, from one history, never a mix of two.
-- A `Sync` that returned without an error means the data is in that history, in the store.
-- A lost machine loses only the writes no `Sync` waited for: about the last second.
+- With `SyncCommit()`, a write that returned without an error is in that history, in the store.
+- A lost machine loses only about the last second of writes, and none that returned without an error under `SyncCommit()`.
 
 It is not for failing over by itself or keeping a database up across machines. When a machine is lost, a person starts the program on another one and it restores the backup. The replicator never trades the backup's correctness for running without a pause or without a person. If a program must keep every write through the loss of a machine, with no manual step, it needs a distributed database, not a backup.
 
@@ -96,6 +97,9 @@ A database written every second of every day, with an R2 account (or an S3 bucke
 | | Requests a month | R2 | S3 |
 | --- | --- | --- | --- |
 | Default: a copy each second | about 2.7 million writes and 2.6 million reads | about $9 | about $14.50 |
+| `SyncCommit()`: each commit waits for the store | about 13 million writes and 13 million reads | about $60 | about $70 |
+
+The `SyncCommit()` row is for commits that never stop, on a server whose round trip to the store takes 0.1 seconds. Commits made while an upload is under way share the next upload, so a server further from the store makes fewer uploads and pays less. At 0.05 seconds it pays about $123 on R2 and $140 on S3. This row is worked out from the requests each upload makes, not measured yet.
 
 Storage comes on top. R2 keeps 10 GB free, S3 bills about $0.023 per GB a month, and a database of 1 GB keeps about 2 to 3 GB in the bucket.
 
@@ -105,8 +109,7 @@ The table above is the usual most for small writes, not a hard limit. These cost
 
 - A WAL that grows by more than about 16 MB between two uploads: each 16 MB is an upload of its own.
 - A change of more than 64 MiB: it goes up in parts, four requests or more.
-- Calls of `replica.Sync`: each one that finds new commits uploads them at once, an upload of its own.
-- Merges that cannot use the files still on the disk, after a restart for example: they download each upload once more, a read for each upload. With the default that is up to about 5.2 million reads a month in all, still free on R2 and about $1 more on S3.
+- Merges that cannot use the files still on the disk, after a restart for example: they download each upload once more, a read for each upload. With the default that is up to about 5.2 million reads a month in all, still free on R2 and about $1 more on S3. With `SyncCommit()` at 0.1 seconds it is about 26 million reads, about $4.30 more on R2 and $5.20 more on S3.
 - Other databases or other use of R2 in the same account: the free requests of R2 are for the account, not for one bucket.
 - Each `Start`: a few requests more, to check the store and read the replica.
 
@@ -127,14 +130,17 @@ R2 bills $4.50 for each million writes, or part of one, after the first million 
 | Every second, 8 hours a working day | about 660,000 | $0 | about $3.60 |
 | In 5 seconds of each minute, all month | about 310,000 | $0 | about $1.60 |
 
+With `SyncCommit()`, count uploads in place of seconds: each commit is an upload of its own, except that the commits made during one upload share the next. A database written a few times a minute pays about the same as with the default.
+
 ### Choosing
 
-| | Writes a lost machine takes with it | Cost if written every second |
-| --- | --- | --- |
-| Default | about the last second | about $9 on R2, $14.50 on S3 |
-| `SyncInterval(10 * time.Second)` | about the last 10 seconds | $0 on R2, about $1.90 on S3 |
+| | Writes a lost machine takes with it | A commit waits for | Cost if written every second |
+| --- | --- | --- | --- |
+| Default | about the last second | the local disk | about $9 on R2, $14.50 on S3 |
+| `SyncInterval(10 * time.Second)` | about the last 10 seconds | the local disk | $0 on R2, about $1.90 on S3 |
+| `SyncCommit()` | none of the commits that returned | the local disk, then usually two to four requests to the store one after another, about 0.2 to 1 second | about $60 on R2, $70 on S3 |
 
-To have a write in the store before you answer the request, call `replica.Sync` ([below](#how-far-behind-the-copy-is)): each call is an upload of its own.
+The wait of `SyncCommit()` is worked out from the requests it makes, like its cost, and not measured yet ([waiting until a write is in the store](#waiting-until-a-write-is-in-the-store)).
 
 Every row restores the same way, and `db.Close` uploads the last writes in each. The numbers are counts of the requests each upload makes, at the prices of December 2026.
 
@@ -194,7 +200,7 @@ Change data through the program itself, so that this never comes up. Until a per
 
 ## What changes for your program
 
-- **Writes never wait for S3.** Commits are copied into a staging folder beside the database (`app.db-replica/`) and uploaded in the background. A slow or down store never slows a write or makes it fail.
+- **Writes never wait for S3**, unless you start with `SyncCommit()` ([below](#waiting-until-a-write-is-in-the-store)). Commits are copied into a staging folder beside the database (`app.db-replica/`) and uploaded in the background. A slow or down store never slows a write or makes it fail.
 - **The database stays in WAL mode, and the replicator runs the checkpoints.** While replication runs, `PRAGMA wal_checkpoint`, setting `wal_autocheckpoint`, any `journal_mode` other than WAL and `locking_mode=EXCLUSIVE` return an error, also on connections that were open before `Start` and in statements prepared before it. The replicator checkpoints every time the WAL grows by 4000 frames (about 16 MB with 4 KiB pages). Once the WAL passes `_wal_limit` (64 MiB by default), the checkpoint waits up to 100 ms for readers so the WAL can start over, just as the driver does without replication ([architecture.md](architecture.md#a-limit-on-the-length-of-the-wal)). Frames still held by a read transaction stay, so a read that never ends lets the WAL grow. The replicator keeps a read transaction of its own open from one read of the WAL to the next, so that no frame leaves the WAL before it is staged. When it waits for readers past `_wal_limit`, it trades that read for one that reads only the database file, once every frame is copied there, and it keeps none while staging is stopped, so it does not keep the WAL from starting over. Full copies read the whole database like any other reader, so the WAL grows by whatever is written while they run.
 - **A checkpoint of another program cannot drop changes.** Writes of another process (such as the sqlite3 shell or another program) are staged and uploaded with the others. Because of the read the replicator keeps, its checkpoints copy only what the replicator has staged, and the WAL starts over only when everything in it was staged. So `PRAGMA wal_checkpoint(TRUNCATE)` or `(RESTART)` there usually reports busy. It succeeds only right after the replicator copied the whole WAL into the database file and before anything new was written, and then nothing is lost: every change in the WAL was already staged. If the replicator still finds that the WAL went on in a way it did not see, it stages a full copy of the database and reports it (`EventFullCopy`). Nothing is lost, but the whole file must be uploaded. Do not let other programs checkpoint a replicated database all the same: in one rare order of events, a checkpoint of another process could have a state staged that never existed.
 - **A failed sync of the WAL or the database costs a full copy.** Either one stops the WAL on linux and darwin ([architecture.md](architecture.md#when-a-sync-of-the-wal-or-the-database-fails)). When the sync of the WAL failed with `synchronous=NORMAL`, the driver cuts from the WAL the commits since its last good sync, as a power loss would: `synchronous=NORMAL` allows losing the last commits, and `FULL` does not, since each commit is synced before it returns. The database as it is stays the truth: once the WAL works again, the replicator stages a full copy of it after what it staged, and writes and replication go on. When the cut took commits, `OnEvent` gets `EventFullCopy` with a `*replica.CutError`, and `Status.Err` holds it until the next upload. Its `Staged` says whether the cut took commits already staged: the replica holds them, and they restore by their TXIDs (`From` to `To`) while `Retention` keeps them. Its `Unstaged` says whether it took commits not staged yet, which no replica holds. Each is `replica.MaybeLost` when the driver cannot tell what the cut took. `Replica` and `Generation` say which replica and which numbering the TXIDs are of: `Generation` counts within one run of the process: it is 0 when the process starts and goes up by one each time a damaged staged file makes the driver give its TXID and those after it out again (below), so two reports of two runs can have the same `Generation` for TXIDs that name different states. On windows the driver keeps SQLite's own behavior and does not stop the WAL.
@@ -210,17 +216,35 @@ Change data through the program itself, so that this never comes up. Until a per
 
 When the store is up and nothing is backlogged, the copy is usually `SyncInterval` plus one round of uploads behind the last commit. A round uploads each file staged since the last one to a key of its own, and reads the head after each: a file is in the replica once that read finds the head still this machine's. The head itself is written about once a minute, with the merges, and takes in what went up since.
 
-If a write must reach the store before you go on, call `replica.Sync`: once it returns without an error, everything committed before the call is in the replica's history. The `Point` it returns names that state:
+`replica.Status(db).Latest` is the newest state in the replica, a `Point`. A `Point` has a `TXID` and a `Time`. A TXID numbers replica files: each copy into staging gets one TXID and holds every commit since the previous copy. Restore points fall at file boundaries, not individual commits. `replica.AtTXID(p.TXID)` restores the exact state of a `Point` for 30 minutes at least. After that the replica keeps only the end of each minute, and later of each hour, and `AtTXID` of a state in between fails, naming the nearest one before it that restores ([what the store holds](#what-the-store-holds)). Every later state holds its commits all the same.
+
+## Waiting until a write is in the store
+
+To have each write in the store before you answer the request, start replication with `replica.SyncCommit()`:
 
 ```go
-p, err := replica.Sync(ctx, db)
+err := replica.Start(ctx, db, replica.Store{URL: url}, replica.SyncCommit())
 ```
 
-A `Point` has a `TXID` and a `Time`. A TXID numbers replica files: each copy into staging gets one TXID and holds every commit since the previous copy. Restore points fall at file boundaries, not individual commits. `replica.AtTXID(p.TXID)` restores the exact state of a `Point` for 30 minutes at least. After that the replica keeps only the end of each minute, and later of each hour, and `AtTXID` of a state in between fails, naming the nearest one before it that restores ([what the store holds](#what-the-store-holds)). Every later state holds the commits of the `Sync` all the same.
+Then every call that commits (`Exec`, `tx.Commit`, a `Query` that writes) waits, before it returns, until its commit is in the replica. What a call returns:
 
-With `synchronous=NORMAL`, a failed sync of the WAL can cut commits from the database. When that happens while a `Sync` runs and the cut took commits, the `Sync` fails with a `*replica.CutError` that names them: the latest state of the replica no longer holds them, only their TXIDs do. Commits a cut took before the call are told by `EventFullCopy` and `Status`, and do not fail it.
+- **nil**: what the call committed, and every commit made before it began to wait, is in the replica. A restore after this machine is lost holds it.
+- **The error of a statement**, such as a constraint that failed, as it is, after the same wait and with the same promise for what committed before it.
+- **An error that satisfies `errors.Is(err, replica.ErrNotCommitted)`**: the call was refused before it ran anything, and wrote nothing. Retry it. Writes are refused so once the oldest call waiting has waited 10 seconds, or staging stopped at `StagingLimit` (`replica.ErrBackupUnavailable`), and once replication stopped or ended (`replica.ErrStopped`).
+- **Any other error satisfies `errors.Is(err, replica.ErrOutcomeUnknown)`**, a `*replica.OutcomeUnknownError`: the call may have committed, in whole or in part, and may not be in the store yet. Its context ended while it waited, another machine took the replica over, replication ended, or SQLite could not tell whether a commit went through (an I/O error as it committed). No error satisfies both.
 
-A `Sync` that fails says only that the commits are not known to be in the replica. When the store took a staged file and its answer was lost, or the read of the head after it failed, they may be there all the same: look with `replica.RestoreFile` before you write them again by hand.
+Do not retry a call whose outcome is not known blindly: it may write twice. Retry a write that can run twice, such as `INSERT ... ON CONFLICT DO NOTHING`: once the retry returns nil, the first try is in the store too, if it committed. Or call `Wait` on the error, which returns true once what the call committed is in the store, and false once this machine was taken over or replication ended. Do not look with a read: a read may see a commit that is not in the store yet. The error keeps the error of SQLite, for `errors.Is` and `errors.As`. `Committed` is true when the driver can show that some of the call committed on this disk, some, not all, and false tells nothing. When a staging covered the call before its wait ended, `TXID` is the last state it may have committed into: the call is in the replica once `Status(db).Latest.TXID` reaches it. `TXID` is 0 when no staging covered the call: use `Wait`. After a takeover, `Fork` is the fork point, and `Lo` and `Hi` bound the TXIDs of the call's commits: above `Lo`, up to `Hi`. When the fork point is not a lower bound, the call is in the replica if the fork point is at `Hi` or after, and not if it is at `Lo` or before. Otherwise restore the fork point and look ([taken over](#taken-over)).
+
+What it changes:
+
+- A commit waits for the local disk, then usually two to four requests to the store one after another: about 0.2 to 1 second on a server close to the store, worked out from the requests and not measured yet. It waits after the write lock is let go: other writes commit meanwhile, and the commits made during one upload share the next one. It waits longer when the WAL grows by more than about 16 MB between two uploads, when uploads are behind, and for a change of more than 64 MiB.
+- Each call that waits holds a connection of the pool until it returns.
+- A write with rows (`INSERT ... RETURNING`) reads all its rows into memory before it waits.
+- Reads never wait, and may see commits whose calls still wait.
+- It needs `synchronous=FULL`, the default of the driver: `Start` fails below it, and so does a write on a connection set below it later.
+- It needs the one process of the machine that replicates the database: `Start` with it fails with `replica.ErrNotReplicator` while another process replicates the database, and `Start` in another process fails the same way while this one does ([several processes](#several-processes-on-one-machine)).
+- Once `db.Close` ended replication, the connections of the file still open in this process refuse writes.
+- Each commit is an upload of its own, except that the commits made during one upload share the next ([what it costs](#what-it-costs)).
 
 ## Health
 
@@ -235,7 +259,7 @@ if err != nil || s.Err != nil || s.Lag > time.Minute {
 
 `s.Err` is nil when nothing keeps the replica behind. It is the error of the last upload, an error matching `replica.ErrStagingFull` while staging is stopped, a `*replica.StoppedError` once replication stopped for good (`Phase` is then `replica.PhaseStopped`, and the error also matches why: `replica.ErrTakenOver`, `replica.ErrHeadMissing`), or the error of the last copy into the staging folder that failed, such as a folder that cannot be written, until one goes through. `sqlite.Stats()` reports the same numbers in `Replica`, for a status page with everything ([stats.md](stats.md)).
 
-The package prints nothing and logs nothing. What replication does on its own goes to `replica.OnEvent`, if you give it, as it happens: a restore (`EventRestored`), a full copy and why (`EventFullCopy`), a failed upload (`EventUploadFailed`, the first and then at most one a minute) and the uploads that go through again (`EventUploadsResumed`), staging stopped (`EventStagingFull`), another machine that took the replica over (`EventTakenOver`), replication stopped for another reason (`EventStopped`), a new replica made at an empty path by a machine that wrote another one (`EventNewReplica`), a takeover from another process of this machine (`EventTookOver`), such a takeover that failed (`EventTakeoverFailed`, the first and then at most one a minute), and staged files moved aside, with the folder and why for each (`EventMovedAside`). `OnEvent` runs in a goroutine of its own, one event at a time, with no lock of the replication held, so it may call `Sync` or `Status`. While it has not returned, only the latest event of each kind waits for it, but every `EventRestored`, `EventFullCopy`, `EventNewReplica` and `EventMovedAside` waits, since each tells what happened once, and `db.Close` returns once it got those that wait. An `Event` logs as a group with `log/slog`, so a program that wants a log line writes one line:
+The package prints nothing and logs nothing. What replication does on its own goes to `replica.OnEvent`, if you give it, as it happens: a restore (`EventRestored`), a full copy and why (`EventFullCopy`), a failed upload (`EventUploadFailed`, the first and then at most one a minute) and the uploads that go through again (`EventUploadsResumed`), staging stopped (`EventStagingFull`), another machine that took the replica over (`EventTakenOver`), replication stopped for another reason (`EventStopped`), a new replica made at an empty path by a machine that wrote another one (`EventNewReplica`), a takeover from another process of this machine (`EventTookOver`), such a takeover that failed (`EventTakeoverFailed`, the first and then at most one a minute), and staged files moved aside, with the folder and why for each (`EventMovedAside`). `OnEvent` runs in a goroutine of its own, one event at a time, with no lock of the replication held, so it may call `Status`. While it has not returned, only the latest event of each kind waits for it, but every `EventRestored`, `EventFullCopy`, `EventNewReplica` and `EventMovedAside` waits, since each tells what happened once, and `db.Close` returns once it got those that wait. An `Event` logs as a group with `log/slog`, so a program that wants a log line writes one line:
 
 ```go
 replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
@@ -243,7 +267,7 @@ replica.Start(ctx, db, store, replica.OnEvent(func(e replica.Event) {
 }))
 ```
 
-The function runs on a goroutine of the replicator, or in `Start` and `db.Close`: it should return soon, and must not call `db.Close` or wait for a write. The errors `Start`, `Sync`, writes and `db.Close` return carry their facts in fields, for `errors.As`: `*replica.OtherWriterError`, `*replica.TakenOverError`, `*replica.HeadMissingError`, `*replica.StoppedError`, `*replica.OtherReplicaError` and `*replica.CloseError`.
+The function runs on a goroutine of the replicator, or in `Start` and `db.Close`: it should return soon, and must not call `db.Close` or wait for a write. The errors `Start`, writes and `db.Close` return carry their facts in fields, for `errors.As`: `*replica.OtherWriterError`, `*replica.TakenOverError`, `*replica.HeadMissingError`, `*replica.StoppedError`, `*replica.OtherReplicaError`, `*replica.OutcomeUnknownError` and `*replica.CloseError`.
 
 ## Shutting down
 
@@ -254,7 +278,7 @@ srv.Shutdown(ctx) // stop taking requests first
 db.Close()        // replication ends with it, uploading what is left
 ```
 
-What could not be uploaded in time stays staged, and the error of `db.Close` says how many bytes. The next `Start` uploads them first. If staging was stopped at `StagingLimit`, `db.Close` uploads the staged files first, then stages a full copy covering later commits and uploads it within the same 10 seconds. If the store is still down, the error matches `replica.ErrStagingFull`, and the next `Start` stages and uploads that full copy. Connections still in use when `db.Close` runs keep working, but what they commit after it is outside replication. When one of them held a write transaction as `db.Close` ran, the next process that calls `Start` uploads a full copy that holds those commits. Otherwise, once SQLite moved them into the database file, as it does when the last connection closes, the next `Start` uploads a full copy too. Finish with every connection before `db.Close`.
+What could not be uploaded in time stays staged, and the error of `db.Close` says how many bytes. The next `Start` uploads them first. If staging was stopped at `StagingLimit`, `db.Close` uploads the staged files first, then stages a full copy covering later commits and uploads it within the same 10 seconds. If the store is still down, the error matches `replica.ErrStagingFull`, and the next `Start` stages and uploads that full copy. Connections still in use when `db.Close` runs keep working, but what they commit after it is outside replication. When one of them held a write transaction as `db.Close` ran, the next process that calls `Start` uploads a full copy that holds those commits. Otherwise, once SQLite moved them into the database file, as it does when the last connection closes, the next `Start` uploads a full copy too. Finish with every connection before `db.Close`. With `SyncCommit()`, those connections refuse writes once `db.Close` ran, and a call that committed as it ran gets nil only when its last upload took the commit, `ErrOutcomeUnknown` otherwise.
 
 Closing another `*sql.DB` of the same file does not end replication: only the one `Start` was given does.
 
@@ -277,11 +301,13 @@ For comparison, managed Postgres in its default setup:
 - **Supabase** backs up once a day unless you pay for point-in-time recovery, whose worst case is 2 minutes ([Supabase](https://supabase.com/docs/guides/platform/backups)).
 - **A synchronous standby** (RDS Multi-AZ) requires a second instance and slows commits, and still loses commits when replication falls back to asynchronous or a wait is cut short ([MySQL](https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html), [PostgreSQL](https://postgresql.org/message-id/FDE157D7-3F35-450D-B927-7EC2F82DB1D6%40amazon.com)).
 
-When a write must not be lost even then, call `replica.Sync` before you answer the request: once it returns without an error, the write is in the store.
+When a write must not be lost even then, start replication with `replica.SyncCommit()` ([above](#waiting-until-a-write-is-in-the-store)): a write that returned without an error is in the store.
 
 ## While the store is down
 
 Writes go on as usual and changes pile up in the staging folder. Any request that fails with a temporary error (no response, 5xx or 429) is tried again up to twice within a second or two, so an occasional dropped connection or brief 503 does not fail the job. A write of the head is not tried again this way: the replicator reads the head to learn whether it went through, and writes the next version in a later round. Only the write that makes a new replica is sent again as it was, and the store takes it once at most. After that, the job tries again with longer waits after each failure, up to a minute apart. `OnEvent` gets `EventUploadFailed` at the first failure and at most once a minute after, and `EventUploadsResumed` once uploads go through again.
+
+With `SyncCommit()`, the calls that committed wait meanwhile, each until its context ends, and once the oldest has waited 10 seconds, new writes are refused before they run, with an error that satisfies `replica.ErrNotCommitted` and `replica.ErrBackupUnavailable`. Writes go again once the store takes the commits.
 
 A store also refuses every request when the clock of the machine is far from its own: the uploads fail the same way, and `Status.Err` says why. Keep the clock of the machine set by NTP.
 
@@ -297,7 +323,7 @@ The database only goes forward: no earlier state ever becomes the replica's stat
 p, err := replica.RestoreFile(ctx, "before.db", store, replica.At(t))
 ```
 
-`replica.At(t)` picks the last state staged at or before `t`, and `replica.AtTXID(p.TXID)` the state of a `Point`, such as one `Sync` returned, while the replica keeps it ([what the store holds](#what-the-store-holds)). Read the copy with any SQLite tool, and write what you want back to the database as new writes, through the program. `Start` on the copy fails with `ErrOtherWriter`.
+`replica.At(t)` picks the last state staged at or before `t`, and `replica.AtTXID(p.TXID)` the state of a `Point`, such as `Status(db).Latest`, while the replica keeps it ([what the store holds](#what-the-store-holds)). Read the copy with any SQLite tool, and write what you want back to the database as new writes, through the program. `Start` on the copy fails with `ErrOtherWriter`.
 
 To make an earlier state the database again (a roll back), on the machine that writes the replica: stop the program, move the database with its `-wal` and `-shm` aside, run `replica.Restore(ctx, "app.db", store, replica.AtTXID(n))`, and start the program. `Start` uploads the restored state as the newest state of the replica, after every state it holds, which stay restorable by their TXIDs.
 
@@ -309,7 +335,7 @@ If the old program still runs when the new one takes over, the old one stops wri
 
 ## Taken over
 
-When another machine took the replica over, this one learns it at its next upload: replication stops with `replica.ErrTakenOver`, `OnEvent` gets `EventTakenOver`, and from then on each write to the database in this process fails with `replica.ErrStopped`, also `Sync`. Reads go on. The `*replica.TakenOverError` says which machine writes the replica now, and the fork point: the replica holds this machine's states up to that TXID, and what it wrote after is only on its disk. `Status` gives the fork point too (`Fork`).
+When another machine took the replica over, this one learns it at its next upload: replication stops with `replica.ErrTakenOver`, `OnEvent` gets `EventTakenOver`, and from then on each write to the database in this process fails with `replica.ErrStopped`. Reads go on. With `SyncCommit()`, the calls that waited get `ErrOutcomeUnknown`, with the fork point in `Fork`, and the writes after satisfy `ErrNotCommitted` too. The `*replica.TakenOverError` says which machine writes the replica now, and the fork point: the replica holds this machine's states up to that TXID, and what it wrote after is only on its disk. `Status` gives the fork point too (`Fork`).
 
 A fork point can be a lower bound (`ForkPoint.LowerBound`). A running machine gets one when it learns of the takeover before the other machine finished starting, or when the other machine took in a file this one uploaded and had not counted yet. So does a clone of a machine with its memory, which wrote under the same epoch, and a machine that stopped after it was taken over, whose disk keeps the last TXID it had uploaded when it last wrote the head (the head is written about once a minute). The replica may hold some writes after it. When such a lower bound is older than the oldest snapshot the replica keeps (`ForkPoint.BeforeOldest`), the fork may be before that snapshot or after it, which cannot be told: the error names both.
 
@@ -407,7 +433,7 @@ Call `Start` in every process that opens the database, right after opening it: t
 
 - **The process that gets the lock** does what this page says: it checks the replica, restores it into a new database with `RestoreIfEmpty()`, and uploads. It writes how it stands into `app.db-replica/state` for the other processes. While it starts it also holds `app.db-replica/start`, and once it is ready it holds `app.db-replica/ready` until it lets the lock go, so that the others never take a state file left by an earlier process for its own, also when a process that starts fails or is killed.
 - **A process that does not get it** makes no request to the store and reads no credentials, in `Start`, as it writes and in `db.Close`. `Start` checks that the process that holds the lock replicates to the same bucket and path (else it fails with `replica.ErrOtherReplica`, naming that process and both URLs), waits until that process is ready (with `RestoreIfEmpty()` on a new machine, until it restored the replica), and returns. Its connections then run no checkpoint and refuse the PRAGMAs that would, so its writes stay in the WAL and the other process uploads them with its own. It takes the lock in the background within a second of it being free, and from then on it uploads, going on from the staging folder: no full copy. Its takeover is a `Start` of this machine: it reads the head and writes it. When another machine wrote the replica meanwhile, it uploads nothing, and `Status.Err` and `OnEvent` (`EventTakeoverFailed`) say why. When the store cannot be reached, it tries again later. `Start` checks there what it can without a request, such as an `http://` endpoint on another host without `AllowHTTP`, so that such a setting fails at once, not at the takeover.
-- **`Status` there** reads only the state file: it gives the other process's numbers, `Phase` is `replica.PhaseFollowing` and `Replicator` is its pid. `Sync` there fails at once with `replica.ErrNotReplicator`: call it in the process that replicates, the one `Replicator` names.
+- **`Status` there** reads only the state file: it gives the other process's numbers, `Phase` is `replica.PhaseFollowing` and `Replicator` is its pid. `Start` with `SyncCommit()` does not follow: it fails at once with `replica.ErrNotReplicator`, and so does `Start` in any process while one replicates with `SyncCommit()`.
 - **No connection of this driver checkpoints a file another process replicates**, in any process: not the driver's own checkpoints, not `PRAGMA wal_checkpoint` (which returns busy), not a checkpoint through an attached database, and not the one SQLite runs as the last connection of the database closes: while any process holds the lock, the replicator's own process too, that connection leaves the WAL as it is, and the replicator stages it later. So a process that never calls `Start` writes the same way while another process holds the lock, with no checkpoint, also on connections it opened before. While the staging folder exists, it does not checkpoint either, until the WAL passes `_wal_limit`, so a migration run between stopping and starting the server needs no `Start`: the next `Start` stages its writes from the WAL. Once the WAL passes `_wal_limit` it starts over, and the next `Start` uploads a full copy ([above](#when-the-database-and-the-replica-went-apart)): give a large migration a larger `_wal_limit` in its DSN, or call `Start` in it. With `_wal_limit=0` the limit is 64 MiB while the folder is there, since nothing else would ever start the WAL over.
 - **A cron job or a migration that starts while the server runs** follows it. When the server stops first (a deploy), the job takes over and uploads until its `db.Close`, then the new server takes over. On a new machine, run `Restore` before any of them starts ([a new machine](#a-new-machine)). With `RestoreIfEmpty()` instead, and `Start` in the job too, they need no order: whichever process starts first restores the replica, and the others wait for it.
 
@@ -474,7 +500,7 @@ A replica has one machine writing it, and the store enforces it. Each file is up
 - No client-side encryption. Data goes over HTTPS, and the bucket's own encryption at rest applies.
 - No read replicas, no other kind of storage, no command line tool.
 - No automatic failover: a person takes the replica over on another machine, with `Restore` and `TakeOver()`.
-- Replication is asynchronous: a commit returns before it reaches the store.
+- Replication is asynchronous by default: a commit returns before it reaches the store, unless replication started with `SyncCommit()`.
 - No guard against another program that opens the database with its locks turned off (such as `nolock=1` or `immutable=1` in an SQLite URI): it writes around the driver and the replicator.
 - No guard against someone who can write to the bucket. A restore fails on a file it reads that was deleted or changed inside, by its SHA-256 and the states before and after it, but cannot bring it back. `Verify` reads only the files of the latest state: of the others it checks that they are there, so a file that only an earlier state needs can be changed inside and pass it. A level 0 file replaced whole by another that fits can pass both. Give the keys of the bucket to the program alone.
 - The check that a database goes on from the replica catches accidents and bugs, not an attacker: someone who can write to the database file can build another database that passes it.

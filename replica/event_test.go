@@ -122,7 +122,7 @@ func TestNoOutput(t *testing.T) {
 	db := openApp(t, name)
 	rep := startOn(t, db, cfg, OnEvent(got.add))
 	run(t, db, "INSERT INTO t VALUES (1)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	// Down: the uploads fail and staging stops at its limit.
@@ -140,7 +140,7 @@ func TestNoOutput(t *testing.T) {
 	cnt.down.Store(0)
 	got.wait(t, EventUploadsResumed)
 	full := got.wait(t, EventFullCopy)
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if full.Err == nil || full.Path != rep.name || full.Point.TXID == 0 {
@@ -151,7 +151,7 @@ func TestNoOutput(t *testing.T) {
 	before := len(got.kinds())
 	checkpointOutside(t, rep.name, "INSERT INTO t VALUES (99)")
 	run(t, db, "INSERT INTO t VALUES (4)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if slices.Contains(got.kinds()[before:], EventFullCopy) {
@@ -274,7 +274,7 @@ func TestEventCallbackSyncs(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := Sync(ctx, db)
+		_, err := syncDB(ctx, db)
 		synced <- err
 	}))
 	cnt.down.Store(1)
@@ -321,7 +321,7 @@ func TestEventWithNoLockHeld(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, err := Sync(ctx, db)
+		_, err := syncDB(ctx, db)
 		select {
 		case inner <- err:
 		default:
@@ -331,7 +331,7 @@ func TestEventWithNoLockHeld(t *testing.T) {
 	// The state file cannot be written.
 	blockStateFile(t, r)
 	run(t, db, "INSERT INTO t VALUES (1)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	select {

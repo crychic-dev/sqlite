@@ -121,7 +121,7 @@ func TestStartAfterOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
-	p, err := Sync(context.Background(), db)
+	p, err := syncDB(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestStartSQLOpen(t *testing.T) {
 	}
 	startOn(t, db, cfg)
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	sameAs(t, cfg, name)
@@ -165,7 +165,7 @@ func TestStartSQLOpen(t *testing.T) {
 	}
 	r := startOn(t, db, cfg)
 	run(t, db, "INSERT INTO t VALUES (3)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if n := r.c.FullCopies(); n != 0 {
@@ -902,7 +902,7 @@ func TestStartEmptyBoth(t *testing.T) {
 	name := filepath.Join(t.TempDir(), "app.db")
 	db := openApp(t, name)
 	startOn(t, db, cfg)
-	p, err := Sync(context.Background(), db)
+	p, err := syncDB(context.Background(), db)
 	if err != nil || p.TXID != 1 {
 		t.Fatalf("Sync: %+v %v", p, err)
 	}
@@ -932,7 +932,7 @@ func TestStartAgainAfterLostCreate(t *testing.T) {
 	cfg.mem.SetFault(nil)
 	startOn(t, db, cfg)
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	sameAs(t, cfg, name)
@@ -1064,7 +1064,7 @@ func TestCloseBounded(t *testing.T) {
 	}
 	startOn(t, db, cfg)
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	hang := make(chan struct{})
@@ -1177,7 +1177,7 @@ func syncHelper(name, url string) int {
 		fmt.Println(err)
 		return 1
 	}
-	if _, err := Sync(ctx, db); err != nil {
+	if _, err := syncDB(ctx, db); err != nil {
 		fmt.Println(err)
 		return 1
 	}
@@ -1203,7 +1203,7 @@ func TestOtherDBCloseKeeps(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(t, db, "INSERT INTO t VALUES (2)")
-	if _, err := Sync(context.Background(), db); err != nil {
+	if _, err := syncDB(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
 	if s, err := Status(db); err != nil || s.Err != nil {
@@ -1282,7 +1282,7 @@ func TestVerify(t *testing.T) {
 // Sync and Status of a database not replicated say to call Start.
 func TestSyncStatusNotStarted(t *testing.T) {
 	db := openApp(t, filepath.Join(t.TempDir(), "app.db"))
-	if _, err := Sync(context.Background(), db); err == nil || !strings.Contains(err.Error(), "replica.Start") {
+	if _, err := syncDB(context.Background(), db); err == nil || !strings.Contains(err.Error(), "replica.Start") {
 		t.Errorf("Sync: %v", err)
 	}
 	if _, err := Status(db); err == nil || !strings.Contains(err.Error(), "replica.Start") {
@@ -1402,7 +1402,7 @@ func TestRemoveLocalConfirmed(t *testing.T) {
 	db := openApp(t, name)
 	startOn(t, db, cfg)
 	run(t, db, "CREATE TABLE t(x)", "INSERT INTO t VALUES (1)")
-	if _, err := Sync(ctx, db); err != nil {
+	if _, err := syncDB(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	want := dump(t, name)
@@ -1421,7 +1421,7 @@ func TestRemoveLocalConfirmed(t *testing.T) {
 	if got := dump(t, name); got != want {
 		t.Fatalf("restored\n%s\nwant\n%s", got, want)
 	}
-	synced, err := Sync(ctx, db)
+	synced, err := syncDB(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1730,7 +1730,7 @@ func TestRestoreNeverWritten(t *testing.T) {
 	name0 := filepath.Join(t.TempDir(), "app.db")
 	db0 := openApp(t, name0)
 	startOn(t, db0, cfg)
-	p0, err := Sync(ctx, db0)
+	p0, err := syncDB(ctx, db0)
 	if err != nil || p0.TXID != 1 {
 		t.Fatalf("Sync: %+v %v", p0, err)
 	}

@@ -1,4 +1,4 @@
-<!-- translatedFrom: 06e558860df3 -->
+<!-- translatedFrom: fdfc88d25152 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -189,7 +189,7 @@ p, err := replica.RestoreFile(ctx, "before.db", replica.Store{URL: url}, replica
 - **写入从不等上传。** 存储慢了或者连不上，写入不会变慢，也不会失败。改动先存在数据库旁边的磁盘上，存储一恢复就传上去。
 - **不用多部署任何东西。** 它就是你程序里的一个包，部署的还是那一个二进制，旁边不用再跑别的进程。
 - **恢复时每个文件都核对**，再跑一遍 `PRAGMA integrity_check`，已经在那里的数据库从不被覆盖。
-- **`replica.Sync(ctx, db)` 会等到已提交的内容进了存储**，给那些必须先存好再往下走的写入用。
+- **`replica.SyncCommit()` 让每次写都等到进了存储再返回**，给那些写入必须先存好才能回复的程序用。
 
 怎么配置、怎么看之前的状态和换机器、副本落后多少、有哪些限制：[复制](docs/replication.zh-CN.md)。
 
