@@ -238,7 +238,7 @@ Do not retry a call whose outcome is not known blindly: it may write twice. Retr
 
 What it changes:
 
-- A commit waits for the local disk, then usually two to four requests to the store one after another: about 0.2 to 1 second on a server close to the store, worked out from the requests and not measured yet. It waits after the write lock is let go: other writes commit meanwhile, and the commits made during one upload share the next one. It waits longer when the WAL grows by more than about 16 MB between two uploads, when uploads are behind, and for a change of more than 64 MiB.
+- A commit waits for the local disk, then usually two to four requests to the store one after another: about 0.2 to 1 second on a server close to the store, worked out from the requests and not measured yet. It waits after the write lock is let go: other writes commit meanwhile, and the commits made during one upload share the next one. It waits longer when the WAL grows by more than about 16 MB between two uploads, when uploads are behind, and for a change of more than 64 MiB. A change of more than 64 MiB that takes over 10 seconds to upload makes other writes fail with `replica.ErrBackupUnavailable` meanwhile, as a store that is down does.
 - Each call that waits holds a connection of the pool until it returns.
 - A write with rows (`INSERT ... RETURNING`) reads all its rows into memory before it waits.
 - Reads never wait, and may see commits whose calls still wait. The error of a read (a query that writes nothing) comes as it is.
