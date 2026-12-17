@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/internal/replhook"
@@ -254,5 +255,68 @@ func TestGateStopped(t *testing.T) {
 	}
 	if c := g.take(); len(c) != 1 || !c[0].Refused || c[0].Wait {
 		t.Fatalf("the refusal: %+v", c)
+	}
+}
+
+// A call that fails before it could commit asks the gate too, with its
+// error and no wait, so that the gate says it committed nothing: one whose
+// SQL does not prepare, one whose context ends while it waits for the
+// write lock, one whose busy timeout passes meanwhile.
+func TestGateNotRun(t *testing.T) {
+	db, g := gated(t, "")
+	if _, err := db.Exec("CREATE TABLE t(x)"); err != nil {
+		t.Fatal(err)
+	}
+	g.take()
+	notRun := func(what string, err error, is error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: no error", what)
+		}
+		if !errors.Is(err, is) {
+			t.Fatalf("%s: %v, want %v under it", what, err, is)
+		}
+		c := g.take()
+		if len(c) != 1 || c[0].Wait || c[0].Refused || c[0].Err != err {
+			t.Fatalf("%s: asked the gate %+v (%v)", what, c, err)
+		}
+	}
+	_, err := db.Exec("INSERT INTO nope VALUES (1)")
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("prepare: %v", err)
+	}
+	notRun("a write that does not prepare", err, se)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec("INSERT INTO t VALUES (0)"); err != nil {
+		t.Fatal(err)
+	}
+	g.take()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = db.ExecContext(ctx, "INSERT INTO t VALUES (1)")
+	cancel()
+	notRun("a write whose context ended while it waited", err, context.DeadlineExceeded)
+
+	var name string
+	if err := tx.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	g.take()
+	bdb, err := sql.Open("sqlite", "file:"+name+"?_pragma=busy_timeout(100)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bdb.Close()
+	_, err = bdb.Exec("INSERT INTO t VALUES (2)")
+	if !errors.As(err, &se) || se.Code() != sqlite.BUSY {
+		t.Fatalf("busy: %v", err)
+	}
+	notRun("a write whose busy timeout passed", err, se)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 }

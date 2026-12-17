@@ -43,7 +43,7 @@ var resultRows = []struct {
 	match func(c resultCase) bool
 	kind  string
 }{
-	{"refused before anything ran", func(c resultCase) bool { return !c.wait }, "not"},
+	{"committed nothing and waited for nothing", func(c resultCase) bool { return !c.wait }, "not"},
 	{"waited, no error", func(c resultCase) bool {
 		return c.wait && c.waited == "counted" && !c.unknown && c.err == ""
 	}, "nil"},
@@ -58,8 +58,10 @@ var resultRows = []struct {
 }
 
 // resultCases are every case the driver can give: a call that waits only
-// when it may have committed, an I/O error at a commit known to the
-// driver as one, rows changed only by a call that waits.
+// when it may have committed, and asks the gate without a wait only when
+// it failed (refused, or an error before it could commit), an I/O error at
+// a commit known to the driver as one, rows changed only by a call that
+// waits.
 func resultCases() []resultCase {
 	var out []resultCase
 	bools := []bool{false, true}
@@ -72,8 +74,8 @@ func resultCases() []resultCase {
 							for _, renum := range []string{"", "lo", "now"} {
 								c := resultCase{wait: wait, refused: err == "refusal", changed: changed, unknown: unknown, err: err, waited: waited, loOK: loOK, renum: renum}
 								switch {
-								case !wait && (err != "refusal" || changed || waited != "counted" || loOK || renum != ""):
-								case unknown != (err == "io"):
+								case !wait && (err == "" || changed || unknown || waited != "counted" || loOK || renum != ""):
+								case wait && unknown != (err == "io"):
 								case !c.covered() && renum != "":
 								default:
 									out = append(out, c)
@@ -102,7 +104,7 @@ var (
 // give against the rows of resultRows, and what each error satisfies
 // (errors.Is): nil and the error of a statement only after a wait that
 // went through with no outcome unknown, ErrNotCommitted only for a call
-// refused before it ran anything and never with ErrOutcomeUnknown,
+// that committed nothing and waited for nothing and never with ErrOutcomeUnknown,
 // Committed only where the driver showed a change committed, TXIDs only
 // once a staging covered the call in the numbering it ran in, and the
 // error of SQLite never lost.
@@ -174,7 +176,11 @@ func TestSyncCommitResult(t *testing.T) {
 				t.Fatalf("%s: %v satisfies %q", name, err, got)
 			}
 		case "not":
-			if got := errorsOf(err, errRefusedForTest); !slices.Equal(got, []string{ErrNotCommitted.Error(), ErrStopped.Error(), errRefusedForTest.Error()}) {
+			want := []string{ErrNotCommitted.Error()}
+			if c.err == "refusal" {
+				want = append(want, ErrStopped.Error(), errRefusedForTest.Error())
+			}
+			if got := errorsOf(err, errRefusedForTest); !slices.Equal(got, want) {
 				t.Fatalf("%s: %v satisfies %q", name, err, got)
 			}
 		case "unknown":

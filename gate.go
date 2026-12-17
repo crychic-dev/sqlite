@@ -9,8 +9,10 @@ package sqlite
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/liustack/sqlite/internal/replhook"
 )
@@ -70,20 +72,31 @@ func (c *conn) gateHeld() {
 
 // endCall is what the call of c that runs now gives its caller, err being
 // what it would give on a file with no gate. A call that may have
-// committed waits first.
+// committed waits first. One that committed nothing and failed asks the
+// gate too, which says so: its error may come before it could commit (its
+// SQL, its context, the busy timeout), and must not read as the error of
+// a statement after a wait.
 func (c *conn) endCall(ctx context.Context, err error) error {
 	call := c.call
 	c.call = gatedCall{}
 	if c.c.TakeCommitted() {
 		call.wait = true
 	}
-	if !call.wait && !call.refused {
+	if !call.wait && !call.refused && (err == nil || passesGate(err)) {
 		return err
 	}
 	if call.wait && ioClass(err) {
 		call.unknown = true
 	}
 	return call.gate.Done(ctx, replhook.Call{Err: err, Refused: call.refused, Wait: call.wait, Changed: call.changed, Unknown: call.unknown, Lo: call.lo, LoOK: call.loOK})
+}
+
+// passesGate says err, of a call that committed nothing, is one
+// database/sql acts on, which goes to it as it is: driver.ErrBadConn, on
+// which it runs the call again on another connection, and io.EOF, the end
+// of the rows.
+func passesGate(err error) bool {
+	return err == io.EOF || errors.Is(err, driver.ErrBadConn)
 }
 
 // ioClass says err is SQLite's of a failed I/O or a full disk: a commit

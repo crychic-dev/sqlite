@@ -24,25 +24,35 @@ import (
 //
 // A call returns nil once its commits, and every commit made before it
 // began to wait, are in the replica: a restore after this machine is lost
-// holds them. The error of a statement (a constraint that failed) comes
-// back as it is, after the same wait and with the same promise for what
-// committed before it. A call refused before it ran anything returns an
-// error that satisfies errors.Is(err, ErrNotCommitted): nothing was
-// written, retry it. Writes are refused so once the oldest call waiting
-// has waited 10 seconds, or staging stopped at StagingLimit
-// (ErrBackupUnavailable), and once replication ended (ErrStopped).
+// holds them. The error of a write that ran outside a transaction (a
+// constraint that failed) comes back as it is, after the same wait and
+// with the same promise for what committed before it.
 //
-// Any other error satisfies errors.Is(err, ErrOutcomeUnknown): the call
-// may have committed, in whole or in part, and may not be in the replica
-// yet. Do not retry it blindly, unless the write can run twice. Any
-// statement of the call whose outcome is not known gives this error, even
-// when others surely committed. Its Committed field is true when the
-// driver can show that some change of the call committed on this disk:
-// some, not all. False tells nothing. The error of SQLite, when there was
-// one, stays in it for errors.Is and errors.As. No error satisfies both
-// ErrOutcomeUnknown and ErrNotCommitted. While this process replicates
-// and is not taken over, what committed is uploaded later: its Wait
-// returns true once it is in the replica.
+// A call that committed nothing returns an error that satisfies
+// errors.Is(err, ErrNotCommitted), with its own error under it: it was
+// refused before it ran, or it failed before it could commit (its SQL did
+// not compile, its context ended or the busy timeout passed while it
+// waited for the write lock, a statement in a transaction failed). Retry
+// it. Writes are refused so once the oldest call waiting has waited 10
+// seconds, or staging stopped at StagingLimit (ErrBackupUnavailable), and
+// once replication ended (ErrStopped).
+//
+// Any other error of the driver satisfies errors.Is(err,
+// ErrOutcomeUnknown): the call may have committed, in whole or in part,
+// and may not be in the replica yet. Do not retry it blindly, unless the
+// write can run twice. Any statement of the call whose outcome is not
+// known gives this error, even when others surely committed. Its Committed
+// field is true when the driver can show that some change of the call
+// committed on this disk: some, not all. False tells nothing. The error of
+// SQLite, when there was one, stays in it for errors.Is and errors.As. No
+// error satisfies both ErrOutcomeUnknown and ErrNotCommitted. While this
+// process replicates and is not taken over, what committed is uploaded
+// later: its Wait returns true once it is in the replica.
+//
+// Errors of database/sql itself come as they are: a context that ended
+// before the call got a connection of the pool, sql.ErrTxDone once the
+// context of a transaction ended before its Commit. The call did not reach
+// the driver, and ran nothing.
 //
 // The call waits after the write lock is let go: other writes commit
 // meanwhile, and the commits made during one upload share the next one. A
@@ -65,9 +75,10 @@ var (
 	// in whole or in part, and could not wait until it was in the store
 	// (*OutcomeUnknownError). Do not retry it blindly.
 	ErrOutcomeUnknown = errors.New("replica: the call may have committed and may not be in the replica")
-	// ErrNotCommitted: with SyncCommit, a call refused before it ran
-	// anything. Only the error of that refusal satisfies it. ErrStopped
-	// and ErrBackupUnavailable do not on their own.
+	// ErrNotCommitted: with SyncCommit, a call that committed nothing:
+	// refused before it ran, or failed before it could commit. Only the
+	// error of that call satisfies it. ErrStopped and ErrBackupUnavailable
+	// do not on their own.
 	ErrNotCommitted = errors.New("replica: nothing was committed")
 	// ErrBackupUnavailable is under the refusal of a write with SyncCommit
 	// while the store does not take the commits: the oldest call waiting

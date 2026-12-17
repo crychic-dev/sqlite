@@ -7,8 +7,10 @@ package replica
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -197,6 +199,60 @@ func TestSyncCommitErrors(t *testing.T) {
 	}
 }
 
+// A write that failed before it could commit satisfies ErrNotCommitted,
+// with its own error under it: its SQL did not prepare, its context ended
+// while it waited for the write lock, or its busy timeout passed. None of
+// them is read as a write whose wait went through.
+func TestSyncCommitNotRun(t *testing.T) {
+	cfg := testConfig(t)
+	name := filepath.Join(t.TempDir(), "db")
+	r := openSync(t, name, cfg)
+	db := r.db
+	run(t, db, "CREATE TABLE t(x)")
+	notRun := func(what string, err error, is error) {
+		t.Helper()
+		if !errors.Is(err, ErrNotCommitted) || errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, is) {
+			t.Fatalf("%s: %v satisfies %q, want ErrNotCommitted and %v", what, err, errorsOf(err), is)
+		}
+	}
+	_, err := db.Exec("INSERT INTO nope VALUES (1)")
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		t.Fatalf("prepare: %v", err)
+	}
+	notRun("a write that does not prepare", err, se)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec("INSERT INTO t VALUES (0)"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err = db.ExecContext(ctx, "INSERT INTO t VALUES (1)")
+	cancel()
+	notRun("a write whose context ended while it waited", err, context.DeadlineExceeded)
+
+	bdb, err := sql.Open("sqlite", "file:"+name+"?_pragma=busy_timeout(100)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bdb.Close()
+	_, err = bdb.Exec("INSERT INTO t VALUES (2)")
+	if !errors.As(err, &se) || se.Code() != sqlite.BUSY {
+		t.Fatalf("busy: %v", err)
+	}
+	notRun("a write whose busy timeout passed", err, se)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("rows %d, %v", n, err)
+	}
+}
+
 // A call whose wait ended before any staging covered it has no TXIDs: the
 // last TXID counted may already be past the call's commits' place. A call
 // covered by a staging has them, and Wait returns true once its commits
@@ -262,6 +318,88 @@ func TestSyncCommitNoStaging(t *testing.T) {
 	}
 	if got := countInReplica(t, cfg, "t"); got != 2 {
 		t.Fatalf("the replica holds %d rows, want 2", got)
+	}
+}
+
+// Many goroutines commit by every path (alone, with RETURNING, in a
+// transaction, two statements in one Exec) on a slow store, with contexts
+// that end at random. Each id whose call returned nil is in the replica,
+// and each error satisfies ErrNotCommitted or ErrOutcomeUnknown, or is one
+// database/sql gives itself before the call reaches the driver.
+func TestSyncCommitStress(t *testing.T) {
+	cfg, cnt := countingStore(t, testConfig(t))
+	name := filepath.Join(t.TempDir(), "db")
+	r := openSync(t, name, cfg)
+	db := r.db
+	run(t, db, "CREATE TABLE t(x INTEGER PRIMARY KEY)")
+	slow := func(key string) { time.Sleep(time.Duration(rand.IntN(15)) * time.Millisecond) }
+	cnt.put.Store(&slow)
+	var mu sync.Mutex
+	var ok []int
+	unknown, notCommitted := 0, 0
+	var wg sync.WaitGroup
+	for g := range 24 {
+		wg.Go(func() {
+			for i := range 25 {
+				id := g*1000 + i
+				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(5+rand.IntN(80))*time.Millisecond)
+				var err error
+				ids := []int{id}
+				switch i % 4 {
+				case 0:
+					_, err = db.ExecContext(ctx, "INSERT INTO t VALUES (?)", id)
+				case 1:
+					var x int
+					err = db.QueryRowContext(ctx, "INSERT INTO t VALUES (?) RETURNING x", id).Scan(&x)
+				case 2:
+					ids = []int{id, id + 500}
+					var tx *sql.Tx
+					if tx, err = db.BeginTx(ctx, nil); err != nil {
+						break
+					}
+					if _, err = tx.Exec("INSERT INTO t VALUES (?)", id); err == nil {
+						if _, err = tx.Exec("INSERT INTO t VALUES (?)", id+500); err == nil {
+							err = tx.Commit()
+						}
+					}
+					if err != nil {
+						tx.Rollback()
+					}
+				case 3:
+					ids = []int{id, id + 500}
+					_, err = db.ExecContext(ctx, "INSERT INTO t VALUES (?); INSERT INTO t VALUES (?)", id, id+500)
+				}
+				cancel()
+				mu.Lock()
+				switch {
+				case err == nil:
+					ok = append(ok, ids...)
+				case errors.Is(err, ErrOutcomeUnknown):
+					unknown++
+				case errors.Is(err, ErrNotCommitted):
+					notCommitted++
+				case err == context.DeadlineExceeded, errors.Is(err, sql.ErrTxDone):
+					// database/sql's own, as the docs say.
+				default:
+					t.Errorf("path %d: %v satisfies neither", i%4, err)
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	cnt.put.Store(nil)
+	t.Logf("%d ids returned nil, %d outcomes unknown, %d not committed", len(ok), unknown, notCommitted)
+	out, _ := rebuild(t, cfg)
+	rdb := openDB(t, out)
+	for _, id := range ok {
+		var n int
+		if err := rdb.QueryRow("SELECT count(*) FROM t WHERE x = ?", id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Errorf("id %d returned nil and is not in the replica", id)
+		}
 	}
 }
 

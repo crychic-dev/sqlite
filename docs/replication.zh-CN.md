@@ -8,7 +8,7 @@ read_when:
   - 一次写必须先进存储，程序才能回复（SyncCommit）
   - 看坏发布之前的数据，把库退回到更早的状态，换掉本地的库，或者把复制中的数据库搬到另一台机器
   - 改 replica 面向用户的行为
-translatedFrom: 2bb4f45f34ef
+translatedFrom: 6fd69daeb1a6
 ---
 
 # 用 Go 程序把 SQLite 备份到 S3 或 Cloudflare R2，并恢复
@@ -229,9 +229,10 @@ err := replica.Start(ctx, db, replica.Store{URL: url}, replica.SyncCommit())
 这样每次提交的调用（`Exec`、`tx.Commit`、会写的 `Query`）返回之前，都先等它的提交进了副本。一次调用返回什么：
 
 - **nil**：这次调用提交的，和它开始等之前任何提交，都已经在副本里。这台机器丢了，恢复出来的库里有它。
-- **语句自己的错误**，比如约束冲突，原样返回。它也等过同样的一轮，对它之前提交了的那些，承诺一样成立。
-- **满足 `errors.Is(err, replica.ErrNotCommitted)` 的错误**：这次调用在跑任何东西之前就被拒了，什么都没写。可以重试。最老的那个在等的调用等满 10 秒，或者暂存停在 `StagingLimit` 时，写会这样被拒（`replica.ErrBackupUnavailable`），复制停下或结束之后也一样（`replica.ErrStopped`）。
-- **其余的错误都满足 `errors.Is(err, replica.ErrOutcomeUnknown)`**，是一个 `*replica.OutcomeUnknownError`：这次调用可能整个或者部分提交了，也可能还不在存储里。可能是等的时候它的 context 结束了，别的机器接手了副本，复制结束了，或者 SQLite 自己说不清一次提交成没成（提交时的 IO 错误）。没有哪个错误同时满足这两个。
+- **事务之外跑过的写自己的错误**，比如约束冲突，原样返回。它也等过同样的一轮，对它之前提交了的那些，承诺一样成立。
+- **满足 `errors.Is(err, replica.ErrNotCommitted)` 的错误**：这次调用什么都没提交。它在跑之前就被拒了，或者在能提交之前就失败了：SQL 编译不过，等写锁时 context 结束了或者 busy timeout 到了，或者事务里的一条语句失败了。它自己的错误在下面，`errors.Is` 和 `errors.As` 照样找得到。可以重试。最老的那个在等的调用等满 10 秒，或者暂存停在 `StagingLimit` 时，写会这样被拒（`replica.ErrBackupUnavailable`），复制停下或结束之后也一样（`replica.ErrStopped`）。
+- **驱动给的其余错误都满足 `errors.Is(err, replica.ErrOutcomeUnknown)`**，是一个 `*replica.OutcomeUnknownError`：这次调用可能整个或者部分提交了，也可能还不在存储里。可能是等的时候它的 context 结束了，别的机器接手了副本，复制结束了，或者 SQLite 自己说不清一次提交成没成（提交时的 IO 错误）。没有哪个错误同时满足这两个。
+- **`database/sql` 自己的错误**，原样返回：调用拿到连接池里的连接之前 context 就结束了，或者事务的 context 在 `Commit` 之前结束了，得到 `sql.ErrTxDone`。这次调用没到驱动，什么都没跑。
 
 结果不知道的调用，不要盲目重试：可能写两次。重试一个跑两次也无妨的写，比如 `INSERT ... ON CONFLICT DO NOTHING`：重试返回 nil 时，第一次如果提交了，也已经在存储里。或者对这个错误调用 `Wait`，它在这次调用提交的内容进了存储时返回 true，这台机器被接手或者复制结束时返回 false。不要用读去查：读可能看到还没进存储的提交。错误里留着 SQLite 的错误，`errors.Is` 和 `errors.As` 照样找得到。驱动能证明这次调用有一部分在本机盘上提交了时，`Committed` 为 true，只是一部分，不是全部。为 false 什么都说明不了。等待结束之前已经有一次暂存盖住了这次调用时，`TXID` 是它可能提交进的最后一个状态：`Status(db).Latest.TXID` 到了它，这次调用就在副本里了。没有暂存盖住这次调用时，`TXID` 是 0：用 `Wait`。被接手以后，`Fork` 是分叉点，`Lo` 和 `Hi` 框住这次调用的提交的 TXID：大于 `Lo`，不超过 `Hi`。分叉点不是下界时，分叉点在 `Hi` 或之后，这次调用就在副本里，在 `Lo` 或之前就不在。别的情况，恢复分叉点那个状态去查（见[被接手](#被接手)）。
 
