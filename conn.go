@@ -139,6 +139,10 @@ type conn struct {
 	gate     *replhook.Gate
 	call     gatedCall
 	syncFull bool
+	// txCtx is the context of the BeginTx of the transaction open now,
+	// which its Commit waits with on a gated file (gate.go). It is kept
+	// here, not in tx, so that a tx fits in 16 bytes.
+	txCtx context.Context
 	// bufs holds the rows of each query of c read before it returned
 	// (rows.buffer), until the rows close.
 	bufs map[*rows]*rowBuf
@@ -392,7 +396,8 @@ func (c *conn) beginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		// authorizer ignored would leave the program in it.
 		return nil, errTxOpen
 	}
-	t := &tx{c: c, readOnly: opts.ReadOnly, ctx: ctx}
+	t := &tx{c: c, readOnly: opts.ReadOnly}
+	c.txCtx = ctx
 	begin := c.begin
 	if opts.ReadOnly {
 		begin = "BEGIN"
@@ -451,9 +456,6 @@ var errBeginIgnored = errors.New("sqlite: BeginTx: the authorizer ignored BEGIN,
 type tx struct {
 	c        *conn
 	readOnly bool
-	// ctx is the context of BeginTx, which the Commit of a transaction on
-	// a gated file waits with (gate.go).
-	ctx context.Context
 	// setQueryOnly says BeginTx turned query_only on, for the transaction.
 	setQueryOnly bool
 }
@@ -574,15 +576,20 @@ func (t *tx) restore() error {
 
 func (t *tx) Commit() error {
 	c := t.c
+	ctx := c.txCtx
+	c.txCtx = nil
 	if c.gate == nil {
 		return c.noteErr(t.end("COMMIT"))
 	}
 	c.beginCall()
 	err := t.end("COMMIT")
-	return c.noteErr(c.endCall(t.ctx, err))
+	return c.noteErr(c.endCall(ctx, err))
 }
 
-func (t *tx) Rollback() error { return t.c.noteErr(t.end("ROLLBACK")) }
+func (t *tx) Rollback() error {
+	t.c.txCtx = nil
+	return t.c.noteErr(t.end("ROLLBACK"))
+}
 
 // errExecCut is the error of a statement of an Exec, after its first, that
 // its connection no longer runs (retired, or the batch it led would not roll
