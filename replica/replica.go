@@ -1222,7 +1222,6 @@ func (r *replicator) setStatus(f func(*State)) {
 	f(&r.status)
 }
 
-// Status is where replication is now.
 // gateHook is the gate of r for the driver, nil without SyncCommit.
 func (r *replicator) gateHook() *replhook.Gate {
 	if r.gate == nil {
@@ -1231,6 +1230,7 @@ func (r *replicator) gateHook() *replhook.Gate {
 	return &r.gate.hook
 }
 
+// Status is where replication is now.
 func (r *replicator) Status() State {
 	r.mu.Lock()
 	s := r.status
