@@ -351,8 +351,10 @@ func TestHeadRefusedInStatus(t *testing.T) {
 	if st.Err == nil {
 		t.Fatalf("Status.Err is nil with every write of the head refused, %d objects past it", len(r.tail))
 	}
-	kinds := got.kinds()
-	if !slices.Contains(kinds, EventUploadFailed) || slices.Contains(kinds, EventUploadsResumed) {
+	// OnEvent runs on a goroutine of its own: the event comes after the
+	// Sync that sent it, as it may in a program.
+	got.wait(t, EventUploadFailed)
+	if slices.Contains(got.kinds(), EventUploadsResumed) {
 		t.Fatalf("events %v with every write of the head refused, want EventUploadFailed and no EventUploadsResumed", got.String())
 	}
 	s.set(nil, nil)
@@ -366,6 +368,7 @@ func TestHeadRefusedInStatus(t *testing.T) {
 	if st := r.Status(); st.Err != nil {
 		t.Fatalf("Status.Err once the head is written: %v", st.Err)
 	}
+	got.wait(t, EventUploadsResumed)
 	if kinds := got.kinds(); kinds[len(kinds)-1] != EventUploadsResumed {
 		t.Fatalf("events %v once the head is written, want EventUploadsResumed last", got.String())
 	}
