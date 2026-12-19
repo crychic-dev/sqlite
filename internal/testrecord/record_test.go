@@ -8,6 +8,7 @@ package testrecord
 import (
 	"bytes"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -207,5 +208,31 @@ func TestStallWhat(t *testing.T) {
 		if got := c.s.what(); got != c.want {
 			t.Errorf("%+v gives\n%s\nwant\n%s", c.s, got, c.want)
 		}
+	}
+}
+
+// A record read as soon as what it explains ends holds a stall of the
+// heartbeat that has not ended yet (caughtUp).
+func TestStallUnderWay(t *testing.T) {
+	var r Record
+	var held atomic.Bool
+	release := make(chan struct{})
+	r.beforeBeat = func() {
+		if held.Load() {
+			<-release
+		}
+	}
+	r.Beat(t)
+	time.Sleep(20 * time.Millisecond)
+	held.Store(true)
+	from := time.Now()
+	time.Sleep(100 * time.Millisecond) // the heartbeat is held
+	to := time.Now()
+	time.AfterFunc(50*time.Millisecond, func() {
+		held.Store(false)
+		close(release)
+	})
+	if s := r.During(from, to); !strings.Contains(s, "the heartbeat stalled") {
+		t.Fatalf("During gives\n%s\nwant the stall of the heartbeat held", s)
 	}
 }

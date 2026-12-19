@@ -37,6 +37,13 @@ type Record struct {
 	// event of each call another process sent (Receive).
 	running  map[ioCall]struct{}
 	received map[call]int
+	// beats counts the heartbeats that run (StartBeat), and beatAt is when
+	// one last ran: each stall up to then is in events (caughtUp).
+	beats  int
+	beatAt time.Time
+	// beforeBeat, when a test of the package sets it before StartBeat, runs
+	// as each beat begins, and may hold the heartbeat up there.
+	beforeBeat func()
 }
 
 // An ioCall is a call on a file under way, as goes before its name in
@@ -104,8 +111,14 @@ func (r *Record) AddRun(from, to time.Time, what string) {
 }
 
 // all is the events of r, with the calls under way that began over 5ms
-// before now, as events to now.
-func (r *Record) all(now time.Time) []event {
+// before now, as events to now: once the heartbeat ran at to or after,
+// or now when to is later (caughtUp).
+func (r *Record) all(to time.Time) []event {
+	if now := time.Now(); to.After(now) {
+		to = now
+	}
+	r.caughtUp(to)
+	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	all := slices.Clone(r.events)
@@ -122,7 +135,7 @@ func (r *Record) all(now time.Time) []event {
 // there until now.
 func (r *Record) During(from, to time.Time) string {
 	var in []event
-	for _, e := range r.all(time.Now()) {
+	for _, e := range r.all(to) {
 		if e.to.After(from) && e.from.Before(to) {
 			in = append(in, e)
 		}
@@ -172,7 +185,7 @@ func (r *Record) ResetDuring(from, to time.Time) time.Duration {
 // were under way, each moment counted once however many were.
 func (r *Record) during(from, to time.Time, keep func(event) bool) time.Duration {
 	var in []event
-	for _, e := range r.all(time.Now()) {
+	for _, e := range r.all(to) {
 		if keep(e) && e.to.After(from) && e.from.Before(to) {
 			in = append(in, e)
 		}
@@ -259,6 +272,11 @@ func (s stall) what() string {
 // StartBeat is Beat until stop, for a process that runs no test.
 func (r *Record) StartBeat() (stop func()) {
 	step := ClockStep()
+	before := r.beforeBeat
+	r.mu.Lock()
+	r.beats++
+	r.beatAt = time.Now()
+	r.mu.Unlock()
 	done, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -282,6 +300,9 @@ func (r *Record) StartBeat() (stop func()) {
 			case <-done:
 				return
 			case <-time.After(time.Millisecond):
+			}
+			if before != nil {
+				before()
 			}
 			now, used := time.Now(), read(procstat.CPU)
 			if now.Sub(last) > 10*time.Millisecond+step {
@@ -311,11 +332,17 @@ func (r *Record) StartBeat() (stop func()) {
 				res = resident()
 			}
 			last, cpu = now, used
+			r.mu.Lock()
+			r.beatAt = now
+			r.mu.Unlock()
 		}
 	}()
 	return func() {
 		close(done)
 		<-stopped
+		r.mu.Lock()
+		r.beats--
+		r.mu.Unlock()
 	}
 }
 
@@ -577,7 +604,7 @@ func (c DiskCounts) String() string {
 func (r *Record) ResetOrDiskCounts(from, to time.Time, names ...string) DiskCounts {
 	calls := diskCalls(names)
 	var c DiskCounts
-	for _, e := range r.all(time.Now()) {
+	for _, e := range r.all(to) {
 		if !e.to.After(from) || !e.from.Before(to) {
 			continue
 		}
@@ -606,4 +633,21 @@ func diskCalls(names []string) map[string]string {
 		}
 	}
 	return calls
+}
+
+// caughtUp waits, while a heartbeat runs (StartBeat), until it ran at to
+// or after, so that each stall up to to is in the events. A stall is known
+// only once the heartbeat runs again: after a time the process could not
+// run, the goroutine that reads the record and the heartbeat are woken at
+// once, and the first may read it before the other wrote the stall.
+func (r *Record) caughtUp(to time.Time) {
+	for {
+		r.mu.Lock()
+		done := r.beats == 0 || !r.beatAt.Before(to)
+		r.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 }

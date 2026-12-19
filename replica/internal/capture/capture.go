@@ -248,12 +248,14 @@ const (
 	// the database (SQLite's backup, one transaction), under the driver's
 	// write lock, once it finds the database still empty (else
 	// ErrNotEmpty). The page sizes must be the same. Fill is the state
-	// Plan.At, whose page 1 is Plan.Page1. Before the copy, Open writes a
-	// mark with that state and Page1 (WriteFill), which the caller drops
-	// once Open returned: after a crash, the next Open finds it
-	// (it then stages a full copy). It then goes on as At does, but for a
-	// database another process committed to once the copy committed: it
-	// stages a full copy of it (errCommittedAfterFill).
+	// Plan.At, whose page 1 is Plan.Page1. It then goes on as At does: the
+	// staged file of page 1, which the copy changed, is what tells the next
+	// start that the database goes on from the end. A crash before that
+	// file is on disk leaves the database empty (the copy is one
+	// transaction), which the next start fills again, or holding the copy
+	// and nothing that proves it is the end, which the next start stages
+	// as a full copy. A database another process committed to once the
+	// copy committed is staged as a full copy too (errCommittedAfterFill).
 	Fill
 	// FromSnapshot goes on from the snapshot Local.Snapshot staged.
 	FromSnapshot
@@ -1203,9 +1205,6 @@ func (c *Capturer) copyIn(p Plan) error {
 		return err
 	}
 	defer to.Close()
-	if err := WriteFill(c.path, FillMark{Replica: p.Replica, TXID: p.At.TXID, State: p.At.State, Page1: p.Page1}); err != nil {
-		return err
-	}
 	if fillWindow != nil {
 		fillWindow()
 	}
@@ -1223,10 +1222,7 @@ func (c *Capturer) copyIn(p Plan) error {
 		return nil
 	})
 	if errors.Is(err, ErrNotEmpty) || errors.Is(err, ErrChanged) {
-		// Nothing was copied: the mark would make the next Open take the
-		// database, which holds what the other writer put there, for the
-		// state copied.
-		return errors.Join(err, DropFill(c.path))
+		return err
 	} else if err != nil {
 		return fmt.Errorf("capture: copying the restored database in: %w", err)
 	}

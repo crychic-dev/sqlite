@@ -1355,6 +1355,13 @@ type roundTrace struct {
 	// polls are the ticks of the poller of the driver, for a trial
 	// (trial.pollTicks).
 	polls []queuehook.Tick
+	// beating says the heartbeat runs, and beatAt is when it last ran:
+	// each stall up to then is in stalls (caughtUp).
+	beating bool
+	beatAt  time.Time
+	// beforeBeat, when a test sets it before beat, runs as each beat
+	// begins, and may hold the heartbeat up there.
+	beforeBeat func()
 }
 
 // A roundRec is a round of cleanup. due is when it was due to begin: the
@@ -1420,6 +1427,7 @@ func (s stallRec) starving() bool {
 // poller of the driver that ran late (latePolls), in order, none
 // overlapping: two that overlap are one.
 func (rt *roundTrace) starved() []stallRec {
+	rt.caughtUp(time.Now())
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	var out []stallRec
@@ -1518,6 +1526,10 @@ func (rt *roundTrace) beat(t *testing.T) {
 		step = clockStep()
 	}
 	rt.step = step
+	before := rt.beforeBeat
+	rt.mu.Lock()
+	rt.beating, rt.beatAt = true, time.Now()
+	rt.mu.Unlock()
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -1545,6 +1557,9 @@ func (rt *roundTrace) beat(t *testing.T) {
 				return
 			case <-time.After(time.Millisecond):
 			}
+			if before != nil {
+				before()
+			}
 			now, used := time.Now(), cpu()
 			if now.Sub(last) > 10*time.Millisecond+step {
 				r := stallRec{from: last.Add(step), to: now, cpu: -1, procs: runtime.GOMAXPROCS(0)}
@@ -1563,12 +1578,35 @@ func (rt *roundTrace) beat(t *testing.T) {
 				waitAt, waited = now, wait()
 			}
 			last, lastCPU = now, used
+			rt.mu.Lock()
+			rt.beatAt = now
+			rt.mu.Unlock()
 		}
 	}()
 	t.Cleanup(func() {
 		close(stop)
 		<-stopped
+		rt.mu.Lock()
+		rt.beating = false
+		rt.mu.Unlock()
 	})
+}
+
+// caughtUp waits, while the heartbeat runs, until it ran at to or after, so
+// that each stall up to to is in rt.stalls. A stall is known only once the
+// heartbeat runs again: after a time the process could not run, the
+// goroutine of a wait that ended in it and the heartbeat are woken at
+// once, and the first may read the record before the other wrote it.
+func (rt *roundTrace) caughtUp(to time.Time) {
+	for {
+		rt.mu.Lock()
+		done := !rt.beating || !rt.beatAt.Before(to)
+		rt.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // A heartbeat that runs as due has no stall in which the process could not

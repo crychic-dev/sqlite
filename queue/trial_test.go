@@ -335,3 +335,34 @@ func TestTrialLateTick(t *testing.T) {
 	}
 	t.Logf("%s\n%s\n%s", in, more, none)
 }
+
+// A wait read as soon as it ends holds a stall of the heartbeat that has
+// not ended yet: the process that could not run wakes the goroutine of
+// the wait and the heartbeat at once, and the one that ran first must
+// not find a record without the stall. The record is read once the
+// heartbeat ran after the wait (caughtUp).
+func TestTrialStallUnderWay(t *testing.T) {
+	rt := &roundTrace{}
+	var held atomic.Bool
+	release := make(chan struct{})
+	rt.beforeBeat = func() {
+		if held.Load() {
+			<-release
+		}
+	}
+	rt.beat(t)
+	time.Sleep(20 * time.Millisecond)
+	held.Store(true)
+	from := time.Now()
+	time.Sleep(100 * time.Millisecond) // the heartbeat is held
+	to := time.Now()
+	time.AfterFunc(50*time.Millisecond, func() {
+		held.Store(false)
+		close(release)
+	})
+	tr := &trial{rt: rt}
+	tr.late("came", from, to, 0, 10*time.Millisecond)
+	if !strings.Contains(tr.String(), "a stall") {
+		t.Fatalf("the record of a wait in which the heartbeat was held: %s, want the stall", tr)
+	}
+}

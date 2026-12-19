@@ -21,10 +21,11 @@ import (
 )
 
 // A copy into an empty database (Plan.Fill) that stops once copied, as a
-// crash would, leaves its mark. An Open told to go on from the state
-// copied (Plan.At with its page 1) stages page 1, which SQLite changed, as
-// the next TXID, and no full copy. (The replicator never tells it so: a
-// start after such a crash stages a full copy.)
+// crash would, leaves the database at that state but for page 1. An Open
+// told to go on from the state copied (Plan.At with its page 1) stages
+// page 1, which SQLite changed, as the next TXID, and no full copy. (The
+// replicator never tells it so: a start after such a crash stages a full
+// copy.)
 func TestFillStopped(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.db")
@@ -81,16 +82,11 @@ func TestFillStopped(t *testing.T) {
 	if err := app.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
 		t.Fatalf("copied: %d rows %v", n, err)
 	}
-	m, ok, err := ReadFill(realPath(t, name))
-	if err != nil || !ok || m.TXID != txid || m.State != post || m.Replica != replica || string(m.Page1) != string(page1) {
-		t.Fatalf("the mark: %+v %t %v", m.TXID, ok, err)
-	}
-
 	opt.Start = func(l Local) (Plan, error) {
 		if l.Empty {
 			t.Error("empty after the copy")
 		}
-		return Plan{How: At, Replica: replica, At: Point{TXID: m.TXID, State: m.State}, Page1: m.Page1}, nil
+		return Plan{How: At, Replica: replica, At: Point{TXID: txid, State: post}, Page1: page1}, nil
 	}
 	c := open(t, name, opt)
 	if c.FullCopies() != 0 || c.TXID() != txid+1 {
@@ -151,11 +147,6 @@ func TestRestoreWindowWrite(t *testing.T) {
 	}
 	if _, err := Open(context.Background(), name, opt); !errors.Is(err, ErrNotEmpty) {
 		t.Fatalf("Open: %v, want ErrNotEmpty", err)
-	}
-	// The mark goes with the copy it was for: an Open after it does not go
-	// on from a state the database never had.
-	if _, ok, err := ReadFill(realPath(t, name)); ok || err != nil {
-		t.Fatalf("the mark of the copy given up is still there (%v)", err)
 	}
 	var tables string
 	if err := app.QueryRow("SELECT group_concat(name) FROM sqlite_schema").Scan(&tables); err != nil || tables != "theirs" {
@@ -289,9 +280,6 @@ func TestFillWALEndReadsNow(t *testing.T) {
 			}
 			if v, tables := userVersion(t, name); v != 42 || tables != 0 {
 				t.Fatalf("user_version %d and %d pages past page 1 after the fill, want 42 and none", v, tables)
-			}
-			if _, ok, err := ReadFill(realPath(t, name)); ok || err != nil {
-				t.Fatalf("the mark of the copy given up is still there (%v)", err)
 			}
 		})
 	}
