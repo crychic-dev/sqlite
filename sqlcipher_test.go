@@ -4,8 +4,12 @@ package sqlite
 
 import (
 	"bytes"
+	"encoding/hex"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -90,4 +94,85 @@ func TestEncryptedPool(t *testing.T) {
 	if err = rows.Err(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestInteropSQLCipher(t *testing.T) {
+	shell := os.Getenv("SQLCIPHER")
+	if shell == "" {
+		if os.Getenv("SQLCIPHER_REQUIRED") != "" {
+			t.Fatal("SQLCIPHER_REQUIRED is set, but SQLCIPHER is empty")
+		}
+		t.Skip("set SQLCIPHER to the sqlcipher shell")
+	}
+	key := bytes.Repeat([]byte{0x5a}, 32)
+	hexKey := hex.EncodeToString(key)
+	runCLI := func(dbPath, script string) string {
+		t.Helper()
+		cmd := exec.Command(shell, "-bail", dbPath)
+		cmd.Stdin = strings.NewReader(fmt.Sprintf(".output %s\nPRAGMA key = \"x'%s'\";\n.output stdout\n%s\n", os.DevNull, hexKey, script))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sqlcipher failed: %v\n%s", err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	t.Run("go-to-cli", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "from-go.db")
+		db, err := OpenEncrypted("file:"+path+"?_pragma=journal_mode(WAL)", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'hello'), (2, '中文加密测试');"); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := runCLI(path, "SELECT id || ':' || body FROM notes ORDER BY id;")
+		want := "1:hello\n2:中文加密测试"
+		if got != want {
+			t.Fatalf("cli read %q, want %q", got, want)
+		}
+		if check := runCLI(path, "PRAGMA cipher_integrity_check;"); check != "" {
+			t.Fatalf("cli cipher_integrity_check reported %q", check)
+		}
+	})
+
+	t.Run("cli-to-go", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "from-cli.db")
+		runCLI(path, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'cli'), (2, '跨实现互读');")
+		if plain, err := Open(path); err == nil {
+			plain.Close()
+			t.Fatal("opened cli-encrypted database without key")
+		}
+		if wrong, err := OpenEncrypted(path, make([]byte, 32)); err == nil {
+			wrong.Close()
+			t.Fatal("opened cli-encrypted database with wrong key")
+		}
+		db, err := OpenEncrypted(path, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var b1, b2 string
+		if err = db.QueryRow("SELECT body FROM notes WHERE id = 1").Scan(&b1); err != nil || b1 != "cli" {
+			t.Fatalf("row 1: %q, %v", b1, err)
+		}
+		if err = db.QueryRow("SELECT body FROM notes WHERE id = 2").Scan(&b2); err != nil || b2 != "跨实现互读" {
+			t.Fatalf("row 2: %q, %v", b2, err)
+		}
+		rows, err := db.Query("PRAGMA cipher_integrity_check")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if rows.Next() {
+			t.Fatal("cipher_integrity_check reported invalid pages")
+		}
+		if err = rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
