@@ -559,9 +559,6 @@ func TestStartRestoresEmpty(t *testing.T) {
 	if n := onePage(t, cfg, end+1); n != 1 {
 		t.Fatalf("TXID %d holds %d pages, want page 1 alone", end+1, n)
 	}
-	if _, ok, err := capture.ReadFill(r.name); err != nil || ok {
-		t.Fatalf("the mark of the copy is still there: %v", err)
-	}
 	run(t, db, "INSERT INTO t VALUES ('d')")
 	syncNow(t, &testReplica{r, db})
 	sameAs(t, cfg, name)
@@ -1509,11 +1506,10 @@ func TestRemoveLocalRefusesOpen(t *testing.T) {
 	}
 }
 
-// A mark of a copy into the database that did not happen, with a database
-// that holds what another writer put there, on the disk that wrote the
-// replica, proves nothing: the database is not taken as the state of the
-// mark, it follows the replica as a full copy, and the mark is dropped.
-func TestStartStaleFillMark(t *testing.T) {
+// A database that holds what another writer put there, on the disk that
+// wrote the replica, with no staged file: nothing proves it goes on from
+// the end, and it follows the replica as a full copy.
+func TestStartOtherDataFullCopy(t *testing.T) {
 	cfg := testConfig(t)
 	history0(t, cfg)
 	h := head(t, cfg)
@@ -1545,9 +1541,6 @@ func TestStartStaleFillMark(t *testing.T) {
 	if err := headcas.SaveState(headState(real), st); err != nil {
 		t.Fatal(err)
 	}
-	if err := capture.WriteFill(real, capture.FillMark{Replica: h.Replica, TXID: h.End.TXID, State: h.End.State}); err != nil {
-		t.Fatal(err)
-	}
 	r, err := start(ctx, db, cfg.store(), cfg.options())
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -1558,9 +1551,6 @@ func TestStartStaleFillMark(t *testing.T) {
 	var x int
 	if err := db.QueryRow("SELECT x FROM t").Scan(&x); err != nil || x != 42 {
 		t.Fatalf("the database: %d %v", x, err)
-	}
-	if _, ok, err := capture.ReadFill(real); ok || err != nil {
-		t.Fatalf("the mark after Start: %v %v", ok, err)
 	}
 	syncNow(t, &testReplica{r, db})
 	if txid := sameAs(t, cfg, name); txid != h.End.TXID+1 {

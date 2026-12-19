@@ -159,9 +159,6 @@ func (r *replicator) plan(ctx context.Context, l capture.Local) (capture.Plan, e
 	end := base.Head.End
 	replica := [16]byte(base.Head.Replica)
 	at := capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}
-	// A mark of a copy into the database, left by one that stopped, is
-	// done with once the start goes on from anything.
-	r.dropFill = true
 	v := r.verdict
 	switch started.Mode {
 	case headcas.Created:
@@ -253,9 +250,6 @@ func (r *replicator) fill(ctx context.Context, v startVerdict) (capture.Plan, er
 	if err := rollbackMode(res.Name); err != nil {
 		return capture.Plan{}, err
 	}
-	// The copy writes its mark (capture.WriteFill): done with once the
-	// start succeeds.
-	r.dropFill = true
 	return capture.Plan{How: capture.Fill, Replica: [16]byte(base.Head.Replica), Fill: res.Name,
 		At: capture.Point{TXID: end.TXID, State: end.State, Time: end.Time}, Page1: page1, Uploaded: end.TXID, Since: end.Time,
 		Aside: v.aside, Drop: v.drop, New: v.newFate, NewWhy: v.newWhy}, nil

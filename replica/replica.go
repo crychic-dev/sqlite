@@ -271,7 +271,6 @@ type replicator struct {
 	// What start found and did.
 	com        *headcas.Committer
 	restored   *restore.Result // the replica restored beside the database, to copy into it
-	dropFill   bool            // the mark of a copy into the database is done with once start succeeds
 	verdict    startVerdict    // what the start does with the database and its staging folder
 	newReplica *headcas.NewReplica
 	// startMode is how the start went on (headcas.Started.Mode).
@@ -722,11 +721,6 @@ func (r *replicator) open(ctx context.Context, lk *capture.StagingLock) error {
 		r.c.Close()
 		r.c.Unlock()
 		return err
-	}
-	if r.dropFill {
-		if err := capture.DropFill(r.name); err != nil {
-			return fail(err)
-		}
 	}
 	// A fill copied the end of the head in, or the database went on from
 	// it unless capture made a full copy of it instead: the local point of

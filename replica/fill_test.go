@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/liustack/sqlite/replica/internal/capture"
 )
 
 // bigHistory writes a replica of a database of a hundred pages or so from
@@ -71,8 +69,8 @@ func TestFillKilledDuringCopyRestarts(t *testing.T) {
 // into its empty database committed, before page 1 is staged: the
 // database is no longer empty, and is not the end of the replica
 // (SQLite gave page 1 the counters of the database). Nothing proves it
-// goes on from the end, the mark of the fill neither: the next Start makes
-// a full copy, with no person, and the replica holds the database.
+// goes on from the end: the next Start makes a full copy, with no person,
+// and the replica holds the database.
 func TestFillKilledBeforePage1FullCopy(t *testing.T) {
 	cfg := multiConfig(t)
 	want := bigHistory(t, cfg)
@@ -84,9 +82,6 @@ func TestFillKilledBeforePage1FullCopy(t *testing.T) {
 		t.Fatalf("Start killed as it stages page 1: %q %v", out, err)
 	}
 	p.kill()
-	if _, ok, err := capture.ReadFill(realPath(t, name)); !ok || err != nil {
-		t.Fatalf("the mark of the fill after the kill: %v %v", ok, err)
-	}
 	if got := dump(t, name); got != want {
 		t.Fatalf("the database after the kill\n%s\nwant the copy\n%s", got, want)
 	}
