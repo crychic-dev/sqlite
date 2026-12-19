@@ -283,7 +283,7 @@ func TestDefaultsOnAReadOnlyDatabase(t *testing.T) {
 func TestDefaultsWithoutAFile(t *testing.T) {
 	for _, c := range []struct{ dsn, mode string }{
 		{":memory:", "memory"},
-		{"", "delete"},
+		{"", "memory"}, // SQLCipher requires SQLITE_TEMP_STORE=2 or 3.
 		{"file:/defaults-memdb?vfs=memdb", "memory"},
 	} {
 		db := openDB(t, c.dsn)

@@ -36,9 +36,28 @@ var poolIdleTime = 5 * time.Minute
 //
 // opts are the options NewConnector takes.
 func Open(dsn string, opts ...Option) (*sql.DB, error) {
+	return openPool(dsn, nil, opts...)
+}
+
+// OpenEncrypted opens a SQLCipher database using a raw 32-byte key. The caller
+// may clear key after return. The pool clears its own copy on Close.
+func OpenEncrypted(dsn string, key []byte, opts ...Option) (*sql.DB, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("sqlite: expected a 32-byte database key")
+	}
+	return openPool(dsn, key, opts...)
+}
+
+func openPool(dsn string, key []byte, opts ...Option) (*sql.DB, error) {
 	c, err := NewConnector(dsn, opts...)
 	if err != nil {
 		return nil, err
+	}
+	if key != nil {
+		c.databaseKey = new([32]byte)
+		copy(c.databaseKey[:], key)
+		// Never merge writes across independently keyed pools.
+		c.key += fmt.Sprintf("\x00encrypted %d", ownOptions.Add(1))
 	}
 	db := sql.OpenDB(c)
 	if err := OptimizePool(db); err != nil {

@@ -362,6 +362,9 @@ func bind(driverConn any) (path string, onClose func(f func() error) (remove fun
 	if !ok {
 		return "", nil, errors.New("sqlite: not a connection of this driver: a database opened with sqlite.Open, or sql.Open(\"sqlite\", ...), can be replicated")
 	}
+	if c.connector.databaseKey != nil {
+		return "", nil, errors.New("sqlite: replication of encrypted databases is unsupported")
+	}
 	if c.connector.opts.auth != nil {
 		// Its SQL would meet the program's rules.
 		return "", nil, errRuled("replica.Start")

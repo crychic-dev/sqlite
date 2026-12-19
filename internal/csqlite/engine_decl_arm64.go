@@ -21,7 +21,7 @@ const (
 // noSplitList names the functions whose TEXT says NOSPLIT, which have no
 // stack check at their entry (gen.MarkNoSplit), for the tests. A constant
 // takes no room in a binary that does not use it.
-const noSplitList = "__cos __math_divzero __math_invalid __math_oflow __math_uflow __math_xflow __sin __tan acos aggregateIdxEprRefToColCallback asin atan atan2 atanh btreeParseCellAdjustSizeForOverflow btreeParseCellPtrNoPayload ceil cellSizePtr cellSizePtrIdxLeaf cellSizePtrNoPayload cellSizePtrTableLeaf checkConstraintExprNode computeFloor computeJD computeYMD degToRad expm1 exprColumnFlagUnion exprNodeIsDeterministic exprSelectWalkTableConstant floor fts5ApiColumnCount fts5ApiPhraseCount fts5ApiPhraseSize fts5ApiQueryToken fts5ApiUserData fts5ColumnSizeCb_block fts5CommitMethod fts5CountCb fts5DoclistIterNext fts5EofMethod fts5IterSetOutputs_None fts5IterSetOutputs_Noop fts5IterSetOutputs_ZeroColset fts5VocabEofMethod fts5VocabRowidMethod gatherSelectWindowsSelectCallback getPageError goDeviceCharacteristics goGetLastError goMutexEnd goMutexInit goRollbackHook goSectorSize goVtabEof goWalHook go_attached go_busy_timeout go_corrupt_tx go_page_size go_stmt_kept go_vtabs_in_tx go_wal_autocheckpoint go_wal_now incrAggDepth isSimpleCount jsonEachEof jsonEachRowid jsonHexToInt4 jsonIs4Hex jsonIs4HexB jsonbPayloadSizeWide kahanBabuskaNeumaierStepInt64 log log10 log1p log2 memcpy memdbAccess memdbDeviceCharacteristics memdbSync memjrnlFileSize memjrnlSync memmove memset nodeGetRowid noopMutexAlloc noopMutexEnd noopMutexEnter noopMutexFree noopMutexInit noopMutexLeave noopMutexTry noopStepFunc noopValueFunc pcache1Pagecount pcache1Shutdown pragmaVtabEof pragmaVtabRowid radToDeg recomputeColumnsUsedExpr renumberCursorsCb resolveRemoveWindowsCb rtreeBeginTransaction rtreeEof scalbn selectRefLeave setDoNotMergeFlagOnCopy specialcase specialcase_75 sqlite3BtreeGetMeta sqlite3CommitInternalChanges sqlite3ExprWalkNoop sqlite3Fp10Convert2 sqlite3Fts5GetVarint sqlite3Fts5GetVarint32 sqlite3GetTempRange sqlite3GetVarint32 sqlite3LogEstAdd sqlite3MemInit sqlite3MemRoundup sqlite3MemShutdown sqlite3MemSize sqlite3MulInt64 sqlite3NoopDestructor sqlite3PcacheMakeDirty sqlite3ReadOnlyShadowTables sqlite3ReturningSubqueryVarSelect sqlite3SelectDestInit sqlite3SelectWalkFail sqlite3SelectWalkNoop sqlite3SubInt64 sqlite3Utf8ReadLimited sqlite3VdbeExplainPop sqlite3VdbeFrameMemDel sqlite3VdbeJumpHere sqlite3VdbeMakeLabel sqlite3VdbeSerialGet sqlite3WalkWinDefnDummyCallback sqlite3WalkerDepthDecrease sqlite3WalkerDepthIncrease sqlite3WindowExtraAggFuncDepth sqlite3_backup_pagecount sqlite3_backup_remaining sqlite3_bind_parameter_count sqlite3_blob_bytes sqlite3_column_count sqlite3_compileoption_get sqlite3_context_db_handle sqlite3_data_count sqlite3_db_handle sqlite3_db_mutex sqlite3_errstr sqlite3_interrupt sqlite3_is_interrupted sqlite3_keyword_count sqlite3_keyword_name sqlite3_libversion sqlite3_libversion_number sqlite3_os_end sqlite3_release_memory sqlite3_result_subtype sqlite3_setlk_timeout sqlite3_sourceid sqlite3_sql sqlite3_stmt_busy sqlite3_stmt_isexplain sqlite3_stmt_readonly sqlite3_str_errcode sqlite3_str_length sqlite3_str_truncate sqlite3_str_value sqlite3_threadsafe sqlite3_user_data sqlite3_value_encoding sqlite3_value_frombind sqlite3_value_nochange sqlite3_value_subtype sqlite3_value_type sqlite3_vtab_distinct sqlite3_vtab_in sqlite3_vtab_nochange sqlite3_vtab_on_conflict sqrt trunc whereLoopIsNoBetter xCeil xFloor xferCheckRowid"
+const noSplitList = "__cos __math_divzero __math_invalid __math_oflow __math_uflow __math_xflow __sin __tan acos aggregateIdxEprRefToColCallback asin atan atan2 atanh btreeParseCellAdjustSizeForOverflow btreeParseCellPtrNoPayload ceil cellSizePtr cellSizePtrIdxLeaf cellSizePtrNoPayload cellSizePtrTableLeaf checkConstraintExprNode computeFloor computeJD computeYMD degToRad expm1 exprColumnFlagUnion exprNodeIsDeterministic exprSelectWalkTableConstant floor fts5ApiColumnCount fts5ApiPhraseCount fts5ApiPhraseSize fts5ApiQueryToken fts5ApiUserData fts5ColumnSizeCb_block fts5CommitMethod fts5CountCb fts5DoclistIterNext fts5EofMethod fts5IterSetOutputs_None fts5IterSetOutputs_Noop fts5IterSetOutputs_ZeroColset fts5VocabEofMethod fts5VocabRowidMethod gatherSelectWindowsSelectCallback getPageError goDeviceCharacteristics goGetLastError goMutexEnd goMutexInit goRollbackHook goSectorSize goVtabEof goWalHook go_attached go_busy_timeout go_corrupt_tx go_page_size go_stmt_kept go_vtabs_in_tx go_wal_autocheckpoint go_wal_now gocrypto_add_random gocrypto_block_sz gocrypto_ctx_free gocrypto_ctx_init gocrypto_fips_status gocrypto_get_cipher gocrypto_hmac_sz gocrypto_init gocrypto_iv_sz gocrypto_key_sz gocrypto_name gocrypto_shutdown gocrypto_version incrAggDepth isSimpleCount jsonEachEof jsonEachRowid jsonHexToInt4 jsonIs4Hex jsonIs4HexB jsonbPayloadSizeWide kahanBabuskaNeumaierStepInt64 log log10 log1p log2 memcpy memdbAccess memdbDeviceCharacteristics memdbSync memjrnlFileSize memjrnlSync memmove memset nodeGetRowid noopMutexAlloc noopMutexEnd noopMutexEnter noopMutexFree noopMutexInit noopMutexLeave noopMutexTry noopStepFunc noopValueFunc pcache1Pagecount pcache1Shutdown pragmaVtabEof pragmaVtabRowid radToDeg recomputeColumnsUsedExpr renumberCursorsCb resolveRemoveWindowsCb rtreeBeginTransaction rtreeEof scalbn selectRefLeave setDoNotMergeFlagOnCopy specialcase specialcase_75 sqlcipherPagerGetCodec sqlcipher_get_log_level_str sqlcipher_get_provider sqlcipher_go_setup sqlcipher_mutex sqlcipher_profile_callback sqlite3BtreeGetMeta sqlite3CommitInternalChanges sqlite3ExprWalkNoop sqlite3Fp10Convert2 sqlite3Fts5GetVarint sqlite3Fts5GetVarint32 sqlite3GetTempRange sqlite3GetVarint32 sqlite3LogEstAdd sqlite3MemInit sqlite3MemRoundup sqlite3MemShutdown sqlite3MemSize sqlite3MulInt64 sqlite3NoopDestructor sqlite3PcacheMakeDirty sqlite3ReadOnlyShadowTables sqlite3ReturningSubqueryVarSelect sqlite3SelectDestInit sqlite3SelectWalkFail sqlite3SelectWalkNoop sqlite3SubInt64 sqlite3Utf8ReadLimited sqlite3VdbeExplainPop sqlite3VdbeFrameMemDel sqlite3VdbeJumpHere sqlite3VdbeMakeLabel sqlite3VdbeSerialGet sqlite3WalkWinDefnDummyCallback sqlite3WalkerDepthDecrease sqlite3WalkerDepthIncrease sqlite3WindowExtraAggFuncDepth sqlite3_activate_see sqlite3_backup_pagecount sqlite3_backup_remaining sqlite3_bind_parameter_count sqlite3_blob_bytes sqlite3_column_count sqlite3_compileoption_get sqlite3_context_db_handle sqlite3_data_count sqlite3_db_handle sqlite3_db_mutex sqlite3_errstr sqlite3_interrupt sqlite3_is_interrupted sqlite3_keyword_count sqlite3_keyword_name sqlite3_libversion sqlite3_libversion_number sqlite3_os_end sqlite3_release_memory sqlite3_result_subtype sqlite3_setlk_timeout sqlite3_sourceid sqlite3_sql sqlite3_stmt_busy sqlite3_stmt_isexplain sqlite3_stmt_readonly sqlite3_str_errcode sqlite3_str_length sqlite3_str_truncate sqlite3_str_value sqlite3_threadsafe sqlite3_user_data sqlite3_value_encoding sqlite3_value_frombind sqlite3_value_nochange sqlite3_value_subtype sqlite3_value_type sqlite3_vtab_distinct sqlite3_vtab_in sqlite3_vtab_nochange sqlite3_vtab_on_conflict sqlite3pager_error sqlite3pager_is_sj_pgno sqrt trunc whereLoopIsNoBetter xCeil xFloor xferCheckRowid xoshiro_next"
 
 func AdjustTree(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func ChooseLeaf(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
@@ -71,6 +71,7 @@ func asinh(a0 uintptr, a1 float64) float64
 func atan(a0 uintptr, a1 float64) float64
 func atan2(a0 uintptr, a1 float64, a2 float64) float64
 func atanh(a0 uintptr, a1 float64) float64
+func atoi(a0 uintptr, a1 uintptr) uintptr
 func attachFunc(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func attachWithToSelect(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func authFunctions(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
@@ -124,6 +125,7 @@ func checkConstraintExprNode(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func checkList(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func checkPtrmap(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func checkTreePage(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func cipher_hex2bin(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func clearCellOverflow(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func clearDatabasePage(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
 func clearSelect(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
@@ -140,6 +142,7 @@ func codeOffset(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func codeReal(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func codeReturningTrigger(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func codeRowTrigger(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func codec_set_btree_to_codec_pagesize(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func columnDefaultUncommonCase(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func columnIsGoodIndexCandidate(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func columnTypeImpl(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
@@ -608,6 +611,23 @@ func go_wal_take(a0 uintptr, a1 uintptr) uintptr
 func goasm_chunked_memcpy(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func goasm_chunked_memmove(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func goasm_chunked_memset(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
+func gocrypto_add_random(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func gocrypto_block_sz(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_cipher_block(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_ctx_free(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_ctx_init(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_fips_status(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_get_cipher(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_hmac_block(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_hmac_sz(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func gocrypto_init(a0 uintptr) uintptr
+func gocrypto_iv_sz(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_kdf_block(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_key_sz(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_name(a0 uintptr, a1 uintptr) uintptr
+func gocrypto_random(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func gocrypto_shutdown(a0 uintptr)
+func gocrypto_version(a0 uintptr, a1 uintptr) uintptr
 func groupConcatFinalize(a0 uintptr, a1 uintptr)
 func groupConcatInverse(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func groupConcatStep(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
@@ -867,6 +887,7 @@ func percent_rankValueFunc(a0 uintptr, a1 uintptr)
 func piFunc(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func pow(a0 uintptr, a1 float64, a2 float64) float64
 func pragmaFunclistLine(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
+func pragmaLocate(a0 uintptr, a1 uintptr) uintptr
 func pragmaVtabBestIndex(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func pragmaVtabClose(a0 uintptr, a1 uintptr) uintptr
 func pragmaVtabColumn(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
@@ -1021,6 +1042,61 @@ func sinh(a0 uintptr, a1 float64) float64
 func sourceidFunc(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func specialcase(a0 uintptr, a1 float64, a2 uintptr, a3 uintptr) float64
 func specialcase_75(a0 uintptr, a1 float64, a2 uintptr, a3 uintptr) float64
+func sqlcipherCodecAttach(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func sqlcipherCodecGetKey(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
+func sqlcipherPagerCodec(a0 uintptr, a1 uintptr) uintptr
+func sqlcipherPagerGetCodec(a0 uintptr, a1 uintptr) uintptr
+func sqlcipherPagerSetCodec(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr)
+func sqlcipher_check_connection_block(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_cipher_ctx_copy(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlcipher_cipher_ctx_get_keyspec(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
+func sqlcipher_cipher_ctx_init(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func sqlcipher_cipher_ctx_key_derive(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func sqlcipher_codec_ctx_free(a0 uintptr, a1 uintptr)
+func sqlcipher_codec_ctx_get_kdf_salt(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func sqlcipher_codec_ctx_init(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func sqlcipher_codec_ctx_integrity_check(a0 uintptr, a1 uintptr, a2 uintptr)
+func sqlcipher_codec_ctx_migrate(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_codec_ctx_set_hmac_algorithm(a0 uintptr, a1 uintptr, a2 uintptr)
+func sqlcipher_codec_ctx_set_kdf_salt(a0 uintptr, a1 uintptr, a2 uintptr)
+func sqlcipher_codec_ctx_set_pagesize(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func sqlcipher_codec_ctx_set_pass(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlcipher_codec_ctx_set_use_hmac(a0 uintptr, a1 uintptr, a2 uintptr)
+func sqlcipher_codec_key_derive(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_codec_pragma(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
+func sqlcipher_execExecSql(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlcipher_execSql(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlcipher_exportFunc(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
+func sqlcipher_export_init(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlcipher_extra_init(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_extra_shutdown(a0 uintptr)
+func sqlcipher_find_db_index(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func sqlcipher_free(a0 uintptr, a1 uintptr, a2 uintptr)
+func sqlcipher_get_log_level_str(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_get_log_sources_str(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_get_provider(a0 uintptr) uintptr
+func sqlcipher_go_setup(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_init_memmethods(a0 uintptr)
+func sqlcipher_internal_malloc(a0 uintptr) uintptr
+func sqlcipher_ismemset(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlcipher_malloc(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_mem_free(a0 uintptr, a1 uintptr)
+func sqlcipher_mem_init(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_mem_malloc(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_mem_realloc(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func sqlcipher_mem_roundup(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_mem_shutdown(a0 uintptr, a1 uintptr)
+func sqlcipher_mem_size(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_memcmp(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlcipher_memset(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlcipher_mutex(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_page_cipher_block(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_profile_callback(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func sqlcipher_ref_count_down(a0 uintptr)
+func sqlcipher_ref_count_up(a0 uintptr)
+func sqlcipher_register_provider(a0 uintptr, a1 uintptr) uintptr
+func sqlcipher_vdbe_return_string(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
+func sqlcipher_version(a0 uintptr) uintptr
 func sqlite3AddCheckConstraint(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func sqlite3AddCollateType(a0 uintptr, a1 uintptr, a2 uintptr)
 func sqlite3AddColumn(a0 uintptr, a1 uintptr, a2, a3 uintptr, a4, a5 uintptr)
@@ -1094,6 +1170,8 @@ func sqlite3CodeRowTrigger_block(a0 uintptr, a1 uintptr)
 func sqlite3CodeSubselect(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3CodeVerifyNamedSchema(a0 uintptr, a1 uintptr, a2 uintptr)
 func sqlite3CodeVerifySchema(a0 uintptr, a1 uintptr, a2 uintptr)
+func sqlite3Codec(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func sqlite3CodecQueryParameters(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
 func sqlite3CollapseDatabaseArray(a0 uintptr, a1 uintptr)
 func sqlite3ColumnDefault(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func sqlite3ColumnExprAuth(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
@@ -1152,6 +1230,7 @@ func sqlite3ExprCodeGeneratedColumn(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintp
 func sqlite3ExprCodeGetColumn_block(a0 uintptr, a1 uintptr) uintptr
 func sqlite3ExprCodeGetColumnOfTable(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr)
 func sqlite3ExprCodeIN(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
+func sqlite3ExprCodeLoadIndexColumn(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr)
 func sqlite3ExprCodeMove(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func sqlite3ExprCodeRunJustOnce(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func sqlite3ExprCodeTarget(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
@@ -1211,6 +1290,7 @@ func sqlite3FkOldmask(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3FkRequired(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
 func sqlite3ForceNotReadOnly(a0 uintptr, a1 uintptr)
 func sqlite3Fp10Convert2(a0 uintptr, a1 uintptr, a2 uintptr) float64
+func sqlite3FreeCodecArg(a0 uintptr, a1 uintptr)
 func sqlite3FreeIndex(a0 uintptr, a1 uintptr, a2 uintptr)
 func sqlite3Fts5BufferAppendPrintf(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func sqlite3Fts5ConfigErrmsg(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
@@ -1372,6 +1452,7 @@ func sqlite3ResetOneSchema(a0 uintptr, a1 uintptr, a2 uintptr)
 func sqlite3ResolveExprListNames(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3ResolveExprNames(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3ResolveOrderGroupBy(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func sqlite3ResolvePartIdxLabel(a0 uintptr, a1 uintptr, a2 uintptr)
 func sqlite3ResolveSelfReference(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func sqlite3ResultSetOfSelect(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func sqlite3ReturningSubqueryCorrelated(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
@@ -1474,7 +1555,7 @@ func sqlite3VdbeHandleMovedCursor(a0 uintptr, a1 uintptr) uintptr
 func sqlite3VdbeIdxRowid(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func sqlite3VdbeIntValue(a0 uintptr, a1 uintptr) uintptr
 func sqlite3VdbeJumpHere(a0 uintptr, a1 uintptr, a2 uintptr)
-func sqlite3VdbeLoadString(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
+func sqlite3VdbeLoadString(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func sqlite3VdbeLogAbort(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
 func sqlite3VdbeMakeLabel(a0 uintptr, a1 uintptr) uintptr
 func sqlite3VdbeMakeReady(a0 uintptr, a1 uintptr, a2 uintptr)
@@ -1558,6 +1639,7 @@ func sqlite3WithDelete(a0 uintptr, a1 uintptr, a2 uintptr)
 func sqlite3WithDeleteGeneric(a0 uintptr, a1 uintptr, a2 uintptr)
 func sqlite3WithDup(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3WithPush(a0 uintptr, a1 uintptr, a2 uintptr)
+func sqlite3_activate_see(a0 uintptr, a1 uintptr)
 func sqlite3_aggregate_context(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3_auto_extension(a0 uintptr, a1 uintptr) uintptr
 func sqlite3_autovacuum_pages(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
@@ -1672,6 +1754,8 @@ func sqlite3_incomplete(a0 uintptr, a1 uintptr) uintptr
 func sqlite3_initialize(a0 uintptr) uintptr
 func sqlite3_interrupt(a0 uintptr, a1 uintptr)
 func sqlite3_is_interrupted(a0 uintptr, a1 uintptr) uintptr
+func sqlite3_key(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlite3_key_v2(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
 func sqlite3_keyword_check(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3_keyword_count(a0 uintptr) uintptr
 func sqlite3_keyword_name(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
@@ -1708,6 +1792,8 @@ func sqlite3_progress_handler(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4
 func sqlite3_randomness(a0 uintptr, a1 uintptr, a2 uintptr)
 func sqlite3_realloc(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3_realloc64(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func sqlite3_rekey(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlite3_rekey_v2(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
 func sqlite3_release_memory(a0 uintptr, a1 uintptr) uintptr
 func sqlite3_reset(a0 uintptr, a1 uintptr) uintptr
 func sqlite3_reset_auto_extension(a0 uintptr)
@@ -1826,6 +1912,9 @@ func sqlite3_wal_autocheckpoint(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3_wal_checkpoint(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqlite3_wal_checkpoint_v2(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
 func sqlite3_wal_hook(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func sqlite3pager_error(a0 uintptr, a1 uintptr, a2 uintptr)
+func sqlite3pager_is_sj_pgno(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func sqlite3pager_reset(a0 uintptr, a1 uintptr)
 func sqliteDefaultBusyCallback(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func sqrt(a0 uintptr, a1 float64) float64
 func srclistRenumberCursors(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr)
@@ -1985,6 +2074,7 @@ func xferCheckRowid(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func xferCompatibleCheck(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func xferCompatibleIndex(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func xferOptimization(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
+func xoshiro_next(a0 uintptr) uintptr
 func yyGrowStack(a0 uintptr, a1 uintptr) uintptr
 func yy_destructor(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func yy_reduce(a0 uintptr, a1 uintptr, a2 uintptr, a3, a4 uintptr, a5 uintptr) uintptr
@@ -2033,6 +2123,7 @@ var missingNames = []string{}
 //   host_shm_unmap iii>i
 //   host_size_hint iii>i
 //   host_sleep ii>v
+//   host_sqlcipher iii>i
 //   host_step iiii>v
 //   host_sync iii>i
 //   host_tok_create iiiii>i
@@ -2763,6 +2854,59 @@ func go_fts5_token(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a
 	return go_fts5_token_block(a0+48, a0)
 }
 
+// gocrypto_cipher stores its arguments in a block at the shadow pointer for
+// gocrypto_cipher_block (gen.PackedGo).
+func gocrypto_cipher(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr, a6 uintptr, a7 uintptr, a8 uintptr) uintptr {
+	if (a0+64)&(1<<shadowSizeLog2-1) < 64 {
+		panic("cengine: the block of gocrypto_cipher ends past the shadow-stack region")
+	}
+	*(*uintptr)(packedSlot(a0 + 0)) = a1
+	*(*uintptr)(packedSlot(a0 + 8)) = a2
+	*(*uintptr)(packedSlot(a0 + 16)) = a3
+	*(*uintptr)(packedSlot(a0 + 24)) = a4
+	*(*uintptr)(packedSlot(a0 + 32)) = a5
+	*(*uintptr)(packedSlot(a0 + 40)) = a6
+	*(*uintptr)(packedSlot(a0 + 48)) = a7
+	*(*uintptr)(packedSlot(a0 + 56)) = a8
+	return gocrypto_cipher_block(a0+64, a0)
+}
+
+// gocrypto_hmac stores its arguments in a block at the shadow pointer for
+// gocrypto_hmac_block (gen.PackedGo).
+func gocrypto_hmac(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr, a6 uintptr, a7 uintptr, a8 uintptr, a9 uintptr) uintptr {
+	if (a0+80)&(1<<shadowSizeLog2-1) < 80 {
+		panic("cengine: the block of gocrypto_hmac ends past the shadow-stack region")
+	}
+	*(*uintptr)(packedSlot(a0 + 0)) = a1
+	*(*uintptr)(packedSlot(a0 + 8)) = a2
+	*(*uintptr)(packedSlot(a0 + 16)) = a3
+	*(*uintptr)(packedSlot(a0 + 24)) = a4
+	*(*uintptr)(packedSlot(a0 + 32)) = a5
+	*(*uintptr)(packedSlot(a0 + 40)) = a6
+	*(*uintptr)(packedSlot(a0 + 48)) = a7
+	*(*uintptr)(packedSlot(a0 + 56)) = a8
+	*(*uintptr)(packedSlot(a0 + 64)) = a9
+	return gocrypto_hmac_block(a0+80, a0)
+}
+
+// gocrypto_kdf stores its arguments in a block at the shadow pointer for
+// gocrypto_kdf_block (gen.PackedGo).
+func gocrypto_kdf(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr, a6 uintptr, a7 uintptr, a8 uintptr, a9 uintptr) uintptr {
+	if (a0+80)&(1<<shadowSizeLog2-1) < 80 {
+		panic("cengine: the block of gocrypto_kdf ends past the shadow-stack region")
+	}
+	*(*uintptr)(packedSlot(a0 + 0)) = a1
+	*(*uintptr)(packedSlot(a0 + 8)) = a2
+	*(*uintptr)(packedSlot(a0 + 16)) = a3
+	*(*uintptr)(packedSlot(a0 + 24)) = a4
+	*(*uintptr)(packedSlot(a0 + 32)) = a5
+	*(*uintptr)(packedSlot(a0 + 40)) = a6
+	*(*uintptr)(packedSlot(a0 + 48)) = a7
+	*(*uintptr)(packedSlot(a0 + 56)) = a8
+	*(*uintptr)(packedSlot(a0 + 64)) = a9
+	return gocrypto_kdf_block(a0+80, a0)
+}
+
 // insertCell stores its arguments in a block at the shadow pointer for
 // insertCell_block (gen.PackedGo).
 func insertCell(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr, a6 uintptr) uintptr {
@@ -2946,6 +3090,37 @@ func selectInnerLoop(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr,
 	*(*uintptr)(packedSlot(a0 + 48)) = a7
 	*(*uintptr)(packedSlot(a0 + 56)) = a8
 	selectInnerLoop_block(a0+64, a0)
+}
+
+// sqlcipher_check_connection stores its arguments in a block at the shadow pointer for
+// sqlcipher_check_connection_block (gen.PackedGo).
+func sqlcipher_check_connection(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr, a6 uintptr) uintptr {
+	if (a0+48)&(1<<shadowSizeLog2-1) < 48 {
+		panic("cengine: the block of sqlcipher_check_connection ends past the shadow-stack region")
+	}
+	*(*uintptr)(packedSlot(a0 + 0)) = a1
+	*(*uintptr)(packedSlot(a0 + 8)) = a2
+	*(*uintptr)(packedSlot(a0 + 16)) = a3
+	*(*uintptr)(packedSlot(a0 + 24)) = a4
+	*(*uintptr)(packedSlot(a0 + 32)) = a5
+	*(*uintptr)(packedSlot(a0 + 40)) = a6
+	return sqlcipher_check_connection_block(a0+48, a0)
+}
+
+// sqlcipher_page_cipher stores its arguments in a block at the shadow pointer for
+// sqlcipher_page_cipher_block (gen.PackedGo).
+func sqlcipher_page_cipher(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr, a6 uintptr, a7 uintptr) uintptr {
+	if (a0+64)&(1<<shadowSizeLog2-1) < 64 {
+		panic("cengine: the block of sqlcipher_page_cipher ends past the shadow-stack region")
+	}
+	*(*uintptr)(packedSlot(a0 + 0)) = a1
+	*(*uintptr)(packedSlot(a0 + 8)) = a2
+	*(*uintptr)(packedSlot(a0 + 16)) = a3
+	*(*uintptr)(packedSlot(a0 + 24)) = a4
+	*(*uintptr)(packedSlot(a0 + 32)) = a5
+	*(*uintptr)(packedSlot(a0 + 40)) = a6
+	*(*uintptr)(packedSlot(a0 + 48)) = a7
+	return sqlcipher_page_cipher_block(a0+64, a0)
 }
 
 // sqlite3AlterAddConstraint stores its arguments in a block at the shadow pointer for

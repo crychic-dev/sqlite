@@ -170,10 +170,11 @@ type Connector struct {
 	// for it (queuehook.Of), which Close fires. It is weak, so that the
 	// driver lets go of the signal (addSignal) while the program keeps the
 	// sql.DB.
-	closeMu sync.Mutex
-	closers []*func() error
-	closed  bool
-	signal  weak.Pointer[queuehook.Signal]
+	databaseKey *[32]byte // immutable pointer; closeMu protects the contents
+	closeMu     sync.Mutex
+	closers     []*func() error
+	closed      bool
+	signal      weak.Pointer[queuehook.Signal]
 }
 
 // NewConnector parses dsn, for sql.OpenDB. Its connections get what
@@ -255,6 +256,15 @@ func NewConnector(dsn string, opts ...Option) (*Connector, error) {
 	return c, nil
 }
 
+func (c *Connector) installKey(cc *csqlite.Conn) error {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if c.closed {
+		return errors.New("sqlite: encrypted connector closed")
+	}
+	return cc.SetKey(c.databaseKey)
+}
+
 // Connect opens a connection.
 func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	cc, err := csqlite.Open(c.name, csqlite.OpenReadWrite|csqlite.OpenCreate|csqlite.OpenURI|csqlite.OpenNoMutex, "")
@@ -272,6 +282,11 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 			conn.Close()
 		}
 	}()
+	if c.databaseKey != nil {
+		if err := c.installKey(cc); err != nil {
+			return nil, err
+		}
+	}
 	// A PRAGMA of the DSN may wait for a lock.
 	conn.waitCtx = ctx
 	conn.settingUp = true
@@ -740,6 +755,9 @@ func (c *Connector) Close() error {
 	fs := c.closers
 	c.closers = nil
 	c.closed = true
+	if c.databaseKey != nil {
+		clear(c.databaseKey[:])
+	}
 	sig := c.signal.Value()
 	c.closeMu.Unlock()
 	var errs []error

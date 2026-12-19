@@ -5,12 +5,13 @@
  * root of this repository.
  */
 /* The one file of SQLite the generator compiles: the compile options, the
-   amalgamation as released (sqlite3.c is never edited, engine/vendor.sh
+   amalgamation with host compatibility fixes (sqlite3.c is never edited, engine/vendor.sh
    --verify), then the VFS and mutexes that call the Go host (os.c). Each
    option is here for a reason written next to it. */
 
 /* No operating system: the Go host gives the VFS (sqlite3_os_init). */
 #define SQLITE_OS_OTHER 1
+#include "sqlcipher_cfg.h"
 /* Connections run on many goroutines at once, each used by one at a time
    (database/sql never shares one), so the multi-thread mode. The mutexes come
    from the Go host (os.c installs them). */
@@ -36,4 +37,5 @@
 #define SQLITE_ENABLE_PERCENTILE 1
 
 #include "sqlite3.c"
+#include "crypto_host.c"
 #include "os.c"
