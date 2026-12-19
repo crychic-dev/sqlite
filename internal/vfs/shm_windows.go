@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -38,7 +39,15 @@ type shmNode struct {
 	users    []*shm
 	left     []slotRange  // ranges whose unlock failed, on any handle of the node
 	leftN    atomic.Int32 // len(left), read without mu
-	regions  []uintptr    // address of each region
+	// The timer unlocks the ranges of left again while no File of the
+	// process locks a slot. armed says it is set to run, delay is how long
+	// it waits, and closed says the node's handle is closed: the timer does
+	// nothing.
+	timer   *time.Timer
+	armed   bool
+	delay   time.Duration
+	closed  bool
+	regions []uintptr // address of each region
 	// mapped is regions as ShmMap may read it without mu: a copy of the
 	// slice, stored under mu each time regions grows. Regions are only
 	// added, and unmapped when the last File goes.
@@ -78,8 +87,8 @@ type shm struct {
 // slotRange is a range of slots locked in one call on a handle. A range
 // whose unlock failed is still locked with no holder. It is unlocked again,
 // as it was locked since Windows unlocks only the exact range, before any
-// File of the process locks a slot, and the handle's close drops it at the
-// latest.
+// File of the process locks a slot, by a timer while the process locks
+// none, and the handle's close drops it at the latest.
 type slotRange struct {
 	h         windows.Handle
 	offset, n int
@@ -88,10 +97,63 @@ type slotRange struct {
 // unlockFileEx is windows.UnlockFileEx, which tests make fail.
 var unlockFileEx = windows.UnlockFileEx
 
-// addLeft keeps a range whose unlock failed. node.mu is held.
+// addLeft keeps a range whose unlock failed, and sets the timer to unlock
+// it again. node.mu is held.
 func (node *shmNode) addLeft(r slotRange) {
 	node.left = append(node.left, r)
 	node.leftN.Store(int32(len(node.left)))
+	node.armLeft()
+}
+
+// The ranges whose unlock failed are unlocked again shmLeftDelay later, and
+// while that fails again after twice as long each time, up to
+// shmLeftMaxDelay. Without it a process that went idle after the failure
+// would keep the slots locked for good, and another process that wants one,
+// such as the WAL write lock, would wait out its busy timeout. The unlock of
+// a range held fails only on a network drive in practice, while the
+// connection to the server is down: the cap keeps the calls to it at 10 a
+// second while it is, and adds at most a tenth of a second to the wait of
+// the other process once it is back, as SQLite's own busy handler sleeps up
+// to that long between tries.
+var shmLeftDelay = time.Millisecond // tests change it
+
+const shmLeftMaxDelay = 100 * time.Millisecond
+
+// armLeft sets the timer to unlock the ranges again, if it is not set.
+// node.mu is held.
+func (node *shmNode) armLeft() {
+	if node.armed || node.closed {
+		return
+	}
+	node.armed = true
+	if node.delay == 0 {
+		node.delay = shmLeftDelay
+	}
+	if node.timer == nil {
+		node.timer = time.AfterFunc(node.delay, node.retryLeftLater)
+	} else {
+		node.timer.Reset(node.delay)
+	}
+}
+
+// retryLeftLater unlocks the ranges again for the timer, and sets it again
+// for those that fail. It takes node.mu, so that it unlocks only what
+// retryLeft from shmLock would: no range a File of the process locked
+// again on the same handle, and none on a handle closed.
+func (node *shmNode) retryLeftLater() {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	node.armed = false
+	if node.closed {
+		return
+	}
+	node.retryLeft(windows.InvalidHandle, 0)
+	if len(node.left) == 0 {
+		node.delay = 0
+		return
+	}
+	node.delay = min(2*node.delay, shmLeftMaxDelay)
+	node.armLeft()
 }
 
 // retryLeft unlocks again the ranges whose unlock failed, on whichever
@@ -549,12 +611,20 @@ func (f *File) ShmUnmap(remove bool) int {
 			break
 		}
 	}
-	node.mu.Unlock()
 	node.nRef--
 	if node.nRef > 0 {
+		node.mu.Unlock()
 		shmNodes.Unlock()
 		return OK
 	}
+	// The close of the node's handle drops what could not be unlocked, and
+	// the timer must not use the handle after it.
+	node.closed = true
+	if node.timer != nil {
+		node.timer.Stop()
+	}
+	node.forgetLeft(node.h)
+	node.mu.Unlock()
 	delete(shmNodes.m, node.key)
 	for _, m := range node.maps {
 		windows.UnmapViewOfFile(m.view)
