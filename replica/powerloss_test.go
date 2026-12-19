@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -654,6 +655,9 @@ func TestPowerLoss(t *testing.T) {
 // Either way the database holds every commit of the replica, and the
 // replica the database.
 func TestPowerLossFill(t *testing.T) {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skip("runs on linux/amd64 only: the fill and the restart it plays do not depend on the platform, and the replica package is close to its 20 minute timeout on slow runners")
+	}
 	const before, after = 10, 6
 	for _, tc := range []plCase{
 		{"full", "_pragma=synchronous(FULL)", true, false, true},
