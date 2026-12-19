@@ -790,6 +790,57 @@ func TestPrefetchResumes(t *testing.T) {
 	eventually(t, 3*time.Second, "b and c taken ahead", func() bool { return len(heldBodies(t, q)) == 3 })
 }
 
+// The renewal that works again wakes the loop of Consume: with each worker
+// busy, the messages published while the renewals failed are taken ahead
+// at once, not at the next poll. The poll is a minute, so only the wake can
+// take them within the bound.
+func TestPrefetchResumesAtOnce(t *testing.T) {
+	db := openDB(t)
+	q := newQueue(t, db, "jobs")
+	publish(t, q, "a")
+	var refuse atomic.Bool
+	f := func() error {
+		if refuse.Load() {
+			return errors.New("renewal refused")
+		}
+		return nil
+	}
+	renewHook.Store(&f)
+	t.Cleanup(func() { renewHook.Store(nil) })
+	var failed, worked atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	consume(t, q, func(ctx context.Context, m *Message) error {
+		if string(m.Body) == "a" {
+			started <- struct{}{}
+		}
+		<-release
+		return nil
+	}, Workers(1), Prefetch(2), timed(func(t *timing) {
+		t.lease, t.renew, t.poll = 5*time.Second, 100*time.Millisecond, time.Minute
+	}), consumeFunc(func(c *consumeConfig) {
+		c.trace = func(step string, _ time.Time, _ time.Duration) {
+			switch step {
+			case "renew failed":
+				failed.Add(1)
+			case "renew":
+				if failed.Load() > 0 {
+					worked.Add(1)
+				}
+			}
+		}
+	}))
+	defer close(release)
+	recv(t, started, "a runs")
+	refuse.Store(true)
+	eventually(t, 5*time.Second, "a renewal fails", func() bool { return failed.Load() > 0 })
+	publish(t, q, "b")
+	publish(t, q, "c")
+	refuse.Store(false)
+	eventually(t, 5*time.Second, "a renewal works again", func() bool { return worked.Load() > 0 })
+	eventually(t, 5*time.Second, "b and c taken ahead", func() bool { return len(heldBodies(t, q)) == 3 })
+}
+
 // When the holds cannot be renewed, a message taken ahead goes back with
 // those whose holds end no later, not with those of a later take: each
 // goes back a renewal before its own hold ends. b is taken with a and its

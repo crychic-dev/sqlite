@@ -1924,8 +1924,14 @@ func (c *consumer) renew() (err error) {
 	defer func() {
 		if ran {
 			c.mu.Lock()
+			resumed := c.unrenewed && err == nil
 			c.unrenewed = err != nil
 			c.mu.Unlock()
+			// Consume may take ahead again (slots): run, which may wait
+			// for a worker with each busy, looks now, not at the next poll.
+			if resumed {
+				c.wake()
+			}
 		}
 	}()
 	var held [][2]int64
