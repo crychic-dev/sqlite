@@ -149,8 +149,7 @@ func (l *plLog) entries() []plEntry {
 
 // plRecord starts the log of the database in dir, of its staging folder
 // stage and the folder fresh of the first file of a new replica, and of the
-// state file of its head, head, and the mark of a fill beside it, until
-// stop.
+// state file of its head, head, until stop.
 func plRecord(t *testing.T, dir, stage, fresh, head string) (l *plLog, stop func()) {
 	l = &plLog{}
 	prefix := dir + string(filepath.Separator)
@@ -164,7 +163,7 @@ func plRecord(t *testing.T, dir, stage, fresh, head string) (l *plLog, stop func
 		if c.Kind != capture.ChangeDirSync {
 			at = filepath.Dir(at)
 		}
-		if at != stage && at != fresh && at != filepath.Dir(head) {
+		if at != stage && at != fresh {
 			return // a folder above, synced when the folders are made
 		}
 		e := plEntry{kind: plStage, stage: c}
@@ -334,14 +333,10 @@ type plState struct {
 }
 
 // folder is the disk of the folder of the staged file path, or of the
-// folder path for capture.ChangeDirSync. The mark of a fill is in the
-// folder of the state file of the head.
+// folder path for capture.ChangeDirSync.
 func (s *plState) folder(path string, kind capture.ChangeKind) *powerloss.Disk {
 	if kind != capture.ChangeDirSync {
 		path = filepath.Dir(path)
-	}
-	if strings.HasSuffix(path, "-replica") {
-		return s.head
 	}
 	if filepath.Base(path) == filepath.Base(capture.NewDir("x")) {
 		return s.fresh
@@ -647,8 +642,8 @@ func TestPowerLoss(t *testing.T) {
 // TestPowerLossFill plays a power loss on a new machine whose empty
 // database Start fills from the replica another machine wrote
 // (RestoreIfEmpty): at every moment of the start, as it takes the replica
-// over, writes the mark of the fill, copies the replica into the database,
-// stages page 1 and drops the mark, and a few moments after it. The
+// over, copies the replica into the database and stages page 1, and a few
+// moments after it. The
 // machine comes back with the same option. An empty database is filled
 // again. A filled one is the end of the replica, and when Start had not
 // returned nothing proves it, so it follows the replica as a full copy.
@@ -745,15 +740,6 @@ func TestPowerLossFill(t *testing.T) {
 			if t.Failed() {
 				t.FailNow()
 			}
-			marks := 0
-			for _, e := range log {
-				if e.kind == plStage && e.stage.Kind == capture.ChangeCreate && filepath.Base(e.stage.Path) == "fill.tmp" {
-					marks++
-				}
-			}
-			if marks == 0 {
-				t.Fatal("the log has no mark of the fill")
-			}
 			plPlay(t, tc, cfg, start, log)
 		})
 	}
@@ -780,14 +766,17 @@ func plPlay(t *testing.T, tc plCase, cfg config, start *plState, log []plEntry) 
 	at := map[int]bool{len(log): true}
 	if tc.fill {
 		// Every moment of the start that fills the database, with -short
-		// from the mark of the fill on, and a few after it. Of a run of
-		// writes to the database with no sync between them, only the last:
-		// a power loss after it can leave any part of the run.
+		// from the last answer of the store in it on (the takeover of the
+		// head), and a few after it. Of a run of writes to the database with
+		// no sync between them, only the last: a power loss after it can
+		// leave any part of the run.
 		from := 0
 		for k, e := range log {
-			if testing.Short() && e.kind == plStage && e.stage.Kind == capture.ChangeCreate && filepath.Base(e.stage.Path) == "fill.tmp" {
-				from = k
+			if e.kind == plStarted {
 				break
+			}
+			if testing.Short() && e.kind == plPutDone {
+				from = k
 			}
 		}
 		write := func(e plEntry) bool { return e.kind == plDB && e.db.Kind == vfs.ChangeWrite }
@@ -968,11 +957,6 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 			r.Close()
 		}
 	}()
-	// A mark of a fill, written by this start or left by one the power
-	// loss stopped, is done with once Start returned.
-	if _, ok, err := capture.ReadFill(name); ok || err != nil {
-		return 0, fmt.Errorf("the mark of a fill after Start: %v %v", ok, err)
-	}
 	last, err := plCheck(name)
 	if err != nil {
 		return 0, err

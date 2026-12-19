@@ -9,10 +9,8 @@ import (
 	"bufio"
 	"cmp"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc64"
 	"io"
 	"io/fs"
 	"os"
@@ -450,105 +448,6 @@ func lockFile(f *os.File) error {
 		return errStagedElsewhere
 	}
 	return nil
-}
-
-// A FillMark is what Open writes before it copies a database into an empty
-// one (Plan.Fill): the state copied, and its page 1. A database copied into
-// is that state but for page 1, whose schema cookie and change counter are
-// those of the database before (Plan.Page1).
-type FillMark struct {
-	Replica [16]byte
-	TXID    uint64
-	State   lsr.State
-	Page1   []byte
-}
-
-// fillName is the file of the FillMark of the database path.
-func fillName(path string) string { return filepath.Join(path+"-replica", "fill") }
-
-// fillMagic starts a FillMark file.
-const fillMagic = "lsrfill1"
-
-// fillFixed is the bytes of a FillMark file before its page 1: the magic,
-// the replica, the TXID, the state and the length of page 1.
-const fillFixed = len(fillMagic) + 16 + 8 + 16 + 4 + 4 + 4
-
-// WriteFill writes m for the database path, durably.
-func WriteFill(path string, m FillMark) error {
-	b := make([]byte, 0, fillFixed+len(m.Page1)+8)
-	b = append(b, fillMagic...)
-	b = append(b, m.Replica[:]...)
-	b = binary.BigEndian.AppendUint64(b, m.TXID)
-	b = binary.BigEndian.AppendUint64(b, m.State.Sum.Hi)
-	b = binary.BigEndian.AppendUint64(b, m.State.Sum.Lo)
-	b = binary.BigEndian.AppendUint32(b, m.State.Pages)
-	b = binary.BigEndian.AppendUint32(b, m.State.PageSize)
-	b = binary.BigEndian.AppendUint32(b, uint32(len(m.Page1)))
-	b = append(b, m.Page1...)
-	b = binary.BigEndian.AppendUint64(b, crc64.Checksum(b, crc64.MakeTable(crc64.ISO)))
-	name := fillName(path)
-	tmp := name + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	tell(ChangeCreate, tmp, "")
-	_, err = writer(f).Write(b)
-	if err == nil {
-		tell(ChangeWritten, tmp, "")
-		err = syncFile(f)
-	}
-	if err == nil {
-		tell(ChangeSync, tmp, "")
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = rename(tmp, name)
-	}
-	if err != nil {
-		remove(tmp)
-		return err
-	}
-	return syncDir(filepath.Dir(name))
-}
-
-// ReadFill reads the FillMark of the database path: ok is false when there
-// is none.
-func ReadFill(path string) (m FillMark, ok bool, err error) {
-	b, err := os.ReadFile(fillName(path))
-	if errors.Is(err, fs.ErrNotExist) {
-		return FillMark{}, false, nil
-	} else if err != nil {
-		return FillMark{}, false, err
-	}
-	bad := fmt.Errorf("capture: the mark %s is damaged", fillName(path))
-	n := fillFixed
-	if len(b) < n+8 || string(b[:len(fillMagic)]) != fillMagic {
-		return FillMark{}, false, bad
-	}
-	size := int(binary.BigEndian.Uint32(b[n-4:]))
-	if len(b) != n+size+8 || binary.BigEndian.Uint64(b[n+size:]) != crc64.Checksum(b[:n+size], crc64.MakeTable(crc64.ISO)) {
-		return FillMark{}, false, bad
-	}
-	be, o := binary.BigEndian, len(fillMagic)
-	copy(m.Replica[:], b[o:])
-	m.TXID = be.Uint64(b[o+16:])
-	m.State = lsr.State{Sum: lsr.Hash{Hi: be.Uint64(b[o+24:]), Lo: be.Uint64(b[o+32:])}, Pages: be.Uint32(b[o+40:]), PageSize: be.Uint32(b[o+44:])}
-	m.Page1 = b[n : n+size]
-	return m, true, nil
-}
-
-// DropFill removes the FillMark of the database path, if any, durably.
-func DropFill(path string) error {
-	err := remove(fillName(path))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(fillName(path)))
 }
 
 // ReadStaged reads the header and the trailer of the staged file of txid

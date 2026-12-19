@@ -21,10 +21,11 @@ import (
 )
 
 // A copy into an empty database (Plan.Fill) that stops once copied, as a
-// crash would, leaves its mark. An Open told to go on from the state
-// copied (Plan.At with its page 1) stages page 1, which SQLite changed, as
-// the next TXID, and no full copy. (The replicator never tells it so: a
-// start after such a crash stages a full copy.)
+// crash would, leaves the database at that state but for page 1. An Open
+// told to go on from the state copied (Plan.At with its page 1) stages
+// page 1, which SQLite changed, as the next TXID, and no full copy. (The
+// replicator never tells it so: a start after such a crash stages a full
+// copy.)
 func TestFillStopped(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "src.db")
@@ -81,16 +82,11 @@ func TestFillStopped(t *testing.T) {
 	if err := app.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 2 {
 		t.Fatalf("copied: %d rows %v", n, err)
 	}
-	m, ok, err := ReadFill(realPath(t, name))
-	if err != nil || !ok || m.TXID != txid || m.State != post || m.Replica != replica || string(m.Page1) != string(page1) {
-		t.Fatalf("the mark: %+v %t %v", m.TXID, ok, err)
-	}
-
 	opt.Start = func(l Local) (Plan, error) {
 		if l.Empty {
 			t.Error("empty after the copy")
 		}
-		return Plan{How: At, Replica: replica, At: Point{TXID: m.TXID, State: m.State}, Page1: m.Page1}, nil
+		return Plan{How: At, Replica: replica, At: Point{TXID: txid, State: post}, Page1: page1}, nil
 	}
 	c := open(t, name, opt)
 	if c.FullCopies() != 0 || c.TXID() != txid+1 {
@@ -151,11 +147,6 @@ func TestRestoreWindowWrite(t *testing.T) {
 	}
 	if _, err := Open(context.Background(), name, opt); !errors.Is(err, ErrNotEmpty) {
 		t.Fatalf("Open: %v, want ErrNotEmpty", err)
-	}
-	// The mark goes with the copy it was for: an Open after it does not go
-	// on from a state the database never had.
-	if _, ok, err := ReadFill(realPath(t, name)); ok || err != nil {
-		t.Fatalf("the mark of the copy given up is still there (%v)", err)
 	}
 	var tables string
 	if err := app.QueryRow("SELECT group_concat(name) FROM sqlite_schema").Scan(&tables); err != nil || tables != "theirs" {
@@ -290,9 +281,6 @@ func TestFillWALEndReadsNow(t *testing.T) {
 			if v, tables := userVersion(t, name); v != 42 || tables != 0 {
 				t.Fatalf("user_version %d and %d pages past page 1 after the fill, want 42 and none", v, tables)
 			}
-			if _, ok, err := ReadFill(realPath(t, name)); ok || err != nil {
-				t.Fatalf("the mark of the copy given up is still there (%v)", err)
-			}
 		})
 	}
 }
@@ -403,52 +391,5 @@ func pagesIn(t *testing.T, name string) []uint32 {
 			t.Fatal(err)
 		}
 		pages = append(pages, p.Pgno)
-	}
-}
-
-// The mark of a fill is written and removed through the trace of SetTrace,
-// so that the tests that play a power loss see it: made, written and
-// synced under a temporary name, renamed, the folder synced, and removed
-// with the folder synced again.
-func TestFillMarkTraced(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "app.db")
-	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	var got []string
-	SetTrace(func(c Change) {
-		s := strconv.Itoa(int(c.Kind)) + " " + filepath.Base(c.Path)
-		if c.Kind == ChangeRename {
-			s += " " + filepath.Base(c.To)
-		}
-		if c.Kind == ChangeWritten {
-			b, err := os.ReadFile(c.Path)
-			if err != nil {
-				t.Error(err)
-			}
-			s += " " + strconv.Itoa(len(b))
-		}
-		got = append(got, s)
-	})
-	defer SetTrace(nil)
-	m := FillMark{TXID: 3, Page1: make([]byte, 512)}
-	if err := WriteFill(name, m); err != nil {
-		t.Fatal(err)
-	}
-	if err := DropFill(name); err != nil {
-		t.Fatal(err)
-	}
-	size := strconv.Itoa(fillFixed + len(m.Page1) + 8)
-	want := []string{
-		strconv.Itoa(int(ChangeCreate)) + " fill.tmp",
-		strconv.Itoa(int(ChangeWritten)) + " fill.tmp " + size,
-		strconv.Itoa(int(ChangeSync)) + " fill.tmp",
-		strconv.Itoa(int(ChangeRename)) + " fill.tmp fill",
-		strconv.Itoa(int(ChangeDirSync)) + " app.db-replica",
-		strconv.Itoa(int(ChangeRemove)) + " fill",
-		strconv.Itoa(int(ChangeDirSync)) + " app.db-replica",
-	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("traced\n%q\nwant\n%q", got, want)
 	}
 }
