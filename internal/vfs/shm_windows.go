@@ -166,7 +166,7 @@ func (node *shmNode) retryLeft(h windows.Handle, mask uint16) bool {
 	kept := node.left[:0]
 	for _, r := range node.left {
 		ov := windows.Overlapped{Offset: uint32(shmBase + r.offset)}
-		if unlockFileEx(r.h, 0, uint32(r.n), 0, &ov) != nil {
+		if stillLocked(unlockFileEx(r.h, 0, uint32(r.n), 0, &ov)) {
 			kept = append(kept, r)
 			if r.h == h && uint16(1<<(r.offset+r.n)-1<<r.offset)&mask != 0 {
 				ok = false
@@ -177,6 +177,16 @@ func (node *shmNode) retryLeft(h windows.Handle, mask uint16) bool {
 	node.left = kept
 	node.leftN.Store(int32(len(kept)))
 	return ok
+}
+
+// stillLocked says whether the range of an unlock that gave err may still be
+// locked. ERROR_NOT_LOCKED says the handle holds no lock of that exact
+// range: an unlock tried again after one whose answer was lost, as on a
+// network drive when the connection broke, or a range never locked. The
+// range is free, and trying again would fail for good, and refuse every
+// lock of its slots on its handle.
+func stillLocked(err error) bool {
+	return err != nil && err != windows.ERROR_NOT_LOCKED
 }
 
 // forgetLeft drops the ranges of h, which is about to be closed: the close
@@ -496,15 +506,18 @@ func (f *File) shmLock(offset, n, flags int) int {
 		rc := OK
 		if h != windows.InvalidHandle {
 			s.ov = windows.Overlapped{Offset: uint32(shmBase + offset)}
-			if unlockFileEx(h, 0, uint32(n), 0, &s.ov) != nil {
+			if err := unlockFileEx(h, 0, uint32(n), 0, &s.ov); err != nil {
 				// The File lets go of the slots all the same, as SQLite
-				// takes it to: the range is kept to unlock again.
-				if !node.shared {
-					node.mu.Lock()
-				}
-				node.addLeft(slotRange{h, offset, n})
-				if !node.shared {
-					node.mu.Unlock()
+				// takes it to: the range is kept to unlock again, unless
+				// it is not locked.
+				if stillLocked(err) {
+					if !node.shared {
+						node.mu.Lock()
+					}
+					node.addLeft(slotRange{h, offset, n})
+					if !node.shared {
+						node.mu.Unlock()
+					}
 				}
 				rc = IOErrUnlock
 			}

@@ -16,12 +16,13 @@ import (
 )
 
 // failUnlock makes UnlockFileEx of the range from slot fail while fail
-// says so.
+// says so, as on a network drive whose connection is down: the range stays
+// locked.
 func failUnlock(t *testing.T, slot int, fail func() bool) {
 	t.Helper()
 	unlockFileEx = func(h windows.Handle, reserved, low, high uint32, ov *windows.Overlapped) error {
 		if ov.Offset == uint32(shmBase+slot) && fail() {
-			return windows.ERROR_NOT_LOCKED
+			return windows.ERROR_NETNAME_DELETED
 		}
 		return windows.UnlockFileEx(h, reserved, low, high, ov)
 	}
@@ -255,5 +256,35 @@ func TestShmUnlockRetryStopsAtClose(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := leftAfter(node); n != 0 {
 		t.Fatalf("ranges kept after the node closed: %d, want none", n)
+	}
+}
+
+// The unlock went through but its answer was lost, as on a network drive
+// whose connection broke: the next try is told the range is not locked, and
+// the range is done with, not kept for good.
+func TestShmUnlockFailureAlreadyUnlocked(t *testing.T) {
+	leftDelay(t, time.Hour)
+	a, _, name := twoFiles(t)
+	shmMapT(t, a, 0, true)
+	t.Cleanup(func() { a.ShmUnmap(false) })
+	lockT(t, "a excl 0", a.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	lost := once()
+	unlockFileEx = func(h windows.Handle, reserved, low, high uint32, ov *windows.Overlapped) error {
+		off := ov.Offset
+		err := windows.UnlockFileEx(h, reserved, low, high, ov)
+		if off == uint32(shmBase) && err == nil && lost() {
+			return windows.ERROR_NETNAME_DELETED
+		}
+		return err
+	}
+	t.Cleanup(func() { unlockFileEx = windows.UnlockFileEx })
+	lockT(t, "a unlock 0", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), IOErrUnlock)
+	lockT(t, "a excl 0 again", a.ShmLock(0, 1, ShmLock|ShmExclusive), OK)
+	if n := leftAfter(a.shm.node); n != 0 {
+		t.Fatalf("ranges kept after the try told not locked: %d, want none", n)
+	}
+	lockT(t, "a unlock 0", a.ShmLock(0, 1, ShmUnlock|ShmExclusive), OK)
+	if s, e := held(t, name+"-shm", shmBase, 1); !s || !e {
+		t.Fatalf("slot 0 at the end: can lock shared %v, exclusive %v, want both", s, e)
 	}
 }
