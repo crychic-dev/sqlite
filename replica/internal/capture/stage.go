@@ -492,9 +492,14 @@ func WriteFill(path string, m FillMark) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(b)
+	tell(ChangeCreate, tmp, "")
+	_, err = writer(f).Write(b)
 	if err == nil {
-		err = f.Sync()
+		tell(ChangeWritten, tmp, "")
+		err = syncFile(f)
+	}
+	if err == nil {
+		tell(ChangeSync, tmp, "")
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -537,7 +542,7 @@ func ReadFill(path string) (m FillMark, ok bool, err error) {
 
 // DropFill removes the FillMark of the database path, if any, durably.
 func DropFill(path string) error {
-	err := os.Remove(fillName(path))
+	err := remove(fillName(path))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	} else if err != nil {

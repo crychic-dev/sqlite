@@ -1151,10 +1151,10 @@ func killAsItCopies(name string) {
 
 // killAsItStages kills the process as it makes the next staged file: once
 // Start copied the replica it restored into the database, the file of its
-// page 1.
+// page 1. The mark of the fill, made before the copy, is not a staged file.
 func killAsItStages() {
 	capture.SetTrace(func(c capture.Change) {
-		if c.Kind == capture.ChangeCreate {
+		if c.Kind == capture.ChangeCreate && filepath.Base(filepath.Dir(c.Path)) == "stage" {
 			p, err := os.FindProcess(os.Getpid())
 			if err == nil {
 				err = p.Kill()

@@ -405,3 +405,50 @@ func pagesIn(t *testing.T, name string) []uint32 {
 		pages = append(pages, p.Pgno)
 	}
 }
+
+// The mark of a fill is written and removed through the trace of SetTrace,
+// so that the tests that play a power loss see it: made, written and
+// synced under a temporary name, renamed, the folder synced, and removed
+// with the folder synced again.
+func TestFillMarkTraced(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "app.db")
+	if err := os.MkdirAll(name+"-replica", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	SetTrace(func(c Change) {
+		s := strconv.Itoa(int(c.Kind)) + " " + filepath.Base(c.Path)
+		if c.Kind == ChangeRename {
+			s += " " + filepath.Base(c.To)
+		}
+		if c.Kind == ChangeWritten {
+			b, err := os.ReadFile(c.Path)
+			if err != nil {
+				t.Error(err)
+			}
+			s += " " + strconv.Itoa(len(b))
+		}
+		got = append(got, s)
+	})
+	defer SetTrace(nil)
+	m := FillMark{TXID: 3, Page1: make([]byte, 512)}
+	if err := WriteFill(name, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := DropFill(name); err != nil {
+		t.Fatal(err)
+	}
+	size := strconv.Itoa(fillFixed + len(m.Page1) + 8)
+	want := []string{
+		strconv.Itoa(int(ChangeCreate)) + " fill.tmp",
+		strconv.Itoa(int(ChangeWritten)) + " fill.tmp " + size,
+		strconv.Itoa(int(ChangeSync)) + " fill.tmp",
+		strconv.Itoa(int(ChangeRename)) + " fill.tmp fill",
+		strconv.Itoa(int(ChangeDirSync)) + " app.db-replica",
+		strconv.Itoa(int(ChangeRemove)) + " fill",
+		strconv.Itoa(int(ChangeDirSync)) + " app.db-replica",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("traced\n%q\nwant\n%q", got, want)
+	}
+}

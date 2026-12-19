@@ -46,11 +46,11 @@ type Change struct {
 // trace is the function SetTrace set, nil when none is.
 var trace atomic.Pointer[func(Change)]
 
-// SetTrace has the capturers tell f what they do to the staged files: each
-// file made, written, synced, renamed and removed, and each sync of a
-// folder, once it is done. It is for tests that play a power loss: a file
-// is on disk as it was at its last sync, and has a name once the folder is
-// synced after it got it. f is called from every goroutine that stages or
+// SetTrace has the capturers tell f what they do to the staged files and to
+// the mark of a fill (WriteFill, DropFill): each file made, written,
+// synced, renamed and removed, and each sync of a folder, once it is done.
+// It is for tests that play a power loss: a file is on disk as it was at
+// its last sync, and has a name once the folder is synced after it got it. f is called from every goroutine that stages or
 // removes a file. Not told: the folders made, the time set on a file, the
 // lock file, snapshots and what a compaction writes. nil turns it off.
 func SetTrace(f func(Change)) {
