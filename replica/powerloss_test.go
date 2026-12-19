@@ -62,6 +62,7 @@ const (
 	plAck                      // n: the commit of transaction n returned
 	plSynced                   // n: a Sync that started after the commit of n returned
 	plHead                     // head: a change of the state file of the head, or of its folder
+	plStarted                  // Start returned
 )
 
 // plObject is an object of the replica. key is what follows the path of
@@ -108,6 +109,8 @@ func (e plEntry) String() string {
 		return "store: no delete of " + e.obj.key
 	case plAck:
 		return fmt.Sprintf("commit %d returned", e.n)
+	case plStarted:
+		return "Start returned"
 	case plHead:
 		s := fmt.Sprintf("head state: %s %s", plHeadNames[e.head.Kind], filepath.Base(e.head.Path))
 		if e.head.Kind == headcas.FileRename {
@@ -145,7 +148,8 @@ func (l *plLog) entries() []plEntry {
 
 // plRecord starts the log of the database in dir, of its staging folder
 // stage and the folder fresh of the first file of a new replica, and of the
-// state file of its head, head, until stop.
+// state file of its head, head, and the mark of a fill beside it, until
+// stop.
 func plRecord(t *testing.T, dir, stage, fresh, head string) (l *plLog, stop func()) {
 	l = &plLog{}
 	prefix := dir + string(filepath.Separator)
@@ -159,7 +163,7 @@ func plRecord(t *testing.T, dir, stage, fresh, head string) (l *plLog, stop func
 		if c.Kind != capture.ChangeDirSync {
 			at = filepath.Dir(at)
 		}
-		if at != stage && at != fresh {
+		if at != stage && at != fresh && at != filepath.Dir(head) {
 			return // a folder above, synced when the folders are made
 		}
 		e := plEntry{kind: plStage, stage: c}
@@ -320,16 +324,23 @@ type plState struct {
 	going   map[*plObject]bool // the uploads under way
 	leaving map[string]int     // the deletes under way of each key
 	// head is the folder of the state file of the head.
-	head   *powerloss.Disk
-	acked  int // the last commit that returned, -1 for none
-	synced int // the last commit a Sync returned after
+	head  *powerloss.Disk
+	acked int // the last commit that returned, -1 for none
+	// started: Start returned. Before, a start that fills the database can
+	// leave it filled and no proof that it is the end of the replica.
+	started bool
+	synced  int // the last commit a Sync returned after
 }
 
 // folder is the disk of the folder of the staged file path, or of the
-// folder path for capture.ChangeDirSync.
+// folder path for capture.ChangeDirSync. The mark of a fill is in the
+// folder of the state file of the head.
 func (s *plState) folder(path string, kind capture.ChangeKind) *powerloss.Disk {
 	if kind != capture.ChangeDirSync {
 		path = filepath.Dir(path)
+	}
+	if strings.HasSuffix(path, "-replica") {
+		return s.head
 	}
 	if filepath.Base(path) == filepath.Base(capture.NewDir("x")) {
 		return s.fresh
@@ -398,6 +409,8 @@ func (s *plState) apply(seq int, e plEntry) (err error) {
 		s.acked = e.n
 	case plSynced:
 		s.synced = e.n
+	case plStarted:
+		s.started = true
 	case plHead:
 		name := filepath.Base(e.head.Path)
 		switch e.head.Kind {
@@ -521,15 +534,18 @@ type plCase struct {
 	// merges into levels 1 and 2, takes snapshots, and deletes what left
 	// the lists.
 	maintain bool
+	// fill: the database starts empty, over a replica another machine
+	// wrote, and Start fills it (RestoreIfEmpty), as every start after.
+	fill bool
 }
 
 var plCases = []plCase{
-	{"full", "_pragma=synchronous(FULL)", true, false},
+	{"full", "_pragma=synchronous(FULL)", true, false, false},
 	// The WAL is synced at a checkpoint: the commits since can be lost, and
 	// with them what was staged and uploaded of them. The replicator then
 	// uploads a full copy of the database as the next TXID.
-	{"normal", "_pragma=synchronous(NORMAL)", false, false},
-	{"full with maintenance", "_pragma=synchronous(FULL)", true, true},
+	{"normal", "_pragma=synchronous(NORMAL)", false, false, false},
+	{"full with maintenance", "_pragma=synchronous(FULL)", true, true, false},
 }
 
 func TestPowerLoss(t *testing.T) {
@@ -627,6 +643,118 @@ func TestPowerLoss(t *testing.T) {
 	}
 }
 
+// TestPowerLossFill plays a power loss on a new machine whose empty
+// database Start fills from the replica another machine wrote
+// (RestoreIfEmpty): at every moment of the start, as it takes the replica
+// over, writes the mark of the fill, copies the replica into the database,
+// stages page 1 and drops the mark, and a few moments after it. The
+// machine comes back with the same option. An empty database is filled
+// again. A filled one is the end of the replica, and when Start had not
+// returned nothing proves it, so it follows the replica as a full copy.
+// Either way the database holds every commit of the replica, and the
+// replica the database.
+func TestPowerLossFill(t *testing.T) {
+	const before, after = 10, 6
+	for _, tc := range []plCase{
+		{"full", "_pragma=synchronous(FULL)", true, false, true},
+		{"normal", "_pragma=synchronous(NORMAL)", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.checkpointFrames = 30
+			ctx := context.Background()
+			start := &plState{stage: powerloss.Empty(), fresh: powerloss.Empty(), head: powerloss.Empty(), store: map[string]*plObject{}, going: map[*plObject]bool{}, leaving: map[string]int{}, acked: -1, synced: -1}
+
+			// The machine that wrote the replica, and stopped.
+			first := &plLog{}
+			fcfg, closeFirst := plStore(t, cfg, first)
+			fcfg.DSN = tc.pragmas
+			src := filepath.Join(t.TempDir(), "p.db")
+			outside(t, src,
+				`CREATE TABLE t(txn INTEGER, i INTEGER, v BLOB)`,
+				`CREATE INDEX ti ON t(txn)`,
+				`CREATE TABLE last(n INTEGER)`,
+				`INSERT INTO last VALUES (-1)`)
+			r, err := New(ctx, src, fcfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n := range before {
+				if err := plCommit(r.db, n); err != nil {
+					t.Fatal(err)
+				}
+				first.add(plEntry{kind: plAck, n: n})
+			}
+			if err := r.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			first.add(plEntry{kind: plSynced, n: before - 1})
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			closeFirst()
+			for i, e := range first.entries() {
+				if err := start.apply(i, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// The run that is logged: the new machine starts on an empty
+			// database, which Start fills, and a program writes.
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := filepath.Join(dir, "p.db")
+			if start.db, err = powerloss.Start(dir); err != nil {
+				t.Fatal(err)
+			}
+			l, stop := plRecord(t, dir, capture.StageDir(name), capture.NewDir(name), headState(name))
+			rcfg, closeStore := plStore(t, cfg, l)
+			rcfg.SyncInterval = 2 * time.Millisecond
+			rcfg.DSN = tc.pragmas
+			if r, err = New(ctx, name, rcfg.with(RestoreIfEmpty())); err != nil {
+				t.Fatal(err)
+			}
+			l.add(plEntry{kind: plStarted})
+			if r.Status().Restores != 1 {
+				t.Fatalf("%d restores, want the database filled", r.Status().Restores)
+			}
+			for n := before; n < before+after; n++ {
+				if err := plCommit(r.db, n); err != nil {
+					t.Fatal(err)
+				}
+				l.add(plEntry{kind: plAck, n: n})
+				if n%2 == 1 {
+					if err := r.Sync(ctx); err != nil {
+						t.Fatal(err)
+					}
+					l.add(plEntry{kind: plSynced, n: n})
+				}
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			stop()
+			closeStore()
+			log := l.entries()
+			if t.Failed() {
+				t.FailNow()
+			}
+			marks := 0
+			for _, e := range log {
+				if e.kind == plStage && e.stage.Kind == capture.ChangeCreate && filepath.Base(e.stage.Path) == "fill.tmp" {
+					marks++
+				}
+			}
+			if marks == 0 {
+				t.Fatal("the log has no mark of the fill")
+			}
+			plPlay(t, tc, cfg, start, log)
+		})
+	}
+}
+
 // plPlay plays a power loss at many moments of log, from the state start
 // on. cfg is the store without the proxy: each power loss gets a replica of
 // its own under the one of cfg.
@@ -642,16 +770,42 @@ func plPlay(t *testing.T, tc plCase, cfg config, start *plState, log []plEntry) 
 			steps = append(steps, i)
 		}
 	}
-	if len(steps) < 50 {
+	if len(steps) < 50 && !tc.fill {
 		t.Fatalf("the replicator and the store did %d things", len(steps))
 	}
 	at := map[int]bool{len(log): true}
-	for i := range plPoints() {
-		k := 1 + rng.IntN(len(log))
-		if i%3 != 0 {
-			k = min(steps[rng.IntN(len(steps))]+1+rng.IntN(4), len(log))
+	if tc.fill {
+		// Every moment of the start that fills the database, with -short
+		// from the mark of the fill on, and a few after it. Of a run of
+		// writes to the database with no sync between them, only the last:
+		// a power loss after it can leave any part of the run.
+		from := 0
+		for k, e := range log {
+			if testing.Short() && e.kind == plStage && e.stage.Kind == capture.ChangeCreate && filepath.Base(e.stage.Path) == "fill.tmp" {
+				from = k
+				break
+			}
 		}
-		at[k] = true
+		write := func(e plEntry) bool { return e.kind == plDB && e.db.Kind == vfs.ChangeWrite }
+		for k := from + 1; k <= len(log); k++ {
+			if log[k-1].kind == plStarted {
+				for j := k; j <= min(k+5, len(log)); j++ {
+					at[j] = true
+				}
+				break
+			}
+			if !write(log[k-1]) || k == len(log) || !write(log[k]) {
+				at[k] = true
+			}
+		}
+	} else {
+		for i := range plPoints() {
+			k := 1 + rng.IntN(len(log))
+			if i%3 != 0 {
+				k = min(steps[rng.IntN(len(steps))]+1+rng.IntN(4), len(log))
+			}
+			at[k] = true
+		}
 	}
 	dir := t.TempDir()
 	played, copies := 0, 0
@@ -794,6 +948,9 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 		mu.Unlock()
 	}
 	cfg.DSN = tc.pragmas
+	if tc.fill {
+		cfg = cfg.with(RestoreIfEmpty())
+	}
 	// With synchronous=NORMAL the database can lose commits the staged
 	// files hold: it is the truth then, and follows the replica as a full
 	// copy after its end.
@@ -807,6 +964,11 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 			r.Close()
 		}
 	}()
+	// A mark of a fill, written by this start or left by one the power
+	// loss stopped, is done with once Start returned.
+	if _, ok, err := capture.ReadFill(name); ok || err != nil {
+		return 0, fmt.Errorf("the mark of a fill after Start: %v %v", ok, err)
+	}
 	last, err := plCheck(name)
 	if err != nil {
 		return 0, err
@@ -832,7 +994,9 @@ func plLose(t *testing.T, tc plCase, cfg config, s *plState, dir string, kind in
 			return 0, fmt.Errorf("the replicator reported: %w", err)
 		}
 	}
-	if tc.durable && copies != 0 {
+	// A start that filled the database and did not return leaves it filled,
+	// with nothing that proves it is the end of the replica: a full copy.
+	if tc.durable && copies != 0 && (!tc.fill || s.started) {
 		return 0, fmt.Errorf("%d full copies: %v", copies, errs)
 	}
 	back := filepath.Join(dir, "back.db")
