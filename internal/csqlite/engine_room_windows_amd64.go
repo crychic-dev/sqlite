@@ -258,6 +258,13 @@ func host_sleep_room(a0 uintptr, a1 uintptr) {
 }
 
 //go:norace
+func host_sqlcipher_room(a0 uintptr, a1 uintptr, a2 uintptr) uintptr {
+	r := host_sqlcipher(a0, a1, a2)
+	goasm_room()
+	return r
+}
+
+//go:norace
 func host_step_room(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) {
 	host_step(a0, a1, a2, a3)
 	goasm_room()

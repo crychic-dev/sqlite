@@ -1,0 +1,33 @@
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -111022,11 +111022,8 @@
+  *    than from an strong external source). this is again ok because it is primarily used for fast
+  *    anti-forensic spray */
+ 
+-#if defined(_MSC_VER)
+-static __declspec(thread) volatile uint64_t xoshiro_s[4];
+-#else
+-static __thread volatile uint64_t xoshiro_s[4];
+-#endif
++static volatile uint64_t xoshiro_s[4]; /* unused: see xoshiro_randomness */
++void host_randomness(char *out, int n);
+ 
+ /* splitmix64 is recommended as the seed generator for xoshiro
+  * based on public domain implementation at https://prng.di.unimi.it/splitmix64.c */
+@@ -111070,6 +111067,7 @@
+ }
+ 
+ static void xoshiro_randomness(unsigned char *ptr, int sz) {
++  if (sz > 0) { host_randomness((char *)ptr, sz); return; }
+   volatile uint64_t val;
+   volatile int to_copy;
+   while (sz > 0) {
+@@ -111309,7 +111307,7 @@
+   /* WebAssembly objects cannot hold a .fini_array section. The atexit() handler
+      registered in sqlcipher_extra_init covers the WebAssembly targets that exit. */
+ #else
+-static void (*const sqlcipher_fini_func)(void) __attribute__((used, section(".fini_array"))) = sqlcipher_fini;
++/* liustack: no .fini_array */
+ #endif
+ 
+ static void sqlcipher_exportFunc(sqlite3_context*, int, sqlite3_value**);
