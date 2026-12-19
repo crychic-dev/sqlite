@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -86,6 +87,11 @@ func TestRequestsTwoDays(t *testing.T) {
 		// The counts are the same with the race detector, and the two
 		// days of commits take minutes without it.
 		t.Skip("two days of commits")
+	}
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		// What it counts does not depend on the platform, and on a slow
+		// runner its minutes take the replica package close to its timeout.
+		t.Skip("counted on linux/amd64 only")
 	}
 	cfg := testConfig(t)
 	if cfg.mem == nil {
