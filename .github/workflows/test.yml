@@ -7,7 +7,7 @@ name: test
 
 on:
   push:
-    branches: [main]
+    branches: [crychic, main]
   pull_request:
   workflow_dispatch:
 
@@ -25,6 +25,7 @@ jobs:
       # Each doc for users has a Chinese version translated from the English
       # as it is now (AGENTS.md).
       - run: scripts/docs-list.sh --check > /dev/null
+      - run: make vendor-check
 
   test:
     name: test (${{ matrix.target.name }}, ${{ matrix.go }})
@@ -66,8 +67,10 @@ jobs:
         run: |
           case "$RUNNER_OS" in
           Linux)
-            command -v sqlite3 || { sudo apt-get update -q && sudo apt-get install -y -q sqlite3; }
-            echo "SQLITE3=$(command -v sqlite3)" >> "$GITHUB_ENV" ;;
+            sudo apt-get update -q && sudo apt-get install -y -q sqlite3 sqlcipher
+            echo "SQLITE3=$(command -v sqlite3)" >> "$GITHUB_ENV"
+            echo "SQLCIPHER=$(command -v sqlcipher)" >> "$GITHUB_ENV"
+            echo "SQLCIPHER_REQUIRED=1" >> "$GITHUB_ENV" ;;
           macOS)
             echo "SQLITE3=/usr/bin/sqlite3" >> "$GITHUB_ENV" ;;
           Windows)
@@ -227,3 +230,25 @@ jobs:
       - run: go test -count=1 -race -timeout 20m ./replica/...
         env:
           CGO_ENABLED: "1"
+
+  # Verify internal/csqlite matches engine/ on both amd64 and arm64.
+  check-gen:
+    name: check-gen (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: NixOS/nix-installer-action@v1
+        with:
+          extra-conf: |
+            experimental-features = nix-command flakes
+      - name: LLVM 22.1.8 (nixpkgs)
+        run: |
+          out=$(nix build --no-link --print-out-paths .#llvm)
+          echo "LLVM_BIN=$out/bin" >> "$GITHUB_ENV"
+      - run: make check-gen
