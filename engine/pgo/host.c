@@ -524,3 +524,9 @@ int host_vtab_tx(sqlite3_vtab *v, long t, int op, int n) {
   return SQLITE_ERROR;
 }
 void host_module_destroy(long h) { (void)h; }
+
+int host_sqlcipher(int op, void *a) {
+  (void)op, (void)a;
+  unused("host_sqlcipher");
+  return SQLITE_ERROR;
+}
