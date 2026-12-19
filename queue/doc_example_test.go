@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/internal/testrecord"
 	"github.com/liustack/sqlite/queue"
 )
 
@@ -739,6 +740,11 @@ func TestDocKeepInStep(t *testing.T) {
 func TestDocPublishEvery(t *testing.T) {
 	const period = 600 * time.Millisecond
 	path := filepath.Join(t.TempDir(), "app.db")
+	// A period with no message means all three publishers were held from
+	// before it began to after it ended: the record tells by what.
+	var rec testrecord.Record
+	rec.IO(t, filepath.Dir(path))
+	rec.Beat(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
 	apps := make([]*queue.Queue, 3)
@@ -783,7 +789,9 @@ func TestDocPublishEvery(t *testing.T) {
 	slices.SortFunc(starts, time.Time.Compare)
 	for i, at := range starts {
 		if want := first.Add(time.Duration(i) * period); !at.Equal(want) {
-			t.Fatalf("periods %v, want one for each period from %v on", starts, first)
+			rec.Pauses(first)
+			t.Fatalf("periods %v, want one for each period from %v on. What happened from the period before the first missing one (%v) to its end:\n%s",
+				starts, first, want, rec.During(want.Add(-period), want.Add(period)))
 		}
 	}
 	// The ticker looks 60 times a period: the last period may have begun
