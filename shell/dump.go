@@ -6,6 +6,7 @@
 package shell
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strings"
@@ -51,11 +52,14 @@ func (s *session) dotDump(args []string) (bool, error) {
 		cond = strings.Join(c, " OR ")
 	}
 
-	if _, err := s.conn.ExecContext(s.ctx, "SAVEPOINT dump"); err != nil {
+	// An interrupt stops the dump, which then ends as after an error.
+	ctx, cancel := s.statementContext()
+	defer cancel()
+	if _, err := s.conn.ExecContext(ctx, "SAVEPOINT dump"); err != nil {
 		return false, err
 	}
 	defer s.conn.ExecContext(s.ctx, "RELEASE dump")
-	virtual, err := s.names("SELECT 1 FROM sqlite_schema o WHERE sql LIKE 'CREATE VIRTUAL TABLE%' AND ("+cond+")", likes...)
+	virtual, err := s.namesIn(ctx, "SELECT 1 FROM sqlite_schema o WHERE sql LIKE 'CREATE VIRTUAL TABLE%' AND ("+cond+")", likes...)
 	if err != nil {
 		return false, err
 	}
@@ -67,7 +71,7 @@ func (s *session) dotDump(args []string) (bool, error) {
 	}
 	type table struct{ name, sql string }
 	var tables []table
-	rows, err := s.conn.QueryContext(s.ctx, "SELECT name, sql FROM sqlite_schema AS o WHERE ("+cond+") AND type == 'table' AND sql NOT NULL ORDER BY tbl_name = 'sqlite_sequence', rowid", likes...)
+	rows, err := s.conn.QueryContext(ctx, "SELECT name, sql FROM sqlite_schema AS o WHERE ("+cond+") AND type == 'table' AND sql NOT NULL ORDER BY tbl_name = 'sqlite_sequence', rowid", likes...)
 	if err != nil {
 		return false, err
 	}
@@ -84,26 +88,35 @@ func (s *session) dotDump(args []string) (bool, error) {
 		return false, err
 	}
 
-	d := &dump{s: s, preserve: preserve}
+	d := &dump{s: s, ctx: ctx, preserve: preserve}
 	for _, t := range tables {
-		if err := d.table(t.name, t.sql, dataOnly, noSys); err != nil {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := d.table(t.name, t.sql, dataOnly, noSys); err != nil && ctx.Err() == nil {
 			s.errorf("Error: dump of %s: %v", t.name, s.message(err))
 			d.errs++
 		}
 	}
-	if !dataOnly {
-		others, err := s.names("SELECT sql FROM sqlite_schema AS o WHERE ("+cond+") AND sql NOT NULL AND type IN ('index', 'trigger', 'view') ORDER BY type COLLATE NOCASE DESC", likes...)
-		if err != nil {
+	var others []string
+	if !dataOnly && ctx.Err() == nil {
+		others, err = s.namesIn(ctx, "SELECT sql FROM sqlite_schema AS o WHERE ("+cond+") AND sql NOT NULL AND type IN ('index', 'trigger', 'view') ORDER BY type COLLATE NOCASE DESC", likes...)
+		if err != nil && ctx.Err() == nil {
 			return false, err
 		}
-		for _, q := range others {
-			q = completed(q)
-			s.w.WriteString(q)
-			if strings.Contains(q, "--") {
-				s.w.WriteString("\n;\n")
-			} else {
-				s.w.WriteString(";\n")
-			}
+	}
+	if ctx.Err() != nil {
+		s.errorf("Error: interrupted")
+		d.errs++
+		others = nil
+	}
+	for _, q := range others {
+		q = completed(q)
+		s.w.WriteString(q)
+		if strings.Contains(q, "--") {
+			s.w.WriteString("\n;\n")
+		} else {
+			s.w.WriteString(";\n")
 		}
 	}
 	if d.writable {
@@ -125,6 +138,7 @@ func (s *session) dotDump(args []string) (bool, error) {
 // A dump is the state of one .dump.
 type dump struct {
 	s        *session
+	ctx      context.Context
 	preserve bool
 	writable bool // PRAGMA writable_schema=ON was written
 	errs     int
@@ -145,7 +159,7 @@ func (d *dump) table(name, sql string, dataOnly, noSys bool) error {
 	case name == "sqlite_sequence" && !noSys:
 		// Made again last: what the tables before it put in goes first,
 		// unless it is empty and may not have been made.
-		n, err := d.s.names("SELECT count(*) FROM sqlite_sequence")
+		n, err := d.s.namesIn(d.ctx, "SELECT count(*) FROM sqlite_sequence")
 		if err != nil {
 			return err
 		}
@@ -191,7 +205,7 @@ type tableColumn struct {
 func (d *dump) rows(name string) error {
 	s := d.s
 	var cols []tableColumn
-	rows, err := s.conn.QueryContext(s.ctx, "SELECT name, type, pk FROM pragma_table_info(?)", name)
+	rows, err := s.conn.QueryContext(d.ctx, "SELECT name, type, pk FROM pragma_table_info(?)", name)
 	if err != nil {
 		return err
 	}
@@ -222,7 +236,7 @@ func (d *dump) rows(name string) error {
 		if integerPK {
 			// An INTEGER PRIMARY KEY is the rowid, unless it is DESC or
 			// the table is WITHOUT ROWID: then it has an index of its own.
-			pk, err := s.names("SELECT 1 FROM pragma_index_list(?) WHERE origin = 'pk'", name)
+			pk, err := s.namesIn(d.ctx, "SELECT 1 FROM pragma_index_list(?) WHERE origin = 'pk'", name)
 			if err != nil {
 				return err
 			}
@@ -241,7 +255,7 @@ func (d *dump) rows(name string) error {
 		insert += "(" + list + ")"
 	}
 	insert += " VALUES("
-	rows, err = s.conn.QueryContext(s.ctx, "SELECT "+list+" FROM "+quoteName(name))
+	rows, err = s.conn.QueryContext(d.ctx, "SELECT "+list+" FROM "+quoteName(name))
 	if err != nil {
 		return err
 	}
@@ -283,7 +297,7 @@ func (d *dump) rowidName(table string, cols []tableColumn) string {
 		if taken {
 			continue
 		}
-		st, err := d.s.conn.PrepareContext(d.s.ctx, "SELECT "+r+" FROM "+quoteName(table))
+		st, err := d.s.conn.PrepareContext(d.ctx, "SELECT "+r+" FROM "+quoteName(table))
 		if err != nil {
 			return ""
 		}

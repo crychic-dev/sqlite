@@ -7,6 +7,7 @@ package shell
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -531,7 +532,12 @@ func (s *session) dotDatabases(args []string) (bool, error) {
 
 // names runs q, which gives one column of text, and gives its rows.
 func (s *session) names(q string, args ...any) ([]string, error) {
-	rows, err := s.conn.QueryContext(s.ctx, q, args...)
+	return s.namesIn(s.ctx, q, args...)
+}
+
+// namesIn is names with the context ctx.
+func (s *session) namesIn(ctx context.Context, q string, args ...any) ([]string, error) {
+	rows, err := s.conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, errors.New(s.message(err))
 	}

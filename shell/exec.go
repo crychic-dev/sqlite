@@ -7,11 +7,14 @@ package shell
 
 import (
 	"context"
+	"database/sql/driver"
+	"errors"
 	"fmt"
-	"slices"
+	"io"
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
+	"github.com/liustack/sqlite/internal/extapi"
 )
 
 // An sqlError is a statement that failed: as it was prepared (a parse
@@ -69,7 +72,8 @@ func (s *session) reportSQL(err error, name string, at int) {
 		kind, err = e.kind, e.err
 	}
 	msg := s.message(err)
-	if s.interrupted.Swap(false) {
+	if errors.Is(err, context.Canceled) && s.ctx.Err() == nil {
+		// Only an interrupt cancels the context of a statement.
 		msg = "interrupted"
 	}
 	switch name {
@@ -100,78 +104,148 @@ func ordinal(n int) string {
 
 // exec runs one statement and writes its rows. Every statement is a query,
 // so that one that gives rows (a PRAGMA, RETURNING) shows them.
+//
+// It runs on the driver's connection itself (sql.Conn.Raw), not through
+// database/sql: on an interrupt database/sql closes the rows of a query at
+// once, and closing the rows of a write not done ends the statement, which
+// commits what it wrote. The shell would then show the statement failed
+// when it committed. Here only the driver sees the interrupt, and SQLite
+// either stops the statement, which then wrote nothing, or finishes it.
+//
+// A statement that may write gives all its rows before the shell shows
+// one, so that the time it takes to show them is not time an interrupt
+// can stop the statement in: an interrupt that comes after leaves the
+// statement done, and the shell says nothing of it.
 func (s *session) exec(q string) error {
 	ctx, cancel := s.statementContext()
 	defer cancel()
-	st, err := s.conn.PrepareContext(ctx, q)
+	return s.conn.Raw(func(dc any) error { return s.query(ctx, dc, q) })
+}
+
+// query runs q on dc, the driver's connection, and writes its rows.
+func (s *session) query(ctx context.Context, dc any, q string) error {
+	if err := ctx.Err(); err != nil {
+		return &sqlError{"Error", err}
+	}
+	ds, err := dc.(driver.ConnPrepareContext).PrepareContext(ctx, q)
 	if err != nil {
 		return &sqlError{"Parse error", err}
 	}
-	defer st.Close()
-	rows, err := st.QueryContext(ctx)
+	defer ds.Close()
+	dr, err := ds.(driver.StmtQueryContext).QueryContext(ctx, nil)
 	if err != nil {
 		return &sqlError{"Error", err}
 	}
-	defer rows.Close()
-	names, err := rows.Columns()
-	if err != nil {
-		return &sqlError{"Error", err}
+	defer dr.Close()
+	names := dr.Columns()
+	dest := make([]driver.Value, len(names))
+	// next reads the next row into a slice of its own: the driver gives
+	// values that are the shell's to keep.
+	next := func() ([]value, error) {
+		if err := dr.Next(dest); err != nil {
+			return nil, err
+		}
+		vals := make([]value, len(dest))
+		for i, v := range dest {
+			vals[i] = v
+		}
+		return vals, nil
 	}
-	vals := make([]any, len(names))
-	dest := make([]any, len(names))
-	for i := range vals {
-		dest[i] = &vals[i]
-	}
-	if kind := explainOf(q); kind != notExplain && isExplainColumns(kind, names) {
+	kind := explainOf(q)
+	explain := kind != notExplain && isExplainColumns(kind, names)
+	if explain || !extapi.ReadOnly(ds) {
 		var all [][]value
-		for rows.Next() {
-			if err := rows.Scan(dest...); err != nil {
+		for {
+			vals, err := next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
 				return &sqlError{"Error", err}
 			}
-			all = append(all, slices.Clone(vals))
+			all = append(all, vals)
 		}
-		if err := rows.Err(); err != nil {
-			return &sqlError{"Error", err}
-		}
-		if kind == explainPlan {
+		switch {
+		case explain && kind == explainPlan:
 			writePlan(s.w, all)
-		} else {
+		case explain:
 			writeProgram(s.w, names, all)
+		default:
+			r := s.out.start(s.w, names)
+			for _, vals := range all {
+				r.row(vals)
+			}
+			r.end()
 		}
 		return nil
 	}
 	r := s.out.start(s.w, names)
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
+	for {
+		vals, err := next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
 			return &sqlError{"Error", err}
 		}
 		r.row(vals)
-	}
-	if err := rows.Err(); err != nil {
-		return &sqlError{"Error", err}
 	}
 	r.end()
 	return nil
 }
 
 // statementContext is the context of one statement: an interrupt ends it.
+// An interrupt that came before, since the last line of an interactive
+// session was read, ends it before it starts.
 func (s *session) statementContext() (context.Context, context.CancelFunc) {
-	s.interrupted.Store(false)
 	ctx, cancel := context.WithCancel(s.ctx)
-	if s.interrupt == nil {
-		return ctx, cancel
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	if s.seen {
+		cancel()
 	}
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-s.interrupt:
-			s.interrupted.Store(true)
-			cancel()
-		case <-done:
-		}
-	}()
+	s.cancel = cancel
 	return ctx, func() {
-		close(done)
+		s.imu.Lock()
+		s.cancel = nil
+		s.imu.Unlock()
 		cancel()
 	}
 }
+
+// watchInterrupts receives the interrupts of the session until done is
+// closed: each marks the session interrupted and ends the statement that
+// runs.
+func (s *session) watchInterrupts(done <-chan struct{}) {
+	for {
+		select {
+		case <-s.interrupt:
+			s.imu.Lock()
+			s.seen = true
+			if s.cancel != nil {
+				s.cancel()
+			}
+			s.imu.Unlock()
+		case <-done:
+			return
+		}
+	}
+}
+
+// interrupted says an interrupt came since the last line of an interactive
+// session was read.
+func (s *session) interrupted() bool {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	return s.seen
+}
+
+// forgetInterrupt forgets the interrupts that came before a line of an
+// interactive session was read: they ended what ran then.
+func (s *session) forgetInterrupt() {
+	s.imu.Lock()
+	s.seen = false
+	s.imu.Unlock()
+}
+
+

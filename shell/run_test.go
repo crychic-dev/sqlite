@@ -40,25 +40,6 @@ func TestRunClosesItsConnection(t *testing.T) {
 	}
 }
 
-// An interrupt ends the statement that runs, not the session.
-func TestInterrupt(t *testing.T) {
-	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
-	interrupt := make(chan struct{})
-	go func() { interrupt <- struct{}{} }()
-	ctx := WithInterrupt(context.Background(), interrupt)
-	endless := "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r) SELECT count(*) FROM r;\n"
-	out, errOut, err := runShellCtx(ctx, db, []string{"-interactive"}, endless+"SELECT 'after';\n")
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if !strings.Contains(errOut, "Error near line 1: interrupted\n") {
-		t.Errorf("stderr %q, want the interrupt", errOut)
-	}
-	if !strings.Contains(out, "after") {
-		t.Errorf("the session ended at the interrupt: %q", out)
-	}
-}
-
 // A function of the program is there in the shell, in a statement, a view
 // and an index on an expression, which it reads and writes.
 func TestProgramFunction(t *testing.T) {

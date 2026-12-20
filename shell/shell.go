@@ -36,7 +36,7 @@ import (
 	"io"
 	"os"
 	"strings"
-	"sync/atomic"
+	"sync"
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/extapi"
@@ -59,10 +59,13 @@ type LineReader interface {
 
 type interruptKey struct{}
 
-// WithInterrupt is ctx with c: each value received on c while a statement
-// runs interrupts that statement, and the session goes on, as Ctrl-C does
-// in the sqlite3 shell. A value sent while no statement runs is not
-// received.
+// WithInterrupt is ctx with c: a value received on c interrupts the
+// statement that runs, and the session goes on, as Ctrl-C does in the
+// sqlite3 shell. It also stops what runs from a file (.read, and input
+// that is not interactive) before its next line. Run receives from c until
+// it returns: an interrupt between two statements of a line ends the
+// second, and one that comes as an interactive session waits for its next
+// line is forgotten once the line is read.
 func WithInterrupt(ctx context.Context, c <-chan struct{}) context.Context {
 	return context.WithValue(ctx, interruptKey{}, c)
 }
@@ -88,6 +91,11 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 	if opts.help {
 		io.WriteString(stdout, optionsHelp)
 		return nil
+	}
+	if s.interrupt != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go s.watchInterrupts(done)
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -150,8 +158,12 @@ type session struct {
 	// exit says .exit ran, with the exit status code.
 	exit     bool
 	exitCode int
-	// interrupted is set when an interrupt stopped the running statement.
-	interrupted atomic.Bool
+	// imu guards seen and cancel. seen says an interrupt came since the
+	// last line of an interactive session was read, cancel ends the
+	// statement that runs.
+	imu    sync.Mutex
+	seen   bool
+	cancel context.CancelFunc
 }
 
 // run runs the session once the options are read.
@@ -188,6 +200,10 @@ func (s *session) run(o *options) error {
 	}
 	errs, _ := s.process(bufio.NewReader(s.stdin), "<stdin>", true)
 	s.flush()
+	if !s.interactive && s.interrupted() {
+		// As the sqlite3 shell: the interrupt stopped the input.
+		s.errorf("Program interrupted.")
+	}
 	return s.status(errs > 0 && !s.interactive)
 }
 
@@ -270,6 +286,11 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 		if s.ctx.Err() != nil {
 			return errs + 1, true
 		}
+		if !prompt && s.interrupted() {
+			// As the sqlite3 shell, an interrupt stops a file at its next
+			// line, and every .read it is in.
+			return errs + 1, false
+		}
 		p := "sqlite> "
 		if buf.Len() > 0 {
 			p = "   ...> "
@@ -298,6 +319,9 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 				s.w.WriteString("\n")
 			}
 			break
+		}
+		if prompt {
+			s.forgetInterrupt()
 		}
 		lineno++
 		line := strings.TrimSuffix(strings.TrimSuffix(text, "\n"), "\r")
