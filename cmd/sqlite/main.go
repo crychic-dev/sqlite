@@ -1,0 +1,158 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+// Command sqlite is a command line shell for SQLite databases, close to the
+// sqlite3 shell, that runs every statement through the driver
+// github.com/liustack/sqlite: beside a server of the driver it writes with
+// no "database is locked", it keeps a replicated database replicated, and
+// the functions of every package of ext/ are there. It needs no C compiler
+// to build:
+//
+//	go install github.com/liustack/sqlite/cmd/sqlite@latest
+//
+// Usage:
+//
+//	sqlite [OPTIONS] [FILENAME [SQL...]]
+//
+// See package github.com/liustack/sqlite/shell for what it does.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+
+	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/ext/csv"
+	"github.com/liustack/sqlite/ext/hash"
+	"github.com/liustack/sqlite/ext/regexp"
+	"github.com/liustack/sqlite/ext/series"
+	"github.com/liustack/sqlite/ext/stats"
+	"github.com/liustack/sqlite/ext/unicode"
+	"github.com/liustack/sqlite/ext/uuid"
+	"github.com/liustack/sqlite/ext/vec"
+	"github.com/liustack/sqlite/shell"
+)
+
+const usage = `Usage: sqlite [OPTIONS] [FILENAME [SQL...]]
+FILENAME is the name of an SQLite database. A new database is created
+if the file does not previously exist. Defaults to :memory:.
+`
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, isTerminal(os.Stdin)))
+}
+
+// run runs the command with args and gives its exit status. tty says stdin
+// is a terminal.
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) int {
+	file, rest, readonly, help := parse(args)
+	if help {
+		io.WriteString(stdout, usage)
+	}
+	dsn := file
+	if readonly {
+		dsn = readOnly(file)
+	}
+	db, err := sqlite.Open(dsn,
+		csv.Option(), hash.Option(), regexp.Option(), series.Option(),
+		stats.Option(), unicode.Option(), uuid.Option(), vec.Option())
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: unable to open database %q: %v\n", file, err)
+		return 1
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if tty {
+		// Before the options, so that -batch overrides it.
+		rest = append([]string{"-interactive"}, rest...)
+		// Ctrl-C interrupts the statement that runs, not the shell.
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt)
+		defer signal.Stop(sig)
+		interrupt := make(chan struct{})
+		go func() {
+			for range sig {
+				select {
+				case interrupt <- struct{}{}:
+				default:
+				}
+			}
+		}()
+		ctx = shell.WithInterrupt(ctx, interrupt)
+	}
+	err = shell.Run(ctx, db, rest, stdin, stdout, stderr)
+	var exit *shell.ExitError
+	switch {
+	case errors.As(err, &exit):
+		return exit.Code
+	case err != nil:
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// parse finds the file name in args, the first argument that is not an
+// option or the value of one, and gives the other arguments in their order
+// for the shell. It reads -readonly and -help, which the command needs
+// before it opens the file, and leaves them for the shell too.
+func parse(args []string) (file string, rest []string, readonly, help bool) {
+	file = ":memory:"
+	found := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if found || a == "--" || !strings.HasPrefix(a, "-") || a == "-" {
+			if !found && a == "--" {
+				rest = append(rest, a)
+				if i+1 < len(args) {
+					file, found = args[i+1], true
+					i++
+				}
+				continue
+			}
+			if !found {
+				file, found = a, true
+				continue
+			}
+			rest = append(rest, a)
+			continue
+		}
+		rest = append(rest, a)
+		switch strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-") {
+		case "cmd", "separator", "nullvalue":
+			if i+1 < len(args) {
+				i++
+				rest = append(rest, args[i])
+			}
+		case "readonly":
+			readonly = true
+		case "help":
+			help = true
+		}
+	}
+	return file, rest, readonly, help
+}
+
+// readOnly is the URI of file opened read-only.
+func readOnly(file string) string {
+	if strings.HasPrefix(file, "file:") {
+		if strings.Contains(file, "?") {
+			return file + "&mode=ro"
+		}
+		return file + "?mode=ro"
+	}
+	p := filepath.ToSlash(file)
+	if filepath.VolumeName(file) != "" {
+		p = "/" + p
+	}
+	p = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(p)
+	return "file:" + p + "?mode=ro"
+}
