@@ -105,3 +105,44 @@ Note: the open transaction was rolled back.
 		t.Errorf("stderr:\n%s\nwant:\n%s", errOut, want)
 	}
 }
+
+// writeOnFirst is a stdout that, the first time the shell writes to it,
+// writes on another connection of db, waiting at most a second for the
+// lock.
+type writeOnFirst struct {
+	db   *sql.DB
+	done bool
+	err  error
+	out  strings.Builder
+}
+
+func (w *writeOnFirst) Write(p []byte) (int, error) {
+	if !w.done {
+		w.done = true
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_, w.err = w.db.ExecContext(ctx, "INSERT INTO t VALUES (0)")
+	}
+	return w.out.Write(p)
+}
+
+// A write with RETURNING gives the write lock back once it ran, before the
+// shell shows its rows: a write of the program does not wait for them to
+// be shown, however slow stdout is.
+func TestReturningGivesTheLockBackBeforeOutput(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	if _, err := db.Exec("CREATE TABLE t(a)"); err != nil {
+		t.Fatal(err)
+	}
+	// Rows enough to fill what the shell buffers before it writes.
+	in := "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i < 20000) INSERT INTO t SELECT i FROM r RETURNING a;\n"
+	w := &writeOnFirst{db: db}
+	var errOut strings.Builder
+	err := Run(context.Background(), db, nil, strings.NewReader(in), w, &errOut)
+	if err != nil || errOut.Len() != 0 || strings.Count(w.out.String(), "\n") != 20000 {
+		t.Fatalf("Run %v, %d lines, stderr %q", err, strings.Count(w.out.String(), "\n"), errOut.String())
+	}
+	if w.err != nil {
+		t.Errorf("the write of another connection while the rows were shown: %v", w.err)
+	}
+}

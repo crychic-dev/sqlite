@@ -189,6 +189,12 @@ func (s *session) query(ctx context.Context, dc any, q string) error {
 			}
 			all = append(all, vals)
 		}
+		// The driver gives the write lock back as the rows close, not at
+		// their end: close them before the rows are shown, which may take
+		// long, so that the writes of the program do not wait for that.
+		if err := dr.Close(); err != nil {
+			return &sqlError{"Error", err}
+		}
 		switch {
 		case explain && kind == explainPlan:
 			writePlan(s.w, all)
