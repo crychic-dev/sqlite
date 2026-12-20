@@ -52,6 +52,10 @@ func (s *session) runSQL(stmts []string, rest, name string, at int) bool {
 	}
 	if failed != nil {
 		s.reportSQL(failed, name, at)
+		if s.txNote != "" {
+			s.errorf("%s", s.txNote)
+			s.txNote = ""
+		}
 	} else if s.changes {
 		var n, total int64
 		if err := s.conn.QueryRowContext(s.ctx, "SELECT changes(), total_changes()").Scan(&n, &total); err == nil {
@@ -121,6 +125,10 @@ func (s *session) exec(q string) error {
 	ctx, cancel := s.statementContext()
 	defer cancel()
 	return s.conn.Raw(func(dc any) error {
+		inTx, err := extapi.InTx(dc)
+		if err != nil {
+			return &sqlError{"Error", err}
+		}
 		if rest, ok := plainBegin(q); ok {
 			begin, err := extapi.Begin(dc)
 			if err != nil {
@@ -128,7 +136,18 @@ func (s *session) exec(q string) error {
 			}
 			q = begin + rest
 		}
-		return s.query(ctx, dc, q)
+		err = s.query(ctx, dc, q)
+		if err == nil || !inTx {
+			return err
+		}
+		switch still, terr := extapi.InTx(dc); {
+		case terr != nil:
+		case !still:
+			s.txNote = "Note: the transaction was rolled back."
+		case isCommit(q):
+			s.txNote = "Note: the transaction is still open."
+		}
+		return err
 	})
 }
 
@@ -276,6 +295,12 @@ func plainBegin(q string) (rest string, ok bool) {
 		return "", false
 	}
 	return rest, true
+}
+
+// isCommit says q is COMMIT or END.
+func isCommit(q string) bool {
+	w, _ := sqlWord(q, 0)
+	return strings.EqualFold(w, "COMMIT") || strings.EqualFold(w, "END")
 }
 
 // sqlWord is the word of letters at q[i:] after spaces and comments, and

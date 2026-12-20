@@ -58,3 +58,50 @@ func TestBeginReadOnly(t *testing.T) {
 	}
 }
 
+// A statement that failed and ended the transaction says so, a COMMIT that
+// failed and left it open says so, and a session that ends with one open
+// says it was rolled back.
+func TestTransactionNotes(t *testing.T) {
+	opt, begun := started()
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"), opt)
+	interrupt := make(chan struct{})
+	interruptOnce(interrupt, begun)
+	ctx := WithInterrupt(context.Background(), interrupt)
+	in := `PRAGMA foreign_keys = ON;
+CREATE TABLE u(a UNIQUE ON CONFLICT ROLLBACK);
+CREATE TABLE p(id PRIMARY KEY);
+CREATE TABLE c(p REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO u VALUES (1);
+INSERT INTO u VALUES (1);
+SELECT count(*) FROM u;
+BEGIN;
+INSERT INTO u VALUES (2);
+INSERT INTO u SELECT started() + i FROM (WITH RECURSIVE r(i) AS (SELECT 10 UNION ALL SELECT i+1 FROM r) SELECT i FROM r);
+SELECT count(*) FROM u;
+BEGIN;
+INSERT INTO u VALUES (3);
+SELECT 'x' FROM nosuch;
+INSERT INTO c VALUES (1);
+COMMIT;
+`
+	out, errOut, err := runShellCtx(ctx, db, []string{"-interactive", "-list"}, in)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.Count(out, "> 0\n") != 2 {
+		t.Errorf("stdout %q", out)
+	}
+	want := `Error near line 7: UNIQUE constraint failed: u.a
+Note: the transaction was rolled back.
+Error near line 11: interrupted
+Note: the transaction was rolled back.
+Parse error near line 15: no such table: nosuch
+Error near line 17: FOREIGN KEY constraint failed
+Note: the transaction is still open.
+Note: the open transaction was rolled back.
+`
+	if errOut != want {
+		t.Errorf("stderr:\n%s\nwant:\n%s", errOut, want)
+	}
+}

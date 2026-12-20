@@ -103,6 +103,15 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 		return &ExitError{1}
 	}
 	defer func() {
+		// SQLite rolls back the transaction of a connection that closes.
+		var open bool
+		conn.Raw(func(dc any) error {
+			open, _ = extapi.InTx(dc)
+			return nil
+		})
+		if open {
+			fmt.Fprintln(stderr, "Note: the open transaction was rolled back.")
+		}
 		// The session changed the connection: it goes, and the pool opens
 		// another.
 		conn.Raw(func(any) error { return driver.ErrBadConn })
@@ -164,6 +173,9 @@ type session struct {
 	imu    sync.Mutex
 	seen   bool
 	cancel context.CancelFunc
+	// txNote says what became of the transaction of the statement that
+	// failed, for its error.
+	txNote string
 }
 
 // run runs the session once the options are read.
