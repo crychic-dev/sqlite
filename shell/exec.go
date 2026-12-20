@@ -8,7 +8,6 @@ package shell
 import (
 	"context"
 	"database/sql/driver"
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -77,10 +76,6 @@ func (s *session) reportSQL(err error, name string, at int) {
 		kind, err = e.kind, e.err
 	}
 	msg := s.message(err)
-	if errors.Is(err, context.Canceled) && s.ctx.Err() == nil {
-		// Only an interrupt cancels the context of a statement.
-		msg = "interrupted"
-	}
 	switch name {
 	case "cmdline":
 		s.errorf("%s in %s command line argument: %s", kind, ordinal(at), msg)

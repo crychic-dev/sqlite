@@ -62,12 +62,8 @@ func (s *session) dotDump(args []string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if len(virtual) > 0 {
-		s.w.WriteString("/* WARNING: Script requires that SQLITE_DBCONFIG_DEFENSIVE be disabled */\n")
-	}
-	if !dataOnly {
-		s.w.WriteString("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n")
-	}
+	// All that is read of the schema is read before anything is written,
+	// so that a failure there writes nothing.
 	type table struct{ name, sql string }
 	var tables []table
 	rows, err := s.conn.QueryContext(ctx, "SELECT name, sql FROM sqlite_schema AS o WHERE ("+cond+") AND type == 'table' AND sql NOT NULL ORDER BY tbl_name = 'sqlite_sequence', rowid", likes...)
@@ -86,7 +82,36 @@ func (s *session) dotDump(args []string) (bool, error) {
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
+	var others, header []string
+	if !dataOnly {
+		others, err = s.namesIn(ctx, "SELECT sql FROM sqlite_schema AS o WHERE ("+cond+") AND sql NOT NULL AND type IN ('index', 'trigger', 'view') ORDER BY type COLLATE NOCASE DESC", likes...)
+		if err != nil {
+			return false, err
+		}
+	}
+	if !dataOnly && len(likes) == 0 {
+		// What a program may keep in the header of the file, which the
+		// sqlite3 shell 3.54.1 leaves out.
+		for _, p := range []string{"user_version", "application_id"} {
+			v, err := s.namesIn(ctx, "PRAGMA "+p)
+			if err != nil {
+				return false, err
+			}
+			if v[0] != "0" {
+				header = append(header, fmt.Sprintf("PRAGMA %s=%s;\n", p, v[0]))
+			}
+		}
+	}
 
+	if len(virtual) > 0 {
+		s.w.WriteString("/* WARNING: Script requires that SQLITE_DBCONFIG_DEFENSIVE be disabled */\n")
+	}
+	if !dataOnly {
+		s.w.WriteString("PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n")
+	}
+	for _, h := range header {
+		s.w.WriteString(h)
+	}
 	d := &dump{s: s, ctx: ctx, preserve: preserve}
 	for _, t := range tables {
 		if ctx.Err() != nil {
@@ -95,13 +120,6 @@ func (s *session) dotDump(args []string) (bool, error) {
 		if err := d.table(t.name, t.sql, dataOnly, noSys); err != nil && ctx.Err() == nil {
 			s.errorf("Error: dump of %s: %v", t.name, s.message(err))
 			d.errs++
-		}
-	}
-	var others []string
-	if !dataOnly && ctx.Err() == nil {
-		others, err = s.namesIn(ctx, "SELECT sql FROM sqlite_schema AS o WHERE ("+cond+") AND sql NOT NULL AND type IN ('index', 'trigger', 'view') ORDER BY type COLLATE NOCASE DESC", likes...)
-		if err != nil && ctx.Err() == nil {
-			return false, err
 		}
 	}
 	if ctx.Err() != nil {

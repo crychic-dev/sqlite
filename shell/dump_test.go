@@ -249,3 +249,35 @@ func sqlite3(t *testing.T, bin, path, stdin string) string {
 	}
 	return string(out)
 }
+
+// The dump keeps PRAGMA user_version and application_id, which a program
+// may read to know what the file is and which migrations it ran. A dump of
+// some tables, or of the rows alone, keeps neither.
+func TestDumpHeaderPragmas(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	if _, err := db.Exec("CREATE TABLE t(a); PRAGMA user_version = 7; PRAGMA application_id = 1179015245"); err != nil {
+		t.Fatal(err)
+	}
+	dump := dumpOf(t, db, "")
+	if !strings.Contains(dump, "BEGIN TRANSACTION;\nPRAGMA user_version=7;\nPRAGMA application_id=1179015245;\n") {
+		t.Errorf("dump:\n%s", dump)
+	}
+	var version, id int64
+	if err := load(t, dump).QueryRow("SELECT user_version, application_id FROM pragma_user_version, pragma_application_id").Scan(&version, &id); err != nil {
+		t.Fatal(err)
+	}
+	if version != 7 || id != 1179015245 {
+		t.Errorf("after the dump: user_version %d, application_id %d", version, id)
+	}
+	for _, args := range []string{" t", " --data-only"} {
+		if d := dumpOf(t, db, args); strings.Contains(d, "PRAGMA user_version") || strings.Contains(d, "application_id") {
+			t.Errorf(".dump%s:\n%s", args, d)
+		}
+	}
+	if _, err := db.Exec("PRAGMA user_version = 0; PRAGMA application_id = 0"); err != nil {
+		t.Fatal(err)
+	}
+	if d := dumpOf(t, db, ""); strings.Contains(d, "PRAGMA user_version") || strings.Contains(d, "application_id") {
+		t.Errorf("dump with both 0:\n%s", d)
+	}
+}

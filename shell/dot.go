@@ -136,7 +136,7 @@ func (s *session) dot(line string) (quit, failed bool) {
 		s.errorf("Usage: .%s %s", cmd.name, cmd.usage)
 		return quit, true
 	case err != nil:
-		s.errorf("Error: %v", err)
+		s.errorf("Error: %v", s.message(err))
 		return quit, true
 	}
 	return quit, false

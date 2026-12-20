@@ -328,8 +328,12 @@ func (s *session) errorf(format string, a ...any) {
 }
 
 // message is the text of an error as the sqlite3 shell shows it: the
-// message of SQLite alone.
+// message of SQLite alone, or interrupted.
 func (s *session) message(err error) string {
+	if errors.Is(err, context.Canceled) && s.ctx.Err() == nil {
+		// Only an interrupt cancels the context of a statement.
+		return "interrupted"
+	}
 	var e *csqlite.Error
 	if errors.As(err, &e) {
 		return csqlite.Message(e)
