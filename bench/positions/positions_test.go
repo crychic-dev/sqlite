@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// TestProtocolTables checks what docs/measuring.md says of the 16 layouts.
+// TestProtocolTables checks what docs/internals/measuring.md says of the 16 layouts.
 func TestProtocolTables(t *testing.T) {
 	ps := Protocol()
 	if len(ps) != 16 || ps[0] != Formal {

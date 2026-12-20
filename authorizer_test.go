@@ -1044,7 +1044,7 @@ func TestStaleAuthErr(t *testing.T) {
 	}
 }
 
-// The table of floors in docs/untrusted-sql.md, in both languages, is what
+// The table of floors in docs/guides/untrusted-sql.md, in both languages, is what
 // WithLimit refuses: below the value of each limit it names, and below 0
 // for every other limit.
 func TestLimitFloorsDocumented(t *testing.T) {
@@ -1052,7 +1052,7 @@ func TestLimitFloorsDocumented(t *testing.T) {
 		"LimitVDBEOp", "LimitFunctionArg", "LimitAttached", "LimitLikePatternLength", "LimitVariableNumber",
 		"LimitTriggerDepth", "LimitWorkerThreads", "LimitParserDepth", "LimitSchema", "LimitTriggerSteps"}
 	row := regexp.MustCompile("^ *\\| `(Limit[A-Za-z]+)` \\| ([0-9]+)")
-	for _, doc := range []string{"docs/untrusted-sql.md", "docs/untrusted-sql.zh-CN.md"} {
+	for _, doc := range []string{"docs/guides/untrusted-sql.md", "docs/guides/untrusted-sql.zh-CN.md"} {
 		b, err := os.ReadFile(doc)
 		if err != nil {
 			t.Fatal(err)

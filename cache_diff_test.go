@@ -24,7 +24,7 @@ import (
 )
 
 // The statement cache promises that a kept statement gives what a statement
-// prepared there and then would give (docs/query-cache.md). These tests hold
+// prepared there and then would give (docs/how-it-works/query-cache.md). These tests hold
 // it to that on a long mixed stream of SQL. Two databases get the same
 // stream on one connection each. On the first the SQL goes through
 // db.Query and db.Exec, so the driver keeps its statements. On the second

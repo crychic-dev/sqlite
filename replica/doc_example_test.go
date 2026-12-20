@@ -30,7 +30,7 @@ import (
 	"github.com/liustack/sqlite/replica/internal/s3test"
 )
 
-// The examples of docs/replication.md, each run by a test below.
+// The examples of docs/backup/replication.md, each run by a test below.
 // TestDocExamples checks that each Go block of the doc is in this file as
 // it is.
 
@@ -575,14 +575,14 @@ func code(line string) string {
 	return line
 }
 
-// Each Go block of docs/replication.md is in this file as it is, with its
+// Each Go block of docs/backup/replication.md is in this file as it is, with its
 // comments, so that each example of the doc is one that a test runs. The
 // blocks of the Chinese doc are the same code, with their comments
 // translated.
 func TestDocExamples(t *testing.T) {
-	blocks := goBlocks(t, filepath.Join("..", "docs", "replication.md"))
+	blocks := goBlocks(t, filepath.Join("..", "docs", "backup", "replication.md"))
 	if len(blocks) == 0 {
-		t.Fatal("docs/replication.md has no Go block")
+		t.Fatal("docs/backup/replication.md has no Go block")
 	}
 	src, err := os.ReadFile("doc_example_test.go")
 	if err != nil {
@@ -603,12 +603,12 @@ func TestDocExamples(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("this block of docs/replication.md is not in doc_example_test.go as it is:\n%s", strings.Join(b, "\n"))
+			t.Errorf("this block of docs/backup/replication.md is not in doc_example_test.go as it is:\n%s", strings.Join(b, "\n"))
 		}
 	}
-	zh := goBlocks(t, filepath.Join("..", "docs", "replication.zh-CN.md"))
+	zh := goBlocks(t, filepath.Join("..", "docs", "backup", "replication.zh-CN.md"))
 	if len(zh) != len(blocks) {
-		t.Fatalf("docs/replication.zh-CN.md has %d Go blocks, docs/replication.md %d", len(zh), len(blocks))
+		t.Fatalf("docs/backup/replication.zh-CN.md has %d Go blocks, docs/backup/replication.md %d", len(zh), len(blocks))
 	}
 	for i := range blocks {
 		var en, cn []string
@@ -623,7 +623,7 @@ func TestDocExamples(t *testing.T) {
 			}
 		}
 		if !slices.Equal(en, cn) {
-			t.Errorf("Go block %d of docs/replication.zh-CN.md is not the code of docs/replication.md:\n%s", i+1, strings.Join(cn, "\n"))
+			t.Errorf("Go block %d of docs/backup/replication.zh-CN.md is not the code of docs/backup/replication.md:\n%s", i+1, strings.Join(cn, "\n"))
 		}
 	}
 }

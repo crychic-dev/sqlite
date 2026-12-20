@@ -14,7 +14,7 @@ import (
 
 // SQLite prepares a statement again inside sqlite3_step after a change of
 // the schema. goClassify sorts the new program, and the driver does not read
-// it (go_pragma_tables), as rule 4 of docs/group-commit.md says. These tests
+// it (go_pragma_tables), as rule 4 of docs/how-it-works/group-commit.md says. These tests
 // hold the driver to what that rule documents: a change that makes them fail
 // changes the rule too.
 

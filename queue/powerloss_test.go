@@ -34,7 +34,7 @@ type plEvent struct {
 // handles messages, leaves a database that opens whole, with each message
 // whose Publish or whose transaction returned by then: in the table, or
 // handed to a handler before. This is what powerloss_test.go at the root
-// does for the driver (see docs/testing.md), on the writes of the queue,
+// does for the driver (see docs/internals/testing.md), on the writes of the queue,
 // with the driver's settings: WAL and synchronous FULL, here with a
 // checkpoint each 25 pages. POWERLOSS_POINTS sets the number of moments,
 // 60 if not set.

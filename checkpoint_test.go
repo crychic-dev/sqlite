@@ -729,7 +729,7 @@ func TestCheckpointAgainOnce(t *testing.T) {
 
 // A write that waits for the lock waits for the checkpoint that is running,
 // for the writes ahead of it and for the checkpoints those bring: the driver
-// checkpoints before it hands the lock on (docs/wal-growth.md). Here every
+// checkpoints before it hands the lock on (docs/guides/wal-growth.md). Here every
 // sync of the database file takes 300 ms, so each checkpoint takes at least
 // that, two connections write enough to run one with every statement, and a
 // transaction writer comes in again and again. No write may get "database is

@@ -642,7 +642,7 @@ func TestPrefetchHoldLength(t *testing.T) {
 // when it lands: a slow sync of the disk, or a process that gets no CPU,
 // can make it land past the end of a hold. That is safe: the messages left
 // this Consume as the write started, and a write that lands after another
-// Consume took them changes nothing (docs/queue.md). What Consume could
+// Consume took them changes nothing (docs/queue-and-changes/queue.md). What Consume could
 // add to the write is a wait for the write lock behind a write of its own:
 // nothing else writes the database then, so the write must not wait for
 // the lock. A write that starts late, or a wait for the lock that is long,

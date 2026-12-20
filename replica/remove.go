@@ -46,7 +46,7 @@ type Removal struct {
 	UnsentFrom, UnsentTo uint64
 	// Fork, when the files were moved and this machine wrote the replica,
 	// is where its history leaves the replica: the writes after it are
-	// only in the files moved (docs/replication.md, "Bringing writes
+	// only in the files moved (docs/backup/replication.md, "Bringing writes
 	// back").
 	Fork *ForkPoint
 }

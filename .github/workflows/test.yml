@@ -142,12 +142,12 @@ jobs:
           FUZZDATA: ${{ github.workspace }}/.build/fuzzdata
           FUZZDATA_REQUIRED: "1"
       # The tests of the driver again with TrackSQL on for each of them:
-      # counting per SQL text changes no result (docs/sql-stats.md).
+      # counting per SQL text changes no result (docs/reference/sql-stats.md).
       - run: go test -count=1 -timeout 20m .
         env:
           SQLITE_TEST_TRACKSQL: "1"
       # The tests that need the hooks of the tag sqlite_testhooks, which
-      # other builds leave out (docs/testing.md).
+      # other builds leave out (docs/internals/testing.md).
       - run: go test -tags sqlite_testhooks -count=1 ${{ runner.os == 'Windows' && '-p 1' || '' }} -run '^TestHook' . ./internal/vfs ./internal/csqlite
       - name: flush probe results
         if: failure() && runner.os == 'Windows'

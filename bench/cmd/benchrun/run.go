@@ -23,7 +23,7 @@ var drivers = []string{"liustack", "mattn", "modernc", "ncruces"}
 
 // optional are the build tags that run only when -drivers names them:
 // turso is not SQLite but a rewrite of it in Rust, so the tables of
-// docs/benchmarks.md leave it out.
+// docs/performance/benchmarks.md leave it out.
 var optional = []string{"turso"}
 
 // known says t is a build tag of bench/.

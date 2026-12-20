@@ -1,6 +1,6 @@
 # The queue beside RabbitMQ, BullMQ and honker: how to run it
 
-The numbers of [docs/queue-compared.md](../../docs/queue-compared.md) come from four programs that run the same four loops, each against one product:
+The numbers of [docs/performance/queue-compared.md](../../docs/performance/queue-compared.md) come from four programs that run the same four loops, each against one product:
 
 | Directory | Runs | Against |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ QUEUE_COMMIT=$(git rev-parse --short HEAD) bench/queue/liustack/run.sh "$W" > li
 bench/queue/liustack/prefetch.sh "$W" > liustack-prefetch.txt
 ```
 
-`prefetch.sh` runs `BenchmarkConsume` with a Prefetch of 0, 10, 100 and 1000, in turns, for 10 rounds. It is the table of [docs/queue.md](../../docs/queue.md#prefetch).
+`prefetch.sh` runs `BenchmarkConsume` with a Prefetch of 0, 10, 100 and 1000, in turns, for 10 rounds. It is the table of [docs/queue-and-changes/queue.md](../../docs/queue-and-changes/queue.md#prefetch).
 
 ## RabbitMQ
 

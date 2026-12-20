@@ -4,7 +4,7 @@
 // root of this repository.
 
 // Package postgres times this driver against PostgreSQL through pgx, on the
-// same workloads, the same rows and the same machine. See docs/postgres.md
+// same workloads, the same rows and the same machine. See docs/performance/postgres.md
 // for the results and how to run it.
 //
 // A target is one database with one durability setting:

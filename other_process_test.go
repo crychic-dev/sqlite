@@ -195,7 +195,7 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 // whole busy timeout.
 //
 // A disk too slow for the writes is a case the docs give
-// (docs/database-is-locked.md, When it can still come): a write of this
+// (docs/guides/database-is-locked.md, When it can still come): a write of this
 // process waits for the write lock of the process while the writer that
 // holds it checkpoints, and gets database is locked once that took its
 // busy timeout. The test lets such a write pass only when the record shows
@@ -204,7 +204,7 @@ func TestOtherProcessGetsTheLock(t *testing.T) {
 // of that time less 200 ms at most.
 //
 // Two processes that both write with no pause for long are not what the
-// driver is for (docs/database-is-locked.md): the WAL may then not start
+// driver is for (docs/guides/database-is-locked.md): the WAL may then not start
 // over and grow without end, and the waits with it.
 //
 // A write past its bound fails the test with what happened while it ran

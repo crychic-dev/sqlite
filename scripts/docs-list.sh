@@ -7,31 +7,53 @@
 # List docs/ with the summary and read_when from each file's front matter.
 #
 #   scripts/docs-list.sh           print the index
-#   scripts/docs-list.sh --check   also fail when a doc has no summary or no
-#                                  audience, or a Chinese version is missing
-#                                  or behind its English (see below)
+#   scripts/docs-list.sh --check   also fail when a doc has no summary or no audience, or when the
+#                                  Chinese partners of the app docs are missing or stale
+#   scripts/docs-list.sh --check-translations
+#                                  only the check of the Chinese partners
 #
 # Front matter format:
 #
 #   ---
 #   summary: 'One line saying what the doc answers'
+#   description: 'What the reader can do once they have read it' (app docs only, see below)
+#   audience: app
 #   read_when:
 #     - Situation in which an agent should read it
-#   audience: users      (or developers)
 #   ---
+#
+# audience says who the doc is for: app (for people who use the driver, written in English and Chinese)
+# or dev (developing the driver itself, English only).
+#
+# Docs are in section folders (docs/start, docs/internals and so on). A section folder has an index.md
+# with its title and order. It is not listed and holds no summary.
+#
+# A doc with audience: app has a Chinese partner beside it, docs/<section>/<name>.zh-CN.md, with the same
+# front matter keys and one more: translatedFrom, the value `scripts/doc-hash.sh docs/<path>/<name>.md`
+# prints. A change to the English file changes that hash, so the check fails until the Chinese file is
+# updated and carries the new hash. A doc with audience: dev has no Chinese partner. The index lists
+# the English files only.
+#
+# An app doc and its Chinese partner also have a description: the line the site shows under the
+# title and gives search engines and link previews. It says what the reader can do once they have read
+# the doc, in 70 to 160 characters in English and 25 to 80 in Chinese, as plain text with no backticks. The summary is what agents read
+# to find a doc. TestEveryAppDocHasADescription in the root package checks it.
 #
 # read_when also accepts the inline form: read_when: [a, b]
 #
-# Chinese versions (*.zh-CN.md) are not listed in the index.
+# This script reads the lines with awk and does not parse YAML. A read_when item that starts with a
+# backtick is not valid YAML, so quote it. The site that renders the docs parses the front matter.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 docs="$root/docs"
 check=false
+translations=false
 case "${1:-}" in
   "") ;;
   --check) check=true ;;
-  *) echo "usage: $0 [--check]" >&2; exit 2 ;;
+  --check-translations) translations=true ;;
+  *) echo "usage: $0 [--check|--check-translations]" >&2; exit 2 ;;
 esac
 
 if [ ! -d "$docs" ]; then
@@ -39,10 +61,61 @@ if [ ! -d "$docs" ]; then
   exit 1
 fi
 
-# Drafts and history are not part of the index. A *.zh-CN.md file is the
-# Chinese version of the English doc next to it, so it is not listed again.
-files="$(cd "$root" && find docs -type f -name '*.md' -not -name '*.zh-CN.md' \
-  -not -path 'docs/archive/*' -not -path 'docs/research/*' | LC_ALL=C sort)"
+# Research notes are not part of the index.
+files="$(cd "$root" && find docs -type f -name '*.md' -not -name '*.zh-CN.md' -not -name index.md | LC_ALL=C sort)"
+
+# fm_key prints the value of a key of the front matter of a file.
+fm_key() {
+  awk -v key="$2" 'NR == 1 { next } $0 == "---" { exit } index($0, key ":") == 1 { sub(/^[^:]*:[ \t]*/, ""); gsub(/^["\x27]|["\x27]$/, ""); print; exit }' "$1"
+}
+
+check_translations() {
+  bad=0
+  problem() { echo "$1" >&2; bad=$((bad + 1)); }
+  # README.zh-CN.md is the Chinese README. Its translatedFrom is its first line: <!-- translatedFrom: <hex> -->
+  want="$("$root/scripts/doc-hash.sh" "$root/README.md")"
+  have="$(head -n 1 "$root/README.zh-CN.md" | sed -n 's/^<!-- translatedFrom: \([0-9a-f]*\) -->$/\1/p')"
+  if [ "$have" != "$want" ]; then
+    problem "README.zh-CN.md: translatedFrom is ${have:-missing} but README.md hashes to $want. The English changed: update the Chinese in the same commit, then set translatedFrom to $want."
+  fi
+  all="$(cd "$root" && find docs -type f -name '*.md' | LC_ALL=C sort)"
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    case "$file" in
+      *.zh-CN.md)
+        en="${file%.zh-CN.md}.md"
+        if [ ! -f "$root/$en" ]; then
+          problem "$file has no English file $en. Delete it or move it beside its English file."
+        elif [ "$(fm_key "$root/$en" audience)" != app ]; then
+          problem "$file: $en is for audience dev and stays English only. Delete the Chinese file."
+        else
+          want="$("$root/scripts/doc-hash.sh" "$root/$en")"
+          have="$(fm_key "$root/$file" translatedFrom)"
+          if [ "$have" != "$want" ]; then
+            problem "$file: translatedFrom is ${have:-missing} but $en hashes to $want. The English changed: update the Chinese in the same commit, then set translatedFrom to $want (scripts/doc-hash.sh $en)."
+          fi
+        fi
+        ;;
+      *)
+        if [ "$(fm_key "$root/$file" audience)" = app ] && [ ! -f "$root/${file%.md}.zh-CN.md" ]; then
+          problem "$file has no Chinese partner ${file%.md}.zh-CN.md. Write the Chinese in the same commit as the English."
+        fi
+        ;;
+    esac
+  done <<LIST
+$all
+LIST
+  if [ "$bad" -gt 0 ]; then
+    echo "$bad problem(s) with the Chinese docs. Update the Chinese in the same commit as the English." >&2
+    return 1
+  fi
+  return 0
+}
+
+if $translations; then
+  check_translations
+  exit $?
+fi
 
 missing=0
 listed=0
@@ -85,6 +158,13 @@ while IFS= read -r file; do
   }
   echo "$out"
   listed=$((listed + 1))
+  if $check; then
+    audience="$(awk 'NR == 1 { next } $0 == "---" { exit } /^audience:/ { sub(/^audience:[ \t]*/, ""); print; exit }' "$root/$file")"
+    case "$audience" in
+      app|dev) ;;
+      *) echo "warning: $file needs audience: app or audience: dev in its front matter" >&2; missing=$((missing + 1)) ;;
+    esac
+  fi
 done <<EOF
 $files
 EOF
@@ -95,84 +175,9 @@ fi
 echo
 echo 'Reminder: before coding, check the "Read when" hints above and read the docs that apply.'
 
+if $check; then
+  check_translations || missing=$((missing + 1))
+fi
 if $check && [ "$missing" -gt 0 ]; then
   exit 1
-fi
-
-# --check also holds each doc for the users of the driver to its Chinese
-# version: README.md and the docs whose front matter says audience: users
-# have a *.zh-CN.md beside them, whose translatedFrom is the first 12 hex
-# digits of the SHA-256 of the English file. So a change to the English
-# fails the check until the Chinese is changed to match, in the same
-# commit. The docs about working on the driver say audience: developers
-# and are in English only. A Chinese file has translatedFrom in its front
-# matter, or, with none, as its first line: <!-- translatedFrom: <hex> -->
-
-# fm key file: the value of key in the front matter of file, empty if none.
-fm() {
-  awk -v key="$1" '
-    NR == 1 { if ($0 != "---") exit; next }
-    $0 == "---" { exit }
-    index($0, key ":") == 1 {
-      v = substr($0, length(key) + 2)
-      sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
-      if (v ~ /^'\''.*'\''$/ || v ~ /^".*"$/) v = substr(v, 2, length(v) - 2)
-      print v; exit
-    }
-  ' "$2"
-}
-
-translated() {
-  local v
-  v="$(fm translatedFrom "$1")"
-  if [ -z "$v" ]; then
-    v="$(head -n 1 "$1" | sed -n 's/^<!-- translatedFrom: \([0-9a-f]*\) -->$/\1/p')"
-  fi
-  echo "$v"
-}
-
-hash12() {
-  if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-12
-}
-
-# pair english: the Chinese version of english is there and up to date.
-pair() {
-  local zh="${1%.md}.zh-CN.md" want got
-  if [ ! -f "$root/$zh" ]; then
-    echo "error: $1 is for the users of the driver and has no Chinese version $zh" >&2
-    return 1
-  fi
-  want="$(hash12 "$root/$1")"
-  got="$(translated "$root/$zh")"
-  if [ "$got" != "$want" ]; then
-    echo "error: $zh is translated from ${got:-no version} of $1, which is now $want: change it to match, and set translatedFrom" >&2
-    return 1
-  fi
-}
-
-if $check; then
-  bad=0
-  pair README.md || bad=1
-  while IFS= read -r file; do
-    [ -n "$file" ] || continue
-    case "$(fm audience "$root/$file")" in
-      users) pair "$file" || bad=1 ;;
-      developers)
-        if [ -f "$root/${file%.md}.zh-CN.md" ]; then
-          echo "error: $file is for developers, in English only, but ${file%.md}.zh-CN.md is there" >&2
-          bad=1
-        fi ;;
-      *) echo "error: $file has no audience: users or developers in its front matter" >&2; bad=1 ;;
-    esac
-  done <<EOF2
-$files
-EOF2
-  for zh in $(cd "$root" && find docs -type f -name '*.zh-CN.md' | LC_ALL=C sort); do
-    en="${zh%.zh-CN.md}.md"
-    if [ ! -f "$root/$en" ] || [ "$(fm audience "$root/$en")" != users ]; then
-      echo "error: $zh is not the Chinese version of a doc for the users of the driver" >&2
-      bad=1
-    fi
-  done
-  [ "$bad" -eq 0 ] || exit 1
 fi

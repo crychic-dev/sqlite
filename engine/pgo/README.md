@@ -1,6 +1,6 @@
 # engine/pgo
 
-What `make gen` needs to compile the engine with a profile: the profile itself, and the program and the SQL that train it. What the profile does to the generated code, what it gains and where it stops is in [docs/architecture.md](../../docs/architecture.md#the-profile).
+What `make gen` needs to compile the engine with a profile: the profile itself, and the program and the SQL that train it. What the profile does to the generated code, what it gains and where it stops is in [docs/how-it-works/architecture.md](../../docs/how-it-works/architecture.md#the-profile).
 
 ## What is here
 
@@ -23,7 +23,7 @@ make gen ARCH=amd64 && make gen ARCH=arm64
 git add engine/pgo/profile.txt internal/csqlite
 ```
 
-`train.sh` works in `.build/pgo-train` (`TRAIN_OUT` changes it) and needs nothing outside the repository. The profile and the generated files go in one commit, as `make check-gen` wants. When to train again is in [docs/upstream.md](../../docs/upstream.md#the-profile).
+`train.sh` works in `.build/pgo-train` (`TRAIN_OUT` changes it) and needs nothing outside the repository. The profile and the generated files go in one commit, as `make check-gen` wants. When to train again is in [docs/reference/upstream.md](../../docs/reference/upstream.md#the-profile).
 
 `make gen` prints how well the profile fits the C: `profile engine/pgo/profile.txt: 3393 functions, 0 it no longer fits ...`. A function whose branches and loops changed since the training is compiled as without a profile and only loses the gain.
 

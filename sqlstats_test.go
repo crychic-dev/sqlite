@@ -59,7 +59,7 @@ func sqlStat(t *testing.T, path, text string) SQLStat {
 }
 
 // coarse says the clock moves in steps of up to 15.6 ms, as on windows: a
-// short call can take 0 (docs/stats.md).
+// short call can take 0 (docs/reference/stats.md).
 var coarse = runtime.GOOS == "windows"
 
 // timed checks that s timed its calls: no part longer than the whole, and

@@ -226,7 +226,7 @@ func BareName(name string) string {
 // changed since the training, or it is new), and more than max functions
 // whose profile no longer fits. make gen goes on:
 // a function without a profile compiles as the build without one does and only
-// loses the gain. When to train again is in docs/upstream.md.
+// loses the gain. When to train again is in docs/reference/upstream.md.
 func StaleWarnings(stale, fresh, required []string, max int) []string {
 	var w []string
 	for _, r := range required {

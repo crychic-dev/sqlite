@@ -976,7 +976,7 @@ func TestProcessesNoLocked(t *testing.T) {
 // Processes that all write as fast as they can on one database can get
 // "database is locked": between processes SQLite's own lock and busy
 // handler apply, and a writer that waits past busy_timeout gets it, as
-// docs/database-is-locked.md says. This runs 3 such processes, for the
+// docs/guides/database-is-locked.md says. This runs 3 such processes, for the
 // work on the driver that would let the writers of processes wait in turn.
 // It runs with QUEUE_PROCESSES_FULL set.
 func TestProcessesFullLoad(t *testing.T) {

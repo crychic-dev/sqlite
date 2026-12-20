@@ -22,7 +22,7 @@ import (
 	"github.com/liustack/sqlite"
 )
 
-// The examples of docs/migrations.md, each run by a test below.
+// The examples of docs/guides/migrations.md, each run by a test below.
 // TestMigrationsDocExamples checks that each Go block of the doc is in this
 // file as it is.
 
@@ -235,9 +235,9 @@ func TestMigrationsRebuildBroken(t *testing.T) {
 }
 
 func TestMigrationsDocExamples(t *testing.T) {
-	blocks := migGoBlocks(t, filepath.Join("docs", "migrations.md"))
+	blocks := migGoBlocks(t, filepath.Join("docs", "guides", "migrations.md"))
 	if len(blocks) != 2 {
-		t.Fatalf("docs/migrations.md has %d Go blocks, want 2", len(blocks))
+		t.Fatalf("docs/guides/migrations.md has %d Go blocks, want 2", len(blocks))
 	}
 	src, err := os.ReadFile("migrations_doc_test.go")
 	if err != nil {
@@ -258,16 +258,16 @@ func TestMigrationsDocExamples(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("this block of docs/migrations.md is not in migrations_doc_test.go as it is:\n%s", strings.Join(b, "\n"))
+			t.Errorf("this block of docs/guides/migrations.md is not in migrations_doc_test.go as it is:\n%s", strings.Join(b, "\n"))
 		}
 	}
-	zh := migGoBlocks(t, filepath.Join("docs", "migrations.zh-CN.md"))
+	zh := migGoBlocks(t, filepath.Join("docs", "guides", "migrations.zh-CN.md"))
 	if len(zh) != len(blocks) {
-		t.Fatalf("docs/migrations.zh-CN.md has %d Go blocks, docs/migrations.md %d", len(zh), len(blocks))
+		t.Fatalf("docs/guides/migrations.zh-CN.md has %d Go blocks, docs/guides/migrations.md %d", len(zh), len(blocks))
 	}
 	for i := range blocks {
 		if !slices.Equal(migCode(blocks[i]), migCode(zh[i])) {
-			t.Errorf("Go block %d of docs/migrations.zh-CN.md is not the code of docs/migrations.md:\n%s", i+1, strings.Join(migCode(zh[i]), "\n"))
+			t.Errorf("Go block %d of docs/guides/migrations.zh-CN.md is not the code of docs/guides/migrations.md:\n%s", i+1, strings.Join(migCode(zh[i]), "\n"))
 		}
 	}
 }
