@@ -79,6 +79,12 @@ func main() {
 	}
 	code := run(os.Args[1:], in, os.Stdout, os.Stderr, tty)
 	done()
+	// A file system may say only as the file closes that what was written
+	// to it is lost.
+	if err := os.Stdout.Close(); err != nil && code == 0 {
+		fmt.Fprintf(os.Stderr, "Error: cannot write to stdout: %v\n", err)
+		code = 1
+	}
 	os.Exit(code)
 }
 

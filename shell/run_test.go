@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/liustack/sqlite"
@@ -128,5 +129,30 @@ func TestDefaultModeFollowsStdout(t *testing.T) {
 	tty.Reset()
 	if err := Run(context.Background(), db, []string{"-batch"}, strings.NewReader("SELECT 1;\n"), &tty, io.Discard); err != nil || tty.String() != "1\n" {
 		t.Errorf("-batch onto a terminal: %v %q, want list", err, tty.String())
+	}
+}
+
+// fullWriter is a stdout on a disk that is full.
+type fullWriter struct{}
+
+func (fullWriter) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+// What cannot be written to stdout is an error, and the exit status says
+// so, interactive or not.
+func TestStdoutFull(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	for _, args := range [][]string{nil, {"-interactive"}, {"-cmd", "SELECT 2"}} {
+		var errOut bytes.Buffer
+		err := Run(context.Background(), db, args, strings.NewReader("SELECT 1;\nSELECT 3;\n"), fullWriter{}, &errOut)
+		if exitText(err) != "exit 1" {
+			t.Errorf("%q: Run %v, want exit 1", args, err)
+		}
+		if errOut.String() != "Error: cannot write to stdout: no space left on device\n" {
+			t.Errorf("%q: stderr %q", args, errOut.String())
+		}
+	}
+	var errOut bytes.Buffer
+	if err := Run(context.Background(), db, []string{"-help"}, strings.NewReader(""), fullWriter{}, &errOut); exitText(err) != "exit 1" {
+		t.Errorf("-help: Run %v, want exit 1", err)
 	}
 }

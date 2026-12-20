@@ -91,7 +91,10 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 		return &ExitError{1}
 	}
 	if opts.help {
-		io.WriteString(stdout, optionsHelp)
+		if _, err := io.WriteString(stdout, optionsHelp); err != nil {
+			fmt.Fprintf(stderr, "Error: cannot write to stdout: %v\n", err)
+			return &ExitError{1}
+		}
 		return nil
 	}
 	if s.interrupt != nil {
@@ -125,14 +128,26 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 	}
 	s.conn = conn
 	s.setOut(stdout)
-	defer s.closeOut()
+	err = s.start(opts)
+	// What the session wrote is out only once the file it went to is
+	// closed: the status says whether it all was.
+	s.closeOut()
+	if err == nil && s.writeFailed {
+		err = &ExitError{1}
+	}
+	return err
+}
+
+// start runs the session on its connection.
+func (s *session) start(opts *options) error {
+	ctx, conn, stderr := s.ctx, s.conn, s.stderr
 	if opts.version {
 		var v, id string
 		if err := conn.QueryRowContext(ctx, "SELECT sqlite_version(), sqlite_source_id()").Scan(&v, &id); err != nil {
 			fmt.Fprintf(stderr, "Error: %v\n", s.message(err))
 			return &ExitError{1}
 		}
-		fmt.Fprintf(stdout, "%s %s (64-bit)\n", v, id)
+		fmt.Fprintf(s.w, "%s %s (64-bit)\n", v, id)
 		return nil
 	}
 	if opts.readonly {
@@ -168,6 +183,10 @@ type session struct {
 	changes   bool
 	timer     bool
 	timerOnce bool // .timer once: for the next SQL only
+
+	// writeFailed says what the session wrote did not all reach where it
+	// went, wFailed that the place results go now failed already.
+	writeFailed, wFailed bool
 
 	// exit says .exit ran, with the exit status code.
 	exit     bool
@@ -260,14 +279,32 @@ func isTerminal(w io.Writer) bool {
 // setOut makes w where results go.
 func (s *session) setOut(w io.Writer) {
 	if s.w != nil {
-		s.w.Flush()
+		s.flush()
 	}
 	s.w = bufio.NewWriter(w)
+	s.wFailed = false
 }
 
+// flush writes what is on its way to where results go.
 func (s *session) flush() {
-	if err := s.w.Flush(); err != nil && s.outFile != nil {
-		s.errorf("Error: cannot write to %q: %v", s.outName, err)
+	if err := s.w.Flush(); err != nil {
+		s.writeError(err)
+	}
+}
+
+// writeError says, once for each place results go, that what went there
+// could not be written, and makes the session end with an exit status of
+// 1.
+func (s *session) writeError(err error) {
+	s.writeFailed = true
+	if s.wFailed {
+		return
+	}
+	s.wFailed = true
+	if s.outFile != nil {
+		fmt.Fprintf(s.stderr, "Error: cannot write to %q: %v\n", s.outName, err)
+	} else {
+		fmt.Fprintf(s.stderr, "Error: cannot write to stdout: %v\n", err)
 	}
 }
 
@@ -277,7 +314,7 @@ func (s *session) closeOut() {
 	s.flush()
 	if s.outFile != nil {
 		if err := s.outFile.Close(); err != nil {
-			s.errorf("Error: cannot write to %q: %v", s.outName, err)
+			s.writeError(err)
 		}
 		s.outFile, s.outName, s.once = nil, "", false
 	}
@@ -286,7 +323,7 @@ func (s *session) closeOut() {
 
 // errorf writes an error to stderr, after what is on its way to stdout.
 func (s *session) errorf(format string, a ...any) {
-	s.w.Flush()
+	s.flush()
 	fmt.Fprintf(s.stderr, format+"\n", a...)
 }
 
