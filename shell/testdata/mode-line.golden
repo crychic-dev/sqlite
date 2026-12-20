@@ -1,0 +1,33 @@
+a: 1
+b: hello
+c: 1.5
+d: ^@�
+e: 
+
+a: 22
+b: wide 世界
+c: -2.0
+d: 
+e: x"y
+
+a: 333
+b: a,b
+c: 1.0e+100
+d: 
+e: it's
+  a: 1
+x y: 
+
+  a: 22
+x y: x"y
+ m: a
+    b
+ t: tab	x
+ z: ^[
+ n: 12
+ i: Inf
+th: 0.33333333333333332
+a: 1
+b: x
+--- stderr
+--- exit 0

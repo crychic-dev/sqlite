@@ -1,0 +1,21 @@
+CREATE TABLE t(a INTEGER, b TEXT, c REAL, d BLOB, e);
+CREATE INDEX ta ON t(a);
+CREATE VIEW v AS SELECT a, b AS "b b" FROM t;
+/* v(a,"b b") */
+CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END;
+CREATE TABLE temp.tt(z);
+CREATE TABLE t(a INTEGER, b TEXT, c REAL, d BLOB, e);
+CREATE INDEX ta ON t(a);
+CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END;
+CREATE TABLE temp.tt(z);
+CREATE VIEW v AS SELECT a, b AS "b b" FROM t;
+/* v(a,"b b") */
+CREATE TABLE t(a INTEGER, b TEXT, c REAL, d BLOB, e);
+CREATE INDEX ta ON t(a);
+CREATE VIEW v AS SELECT a, b AS "b b" FROM t;
+/* v(a,"b b") */
+CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END;
+CREATE TABLE temp.tt(z);
+--- stderr
+Error: .schema --indent is not supported here: use the sqlite3 shell for it
+--- exit 1

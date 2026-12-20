@@ -1,0 +1,19 @@
+        echo: off
+     headers: off
+        mode: list
+   nullvalue: ""
+      output: stdout
+colseparator: "|"
+rowseparator: "\n"
+    filename: DIR/test.db
+.show
+        echo: on
+     headers: on
+        mode: csv
+   nullvalue: "x"
+      output: stdout
+colseparator: ","
+rowseparator: "\r\n"
+    filename: DIR/test.db
+--- stderr
+--- exit 0

@@ -1,0 +1,43 @@
+SQLite version 3.54.1 2026-10-16 14:45:20
+Enter ".help" for usage hints.
+sqlite> sqlite> sqlite> ╭─────┬───────────┬──────────┬─────────┬──────╮
+│  a  │     b     │    c     │    d    │  e   │
+╞═════╪═══════════╪══════════╪═════════╪══════╡
+│   1 │ hello     │      1.5 │ x'00ff' │ NULL │
+│  22 │ wide 世界 │     -2.0 │ NULL    │ x"y  │
+│ 333 │ a,b       │ 1.0e+100 │ x''     │ it's │
+╰─────┴───────────┴──────────┴─────────┴──────╯
+sqlite> sqlite> ╭────┬──────╮
+│ a  │ x y  │
+╞════╪══════╡
+│  1 │ NULL │
+│ 22 │ x"y  │
+╰────┴──────╯
+sqlite> ╭───┬───────────┬────┬────┬─────┬─────────────────────╮
+│ m │     t     │ z  │ n  │  i  │         th          │
+╞═══╪═══════════╪════╪════╪═════╪═════════════════════╡
+│ a │ tab     x │ ^[ │ 12 │ Inf │ 0.33333333333333332 │
+│ b │           │    │    │     │                     │
+╰───┴───────────┴────┴────┴─────┴─────────────────────╯
+sqlite> sqlite> sqlite> ╭───┬───╮
+│ 1 │ x │
+╰───┴───╯
+sqlite> sqlite> ╭───────┬──────┬──────┬──┬──────┬────────┬───────┬──────┬──────────────────────────────────────╮
+│ hello │ '12' │ ' x' │  │ NULL │ 'NULL' │ x'01' │ it's │ a very long column name that goes on │
+╰───────┴──────┴──────┴──┴──────┴────────┴───────┴──────┴──────────────────────────────────────╯
+sqlite> ╭────┬───╮
+│ l1 │ 1 │
+│ l2 │   │
+│ l3 │   │
+│ l4 │   │
+│ l5 │   │
+│ .. │   │
+╰────┴───╯
+sqlite> ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx... │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+sqlite> .mode qbox --limits on --quote relaxed --titles off
+sqlite> sqlite> yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+sqlite> 
+--- stderr
+--- exit 0

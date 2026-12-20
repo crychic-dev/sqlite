@@ -1,0 +1,11 @@
+two
+three
+--- stderr
+--- exit 0
+--- a.txt
+one
+--- b.txt
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE t(a);
+COMMIT;

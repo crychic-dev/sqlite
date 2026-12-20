@@ -1,0 +1,10 @@
+INSERT INTO tab VALUES(1,'hello',1.5,x'00ff',NULL);
+INSERT INTO tab VALUES(22,'wide 世界',-2.0,NULL,'x"y');
+INSERT INTO tab VALUES(333,'a,b',1.0e+100,x'','it''s');
+INSERT INTO tab(a,"x y") VALUES(1,NULL);
+INSERT INTO tab(a,"x y") VALUES(22,'x"y');
+INSERT INTO tab(m,t,z,n,i,th) VALUES(unistr('a\u000ab'),unistr('tab\u0009x'),unistr('\u001b'),12,9e+999,0.3333333333333333);
+INSERT INTO tab VALUES(1,'x');
+INSERT INTO "my table" VALUES(1,2);
+--- stderr
+--- exit 0

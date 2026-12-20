@@ -1,0 +1,4 @@
+ta     tb
+tb
+--- stderr
+--- exit 0

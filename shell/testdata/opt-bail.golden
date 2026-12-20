@@ -1,0 +1,4 @@
+1
+--- stderr
+Parse error near line 2: no such column: x
+--- exit 1

@@ -1,0 +1,26 @@
+.bail on|off             Stop after hitting an error.  Default OFF
+.changes on|off          Show number of rows changed by SQL
+.databases               List names and files of attached databases
+.dump ?OBJECTS?          Render database content as SQL
+.echo on|off             Turn command echo on or off
+.exit ?CODE?             Exit this program with return-code CODE
+.headers off|on|always   Turn display of headers on or off
+.help ?PATTERN?          Show help text for PATTERN
+.indexes ?PATTERN?       Show names of indexes matching PATTERN
+.mode ?MODE? ?TABLE?     Set output mode
+.nullvalue STRING        Use STRING in place of NULL values
+.once ?FILE?             Output for the next SQL command only to FILE
+.output ?FILE?           Send output to FILE or stdout if FILE is omitted
+.print STRING...         Print literal STRING
+.quit                    Stop interpreting input stream, exit if primary.
+.read FILE               Read input from FILE
+.schema ?--nosys? ?PATTERN? Show the CREATE statements matching PATTERN
+.separator COL ?ROW?     Change the column and row separators
+.show                    Show the current values for various settings
+.tables ?TABLE?          List names of tables matching LIKE pattern TABLE
+.timeout MS              Try opening locked tables for MS milliseconds
+.timer on|off|once       Turn SQL timer on or off
+.tables ?TABLE?          List names of tables matching LIKE pattern TABLE
+Nothing matches 'nosuch'
+--- stderr
+--- exit 0

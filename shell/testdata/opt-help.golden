@@ -1,0 +1,25 @@
+OPTIONS include:
+   --                   treat no subsequent arguments as options
+   -bail                stop after hitting an error
+   -batch               force batch I/O
+   -box                 set '.mode box'
+   -cmd COMMAND         run "COMMAND" before reading stdin
+   -column              set '.mode column'
+   -csv                 set '.mode csv'
+   -echo                print inputs before execution
+   -[no]header          turn headers on or off
+   -help                show this message
+   -interactive         force interactive I/O
+   -json                set '.mode json'
+   -line                set '.mode line'
+   -list                set '.mode list'
+   -markdown            set '.mode markdown'
+   -nullvalue TEXT      set text string for NULL values. Default ''
+   -quote               set '.mode quote'
+   -readonly            open the database read-only
+   -separator SEP       set output column separator. Default: '|'
+   -table               set '.mode table'
+   -tabs                set '.mode tabs'
+   -version             show SQLite version
+--- stderr
+--- exit 0

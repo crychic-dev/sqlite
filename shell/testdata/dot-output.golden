@@ -1,0 +1,8 @@
+3
+--- stderr
+Error: output to a pipe is not supported here: use the sqlite3 shell for it
+--- exit 1
+--- out.txt
+1
+printed
+2

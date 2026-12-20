@@ -1,0 +1,206 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+//go:build linux || darwin
+
+package main
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// A session is the command run on the slave of a pseudo terminal, as a
+// person runs it, and what it wrote there.
+type session struct {
+	t      *testing.T
+	m, s   *os.File
+	cmd    *exec.Cmd
+	before *unix.Termios
+	mu     sync.Mutex
+	out    strings.Builder
+	pos    int // what expect read up to
+}
+
+func startSession(t *testing.T, hist string) *session {
+	m, s := openPTY(t)
+	t.Cleanup(func() { m.Close(); s.Close() })
+	before, err := unix.IoctlGetTermios(int(m.Fd()), getTermios)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], filepath.Join(t.TempDir(), "test.db"))
+	cmd.Env = append(os.Environ(), mainEnv+"=1", "SQLITE_HISTORY="+hist)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = s, s, s
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p := &session{t: t, m: m, s: s, cmd: cmd, before: before}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	go func() {
+		b := make([]byte, 4096)
+		for {
+			n, err := m.Read(b)
+			p.mu.Lock()
+			p.out.Write(b[:n])
+			p.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return p
+}
+
+// expect waits for text in what the command wrote after the text of the
+// expect before.
+func (p *session) expect(text string) {
+	p.t.Helper()
+	p.until(text, nil)
+}
+
+// until waits for text, and calls each 100ms while it waits.
+func (p *session) until(text string, each func()) {
+	p.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		p.mu.Lock()
+		out := p.out.String()
+		p.mu.Unlock()
+		if i := strings.Index(out[p.pos:], text); i >= 0 {
+			p.pos += i + len(text)
+			return
+		}
+		if time.Now().After(deadline) {
+			p.t.Fatalf("no %q in what the command wrote:\n%q", text, out)
+		}
+		if each != nil {
+			each()
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (p *session) typed(text string) {
+	p.t.Helper()
+	if _, err := p.m.WriteString(text); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// restored fails the test when the terminal is not as it was before the
+// command. It reads the mode through the master: the slave is revoked
+// once the command, which leads its session, ended.
+func (p *session) restored() {
+	p.t.Helper()
+	now, err := unix.IoctlGetTermios(int(p.m.Fd()), getTermios)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	if now.Iflag != p.before.Iflag || now.Oflag != p.before.Oflag || now.Lflag != p.before.Lflag || now.Cflag != p.before.Cflag {
+		p.t.Errorf("the terminal is left in another mode: %+v, before %+v", now, p.before)
+	}
+}
+
+// On a terminal: the prompts, a statement on two lines, the history,
+// Ctrl-C at the prompt, Ctrl-C while a statement runs and Ctrl-D, and the
+// terminal is as it was after.
+func TestTerminal(t *testing.T) {
+	hist := filepath.Join(t.TempDir(), "history")
+	p := startSession(t, hist)
+	p.expect("sqlite> ")
+	p.typed(".mode list\r")
+	p.expect("sqlite> ")
+	p.typed("SELECT 1+1;\r")
+	p.expect("2\r\n")
+	p.expect("sqlite> ")
+	p.typed("SELECT\r")
+	p.expect("   ...> ")
+	p.typed("3;\r")
+	p.expect("3\r\n")
+	p.expect("sqlite> ")
+	// Up twice is "SELECT".
+	p.typed("\x1b[A\x1b[A\r")
+	p.expect("   ...> ")
+	p.typed("4;\r")
+	p.expect("4\r\n")
+	p.expect("sqlite> ")
+	p.typed("SELECT junk")
+	p.expect("junk")
+	p.typed("\x03")
+	p.expect("^C\r\n")
+	p.expect("sqlite> ")
+	p.typed("SELECT 5;\r")
+	p.expect("5\r\n")
+	p.expect("sqlite> ")
+	p.typed("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r) SELECT count(*) FROM r;\r")
+	// Ctrl-C until it lands while the statement runs: one typed before
+	// the terminal left raw mode is read at the next prompt.
+	p.until("interrupted", func() { p.typed("\x03") })
+	p.typed("SELECT 6;\r")
+	p.expect("6\r\n")
+	p.expect("sqlite> ")
+	p.typed("\x04")
+	if err := p.cmd.Wait(); err != nil {
+		t.Errorf("the command: %v", err)
+	}
+	p.restored()
+	b, err := os.ReadFile(hist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := string(b); !strings.HasPrefix(h, ".mode list\nSELECT 1+1;\nSELECT\n3;\nSELECT\n4;\nSELECT 5;\nWITH RECURSIVE") || strings.Contains(h, "junk") {
+		t.Errorf("history:\n%s", h)
+	}
+}
+
+// A signal that ends the command at the prompt, in raw mode, leaves the
+// terminal as it was. A signal the command started with ignored, as SIGHUP
+// under nohup, stays ignored.
+func TestTerminalSignal(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP} {
+		p := startSession(t, filepath.Join(t.TempDir(), "history"))
+		p.expect("sqlite> ")
+		p.typed("SELECT")
+		p.expect("SELECT")
+		p.cmd.Process.Signal(sig)
+		if signal.Ignored(sig) {
+			// The command inherits what this process ignores. A handler of
+			// the signal would have ended it within a second.
+			time.Sleep(1500 * time.Millisecond)
+			p.typed(" 7;\r")
+			p.expect("│ 7 │\r\n")
+			p.expect("sqlite> ")
+			p.typed("\x04")
+			if err := p.cmd.Wait(); err != nil {
+				t.Errorf("the command after %v: %v", sig, err)
+			}
+			p.restored()
+			continue
+		}
+		err := p.cmd.Wait()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != sig {
+			t.Errorf("the command ended with %v, want by %v", err, sig)
+		}
+		p.restored()
+	}
+}

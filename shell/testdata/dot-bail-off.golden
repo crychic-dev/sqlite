@@ -1,0 +1,6 @@
+1
+2
+--- stderr
+Parse error near line 3: no such column: x
+Usage: .bail on|off
+--- exit 1

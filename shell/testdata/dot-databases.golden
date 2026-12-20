@@ -1,0 +1,4 @@
+main: DIR/test.db
+aux: ""
+--- stderr
+--- exit 0

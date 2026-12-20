@@ -1,0 +1,5 @@
+1234
+--- stderr
+Usage: .timeout MS
+Usage: .timeout MS
+--- exit 1

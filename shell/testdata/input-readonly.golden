@@ -1,0 +1,4 @@
+1
+--- stderr
+Error near line 2: attempt to write a readonly database
+--- exit 1

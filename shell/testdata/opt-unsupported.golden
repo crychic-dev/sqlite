@@ -1,0 +1,4 @@
+--- stderr
+Error: -init is not supported here: use the sqlite3 shell for it
+Use -help for a list of options.
+--- exit 1

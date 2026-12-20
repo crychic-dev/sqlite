@@ -1,0 +1,13 @@
+1|hello|1.5|^@�|
+22|wide 世界|-2.0||x"y
+333|a,b|1.0e+100||it's
+a|x y
+1|
+22|x"y
+m|t|z|n|i|th
+a
+b|tab	x|^[|12|Inf|0.33333333333333332
+1|x
+.mode list
+--- stderr
+--- exit 0

@@ -115,6 +115,11 @@ jobs:
           set -eu
           bin=dist/bin/darwin_arm64/sqlite
           "$bin" -version
+          # A tag pushed is the version go build stamps. A dry run builds a
+          # commit the tag does not name yet.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            "$bin" -version | grep -qx "liustack/sqlite $TAG"
+          fi
           d=$(mktemp -d)
           test "$("$bin" "$d/x.db" "CREATE TABLE t(a); INSERT INTO t VALUES (41+1); SELECT a FROM t;")" = 42
       - name: archives

@@ -1,4 +1,4 @@
-<!-- translatedFrom: a3dec7e9071b -->
+<!-- translatedFrom: 2752106750f9 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -333,6 +333,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 | [不用 cgo 的纯 Go SQLite：这个驱动是怎么做的](docs/how-it-works/architecture.zh-CN.md) | 想知道 C 怎么变成 Go 汇编，或者合并提交怎么工作 |
 | [database is locked](docs/guides/database-is-locked.zh-CN.md) | 有写操作报了 `database is locked`，或者想知道事务怎么写才不会碰上 |
 | [改表结构，写入不报 locked](docs/guides/migrations.zh-CN.md) | 你要给一个正在被服务使用的数据库改表结构或回填数据，想知道什么会占着写锁、占多久 |
+| [从命令行打开 SQLite 数据库](docs/guides/shell.zh-CN.md) | 想查看或修一修正在运行的服务的数据库，用 sqlite3 的命令，不报 "database is locked"，副本照常保留 |
 | [一个 SQLite 文件写不动了怎么办](docs/guides/scaling.zh-CN.md) | 写入量快到一个文件的上限，想知道是什么在限制它，拆成多个文件有没有用 |
 | [SQLite 的 -wal 文件越涨越大：原因和让它变小的办法](docs/guides/wal-growth.zh-CN.md) | `-wal` 文件很大或一直在涨，或者程序会长时间开着读 |
 | [Go 里并发写 SQLite：合并提交](docs/how-it-works/group-commit.zh-CN.md) | 想知道并发写入哪些会合并、失败时各自拿到什么错误 |

@@ -1,0 +1,4 @@
+aux.w     t     temp.tt     u     v
+t     temp.tt
+--- stderr
+--- exit 0
