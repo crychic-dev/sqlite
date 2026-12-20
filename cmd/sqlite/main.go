@@ -189,7 +189,10 @@ func parse(args []string) (file string, rest []string, readonly, help bool) {
 	return file, rest, readonly, help
 }
 
-// dsn is the name the driver opens file with. A file: URI is opened as it
+// dsn is the name the driver opens file with. A database that holds
+// something keeps its journal mode (_pragma=journal_mode with no value):
+// the command looks at a file, and turning it to WAL would stay after it.
+// A new or empty file gets the driver's, WAL. A file: URI is opened as it
 // says. With readonly the file is opened read-only.
 func dsn(file string, readonly bool) string {
 	if strings.HasPrefix(file, "file:") {
@@ -204,6 +207,9 @@ func dsn(file string, readonly bool) string {
 	var params []string
 	if readonly {
 		params = append(params, "mode=ro")
+	}
+	if fi, err := os.Stat(file); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && file != ":memory:" {
+		params = append(params, "_pragma=journal_mode")
 	}
 	if len(params) == 0 {
 		return file

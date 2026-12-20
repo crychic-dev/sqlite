@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/liustack/sqlite"
 )
 
 // mainEnv makes the test binary the command, for the tests on a terminal.
@@ -124,4 +126,44 @@ func TestOptionsCheckedFirst(t *testing.T) {
 	if file, _, _, _ := parse([]string{"-pagecache", "1", "2", "x.db"}); file != "x.db" {
 		t.Errorf("-pagecache 1 2 x.db: file %q", file)
 	}
+}
+
+// The command keeps the journal mode of a database that exists, and a
+// file it makes gets the driver's, WAL.
+func TestJournalModeKept(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old db%.db")
+	db, err := sqlite.Open("file:" + filepath.ToSlash(strings.ReplaceAll(old, "%", "%25")) + "?_pragma=journal_mode(delete)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TABLE t(a)"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	for _, args := range [][]string{{old}, {"-readonly", old}, {old, "-readonly"}} {
+		out, errOut, code := runCmd(t, "PRAGMA journal_mode;\nSELECT count(*) FROM t;\n", args...)
+		if code != 0 || errOut != "" || out != "delete\n0\n" {
+			t.Errorf("%q: exit %d, stdout %q, stderr %q", args, code, out, errOut)
+		}
+		if mode := headerMode(t, old); mode != 1 {
+			t.Errorf("%q: the file is in mode %d of its header, want 1 (rollback journal)", args, mode)
+		}
+	}
+	made := filepath.Join(dir, "new.db")
+	out, errOut, code := runCmd(t, "CREATE TABLE t(a);\nPRAGMA journal_mode;\n", made)
+	if code != 0 || errOut != "" || out != "wal\n" {
+		t.Errorf("new file: exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}
+
+// headerMode is byte 18 of the header of the database file: 1 for a
+// rollback journal, 2 for WAL.
+func headerMode(t *testing.T, path string) byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) < 100 {
+		t.Fatalf("%s: %v, %d bytes", path, err, len(b))
+	}
+	return b[18]
 }
