@@ -95,7 +95,7 @@ func (s *session) parseArgs(args []string) (*options, error) {
 		case "bail":
 			s.bail = true
 		case "batch":
-			s.interactive = false
+			s.interactive, s.ttyOut = false, false
 		case "interactive":
 			s.interactive = true
 		case "echo":

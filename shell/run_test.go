@@ -106,3 +106,27 @@ func TestLineReader(t *testing.T) {
 		t.Errorf("stderr %q", errOut.String())
 	}
 }
+
+// terminal is a stdout that the shell takes for a terminal.
+type terminal struct{ bytes.Buffer }
+
+func (*terminal) isTerminal() bool { return true }
+
+// The default output mode is qbox when stdout is a terminal, and list
+// otherwise, whatever stdin is: a session typed on a terminal with its
+// output in a file writes it as list (sqlite3 3.54.1 writes qbox then).
+func TestDefaultModeFollowsStdout(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	out, _, err := runShell(t, db, []string{"-interactive"}, "SELECT 1;\n")
+	if err != nil || !strings.Contains(out, "sqlite> 1\n") {
+		t.Errorf("an interactive session into a file: %v %q, want list", err, out)
+	}
+	var tty terminal
+	if err := Run(context.Background(), db, nil, strings.NewReader("SELECT 1;\n"), &tty, io.Discard); err != nil || !strings.Contains(tty.String(), "╭") {
+		t.Errorf("input from a file onto a terminal: %v %q, want qbox", err, tty.String())
+	}
+	tty.Reset()
+	if err := Run(context.Background(), db, []string{"-batch"}, strings.NewReader("SELECT 1;\n"), &tty, io.Discard); err != nil || tty.String() != "1\n" {
+		t.Errorf("-batch onto a terminal: %v %q, want list", err, tty.String())
+	}
+}

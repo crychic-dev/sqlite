@@ -40,6 +40,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/extapi"
+	"golang.org/x/term"
 )
 
 // An ExitError is the error Run gives for a session that ends with an exit
@@ -83,6 +84,7 @@ func WithInterrupt(ctx context.Context, c <-chan struct{}) context.Context {
 func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	s := &session{ctx: ctx, stdin: stdin, stdout: stdout, stderr: stderr, db: db}
 	s.interrupt, _ = ctx.Value(interruptKey{}).(<-chan struct{})
+	s.ttyOut = isTerminal(stdout)
 	opts, err := s.parseArgs(args)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\nUse -help for a list of options.\n", err)
@@ -158,11 +160,14 @@ type session struct {
 	once    bool     // outFile is for the next SQL only
 
 	interactive bool
-	echo        bool
-	bail        bool
-	changes     bool
-	timer       bool
-	timerOnce   bool // .timer once: for the next SQL only
+	// ttyOut says stdout is a terminal: the default output mode is then
+	// qbox, as in the sqlite3 shell.
+	ttyOut    bool
+	echo      bool
+	bail      bool
+	changes   bool
+	timer     bool
+	timerOnce bool // .timer once: for the next SQL only
 
 	// exit says .exit ran, with the exit status code.
 	exit     bool
@@ -180,7 +185,7 @@ type session struct {
 
 // run runs the session once the options are read.
 func (s *session) run(o *options) error {
-	if s.interactive {
+	if s.ttyOut {
 		s.out = ttyOutput()
 	} else {
 		s.out = batchOutput()
@@ -241,6 +246,15 @@ func (s *session) banner() {
 		id = id[:19]
 	}
 	fmt.Fprintf(s.w, "SQLite version %s %s\nEnter \".help\" for usage hints.\n", v, id)
+}
+
+// isTerminal says w is a terminal.
+func isTerminal(w io.Writer) bool {
+	if t, ok := w.(interface{ isTerminal() bool }); ok {
+		return t.isTerminal() // a test
+	}
+	f, ok := w.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
 }
 
 // setOut makes w where results go.

@@ -12,6 +12,7 @@ import (
 	"errors"
 	flagpkg "flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,6 +50,7 @@ type golden struct {
 	args  []string
 	stdin string
 	files []string // files the case writes in DIR, shown after the output
+	tty   bool     // stdout is a terminal
 }
 
 var goldens = []golden{
@@ -69,7 +71,7 @@ var goldens = []golden{
 	{name: "mode-tabs", stdin: setup + ".mode tabs\n" + values},
 	{name: "mode-default-batch", stdin: setup + values + ".mode\n"},
 	// The sqlite3 shell's prompt differs: it names the database.
-	{name: "mode-default-interactive", args: []string{"-interactive"}, stdin: setup + values +
+	{name: "mode-default-interactive", args: []string{"-interactive"}, tty: true, stdin: setup + values +
 		"SELECT 'hello' AS a, '12' AS b, ' x' AS c, '' AS d, NULL AS e, 'NULL' AS n, x'01' AS g, 'it''s' AS i, 'a very long column name that goes on' AS p;\n" +
 		"SELECT 'l1'||char(10)||'l2'||char(10)||'l3'||char(10)||'l4'||char(10)||'l5'||char(10)||'l6' AS many, 1 AS n;\n" +
 		"SELECT printf('%.310c', 'x') AS wide;\n.mode\n.mode list\nSELECT printf('%.310c', 'y');\n"},
@@ -157,7 +159,16 @@ func TestGolden(t *testing.T) {
 			for i, a := range g.args {
 				args[i] = strings.ReplaceAll(a, "DIR", dir)
 			}
-			out, errOut, err := runShell(t, db, args, in)
+			var stdout interface {
+				io.Writer
+				String() string
+			} = new(bytes.Buffer)
+			if g.tty {
+				stdout = new(terminal)
+			}
+			var stderr bytes.Buffer
+			err := Run(context.Background(), db, args, strings.NewReader(in), stdout, &stderr)
+			out, errOut := stdout.String(), stderr.String()
 			got := out + "--- stderr\n" + errOut + "--- " + exitText(err) + "\n"
 			for _, f := range g.files {
 				b, err := os.ReadFile(filepath.Join(dir, f))
