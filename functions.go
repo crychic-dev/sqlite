@@ -404,4 +404,12 @@ func init() {
 			return nil
 		}}
 	}
+	extapi.StoredTime = func(dc any) error {
+		c, ok := dc.(*conn)
+		if !ok {
+			return fmt.Errorf("sqlite: StoredTime: %T is not a connection of this driver", dc)
+		}
+		c.storedTime = true
+		return nil
+	}
 }

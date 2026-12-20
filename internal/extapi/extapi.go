@@ -16,3 +16,11 @@ import "database/sql/driver"
 // of it then kills the process. It returns a sqlite.Option. flags are
 // sqlite.FuncFlag values.
 var BorrowedFunction func(name string, nArg int, fn func(args []driver.Value) (driver.Value, error), flags ...int) any
+
+// StoredTime makes dc, a connection of the driver as sql.Conn.Raw gives
+// it, give a DATE, DATETIME or TIMESTAMP column as SQLite stores it (an
+// int64, a float64 or a string) and not as a time.Time, for package shell,
+// which shows what the file holds. It holds until the connection is
+// closed: a program that sets it closes the connection after, and does not
+// give it back to the pool. It fails for anything else.
+var StoredTime func(dc any) error
