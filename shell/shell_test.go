@@ -97,6 +97,8 @@ var goldens = []golden{
 	{name: "dot-indexes", stdin: setup + "CREATE INDEX ta ON t(a);\nCREATE INDEX tb ON t(b);\nCREATE TABLE u(x PRIMARY KEY);\n.indexes\n.indices tb\n.indexes nosuch\n"},
 	{name: "dot-nullvalue", stdin: setup + ".nullvalue (null)\nSELECT e FROM t;\n.mode box\nSELECT e FROM t;\n.nullvalue\n"},
 	{name: "dot-once", stdin: ".once DIR/once.txt\nSELECT 1;\nSELECT 2;\n.once\n", files: []string{"once.txt"}},
+	// .once ends after the next command of any kind, as in sqlite3.
+	{name: "dot-once-dot", stdin: "CREATE TABLE t(a);\n.once DIR/a.txt\n.print one\n.print two\n.once DIR/b.txt\n.dump\nSELECT 'three';\n", files: []string{"a.txt", "b.txt"}},
 	{name: "dot-output", stdin: ".output DIR/out.txt\nSELECT 1;\n.print printed\nSELECT 2;\n.output\nSELECT 3;\n.output stdout\n.output |cat\n", files: []string{"out.txt"}},
 	{name: "dot-print", stdin: ".print a b 'c d' \"e\\tf\"\n.print\n"},
 	{name: "dot-quit", stdin: "SELECT 1;\n.quit\nSELECT 2;\n"},

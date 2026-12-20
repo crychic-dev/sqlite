@@ -120,7 +120,15 @@ func (s *session) dot(line string) (quit, failed bool) {
 		s.errorf("Error: unknown command or invalid arguments:  %q. Enter \".help\" for help", args[0])
 		return false, true
 	}
+	// The file of .once takes the output of the next command, of any kind.
+	var once *os.File
+	if s.once {
+		once = s.outFile
+	}
 	quit, err := cmd.run(s, args)
+	if once != nil && s.outFile == once {
+		s.closeOut()
+	}
 	switch {
 	case errors.Is(err, errQuiet):
 		return quit, true
