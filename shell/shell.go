@@ -337,6 +337,13 @@ func (s *session) message(err error) string {
 	return err.Error()
 }
 
+// completeSQL and splitSQL are csqlite.Complete and csqlite.Split, which a
+// test counts.
+var (
+	completeSQL = csqlite.Complete
+	splitSQL    = csqlite.Split
+)
+
 // process reads lines from in and runs them, as the sqlite3 shell does: a
 // line that starts with a dot is a command, and SQL runs once what was read
 // ends a statement. name is the input for errors. It gives the number of
@@ -416,9 +423,14 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 		complete := false
 		var stmts []string
 		var rest string
-		if strings.Contains(buf.String(), ";") {
+		// As the sqlite3 shell: only a line with a ';' can end a statement.
+		// The text read so far is read again once it ends, not at each line.
+		if strings.IndexByte(line, ';') >= 0 {
 			var err error
-			stmts, rest, complete, err = csqlite.Split(buf.String())
+			complete, err = completeSQL(buf.String())
+			if err == nil && complete {
+				stmts, rest, _, err = splitSQL(buf.String())
+			}
 			if err != nil {
 				s.errorf("Error: %v", s.message(err))
 				return errs + 1, true
@@ -443,7 +455,7 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 	if buf.Len() > 0 {
 		// What was left, which may not be complete: SQLite says.
 		s.echoLine(buf.String())
-		stmts, rest, _, err := csqlite.Split(buf.String())
+		stmts, rest, _, err := splitSQL(buf.String())
 		if err != nil {
 			s.errorf("Error: %v", s.message(err))
 			return errs + 1, true
@@ -467,7 +479,7 @@ func (s *session) processLine(text, name string, arg int) (errs int, stop bool) 
 		return errs, quit || s.exit
 	}
 	s.echoLine(text)
-	stmts, rest, _, err := csqlite.Split(text)
+	stmts, rest, _, err := splitSQL(text)
 	if err != nil {
 		s.errorf("Error: %v", s.message(err))
 		return 1, true

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -157,5 +158,33 @@ func (w *writers) end(t *testing.T) {
 	w.wg.Wait()
 	if err := w.failed.Load(); err != nil {
 		t.Fatalf("a writer of this process: %v", err)
+	}
+}
+
+// A statement of many lines, with a ';' in the strings of each, is read
+// once when it ends, not again at every line: one sqlite3_complete for each
+// line with a ';', and one Split.
+func TestLongStatementReadOnce(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	var completes, splits int
+	defer func(c func(string) (bool, error), s func(string) ([]string, string, bool, error)) {
+		completeSQL, splitSQL = c, s
+	}(completeSQL, splitSQL)
+	c, s := completeSQL, splitSQL
+	completeSQL = func(sql string) (bool, error) { completes++; return c(sql) }
+	splitSQL = func(sql string) ([]string, string, bool, error) { splits++; return s(sql) }
+	const lines = 2000
+	var in strings.Builder
+	in.WriteString("CREATE TABLE t(a);\nINSERT INTO t VALUES\n")
+	for i := range lines {
+		fmt.Fprintf(&in, "('row %d; with a semicolon'),\n", i)
+	}
+	in.WriteString("('last');\nSELECT count(*) FROM t;\n")
+	out, errOut, err := runShell(t, db, nil, in.String())
+	if err != nil || errOut != "" || out != fmt.Sprintf("%d\n", lines+1) {
+		t.Fatalf("Run %v, stdout %q, stderr %q", err, out, errOut)
+	}
+	if completes > lines+3 || splits != 3 {
+		t.Errorf("%d sqlite3_complete and %d Split for %d lines", completes, splits, lines+3)
 	}
 }
