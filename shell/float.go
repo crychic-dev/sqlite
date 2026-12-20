@@ -15,30 +15,46 @@ import (
 // realText is the text SQLite gives a REAL, as CAST(x AS TEXT) and the
 // sqlite3 shell show it: printf's "%!.17g", which keeps 17 digits unless
 // fewer give the same number back, and always shows a decimal point.
-func realText(r float64) string { return formatReal(r, 17, true, false) }
+func realText(r float64) string { return formatReal(r, 17, 17, true) }
 
-// realJSON is a REAL as the json and insert modes of the sqlite3 shell
-// show it: "%0.16g", with an infinity as 9e+999.
-func realJSON(r float64) string { return formatReal(r, 16, false, true) }
+// realValue is a REAL as SQL and JSON that read back as the same value,
+// in as few digits as do, in the form of realText, and an infinity as
+// 9e+999. The sqlite3 shell 3.54.1 writes 16 digits in .dump and the json
+// and insert modes, which may read back as another value.
+func realValue(r float64) string {
+	switch {
+	case math.IsInf(r, 1):
+		return "9e+999"
+	case math.IsInf(r, -1):
+		return "-9e+999"
+	case r == 0:
+		return realText(r)
+	}
+	// No fewer digits than the shortest that read back, which Go finds,
+	// and SQLite's own rounding to them: almost always the first try.
+	short := strconv.FormatFloat(r, 'e', -1, 64)
+	n := strings.IndexByte(short, 'e') - strings.Count(short[:strings.IndexByte(short, 'e')], ".")
+	if r < 0 {
+		n--
+	}
+	for ; n < 17; n++ {
+		s := formatReal(r, n, 17, true)
+		if f, err := strconv.ParseFloat(s, 64); err == nil && f == r {
+			return s
+		}
+	}
+	return realText(r)
+}
 
 // formatReal is SQLite's printf of r with %.<prec>g: with bang the "!"
-// flag (a decimal point always), with zero the "0" flag (9e+999 for an
-// infinity, null for NaN). The digits are those of sqlite3FpDecode.
-func formatReal(r float64, prec int, bang, zero bool) string {
+// flag (a decimal point always). It writes an exponent where %.<layout>g
+// would, so that fewer digits do not change the form. The digits are those of sqlite3FpDecode.
+func formatReal(r float64, prec, layout int, bang bool) string {
 	neg := math.Signbit(r)
 	switch {
 	case math.IsNaN(r):
-		if zero {
-			return "null"
-		}
 		return "NaN"
 	case math.IsInf(r, 0):
-		if zero {
-			if neg {
-				return "-9e+999"
-			}
-			return "9e+999"
-		}
 		if neg {
 			return "-Inf"
 		}
@@ -64,7 +80,7 @@ func formatReal(r float64, prec int, bang, zero bool) string {
 		b.WriteByte('-')
 	}
 	e10 := dp - 1
-	if e10 < -4 || e10 > prec-1 {
+	if e10 < -4 || e10 > layout-1 {
 		b.WriteByte(digits[0])
 		if len(digits) > 1 {
 			b.WriteByte('.')

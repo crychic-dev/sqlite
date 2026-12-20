@@ -167,7 +167,7 @@ func (o *output) render(v value, enc encoding) string {
 		return strconv.FormatInt(v, 10)
 	case float64:
 		if o.mode.style == styleJSON || o.mode.style == styleInsert {
-			return realJSON(v)
+			return realValue(v)
 		}
 		return realText(v)
 	case string:

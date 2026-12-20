@@ -8,7 +8,6 @@ package shell
 import (
 	"context"
 	"fmt"
-	"math"
 	"strings"
 )
 
@@ -20,7 +19,7 @@ import (
 // it. The whole is read in one transaction.
 //
 // Unlike the sqlite3 shell of 3.54.1, which writes a real with 16 digits,
-// a real is written so that it reads back as the same value.
+// a real is written so that it reads back as the same value (realValue).
 func (s *session) dotDump(args []string) (bool, error) {
 	var preserve, dataOnly, noSys bool
 	var likes []any
@@ -313,13 +312,7 @@ func dumpValue(v value) string {
 	case nil:
 		return "NULL"
 	case float64:
-		switch {
-		case math.IsInf(v, 1):
-			return "9e+999"
-		case math.IsInf(v, -1):
-			return "-9e+999"
-		}
-		return realText(v)
+		return realValue(v)
 	case string:
 		return sqlQuote(v)
 	}
