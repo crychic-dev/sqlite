@@ -33,6 +33,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 
@@ -97,7 +98,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) int
 	if help {
 		io.WriteString(stdout, usage)
 	}
-	if slices.Contains(rest, "-version") || slices.Contains(rest, "--version") {
+	showVersion := slices.Contains(rest, "-version") || slices.Contains(rest, "--version")
+	if showVersion {
 		file = ":memory:" // nothing to open
 	}
 	// The connector opens nothing: the shell connects once it has read
@@ -139,7 +141,20 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) int
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
+	if showVersion {
+		fmt.Fprintf(stdout, "liustack/sqlite %s\n", version())
+	}
 	return 0
+}
+
+// version is the version of the module the command was built from: the tag
+// for go install of a version or a build of a release, else what go build
+// stamps.
+func version() string {
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
+		return bi.Main.Version
+	}
+	return "(devel)"
 }
 
 // valueOptions are the options of the sqlite3 shell that take values, and

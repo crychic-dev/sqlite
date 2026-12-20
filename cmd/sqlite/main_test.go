@@ -167,3 +167,18 @@ func headerMode(t *testing.T, path string) byte {
 	}
 	return b[18]
 }
+
+// -version gives the version of SQLite as sqlite3 does, then the version of
+// the command, which a bug report needs.
+func TestVersion(t *testing.T) {
+	for _, arg := range []string{"-version", "--version"} {
+		out, errOut, code := runCmd(t, "", arg)
+		if code != 0 || errOut != "" {
+			t.Fatalf("%s: exit %d, stderr:\n%s", arg, code, errOut)
+		}
+		lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+		if len(lines) != 2 || !strings.HasPrefix(lines[0], "3.") || lines[1] != "liustack/sqlite "+version() {
+			t.Fatalf("%s:\n%s", arg, out)
+		}
+	}
+}
