@@ -26,12 +26,14 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/liustack/sqlite"
@@ -95,17 +97,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) int
 	if help {
 		io.WriteString(stdout, usage)
 	}
-	dsn := file
-	if readonly {
-		dsn = readOnly(file)
+	if slices.Contains(rest, "-version") || slices.Contains(rest, "--version") {
+		file = ":memory:" // nothing to open
 	}
-	db, err := sqlite.Open(dsn,
+	// The connector opens nothing: the shell connects once it has read
+	// its options, so that one it refuses leaves no file behind.
+	c, err := sqlite.NewConnector(dsn(file, readonly),
 		csv.Option(), hash.Option(), regexp.Option(), series.Option(),
 		stats.Option(), unicode.Option(), uuid.Option(), vec.Option())
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: unable to open database %q: %v\n", file, err)
 		return 1
 	}
+	db := sql.OpenDB(c)
 	defer db.Close()
 	ctx := context.Background()
 	if tty {
@@ -138,38 +142,44 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) int
 	return 0
 }
 
+// valueOptions are the options of the sqlite3 shell that take values, and
+// how many: what follows one is not the file name, also for an option the
+// shell does not have.
+var valueOptions = map[string]int{
+	"cmd": 1, "cmdline-edit": 1, "escape": 1, "heap": 1, "init": 1, "lookaside": 2,
+	"maxsize": 1, "mmap": 1, "newline": 1, "nonce": 1, "nullvalue": 1, "pagecache": 2,
+	"screenwidth": 1, "separator": 1, "sorterref": 1, "threadsafe": 1, "vfs": 1,
+}
+
 // parse finds the file name in args, the first argument that is not an
 // option or the value of one, and gives the other arguments in their order
 // for the shell. It reads -readonly and -help, which the command needs
 // before it opens the file, and leaves them for the shell too.
 func parse(args []string) (file string, rest []string, readonly, help bool) {
 	file = ":memory:"
-	found := false
+	found, options := false, true
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if found || a == "--" || !strings.HasPrefix(a, "-") || a == "-" {
-			if !found && a == "--" {
-				rest = append(rest, a)
-				if i+1 < len(args) {
-					file, found = args[i+1], true
-					i++
-				}
-				continue
-			}
-			if !found {
-				file, found = a, true
-				continue
-			}
+		if options && a == "--" {
+			options = false
 			rest = append(rest, a)
 			continue
 		}
-		rest = append(rest, a)
-		switch strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-") {
-		case "cmd", "separator", "nullvalue":
-			if i+1 < len(args) {
-				i++
-				rest = append(rest, args[i])
+		if !options || !strings.HasPrefix(a, "-") || a == "-" {
+			if found {
+				rest = append(rest, a)
+			} else {
+				file, found = a, true
 			}
+			continue
+		}
+		rest = append(rest, a)
+		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+		for n := valueOptions[name]; n > 0 && i+1 < len(args); n-- {
+			i++
+			rest = append(rest, args[i])
+		}
+		switch name {
 		case "readonly":
 			readonly = true
 		case "help":
@@ -179,18 +189,29 @@ func parse(args []string) (file string, rest []string, readonly, help bool) {
 	return file, rest, readonly, help
 }
 
-// readOnly is the URI of file opened read-only.
-func readOnly(file string) string {
+// dsn is the name the driver opens file with. A file: URI is opened as it
+// says. With readonly the file is opened read-only.
+func dsn(file string, readonly bool) string {
 	if strings.HasPrefix(file, "file:") {
-		if strings.Contains(file, "?") {
+		switch {
+		case !readonly:
+			return file
+		case strings.Contains(file, "?"):
 			return file + "&mode=ro"
 		}
 		return file + "?mode=ro"
+	}
+	var params []string
+	if readonly {
+		params = append(params, "mode=ro")
+	}
+	if len(params) == 0 {
+		return file
 	}
 	p := filepath.ToSlash(file)
 	if filepath.VolumeName(file) != "" {
 		p = "/" + p
 	}
 	p = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(p)
-	return "file:" + p + "?mode=ro"
+	return "file:" + p + "?" + strings.Join(params, "&")
 }

@@ -90,10 +90,38 @@ func TestParse(t *testing.T) {
 		{[]string{"-cmd", "y.db", "x.db"}, "x.db", []string{"-cmd", "y.db"}},
 		{[]string{"--separator", ",", "x.db"}, "x.db", []string{"--separator", ","}},
 		{[]string{"--", "-x.db", "SELECT 1"}, "-x.db", []string{"--", "SELECT 1"}},
+		{[]string{"x.db", "-cmd", "y.db", "-mmap", "1", "SELECT 1"}, "x.db", []string{"-cmd", "y.db", "-mmap", "1", "SELECT 1"}},
+		{[]string{"x.db", "--", "-json"}, "x.db", []string{"--", "-json"}},
 	} {
 		file, rest, _, _ := parse(c.args)
 		if file != c.file || !slices.Equal(rest, c.rest) {
 			t.Errorf("parse(%q) = %q %q, want %q %q", c.args, file, rest, c.file, c.rest)
 		}
+	}
+}
+
+// An option the command does not have fails before anything is opened,
+// and the value of one is not taken for the file name: no file is made.
+func TestOptionsCheckedFirst(t *testing.T) {
+	for _, args := range [][]string{
+		{"-init", "setup.sql", "app.db"},
+		{"-vfs", "unix-none", "app.db"},
+		{"-mmap", "10", "app.db"},
+		{"-pagecache", "1", "2", "app.db"},
+		{"--lookaside", "1", "2", "app.db", "SELECT 1"},
+		{"app.db", "-nosuch"},
+	} {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		_, errOut, code := runCmd(t, "", args...)
+		if code != 1 || !strings.Contains(errOut, "not supported here") && !strings.Contains(errOut, "unknown option") {
+			t.Errorf("%q: exit %d, stderr %q", args, code, errOut)
+		}
+		if names, _ := os.ReadDir(dir); len(names) > 0 {
+			t.Errorf("%q made %s", args, names[0].Name())
+		}
+	}
+	if file, _, _, _ := parse([]string{"-pagecache", "1", "2", "x.db"}); file != "x.db" {
+		t.Errorf("-pagecache 1 2 x.db: file %q", file)
 	}
 }
