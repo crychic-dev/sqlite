@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/liustack/sqlite/internal/csqlite"
@@ -119,7 +120,16 @@ func ordinal(n int) string {
 func (s *session) exec(q string) error {
 	ctx, cancel := s.statementContext()
 	defer cancel()
-	return s.conn.Raw(func(dc any) error { return s.query(ctx, dc, q) })
+	return s.conn.Raw(func(dc any) error {
+		if rest, ok := plainBegin(q); ok {
+			begin, err := extapi.Begin(dc)
+			if err != nil {
+				return &sqlError{"Error", err}
+			}
+			q = begin + rest
+		}
+		return s.query(ctx, dc, q)
+	})
 }
 
 // query runs q on dc, the driver's connection, and writes its rows.
@@ -248,4 +258,52 @@ func (s *session) forgetInterrupt() {
 	s.imu.Unlock()
 }
 
+// plainBegin says q begins a transaction without saying how (BEGIN,
+// BEGIN DEFERRED, BEGIN TRANSACTION), and gives what follows the BEGIN
+// and DEFERRED. A deferred transaction that reads and then writes fails
+// with "database is locked" when another connection wrote in between,
+// which waiting does not help: the shell begins it as the driver does.
+func plainBegin(q string) (rest string, ok bool) {
+	w, i := sqlWord(q, 0)
+	if !strings.EqualFold(w, "BEGIN") {
+		return "", false
+	}
+	rest = q[i:]
+	switch w, j := sqlWord(q, i); {
+	case strings.EqualFold(w, "DEFERRED"):
+		rest = q[j:]
+	case strings.EqualFold(w, "IMMEDIATE"), strings.EqualFold(w, "EXCLUSIVE"):
+		return "", false
+	}
+	return rest, true
+}
 
+// sqlWord is the word of letters at q[i:] after spaces and comments, and
+// where it ends: "" when something else comes first.
+func sqlWord(q string, i int) (string, int) {
+	for i < len(q) {
+		switch {
+		case isSpace(q[i]):
+			i++
+		case strings.HasPrefix(q[i:], "--"):
+			end := strings.IndexByte(q[i:], '\n')
+			if end < 0 {
+				return "", len(q)
+			}
+			i += end + 1
+		case strings.HasPrefix(q[i:], "/*"):
+			end := strings.Index(q[i+2:], "*/")
+			if end < 0 {
+				return "", len(q)
+			}
+			i += 2 + end + 2
+		default:
+			j := i
+			for j < len(q) && (q[j]|0x20 >= 'a' && q[j]|0x20 <= 'z') {
+				j++
+			}
+			return q[i:j], j
+		}
+	}
+	return "", i
+}
