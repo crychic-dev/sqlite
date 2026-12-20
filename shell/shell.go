@@ -301,6 +301,11 @@ func (s *session) writeError(err error) {
 		return
 	}
 	s.wFailed = true
+	// The error alone: the message names the file.
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	}
 	if s.outFile != nil {
 		fmt.Fprintf(s.stderr, "Error: cannot write to %q: %v\n", s.outName, err)
 	} else {
