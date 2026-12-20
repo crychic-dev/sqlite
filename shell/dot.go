@@ -37,6 +37,7 @@ func init() {
 		{"bail", "on|off", "Stop after hitting an error.  Default OFF", flag(func(s *session) *bool { return &s.bail })},
 		{"changes", "on|off", "Show number of rows changed by SQL", flag(func(s *session) *bool { return &s.changes })},
 		{"databases", "", "List names and files of attached databases", (*session).dotDatabases},
+		{"dump", "?OBJECTS?", "Render database content as SQL", (*session).dotDump},
 		{"echo", "on|off", "Turn command echo on or off", flag(func(s *session) *bool { return &s.echo })},
 		{"exit", "?CODE?", "Exit this program with return-code CODE", (*session).dotExit},
 		{"headers", "off|on|always", "Turn display of headers on or off", (*session).dotHeaders},
@@ -62,7 +63,7 @@ func init() {
 // does not have. .indices is .indexes.
 var otherDotCmds = []string{
 	"archive", "auth", "backup", "binary", "breakpoint", "cd", "check", "clone", "connection",
-	"crlf", "crnl", "dbconfig", "dbinfo", "dbtotxt", "diskused", "dump", "eqp", "excel", "expert",
+	"crlf", "crnl", "dbconfig", "dbinfo", "dbtotxt", "diskused", "eqp", "excel", "expert",
 	"explain", "filectrl", "fullschema", "imposter", "import", "intck", "iotrace", "limits", "lint",
 	"load", "log", "nonce", "open", "parameter", "progress", "prompt", "recover", "restore", "save",
 	"scanstats", "scanstatus", "selecttrace", "selftest", "session", "sha3sum", "shell", "stats",

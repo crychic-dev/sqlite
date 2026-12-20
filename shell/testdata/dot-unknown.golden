@@ -1,7 +1,9 @@
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+COMMIT;
 a
 1
 --- stderr
 Error: unknown command or invalid arguments:  "nosuch". Enter ".help" for help
-Error: .dump is not supported here: use the sqlite3 shell for it
 Error: .recover is not supported here: use the sqlite3 shell for it
 --- exit 1

@@ -1,6 +1,7 @@
 .bail on|off             Stop after hitting an error.  Default OFF
 .changes on|off          Show number of rows changed by SQL
 .databases               List names and files of attached databases
+.dump ?OBJECTS?          Render database content as SQL
 .echo on|off             Turn command echo on or off
 .exit ?CODE?             Exit this program with return-code CODE
 .headers off|on|always   Turn display of headers on or off

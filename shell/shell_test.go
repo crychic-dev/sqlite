@@ -84,6 +84,9 @@ var goldens = []golden{
 	{name: "dot-bail-off", stdin: ".bail off\nSELECT 1;\nSELECT x;\nSELECT 2;\n.bail\n"},
 	{name: "dot-changes", stdin: "CREATE TABLE x(a);\n.changes on\nINSERT INTO x VALUES (1), (2);\nSELECT 1; SELECT 2;\nUPDATE x SET a = 3;\n.changes off\nDELETE FROM x;\n"},
 	{name: "dot-databases", stdin: "ATTACH ':memory:' AS aux;\n.databases\n"},
+	{name: "dot-dump", stdin: setup + "CREATE TABLE \"order\"(x INTEGER PRIMARY KEY AUTOINCREMENT, \"y z\");\nINSERT INTO \"order\"(\"y z\") VALUES ('a'), ('b');\nDELETE FROM \"order\" WHERE x = 1;\n" +
+		"CREATE INDEX ta ON t(a);\nCREATE VIEW v AS SELECT a FROM t -- a view\n;\nCREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END;\nCREATE VIRTUAL TABLE f USING fts5(body);\nINSERT INTO f VALUES ('hi');\nANALYZE;\n" +
+		".dump\n.dump t\n.dump --data-only o%\n.dump --nosys --preserve-rowids order\n.dump --nosuch\nSELECT 0.1 + 0.2;\n"},
 	{name: "dot-echo", stdin: ".echo on\nSELECT 1;\n-- a comment\n.print hi\nSELECT\n  2;\n.echo off\nSELECT 3;\n"},
 	{name: "dot-exit", stdin: "SELECT 1;\n.exit 3\nSELECT 2;\n"},
 	{name: "dot-exit-zero", stdin: "SELECT x;\n.exit\nSELECT 2;\n"},
