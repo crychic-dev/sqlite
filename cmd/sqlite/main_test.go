@@ -7,11 +7,22 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
+
+// mainEnv makes the test binary the command, for the tests on a terminal.
+const mainEnv = "SQLITE_CMD_TEST_MAIN"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(mainEnv) == "1" {
+		main()
+	}
+	os.Exit(m.Run())
+}
 
 func runCmd(t *testing.T, stdin string, args ...string) (string, string, int) {
 	t.Helper()

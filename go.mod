@@ -6,6 +6,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.23
 	golang.org/x/arch v0.32.0
 	golang.org/x/sys v0.49.0
+	golang.org/x/term v0.47.0
 )
 
 // A writer beside readers that keep every core busy is starved, and a pool

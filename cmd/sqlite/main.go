@@ -16,6 +16,11 @@
 //
 //	sqlite [OPTIONS] [FILENAME [SQL...]]
 //
+// On a terminal the line can be edited, and the arrow keys go through the
+// history, which is kept where sqlite3 keeps it (~/.sqlite_history, or the
+// file SQLITE_HISTORY names) so that both shells share it. Ctrl-C clears
+// the line, or interrupts the statement that runs, and Ctrl-D ends.
+//
 // See package github.com/liustack/sqlite/shell for what it does.
 package main
 
@@ -39,6 +44,8 @@ import (
 	"github.com/liustack/sqlite/ext/uuid"
 	"github.com/liustack/sqlite/ext/vec"
 	"github.com/liustack/sqlite/shell"
+
+	"golang.org/x/term"
 )
 
 const usage = `Usage: sqlite [OPTIONS] [FILENAME [SQL...]]
@@ -47,7 +54,32 @@ if the file does not previously exist. Defaults to :memory:.
 `
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, isTerminal(os.Stdin)))
+	tty := term.IsTerminal(int(os.Stdin.Fd()))
+	var in io.Reader = os.Stdin
+	done := func() {}
+	if tty && term.IsTerminal(int(os.Stdout.Fd())) {
+		// A line editor, with the history sqlite3 keeps.
+		undoVT := enableVT(os.Stdout)
+		hist := loadHistory(historyPath())
+		ed := newEditor(os.Stdin, os.Stdout, hist)
+		in = ed
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, endSignals...)
+		go func() {
+			s := <-sig
+			ed.restore()
+			undoVT()
+			reraise(s)
+		}()
+		done = func() {
+			signal.Stop(sig)
+			hist.close()
+			undoVT()
+		}
+	}
+	code := run(os.Args[1:], in, os.Stdout, os.Stderr, tty)
+	done()
+	os.Exit(code)
 }
 
 // run runs the command with args and gives its exit status. tty says stdin
