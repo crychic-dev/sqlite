@@ -2,8 +2,8 @@
 summary: '这个驱动为什么在一台服务器上跑 SQLite，配一份永远不坏的备份：什么无论如何都要守住（数据一致，或者最后能变一致），拿什么去换（自动故障转移、跨机器不停机），守住这条承诺的规则，以及它在 CAP、BASE、最终一致性、补偿、RPO 和 RTO 这些概念里站在哪'
 description: '判断一台带备份的 SQLite 服务器够不够你的程序用，以及它换掉了什么（故障切换）、守住了什么（一致的数据）。'
 audience: app
-order: 2
-translatedFrom: 3b84f1597a83
+order: 3
+translatedFrom: 76117e7ccc8a
 read_when:
   - 决定一台服务器加 SQLite 够不够，还是需要分布式数据库
   - 被问到驱动或复制为什么不自己做故障转移

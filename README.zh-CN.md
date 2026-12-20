@@ -1,4 +1,4 @@
-<!-- translatedFrom: 2752106750f9 -->
+<!-- translatedFrom: 21218c42f8dc -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -327,6 +327,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 
 | 文档 | 什么时候读 |
 | :-- | :-- |
+| [概览](docs/start/overview.zh-CN.md) | 第一次接触这个驱动，想知道它是什么、怎样打开数据库、先读哪一篇文档 |
 | [在生产环境跑 SQLite：这个驱动保证什么](docs/start/principles.zh-CN.md) | 想知道驱动保证什么、保证不了什么、哪些东西不拿来换速度 |
 | [Go SQLite 驱动基准测试：mattn、modernc、ncruces](docs/performance/benchmarks.zh-CN.md) | 想看完整数据，或者在自己机器上跑一遍 |
 | [SQLite 和 PostgreSQL 性能对比：从 Go 实测](docs/performance/postgres.zh-CN.md) | 正在给 Go 程序在 SQLite 和 PostgreSQL 之间做选择，想知道在你的负载下哪个更快 |

@@ -327,6 +327,7 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 
 | Doc | Read it when |
 | :-- | :-- |
+| [Overview](docs/start/overview.md) | You are new to the driver and want to know what it is, how to open a database and which doc to read first |
 | [Running SQLite in production: what this driver promises](docs/start/principles.md) | You want to know what the driver promises, what it cannot, and what it will not trade for speed |
 | [Go SQLite driver benchmarks: mattn, modernc, ncruces](docs/performance/benchmarks.md) | You want the full numbers, or to run them on your machine |
 | [SQLite vs PostgreSQL performance, measured from Go](docs/performance/postgres.md) | You are choosing between SQLite and PostgreSQL for a Go program and want to know which is faster for your workload |

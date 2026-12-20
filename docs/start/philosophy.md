@@ -2,7 +2,7 @@
 summary: Why this driver runs SQLite on one server with a backup that never breaks, what it keeps at any cost (data that is consistent, or can be made consistent), what it trades away (failover, staying up across machines), the rules that keep that promise, and where it stands on CAP, BASE, eventual consistency, compensation, RPO and RTO
 description: 'Decide whether one server with SQLite and a backup is enough for your program, and what you give up (failover) and what you keep (consistent data).'
 audience: app
-order: 2
+order: 3
 read_when:
   - Deciding whether one server with SQLite is enough for a program, or whether it needs a distributed database
   - Asked why the driver or the replicator does not fail over by itself

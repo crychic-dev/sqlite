@@ -2,8 +2,8 @@
 summary: '驱动向程序保证什么，两个目标冲突时按什么顺序取舍，哪些事更快也不做，以及改动按什么评判'
 description: '了解驱动对你的程序承诺什么、两个目标冲突时先选哪个，以及即使更快也不做的事。'
 audience: app
-order: 1
-translatedFrom: a7c774fe3b79
+order: 2
+translatedFrom: 804e7bc24c9f
 read_when:
   - 决定要不要用这个驱动在服务器上跑 SQLite
   - 提一个让驱动更快或更省内存的改动

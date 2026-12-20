@@ -2,7 +2,7 @@
 summary: What the driver promises a program, the order it chooses in when two goals conflict, what it will not do even when it would be faster, and how a change is judged against that
 description: 'Know what the driver promises your program, which goal wins when two conflict, and what it will not do even when that would be faster.'
 audience: app
-order: 1
+order: 2
 read_when:
   - Deciding whether to run SQLite on a server with this driver
   - Proposing a change that makes the driver faster or smaller
