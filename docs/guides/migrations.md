@@ -11,7 +11,7 @@ read_when:
   - An INSERT fails with "table has N columns but M values were supplied" right after a migration
 ---
 
-# Migrations without locked errors
+# SQLite migrations in Go without database is locked errors
 
 SQLite lets one connection write a database file at a time, and it has no row locks. A write transaction that runs for a minute makes every other writer wait for that minute. A writer that waits longer than `busy_timeout` (5 s by default) fails with `database is locked`. SQLite has no `CREATE INDEX CONCURRENTLY`, and `BEGIN CONCURRENT` is only in a branch of SQLite, not in a release. You cannot hide a slow migration. Know which ones are slow, and run them where no writer waits. Reads keep running through all of it because the file is in WAL mode. A read loop running beside a 100 MiB table rewrite and an index build on it did not wait for either (102,880 reads, the slowest 0.55 ms).
 

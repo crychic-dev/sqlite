@@ -11,7 +11,7 @@ read_when:
   - Asked when to train the profile again, or make gen prints a line that starts with "warning: profile:"
 ---
 
-# Upstream
+# Supported SQLite and Go versions
 
 | Code | From | Version | Kept by |
 | --- | --- | --- | --- |

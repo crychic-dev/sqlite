@@ -3,7 +3,7 @@ summary: 'SQLite 为什么会报 database is locked，驱动为此做了什么�
 description: '避免 database is locked 错误：写出不会撞上 SQLITE_BUSY 的事务，并知道它仍然出现时怎么办。'
 audience: app
 order: 1
-translatedFrom: 98643775d15d
+translatedFrom: 419c35f072f5
 read_when:
   - 碰到 database is locked 或 SQLITE_BUSY
   - 想决定要不要改事务开始的方式（_txlock）
@@ -11,7 +11,7 @@ read_when:
   - 被问到 SQLite 能不能承受很多写者同时写
 ---
 
-# database is locked {#database-is-locked}
+# Go 里 SQLite 报 database is locked：原因和解决办法 {#sqlite-database-is-locked-in-go-why-it-happens-and-how-to-stop-it}
 
 用这个驱动，你的 Go 程序里的写者会排队等，不会报 `database is locked`。驱动打开数据库时已经为此设好了：WAL 模式，事务在 `BEGIN` 时就拿写锁。留给你做的是：只读的事务标明只读，写事务尽量短。下面讲为什么，以及还剩哪些情况。
 

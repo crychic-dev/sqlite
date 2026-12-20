@@ -10,7 +10,7 @@ read_when:
   - Asked why Query is faster than in other drivers, or whether the cache can read something stale
 ---
 
-# Statement cache
+# SQLite prepared statement cache in Go
 
 Preparing a statement (`sqlite3_prepare`) parses the SQL, looks up the schema and builds a program. For a simple query it often costs more than running it. When a caller uses `db.Query` or `db.Exec` and not a `*sql.Stmt`, `database/sql` has the driver prepare it again each time. The driver keeps the prepared statement on the connection, and the same SQL runs it again next time.
 

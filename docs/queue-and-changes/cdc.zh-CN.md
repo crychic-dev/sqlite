@@ -3,7 +3,7 @@ summary: '怎么用 cdc 包把一张表每个提交了的改动交给你的代�
 description: '让表的每次已提交变更交到你的代码手里，不论是哪个进程写的，并知道丢失、重复和顺序有什么保证。'
 audience: app
 order: 2
-translatedFrom: 14f6a7a9356b
+translatedFrom: 92ef3bcbf957
 read_when:
   - 想让搜索索引、缓存或别的服务跟一张表保持一致
   - 想在一张表每次插入、更新、删除之后跑代码，不管是谁写的
@@ -13,7 +13,7 @@ read_when:
   - 改 cdc/ 或 internal/queuecdc
 ---
 
-# 监视一张表的改动 {#watch-a-table-for-changes}
+# Go 里的 SQLite 变更数据捕获（CDC） {#sqlite-change-data-capture-cdc-in-go}
 
 `cdc` 包（change data capture，改动捕获）把一张表每个提交了的改动交给你的程序：每一行的插入、更新、删除，不管是谁写的。用它让搜索索引、缓存或别的服务跟这张表保持一致，不用去找、去改每一处写这张表的代码，进程死了也不丢一次写入。
 

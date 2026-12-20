@@ -11,7 +11,7 @@ read_when:
   - A write through a database with an authorizer fails on a table watched with cdc, or on the queue tables, or LimitTriggerDepth is set
 ---
 
-# Running SQL from an LLM or a user
+# Run SQL from an LLM or a user safely in SQLite
 
 Your program runs SQL it did not write: an LLM answers a question about your data, an agent has a SQL tool, a user types a query. That SQL can try to open other files with `ATTACH`, change or drop data, or run for as long as it likes. This page shows how to open a database for it with this driver, what each option makes SQLite do, what is still open, and what to put around it.
 

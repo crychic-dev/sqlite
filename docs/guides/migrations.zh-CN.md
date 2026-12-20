@@ -3,7 +3,7 @@ summary: '哪些改表结构和回填数据的操作是瞬间完成的，哪些�
 description: '在线上的 SQLite 数据库里运行 ALTER TABLE、CREATE INDEX 和数据回填，不出现 database is locked，也不停应用。'
 audience: app
 order: 2
-translatedFrom: 471c6ec6d1cc
+translatedFrom: e24173a33089
 read_when:
   - 要改一个正在被服务使用的数据库的表结构（ALTER TABLE、CREATE INDEX、重建表）
   - 要回填一个列，或者删很多行
@@ -12,7 +12,7 @@ read_when:
   - 刚迁移完，INSERT 报 "table has N columns but M values were supplied"
 ---
 
-# 改表结构，写入不报 locked {#migrations-without-locked-errors}
+# Go 里做 SQLite 迁移，不再报 database is locked {#sqlite-migrations-in-go-without-database-is-locked-errors}
 
 SQLite 同一时刻只让一个连接写数据库文件，也没有行锁。一个跑一分钟的写事务，会让其他所有写者等这一分钟，等得比 `busy_timeout`（默认 5 秒）还久的写者会报 `database is locked`。SQLite 没有 `CREATE INDEX CONCURRENTLY`，`BEGIN CONCURRENT` 只在 SQLite 的一个分支里，没有进正式版本。所以慢迁移没办法藏起来。你能做的是：知道哪些迁移慢，把慢的放到没有写者会等它的地方去跑。整个过程中读照常进行，因为文件是 WAL 模式：一个读循环在一张 100 MiB 的表被重写、又在它上面建索引的同时一直在跑，没有等过其中任何一个（102,880 次读，最慢 0.55 毫秒）。
 

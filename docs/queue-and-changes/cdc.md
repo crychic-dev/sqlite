@@ -12,7 +12,7 @@ read_when:
   - Changing cdc/ or internal/queuecdc
 ---
 
-# Watch a table for changes
+# SQLite change data capture (CDC) in Go
 
 Package `cdc` (change data capture) hands each committed change of a table to your program: each row inserted, updated or deleted, by any writer. Use it to keep a search index, a cache or another service in step with the table, without finding and changing every place that writes it, and without losing a write when the process dies.
 

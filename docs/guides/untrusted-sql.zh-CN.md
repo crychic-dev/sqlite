@@ -3,7 +3,7 @@ summary: '怎么给程序没写过的 SQL（LLM、agent 或用户写的）打开
 description: '为 LLM、智能体或用户写的 SQL 打开数据库，了解每个选项挡住什么、留下什么，以及还要在外面加什么。'
 audience: app
 order: 5
-translatedFrom: f290a67d0a46
+translatedFrom: b48b0ca8e18d
 read_when:
   - 要跑 LLM、带 SQL 工具的 agent 或用户写的 SQL
   - 要打开用户上传的数据库文件
@@ -12,7 +12,7 @@ read_when:
   - 经过带 authorizer 的数据库写一张用 cdc 监视的表或队列的表失败了，或者设了 LimitTriggerDepth
 ---
 
-# 运行 LLM 或用户写的 SQL {#running-sql-from-an-llm-or-a-user}
+# 在 SQLite 里安全运行 LLM 或用户写的 SQL {#run-sql-from-an-llm-or-a-user-safely-in-sqlite}
 
 你的程序要跑不是它自己写的 SQL：LLM 回答关于你数据的问题，agent 手里有个 SQL 工具，用户自己敲查询。这样的 SQL 可能会用 `ATTACH` 去打开别的文件，改数据或删数据，或者想跑多久就跑多久。这一页讲怎么用这个驱动给它打开数据库，每个 option 让 SQLite 做什么，还有哪些没管住，以及外面还要加什么。
 

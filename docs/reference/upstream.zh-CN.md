@@ -3,7 +3,7 @@ summary: '代码从哪里来（SQLite、musl、beastjs 的生成器）、各是�
 description: '了解代码从哪里来、用的是哪个 SQLite 版本、怎样升级到新的 SQLite 或 Go 版本，以及什么时候重新训练 profile。'
 audience: app
 order: 3
-translatedFrom: 50326991ea8d
+translatedFrom: cdaadb3d9d37
 read_when:
   - 要升级到新的 SQLite 版本
   - 要给 engine/libc 加函数
@@ -11,7 +11,7 @@ read_when:
   - 要升级到新的 Go 版本，或被问到支持哪些 Go 版本
   - '被问到什么时候重新训练 profile，或 make gen 打出以“warning: profile:”开头的一行'
 ---
-# 上游 {#upstream}
+# 支持的 SQLite 和 Go 版本 {#supported-sqlite-and-go-versions}
 
 | 代码 | 来源 | 版本 | 由谁维护 |
 | --- | --- | --- | --- |

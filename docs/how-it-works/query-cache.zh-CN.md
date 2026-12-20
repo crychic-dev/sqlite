@@ -3,7 +3,7 @@ summary: '驱动替调用方留下的预编译语句的全部规则：留哪些�
 description: '了解驱动替你保留哪些预处理语句、什么时候放掉它们，以及保留哪些写入、为什么只保留这些。'
 audience: app
 order: 3
-translatedFrom: d3c6a79fedcb
+translatedFrom: d58a9b5b837e
 read_when:
   - 改 cache.go、conn.go 的 prepare、QueryContext 和 ExecContext、rows 的 Close
   - 改 writer.go 的 cached、execCached 或 execControl，或者 conn.go 开始和结束事务的写法
@@ -11,7 +11,7 @@ read_when:
   - 被问到 Query 为什么比别的驱动快，或者缓存会不会读到旧的东西
 ---
 
-# 语句缓存的规则 {#statement-cache}
+# Go 里 SQLite 预处理语句的缓存 {#sqlite-prepared-statement-cache-in-go}
 
 准备一条语句（`sqlite3_prepare`）要解析 SQL、查 schema、生成程序，一条简单的查询里它常常比执行本身还贵。调用方用 `db.Query`、`db.Exec` 而不是 `*sql.Stmt` 时，`database/sql` 每次都要驱动重新准备。驱动在连接上留下准备好的语句，下次同样的 SQL 直接用。
 
