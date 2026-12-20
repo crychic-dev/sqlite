@@ -555,7 +555,16 @@ func TestCrashingHandler(t *testing.T) {
 	for run := 1; run <= want+1; run++ {
 		if run > want {
 			// The last Consume takes this one, once it runs, and not the
-			// dead message.
+			// dead message. The probe is published once the last hold of
+			// the message ended, so that it comes after the message in
+			// the order of a take: the take of the probe makes the
+			// message dead too. Before that, the Consume could take the
+			// probe alone, and end while its next take, the one that
+			// would make the message dead, waited for the write lock.
+			eventually(t, 10*time.Second, "the last hold of the message ended", func() bool {
+				return count(t, db, `SELECT count(*) FROM `+view(defaultTable)+
+					` WHERE id = 1 AND state = 1 AND run_at <= CAST(round(unixepoch('subsec') * 1000) AS INTEGER)`) == 1
+			})
 			publish(t, q, "probe")
 		}
 		h := startHelper(t, "crash", path, fmt.Sprint("QUEUE_TEST_ATTEMPTS=", attempts))
