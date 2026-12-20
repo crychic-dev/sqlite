@@ -12,7 +12,7 @@
 # releases given (such as go1.27.1 or go1.28rc1). A release newer.go stops
 # is built with -tags sqlite_anygo. The go command fetches each release
 # (GOTOOLCHAIN), so it needs the network the first time. One line per release
-# at the end. See docs/testing.md.
+# at the end. See docs/internals/testing.md.
 #
 # Environment:
 #   GO_VERSIONS_LOGS  folder of the logs, one file per release (default .build/go-versions)

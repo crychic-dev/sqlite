@@ -9,7 +9,7 @@
 # hold every generated function and engine_rodata to llc's object in a
 # linux binary of the package (the post-link check). The binary is built with
 # sqlite_anygo, since this is the check that clears a newer Go
-# (docs/upstream.md). Needs LLVM 22.1.8, like gen-engine.sh.
+# (docs/reference/upstream.md). Needs LLVM 22.1.8, like gen-engine.sh.
 set -eu
 cd "$(dirname "$0")/.."
 archs=${*:-amd64 arm64}

@@ -406,7 +406,7 @@ func TestSyncCommitStress(t *testing.T) {
 }
 
 // A *sql.DB of the file with an authorizer (the notesOnly rules of
-// docs/untrusted-sql.md) writes what its rules let it write while the
+// docs/guides/untrusted-sql.md) writes what its rules let it write while the
 // program's db replicates the file with SyncCommit, and the write waits
 // like any other.
 func TestSyncCommitAuthorizer(t *testing.T) {

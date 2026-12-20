@@ -57,7 +57,7 @@ import (
 // The call waits after the write lock is let go: other writes commit
 // meanwhile, and the commits made during one upload share the next one. A
 // commit usually waits one or two uploads more than without it, two to
-// four requests to the store one after another (docs/replication.md,
+// four requests to the store one after another (docs/backup/replication.md,
 // "What it costs"). A write with rows (INSERT ... RETURNING) reads them all
 // into memory before it waits. Reads never wait, and may see commits whose
 // calls still wait. The error of a read (a query that writes nothing)

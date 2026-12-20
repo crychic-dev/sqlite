@@ -31,7 +31,7 @@ import (
 	"github.com/liustack/sqlite/queue"
 )
 
-// The examples of docs/queue.md, each run by a test below. TestDocExamples
+// The examples of docs/queue-and-changes/queue.md, each run by a test below. TestDocExamples
 // checks that each Go block of the doc is in this file as it is.
 
 // openApp opens a new database as the docs do, with sqlite.Open.
@@ -842,14 +842,14 @@ func code(line string) string {
 	return line
 }
 
-// Each Go block of docs/queue.md is in this file as it is, with its
+// Each Go block of docs/queue-and-changes/queue.md is in this file as it is, with its
 // comments, so that each example of the doc is one that a test runs. The
 // blocks of the Chinese doc are the same code, with their comments
 // translated.
 func TestDocExamples(t *testing.T) {
-	blocks := goBlocks(t, filepath.Join("..", "docs", "queue.md"))
+	blocks := goBlocks(t, filepath.Join("..", "docs", "queue-and-changes", "queue.md"))
 	if len(blocks) == 0 {
-		t.Fatal("docs/queue.md has no Go block")
+		t.Fatal("docs/queue-and-changes/queue.md has no Go block")
 	}
 	src, err := os.ReadFile("doc_example_test.go")
 	if err != nil {
@@ -870,12 +870,12 @@ func TestDocExamples(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("this block of docs/queue.md is not in doc_example_test.go as it is:\n%s", strings.Join(b, "\n"))
+			t.Errorf("this block of docs/queue-and-changes/queue.md is not in doc_example_test.go as it is:\n%s", strings.Join(b, "\n"))
 		}
 	}
-	zh := goBlocks(t, filepath.Join("..", "docs", "queue.zh-CN.md"))
+	zh := goBlocks(t, filepath.Join("..", "docs", "queue-and-changes", "queue.zh-CN.md"))
 	if len(zh) != len(blocks) {
-		t.Fatalf("docs/queue.zh-CN.md has %d Go blocks, docs/queue.md %d", len(zh), len(blocks))
+		t.Fatalf("docs/queue-and-changes/queue.zh-CN.md has %d Go blocks, docs/queue-and-changes/queue.md %d", len(zh), len(blocks))
 	}
 	for i := range blocks {
 		var en, cn []string
@@ -890,7 +890,7 @@ func TestDocExamples(t *testing.T) {
 			}
 		}
 		if !slices.Equal(en, cn) {
-			t.Errorf("Go block %d of docs/queue.zh-CN.md is not the code of docs/queue.md:\n%s", i+1, strings.Join(cn, "\n"))
+			t.Errorf("Go block %d of docs/queue-and-changes/queue.zh-CN.md is not the code of docs/queue-and-changes/queue.md:\n%s", i+1, strings.Join(cn, "\n"))
 		}
 	}
 }

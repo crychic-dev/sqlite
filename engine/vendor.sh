@@ -13,7 +13,7 @@
 #
 # To move to a new SQLite, change version, year and zip_sha3 below (the
 # PRODUCT line of https://sqlite.org/download.html has all three) and run the
-# script. See docs/upstream.md.
+# script. See docs/reference/upstream.md.
 set -eu
 
 version=3.54.1

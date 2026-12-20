@@ -47,8 +47,8 @@ var docFiles = []struct {
 	l      *lang
 	readme bool // it has the README tables, not the sets
 }{
-	{"../docs/benchmarks.md", en, false},
-	{"../docs/benchmarks.zh-CN.md", zh, false},
+	{"../docs/performance/benchmarks.md", en, false},
+	{"../docs/performance/benchmarks.zh-CN.md", zh, false},
 	{"../README.md", en, true},
 	{"../README.zh-CN.md", zh, true},
 }
@@ -222,7 +222,7 @@ func renderMarker(name string, sets map[string]*Set, csets map[string]*contentio
 	return renderSet(s, l), nil
 }
 
-// renderSet is the full tables of a set, for docs/benchmarks*.md. A
+// renderSet is the full tables of a set, for docs/performance/benchmarks*.md. A
 // comparison with C (native-*) says in words what each row and column is,
 // and how much longer the engine takes than C.
 func renderSet(s *Set, l *lang) string {

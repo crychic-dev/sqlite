@@ -90,7 +90,7 @@ var (
 // A ForkPoint is where the history of a machine that was taken over
 // leaves the replica: the replica holds its states up to TXID, the
 // machine alone holds what it wrote after. Restore it with AtTXID to find
-// those writes (docs/replication.md, "Bringing writes back").
+// those writes (docs/backup/replication.md, "Bringing writes back").
 type ForkPoint struct {
 	TXID uint64
 	// LowerBound says the replica marks no place where this machine

@@ -4,7 +4,7 @@
 # Use of this source code is governed by the MIT license in LICENSE at the
 # root of this repository.
 
-# prefetch.sh WORKDIR [ROUNDS [BENCHTIME]]: the table of docs/queue.md#prefetch.
+# prefetch.sh WORKDIR [ROUNDS [BENCHTIME]]: the table of docs/queue-and-changes/queue.md#prefetch.
 # Runs BenchmarkConsume of package queue (built into WORKDIR, see run.sh) with
 # Prefetch 0, 10, 100 and 1000, one after the other, and again for each round,
 # so that drift of the machine falls on all four alike. median.sh gives the

@@ -43,7 +43,7 @@ func targets(tb testing.TB) []target {
 	tb.Helper()
 	list := os.Getenv("PGBENCH")
 	if list == "" {
-		tb.Skip("PGBENCH lists no targets (see docs/postgres.md)")
+		tb.Skip("PGBENCH lists no targets (see docs/performance/postgres.md)")
 	}
 	var ts []target
 	for _, n := range strings.Split(list, ",") {

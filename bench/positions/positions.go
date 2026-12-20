@@ -5,7 +5,7 @@
 
 // Package positions builds the benchmarks of bench/ with the code of the
 // engine moved to other places (layouts), times them in turn, and reads the
-// result by the protocol of docs/measuring.md.
+// result by the protocol of docs/internals/measuring.md.
 package positions
 
 import (
@@ -117,7 +117,7 @@ var (
 	}
 )
 
-// Protocol is the set of 16 layouts of docs/measuring.md. The first is the
+// Protocol is the set of 16 layouts of docs/internals/measuring.md. The first is the
 // formal layout.
 func Protocol() []Position {
 	ps := make([]Position, len(protocolFront))

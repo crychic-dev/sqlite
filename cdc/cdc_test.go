@@ -122,7 +122,7 @@ func TestCommitOrNothing(t *testing.T) {
 // alone, its change with it.
 //
 // A write may get database is locked only from a disk too slow for the
-// writes, a case the docs give (docs/database-is-locked.md, When it can
+// writes, a case the docs give (docs/guides/database-is-locked.md, When it can
 // still come): it waits for the write lock of the process while the writer
 // that holds it commits, and fails once the sync of that commit took the
 // busy timeout. Its row is not written, so it has no change. The test lets

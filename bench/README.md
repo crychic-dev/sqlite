@@ -12,7 +12,7 @@ Compares SQLite drivers for Go's `database/sql` on the same workloads and the sa
 
 Several of these register the driver name `sqlite` or `sqlite3`, so only one can be linked into a binary. A build tag picks the driver (`driver_<tag>.go`). Each file gives `DriverName`, `DriverTag` and `DSN(path, synchronous)`. To add a driver, add a file with the same three things.
 
-`turso` runs only when `-drivers` names it, so the tables of [docs/benchmarks.md](../docs/benchmarks.md) compare the SQLite drivers only. Its DSN takes no PRAGMA, so `driver_turso.go` registers a driver that runs the same settings on each connection it opens. Turso accepts an unknown PRAGMA or value without an error, and most of these settings are its defaults anyway: `synchronous` is the one `TestPragmas` would catch. tursogo prepares a statement again on each call (its `Prepare` only counts the parameters), so its numbers are those of Turso as Go programs use it, not of its engine alone. Turso opens a file for one process only (`PRAGMA locking_mode` says `exclusive`), so it skips the locks a WAL transaction of SQLite takes for other processes.
+`turso` runs only when `-drivers` names it, so the tables of [docs/performance/benchmarks.md](../docs/performance/benchmarks.md) compare the SQLite drivers only. Its DSN takes no PRAGMA, so `driver_turso.go` registers a driver that runs the same settings on each connection it opens. Turso accepts an unknown PRAGMA or value without an error, and most of these settings are its defaults anyway: `synchronous` is the one `TestPragmas` would catch. tursogo prepares a statement again on each call (its `Prepare` only counts the parameters), so its numbers are those of Turso as Go programs use it, not of its engine alone. Turso opens a file for one process only (`PRAGMA locking_mode` says `exclusive`), so it skips the locks a WAL transaction of SQLite takes for other processes.
 
 ## Run
 
@@ -30,7 +30,7 @@ By hand: `cd bench && CGO_ENABLED=0 go test -tags modernc -run '^$' -bench . -be
 
 ## Publish
 
-The tables of [docs/benchmarks.md](../docs/benchmarks.md) and of the READMEs are written by `benchrun` from `published/*.json`, never by hand:
+The tables of [docs/performance/benchmarks.md](../docs/performance/benchmarks.md) and of the READMEs are written by `benchrun` from `published/*.json`, never by hand:
 
 ```sh
 cd bench
@@ -42,7 +42,7 @@ cd .. && make bench-docs
 
 ## Judging a change for speed
 
-The tables above compare drivers. To time a change to this driver or its engine against the code before it, use `cmd/positions`, which builds these benchmarks at 16 layouts of the code and judges the change over them ([docs/measuring.md](../docs/measuring.md)). A change of a few percent timed on one build can be only where the code landed.
+The tables above compare drivers. To time a change to this driver or its engine against the code before it, use `cmd/positions`, which builds these benchmarks at 16 layouts of the code and judges the change over them ([docs/internals/measuring.md](../docs/internals/measuring.md)). A change of a few percent timed on one build can be only where the code landed.
 
 ## Same settings everywhere
 
@@ -124,7 +124,7 @@ The threads run `-secs` seconds each time, and the rates count every thread's op
 
 ## How long a request takes
 
-The benchmarks above say how much a driver gets done: goroutines call it in a loop with no pause. They do not say how long one call takes when the cores are busy, because the longest call of such a loop is the round of Go's scheduler ([docs/busy-cores.md](../docs/busy-cores.md)). `benchrun latency` measures that:
+The benchmarks above say how much a driver gets done: goroutines call it in a loop with no pause. They do not say how long one call takes when the cores are busy, because the longest call of such a loop is the round of Go's scheduler ([docs/performance/busy-cores.md](../docs/performance/busy-cores.md)). `benchrun latency` measures that:
 
 ```sh
 go run ./cmd/benchrun latency                              # all drivers, 3 rounds, a server on 2 cores
@@ -142,7 +142,7 @@ Every driver gets the same load, so the times compare. A driver that answers few
 
 ## Many writers at once
 
-`TestContention` (`contention_test.go`) has many goroutines write at once and counts the writes that get `database is locked`, with the time each write that succeeds takes and the largest the WAL gets (its size is looked at every 10 ms). A driver whose checkpoints fall behind lets its WAL grow, and the size shows it. It skips unless `CONTENTION` says how long each case runs. `benchrun contention` builds the test binary of every driver, runs it on each in turn and writes `results/<goos>-<goarch>/contention/contention.json`, which goes to `published/contention/<name>.json` for the tables of [docs/benchmarks.md](../docs/benchmarks.md#many-writers-at-once) and the READMEs:
+`TestContention` (`contention_test.go`) has many goroutines write at once and counts the writes that get `database is locked`, with the time each write that succeeds takes and the largest the WAL gets (its size is looked at every 10 ms). A driver whose checkpoints fall behind lets its WAL grow, and the size shows it. It skips unless `CONTENTION` says how long each case runs. `benchrun contention` builds the test binary of every driver, runs it on each in turn and writes `results/<goos>-<goarch>/contention/contention.json`, which goes to `published/contention/<name>.json` for the tables of [docs/performance/benchmarks.md](../docs/performance/benchmarks.md#many-writers-at-once) and the READMEs:
 
 ```sh
 go run ./cmd/benchrun contention -time 30s -name linux-amd64

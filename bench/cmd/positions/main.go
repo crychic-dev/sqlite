@@ -4,7 +4,7 @@
 // root of this repository.
 
 // Command positions times a change to the driver or the engine across code
-// layouts, by the protocol of docs/measuring.md. It builds the benchmarks of
+// layouts, by the protocol of docs/internals/measuring.md. It builds the benchmarks of
 // bench/ with the code of the engine moved to 16 layouts, checks each
 // binary landed where its layout says, times the binaries in turn and judges
 // the result. linux/amd64 only.
@@ -34,7 +34,7 @@ const usage = `usage: positions build|run|judge|spread|addrs [flags]
 
   build   build the benchmarks of one side at every layout of the protocol
   run     time the binaries in turn, round after round
-  judge   read the records of a run by the protocol of docs/measuring.md
+  judge   read the records of a run by the protocol of docs/internals/measuring.md
   spread  how far each benchmark of one side moves over the layouts
   addrs   where the sections of the engine sit in binaries
 
@@ -95,7 +95,7 @@ func newFlags(name string) *flag.FlagSet {
 func build(ctx context.Context, args []string) error {
 	fs := newFlags("build")
 	var o positions.BuildOptions
-	pos := fs.String("positions", "protocol", "protocol (16 layouts, docs/measuring.md), quick (4) or a list such as 0.0.0.0.0,16.1024.2080.4080.2048 (FRONT.S0.S1.S2.S3)")
+	pos := fs.String("positions", "protocol", "protocol (16 layouts, docs/internals/measuring.md), quick (4) or a list such as 0.0.0.0.0,16.1024.2080.4080.2048 (FRONT.S0.S1.S2.S3)")
 	fs.StringVar(&o.Side, "side", "", "label of this side, such as base or new")
 	fs.StringVar(&o.Tree, "tree", "..", "the liustack/sqlite checkout of this side, with its engine generated")
 	fs.StringVar(&o.Pkg, "pkg", "bench", "the package whose test binary is built, relative to -tree")

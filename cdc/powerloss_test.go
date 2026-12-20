@@ -33,7 +33,7 @@ type plEvent struct {
 // leaves each row with exactly the changes of the writes it has: a write
 // is there with its change, or neither is. Each write whose call returned
 // by then is there. It plays power losses as TestPowerLoss of the root
-// does (docs/testing.md), on the driver's settings: WAL and synchronous
+// does (docs/internals/testing.md), on the driver's settings: WAL and synchronous
 // FULL, with a checkpoint each 25 pages. POWERLOSS_POINTS sets the number
 // of moments, 60 if not set.
 func TestPowerLoss(t *testing.T) {

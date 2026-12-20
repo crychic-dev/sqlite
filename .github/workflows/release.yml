@@ -1,0 +1,169 @@
+# Copyright (c) 2026 The liustack/sqlite Authors.
+# SPDX-License-Identifier: MIT
+# Use of this source code is governed by the MIT license in LICENSE at the
+# root of this repository.
+
+# A tag v* gets a GitHub release with the sqlite command (cmd/sqlite) built
+# for every target, the SHA-256 of each archive, an attestation of where each
+# was built, and the section of CHANGELOG.md for the version as its notes.
+# The darwin binaries are signed with a Developer ID and notarized (secrets
+# MACOS_CERT_P12, the certificate as base64, MACOS_CERT_PASSWORD, APPLE_ID,
+# APPLE_APP_SPECIFIC_PASSWORD and APPLE_TEAM_ID). A bare binary cannot hold
+# its ticket, so Gatekeeper looks it up online the first time. The windows
+# binaries are not signed.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # A dry run: builds, signs, notarizes, tests and writes the notes of tag,
+  # and keeps them as an artifact. It publishes nothing.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: the version whose CHANGELOG section makes the notes
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    # codesign and notarytool run only on macOS: every target is built here.
+    runs-on: macos-15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      CGO_ENABLED: "0"
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # go build stamps the version of the module from the tag.
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          check-latest: true
+      - run: go version
+      - name: build
+        run: |
+          set -eu
+          mkdir -p dist/bin
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os=${t%/*} arch=${t#*/}
+            exe=sqlite; [ "$os" = windows ] && exe=sqlite.exe
+            mkdir -p "dist/bin/${os}_${arch}"
+            GOOS=$os GOARCH=$arch go build -trimpath -o "dist/bin/${os}_${arch}/$exe" ./cmd/sqlite
+          done
+      - name: sign and notarize the darwin binaries
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -eu
+          if [ -z "$MACOS_CERT_P12" ]; then
+            echo "::error::the secrets for signing are not set"
+            exit 1
+          fi
+          kc=$RUNNER_TEMP/sign.keychain-db
+          kcpw=$(openssl rand -hex 24)
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc"
+          id=$(security find-identity -v -p codesigning "$kc" | awk -F'"' '/Developer ID Application/ { print $2; exit }')
+          if [ -z "$id" ]; then
+            echo "::error::no Developer ID Application identity in MACOS_CERT_P12"
+            exit 1
+          fi
+          for b in dist/bin/darwin_*/sqlite; do
+            codesign --force --timestamp --options runtime --sign "$id" "$b"
+            codesign --verify --strict --verbose=2 "$b"
+          done
+          # One submission for both: a zip of the two signed binaries.
+          (cd dist/bin && zip -qr "$RUNNER_TEMP/darwin.zip" darwin_amd64 darwin_arm64)
+          xcrun notarytool submit "$RUNNER_TEMP/darwin.zip" --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+            --wait --output-format json > "$RUNNER_TEMP/notary.json"
+          cat "$RUNNER_TEMP/notary.json"
+          status=$(plutil -extract status raw -o - "$RUNNER_TEMP/notary.json")
+          if [ "$status" != Accepted ]; then
+            sub=$(plutil -extract id raw -o - "$RUNNER_TEMP/notary.json")
+            xcrun notarytool log "$sub" --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
+            echo "::error::notarization ended $status"
+            exit 1
+          fi
+      - name: remove the keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/sign.keychain-db" 2>/dev/null || true
+      # The darwin/arm64 build runs here: it opens a database and says what
+      # it was built from.
+      - name: smoke test
+        run: |
+          set -eu
+          bin=dist/bin/darwin_arm64/sqlite
+          "$bin" -version
+          d=$(mktemp -d)
+          test "$("$bin" "$d/x.db" "CREATE TABLE t(a); INSERT INTO t VALUES (41+1); SELECT a FROM t;")" = 42
+      - name: archives
+        run: |
+          set -eu
+          cd dist
+          for d in bin/*; do
+            t=${d#bin/}
+            name=sqlite_${TAG}_${t}
+            mkdir "$name"
+            cp "$d"/* ../LICENSE ../NOTICE.md "$name/"
+            case $t in
+            windows_*) zip -qr "$name.zip" "$name" ;;
+            *) tar -czf "$name.tar.gz" "$name" ;;
+            esac
+            rm -r "$name"
+          done
+          rm -r bin
+          shasum -a 256 sqlite_* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'push'
+        with:
+          subject-path: "dist/sqlite_*"
+      - name: notes
+        run: |
+          set -eu
+          v=${TAG#v}
+          awk -v v="$v" '
+            index($0, "## v" v " ") == 1 { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "::error::CHANGELOG.md has no section for $TAG"; exit 1; }
+          cat >> notes.md <<NOTES
+
+          ## The sqlite command
+
+          Each archive holds the \`sqlite\` command for one target, built with \`CGO_ENABLED=0\` from this tag. Check an archive against \`SHA256SUMS\`, and where it was built with \`gh attestation verify <archive> --repo liustack/sqlite\`. The macOS binaries are signed and notarized. The Windows binaries are not signed: SmartScreen may warn the first time. \`go install github.com/liustack/sqlite/cmd/sqlite@$TAG\` builds the same command.
+          NOTES
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push'
+        with:
+          name: dry-run
+          path: |
+            dist/
+            notes.md
+      - name: release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md --verify-tag

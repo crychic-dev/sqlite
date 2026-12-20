@@ -29,7 +29,7 @@ import (
 	"github.com/liustack/sqlite/queue"
 )
 
-// The example of docs/realtime.md and the examples of docs/cdc.md: the
+// The example of docs/queue-and-changes/realtime.md and the examples of docs/queue-and-changes/cdc.md: the
 // blocks below are the Go blocks of the docs, as they are.
 // TestRealtimeDocExample and TestCdcDocExample check that, and the tests
 // run the code.
@@ -517,14 +517,14 @@ func code(line string) string {
 	return line
 }
 
-// checkDoc checks that each Go block of docs/name.md is in this file as it
+// checkDoc checks that each Go block of docs/queue-and-changes/name.md is in this file as it
 // is, with its comments, and that the blocks of the Chinese doc are the
 // same code, with their comments translated.
 func checkDoc(t *testing.T, name string) {
 	t.Helper()
-	blocks := goBlocks(t, filepath.Join("..", "docs", name+".md"))
+	blocks := goBlocks(t, filepath.Join("..", "docs", "queue-and-changes", name+".md"))
 	if len(blocks) == 0 {
-		t.Fatalf("docs/%s.md has no Go block", name)
+		t.Fatalf("docs/queue-and-changes/%s.md has no Go block", name)
 	}
 	src, err := os.ReadFile("doc_example_test.go")
 	if err != nil {
@@ -545,12 +545,12 @@ func checkDoc(t *testing.T, name string) {
 			}
 		}
 		if !found {
-			t.Errorf("this block of docs/%s.md is not in doc_example_test.go as it is:\n%s", name, strings.Join(b, "\n"))
+			t.Errorf("this block of docs/queue-and-changes/%s.md is not in doc_example_test.go as it is:\n%s", name, strings.Join(b, "\n"))
 		}
 	}
-	zh := goBlocks(t, filepath.Join("..", "docs", name+".zh-CN.md"))
+	zh := goBlocks(t, filepath.Join("..", "docs", "queue-and-changes", name+".zh-CN.md"))
 	if len(zh) != len(blocks) {
-		t.Fatalf("docs/%s.zh-CN.md has %d Go blocks, docs/%s.md %d", name, len(zh), name, len(blocks))
+		t.Fatalf("docs/queue-and-changes/%s.zh-CN.md has %d Go blocks, docs/queue-and-changes/%s.md %d", name, len(zh), name, len(blocks))
 	}
 	for i := range blocks {
 		var en, cn []string
@@ -565,14 +565,14 @@ func checkDoc(t *testing.T, name string) {
 			}
 		}
 		if !slices.Equal(en, cn) {
-			t.Errorf("Go block %d of docs/%s.zh-CN.md is not the code of docs/%s.md:\n%s", i+1, name, name, strings.Join(cn, "\n"))
+			t.Errorf("Go block %d of docs/queue-and-changes/%s.zh-CN.md is not the code of docs/queue-and-changes/%s.md:\n%s", i+1, name, name, strings.Join(cn, "\n"))
 		}
 	}
 }
 
 func TestRealtimeDocExample(t *testing.T) { checkDoc(t, "realtime") }
 
-// The examples of docs/cdc.md.
+// The examples of docs/queue-and-changes/cdc.md.
 
 // reindex, rebuild, drop and clear stand for the work of the program.
 var (

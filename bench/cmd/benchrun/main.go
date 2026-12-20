@@ -4,7 +4,7 @@
 // root of this repository.
 
 // Command benchrun runs the driver benchmarks of bench/ and turns their
-// results into the tables of docs/benchmarks.md and the README.
+// results into the tables of docs/performance/benchmarks.md and the README.
 //
 //	benchrun run [flags]          build, check and run every driver, in turns
 //	benchrun publish -from DIR -name NAME

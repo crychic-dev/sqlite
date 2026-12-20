@@ -3,7 +3,7 @@
 # Use of this source code is governed by the MIT license in LICENSE at the
 # root of this repository.
 
-# Once a week, the checks too long for each push (docs/testing.md): all the
+# Once a week, the checks too long for each push (docs/internals/testing.md): all the
 # fuzz cases on Windows, every fault point, long runs of the replicator and
 # of its model, the decoders of the replica fuzzed, and the checks that need
 # LLVM 22.1.8: the generated engine is what engine/ generates, the tests of

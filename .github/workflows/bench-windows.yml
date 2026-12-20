@@ -50,7 +50,7 @@ jobs:
       # The databases go on the disk of the workspace. On the system disk
       # of the x64 runner, where TEMP is, a flush has waited seconds at some
       # minutes of a job and not at others, so that the driver that ran then
-      # paid for it and the others did not (see docs/testing.md). The Arm
+      # paid for it and the others did not (see docs/internals/testing.md). The Arm
       # runner has one disk.
       - name: contention
         run: |

@@ -20,7 +20,7 @@ import (
 	"github.com/liustack/sqlite/cdc"
 )
 
-// The examples of docs/untrusted-sql.md, each run by a test below.
+// The examples of docs/guides/untrusted-sql.md, each run by a test below.
 // TestUntrustedSQLDocExamples checks that each Go block of the doc is in
 // this file as it is.
 
@@ -353,9 +353,9 @@ func TestUntrustedSQLWatched(t *testing.T) {
 }
 
 func TestUntrustedSQLDocExamples(t *testing.T) {
-	blocks := migGoBlocks(t, filepath.Join("docs", "untrusted-sql.md"))
+	blocks := migGoBlocks(t, filepath.Join("docs", "guides", "untrusted-sql.md"))
 	if len(blocks) != 4 {
-		t.Fatalf("docs/untrusted-sql.md has %d Go blocks, want 4", len(blocks))
+		t.Fatalf("docs/guides/untrusted-sql.md has %d Go blocks, want 4", len(blocks))
 	}
 	src, err := os.ReadFile("untrusted_sql_doc_test.go")
 	if err != nil {
@@ -376,16 +376,16 @@ func TestUntrustedSQLDocExamples(t *testing.T) {
 			}
 		}
 		if !found {
-			t.Errorf("this block of docs/untrusted-sql.md is not in untrusted_sql_doc_test.go as it is:\n%s", strings.Join(b, "\n"))
+			t.Errorf("this block of docs/guides/untrusted-sql.md is not in untrusted_sql_doc_test.go as it is:\n%s", strings.Join(b, "\n"))
 		}
 	}
-	zh := migGoBlocks(t, filepath.Join("docs", "untrusted-sql.zh-CN.md"))
+	zh := migGoBlocks(t, filepath.Join("docs", "guides", "untrusted-sql.zh-CN.md"))
 	if len(zh) != len(blocks) {
-		t.Fatalf("docs/untrusted-sql.zh-CN.md has %d Go blocks, docs/untrusted-sql.md %d", len(zh), len(blocks))
+		t.Fatalf("docs/guides/untrusted-sql.zh-CN.md has %d Go blocks, docs/guides/untrusted-sql.md %d", len(zh), len(blocks))
 	}
 	for i := range blocks {
 		if !slices.Equal(migCode(blocks[i]), migCode(zh[i])) {
-			t.Errorf("Go block %d of docs/untrusted-sql.zh-CN.md is not the code of docs/untrusted-sql.md:\n%s", i+1, strings.Join(migCode(zh[i]), "\n"))
+			t.Errorf("Go block %d of docs/guides/untrusted-sql.zh-CN.md is not the code of docs/guides/untrusted-sql.md:\n%s", i+1, strings.Join(migCode(zh[i]), "\n"))
 		}
 	}
 }

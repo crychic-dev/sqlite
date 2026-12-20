@@ -399,7 +399,7 @@ func (f *File) ShmMap(n, size int, extend bool) (uintptr, int) {
 		}
 	}
 	node := f.shm.node
-	// A region mapped already is found without the mutex (docs/busy-cores.md
+	// A region mapped already is found without the mutex (docs/performance/busy-cores.md
 	// section 7). Regions are mapped after the DMS lock is taken, which then
 	// stays. A read-only -shm goes the long way for its result.
 	if !node.readOnly {

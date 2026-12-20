@@ -8,7 +8,7 @@
 # it from anywhere inside the repository on a machine with LLVM 22.1.8. ARCH is
 # arm64 or amd64 (default: the machine's). ARCH pass only builds the LLVM pass
 # into .build/shadow.so, which the tests of internal/goasm/gen need with
-# GEN_LLVM and GEN_SHADOW_PASS (see docs/testing.md).
+# GEN_LLVM and GEN_SHADOW_PASS (see docs/internals/testing.md).
 #
 # Environment:
 #   LLVM_BIN     bin folder of LLVM 22.1.8 (default: scripts/llvm-bin.sh)
