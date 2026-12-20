@@ -67,13 +67,16 @@ func main() {
 		ed := newEditor(os.Stdin, os.Stdout, hist)
 		in = ed
 		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, endSignals...)
-		go func() {
-			s := <-sig
-			ed.restore()
-			undoVT()
-			reraise(s)
-		}()
+		// Notify with no signal would take every signal.
+		if sigs := endSignals(); len(sigs) > 0 {
+			signal.Notify(sig, sigs...)
+			go func() {
+				s := <-sig
+				ed.restore()
+				undoVT()
+				reraise(s)
+			}()
+		}
 		done = func() {
 			signal.Stop(sig)
 			hist.close()

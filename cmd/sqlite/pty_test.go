@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -172,7 +173,8 @@ func TestTerminal(t *testing.T) {
 }
 
 // A signal that ends the command at the prompt, in raw mode, leaves the
-// terminal as it was.
+// terminal as it was. A signal the command started with ignored, as SIGHUP
+// under nohup, stays ignored.
 func TestTerminalSignal(t *testing.T) {
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP} {
 		p := startSession(t, filepath.Join(t.TempDir(), "history"))
@@ -180,6 +182,20 @@ func TestTerminalSignal(t *testing.T) {
 		p.typed("SELECT")
 		p.expect("SELECT")
 		p.cmd.Process.Signal(sig)
+		if signal.Ignored(sig) {
+			// The command inherits what this process ignores. A handler of
+			// the signal would have ended it within a second.
+			time.Sleep(1500 * time.Millisecond)
+			p.typed(" 7;\r")
+			p.expect("│ 7 │\r\n")
+			p.expect("sqlite> ")
+			p.typed("\x04")
+			if err := p.cmd.Wait(); err != nil {
+				t.Errorf("the command after %v: %v", sig, err)
+			}
+			p.restored()
+			continue
+		}
 		err := p.cmd.Wait()
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != sig {

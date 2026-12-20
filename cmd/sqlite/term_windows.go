@@ -14,7 +14,7 @@ import (
 
 // endSignals are the signals that end the process, which must take the
 // console out of raw mode first: Go gives SIGTERM as the console closes.
-var endSignals = []os.Signal{syscall.SIGTERM}
+func endSignals() []os.Signal { return []os.Signal{syscall.SIGTERM} }
 
 func reraise(os.Signal) { os.Exit(1) }
 

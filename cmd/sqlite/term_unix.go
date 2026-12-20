@@ -15,8 +15,18 @@ import (
 )
 
 // endSignals are the signals that end the process, which must take the
-// terminal out of raw mode first.
-var endSignals = []os.Signal{syscall.SIGTERM, syscall.SIGHUP}
+// terminal out of raw mode first. One the process started with ignored, as
+// SIGHUP under nohup, is left ignored: a handler would end the process on a
+// signal it was told to ignore.
+func endSignals() []os.Signal {
+	var sigs []os.Signal
+	for _, s := range []os.Signal{syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(s) {
+			sigs = append(sigs, s)
+		}
+	}
+	return sigs
+}
 
 // reraise ends the process by sig, as it would have ended without the
 // handler.
