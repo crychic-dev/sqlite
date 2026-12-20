@@ -42,6 +42,9 @@ func TestMain(m *testing.M) {
 	if name := os.Getenv(killEnvDB); name != "" {
 		os.Exit(killHelper(name, os.Getenv(killEnvURL)))
 	}
+	if name := os.Getenv(shellEnv); name != "" {
+		os.Exit(shellHelper(name))
+	}
 	if os.Getenv(procEnv) != "" {
 		os.Exit(procHelper())
 	}
