@@ -125,25 +125,49 @@ func (h *history) Len() int { return min(len(h.lines), historyMax) }
 func (h *history) At(i int) string { return h.lines[len(h.lines)-1-i] }
 
 // close cuts the file to the last historyMax entries, as sqlite3 does as
-// it ends, through a file beside it so that a failure leaves the old one.
+// it ends. It reads the file again, so that what other sessions added since
+// stays, and writes it through a file of its own beside it, so that a
+// failure leaves the old one. When the path is a link, the file it names is
+// cut and the link stays.
 func (h *history) close() {
 	if h.path == "" || h.inFile <= historyMax {
 		return
 	}
-	var b strings.Builder
-	if h.libedit {
-		b.WriteString(libeditHeader + "\n")
-	}
-	for _, l := range h.lines[max(0, len(h.lines)-historyMax):] {
-		b.WriteString(h.encode(l) + "\n")
-	}
-	tmp := h.path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
-		os.Remove(tmp)
+	path, err := filepath.EvalSymlinks(h.path)
+	if err != nil {
 		return
 	}
-	if err := os.Rename(tmp, h.path); err != nil {
-		os.Remove(tmp)
+	now := loadHistory(path)
+	if now.inFile <= historyMax {
+		return
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	var b strings.Builder
+	if now.libedit {
+		b.WriteString(libeditHeader + "\n")
+	}
+	for _, l := range now.lines {
+		b.WriteString(now.encode(l) + "\n")
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
+	if err != nil {
+		return
+	}
+	_, err = tmp.WriteString(b.String())
+	if err == nil {
+		err = tmp.Chmod(fi.Mode().Perm())
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
 	}
 }
 

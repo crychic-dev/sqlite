@@ -7,9 +7,11 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -188,4 +190,61 @@ func TestHistoryPath(t *testing.T) {
 	if got := historyPath(); got != "/x/h" {
 		t.Errorf("historyPath() = %q with SQLITE_HISTORY", got)
 	}
+}
+
+// The cut at the end keeps what other sessions added to the file since this
+// one read it, goes through a file of its own beside it, and cuts the file
+// a link names, leaving the link.
+func TestHistoryCut(t *testing.T) {
+	long := func(t *testing.T, path string) {
+		var b strings.Builder
+		for i := range historyMax + 10 {
+			fmt.Fprintf(&b, "line %d\n", i)
+		}
+		if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(t *testing.T, path, last string) {
+		t.Helper()
+		h := loadHistory(path)
+		if h.inFile != historyMax || h.At(0) != last {
+			t.Errorf("after close: %d entries in the file, the last %q", h.inFile, h.At(0))
+		}
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history")
+	long(t, path)
+	h := loadHistory(path)
+	h.Add("mine")
+	// Another session adds a line after this one read the file.
+	other := loadHistory(path)
+	other.Add("theirs")
+	// What was the name of the file beside it is taken.
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.close()
+	check(t, path, "theirs")
+	if names, _ := os.ReadDir(dir); len(names) != 2 {
+		t.Errorf("files left: %v", names)
+	}
+
+	if runtime.GOOS == "windows" {
+		return // a link needs a privilege
+	}
+	target := filepath.Join(dir, "target")
+	long(t, target)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	h = loadHistory(link)
+	h.Add("by the link")
+	h.close()
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link is gone: %v %v", fi, err)
+	}
+	check(t, target, "by the link")
 }
