@@ -1,0 +1,12 @@
+1,hello
+22,wide 世界
+333,a,b
+1 : hello
+--
+22 : wide 世界
+--
+333 : a,b
+--
+--- stderr
+Usage: .separator COL ?ROW?
+--- exit 1

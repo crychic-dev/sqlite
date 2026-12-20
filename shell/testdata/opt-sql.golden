@@ -1,0 +1,4 @@
+1
+--- stderr
+Parse error in 3rd command line argument: no such column: x
+--- exit 1

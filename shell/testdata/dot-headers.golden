@@ -1,0 +1,9 @@
+1
+a
+1
+a
+1
+--- stderr
+ERROR: Not a boolean value: "maybe". Assuming "no".
+Usage: .headers off|on|always
+--- exit 1

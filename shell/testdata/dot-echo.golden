@@ -1,0 +1,12 @@
+SELECT 1;
+1
+-- a comment
+.print hi
+hi
+SELECT
+  2;
+2
+.echo off
+3
+--- stderr
+--- exit 0

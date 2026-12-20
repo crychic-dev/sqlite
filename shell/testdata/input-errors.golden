@@ -1,0 +1,6 @@
+still here
+--- stderr
+Parse error near line 1: no such table: nosuch
+Error near line 4: UNIQUE constraint failed: x.a
+Error near line 5: integer overflow
+--- exit 1

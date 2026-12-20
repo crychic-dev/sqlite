@@ -1,0 +1,4 @@
+--- stderr
+Error: unknown option: -nosuch
+Use -help for a list of options.
+--- exit 1

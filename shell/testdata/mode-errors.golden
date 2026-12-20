@@ -1,0 +1,5 @@
+.mode list
+--- stderr
+Error: unknown mode "nosuch": use one of box column count csv insert json line list markdown off qbox quote table tabs
+Usage: .mode ?MODE? ?TABLE?
+--- exit 1

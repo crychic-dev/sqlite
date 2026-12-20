@@ -1,0 +1,9 @@
+1|p
+2|q
+0|a|INTEGER|0||1
+1|b||0||0
+7
+QUERY PLAN
+`--SEARCH x USING INTEGER PRIMARY KEY (rowid=?)
+--- stderr
+--- exit 0

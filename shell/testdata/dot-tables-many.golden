@@ -1,0 +1,4 @@
+30
+a1  a2  a3  a4  a5  a6  a7  a8  a_table_with_a_longer_name  b1  b2  b3  b4
+--- stderr
+--- exit 0

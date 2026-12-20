@@ -1,0 +1,4 @@
+--- stderr
+Error: missing argument to -cmd
+Use -help for a list of options.
+--- exit 1
