@@ -1,0 +1,108 @@
+# Copyright (c) 2026 The liustack/sqlite Authors.
+# SPDX-License-Identifier: MIT
+# Use of this source code is governed by the MIT license in LICENSE at the
+# root of this repository.
+
+# A tag v* gets a GitHub release with the sqlite command (cmd/sqlite) built
+# for every target, the SHA-256 of each archive, an attestation of where each
+# was built, and the section of CHANGELOG.md for the version as its notes.
+# The binaries are not signed.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # A dry run: builds, tests and writes the notes of tag, publishes nothing.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: the version whose CHANGELOG section makes the notes
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      CGO_ENABLED: "0"
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # go build stamps the version of the module from the tag.
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          check-latest: true
+      - run: go version
+      - name: build
+        run: |
+          set -eu
+          mkdir dist
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os=${t%/*} arch=${t#*/}
+            name=sqlite_${TAG}_${os}_${arch}
+            exe=sqlite; [ "$os" = windows ] && exe=sqlite.exe
+            mkdir "dist/$name"
+            GOOS=$os GOARCH=$arch go build -trimpath -o "dist/$name/$exe" ./cmd/sqlite
+            cp LICENSE NOTICE.md "dist/$name/"
+            if [ "$os" = windows ]; then
+              (cd dist && zip -qr "$name.zip" "$name")
+            else
+              tar -C dist -czf "dist/$name.tar.gz" "$name"
+            fi
+            rm -r "dist/$name"
+          done
+          (cd dist && sha256sum sqlite_* > SHA256SUMS)
+          cat dist/SHA256SUMS
+      # The linux/amd64 build runs here: it opens a database and says what
+      # it was built from.
+      - name: smoke test
+        run: |
+          set -eu
+          d=$(mktemp -d)
+          tar -C "$d" -xzf "dist/sqlite_${TAG}_linux_amd64.tar.gz"
+          bin=$d/sqlite_${TAG}_linux_amd64/sqlite
+          "$bin" -version
+          test "$("$bin" "$d/x.db" "CREATE TABLE t(a); INSERT INTO t VALUES (41+1); SELECT a FROM t;")" = 42
+      - uses: actions/attest-build-provenance@v2
+        if: github.event_name == 'push'
+        with:
+          subject-path: "dist/sqlite_*"
+      - name: notes
+        run: |
+          set -eu
+          v=${TAG#v}
+          awk -v v="$v" '
+            index($0, "## v" v " ") == 1 { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "::error::CHANGELOG.md has no section for $TAG"; exit 1; }
+          cat >> notes.md <<'NOTES'
+
+          ## The sqlite command
+
+          Each archive holds the `sqlite` command for one target, built with `CGO_ENABLED=0` from this tag. Check an archive against `SHA256SUMS`, and where it was built with `gh attestation verify <archive> --repo liustack/sqlite`. The binaries are not signed: on macOS, a file downloaded with a browser needs `xattr -d com.apple.quarantine sqlite` once, and on Windows SmartScreen may warn the first time. `go install github.com/liustack/sqlite/cmd/sqlite@TAG` builds the same command.
+          NOTES
+          sed -i "s/@TAG/@$TAG/" notes.md
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push'
+        with:
+          name: dry-run
+          path: |
+            dist/
+            notes.md
+      - name: release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md --verify-tag
