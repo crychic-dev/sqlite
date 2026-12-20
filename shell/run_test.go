@@ -8,11 +8,11 @@ package shell
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"errors"
 	"io"
-	"slices"
-	"database/sql/driver"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
