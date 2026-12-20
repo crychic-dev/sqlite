@@ -3,6 +3,6 @@ printed
 after
 --- stderr
 Parse error near line 3 of DIR/script.sql: no such column: x
-Error: cannot open "DIR/nosuch.sql"
+Error: cannot open "DIR/no\such.sql"
 Usage: .read FILE
 --- exit 1

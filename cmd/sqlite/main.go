@@ -111,7 +111,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) int
 		csv.Option(), hash.Option(), regexp.Option(), series.Option(),
 		stats.Option(), unicode.Option(), uuid.Option(), vec.Option())
 	if err != nil {
-		fmt.Fprintf(stderr, "Error: unable to open database %q: %v\n", file, err)
+		fmt.Fprintf(stderr, "Error: unable to open database \"%s\": %v\n", file, err)
 		return 1
 	}
 	db := sql.OpenDB(c)

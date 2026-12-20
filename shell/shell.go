@@ -307,7 +307,7 @@ func (s *session) writeError(err error) {
 		err = pe.Err
 	}
 	if s.outFile != nil {
-		fmt.Fprintf(s.stderr, "Error: cannot write to %q: %v\n", s.outName, err)
+		fmt.Fprintf(s.stderr, "Error: cannot write to \"%s\": %v\n", s.outName, err)
 	} else {
 		fmt.Fprintf(s.stderr, "Error: cannot write to stdout: %v\n", err)
 	}

@@ -117,7 +117,7 @@ func (s *session) dot(line string) (quit, failed bool) {
 		s.errorf("Error: .%s is not supported here: use the sqlite3 shell for it", other)
 		return false, true
 	case cmd == nil:
-		s.errorf("Error: unknown command or invalid arguments:  %q. Enter \".help\" for help", args[0])
+		s.errorf("Error: unknown command or invalid arguments:  \"%s\". Enter \".help\" for help", args[0])
 		return false, true
 	}
 	// The file of .once takes the output of the next command, of any kind.
@@ -192,7 +192,7 @@ func (s *session) boolValue(a string) bool {
 	if n, err := strconv.ParseInt(a, 0, 64); err == nil {
 		return n != 0
 	}
-	s.errorf("ERROR: Not a boolean value: %q. Assuming \"no\".", a)
+	s.errorf("ERROR: Not a boolean value: \"%s\". Assuming \"no\".", a)
 	return false
 }
 
@@ -260,7 +260,7 @@ func (s *session) dotMode(args []string) (bool, error) {
 	}
 	m := findMode(args[1])
 	if m == nil {
-		return false, fmt.Errorf("unknown mode %q: use one of %s", args[1], modeNames())
+		return false, fmt.Errorf("unknown mode \"%s\": use one of %s", args[1], modeNames())
 	}
 	s.out.setMode(m)
 	if len(args) == 3 {
@@ -380,7 +380,7 @@ func (s *session) openOut(name string, once bool) error {
 	}
 	f, err := os.Create(name)
 	if err != nil {
-		return fmt.Errorf("cannot open %q: %v", name, err)
+		return fmt.Errorf("cannot open \"%s\": %v", name, err)
 	}
 	s.outFile, s.outName, s.once = f, name, once
 	s.setOut(f)
@@ -427,7 +427,7 @@ func (s *session) dotRead(args []string) (bool, error) {
 	}
 	f, err := os.Open(args[1])
 	if err != nil {
-		return false, fmt.Errorf("cannot open %q", args[1])
+		return false, fmt.Errorf("cannot open \"%s\"", args[1])
 	}
 	defer f.Close()
 	errs, _ := s.process(bufio.NewReader(f), args[1], false)

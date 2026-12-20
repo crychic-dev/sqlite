@@ -102,7 +102,7 @@ var goldens = []golden{
 	{name: "dot-output", stdin: ".output DIR/out.txt\nSELECT 1;\n.print printed\nSELECT 2;\n.output\nSELECT 3;\n.output stdout\n.output |cat\n", files: []string{"out.txt"}},
 	{name: "dot-print", stdin: ".print a b 'c d' \"e\\tf\"\n.print\n"},
 	{name: "dot-quit", stdin: "SELECT 1;\n.quit\nSELECT 2;\n"},
-	{name: "dot-read", stdin: ".read DIR/script.sql\nSELECT 'after';\n.read DIR/nosuch.sql\n.read\n"},
+	{name: "dot-read", stdin: ".read DIR/script.sql\nSELECT 'after';\n.read DIR/no\\such.sql\n.read\n"},
 	{name: "dot-schema", stdin: setup + "CREATE INDEX ta ON t(a);\nCREATE VIEW v AS SELECT a, b AS \"b b\" FROM t;\nCREATE TEMP TABLE tt(z);\n" +
 		"CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END;\n.schema\n.schema t\n.schema tt\n.schema v*\n.schema --nosys\n.schema --indent\n"},
 	{name: "dot-separator", stdin: setup + ".separator ,\nSELECT a, b FROM t;\n.separator \" : \" \"\\n--\\n\"\nSELECT a, b FROM t;\n.separator\n"},
