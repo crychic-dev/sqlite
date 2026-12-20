@@ -38,7 +38,7 @@ sqlite app.db .dump > app.sql                     # the whole database as SQL
 
 A file that is not there is made, in WAL mode as the driver makes its files. A database that is there keeps its journal mode: looking at a file does not turn it to WAL. With no file name it opens a database in memory.
 
-In a session on a terminal, the arrow keys move in the line and go back through the history, which is kept where `sqlite3` keeps it (`~/.sqlite_history`, or the file `SQLITE_HISTORY` names), so both shells share it. A statement can go over several lines: it runs once a line ends it with `;`. Ctrl-C clears the line, or stops the statement that runs and the `.read` it is in, and the session goes on. A write that Ctrl-C stops wrote nothing, and one shown as done is done. Ctrl-D, `.quit` or `.exit` ends it.
+In a session on a terminal, the arrow keys move in the line and go back through the history, which is kept where `sqlite3` keeps it (`~/.sqlite_history`, or the file `SQLITE_HISTORY` names), so both shells share it. A statement can go over several lines: it runs once a line ends it with `;`. Ctrl-C clears the line, or stops the statement that runs and the `.read` it is in, and the session goes on. A write that Ctrl-C stops wrote nothing, and one shown as done is done. The one exception is a program that replicates with `replica.SyncCommit()` and gives itself the shell: a write that Ctrl-C stops while it waits for the upload may have committed, and its error says so (`replica.ErrOutcomeUnknown`). Ctrl-D, `.quit` or `.exit` ends it.
 
 ```
 sqlite> .tables

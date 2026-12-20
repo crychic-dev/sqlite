@@ -9,7 +9,7 @@ read_when:
   - sqlite3 命令行在服务旁边报 database is locked，或者表结构里的视图、索引用了 sqlite3 没有的 Go 函数
   - 想给程序加一个子命令，在它自己的数据库上打开 SQL 命令行（shell.Run）
   - 改 shell/ 或 cmd/sqlite
-translatedFrom: 1db409c879b4
+translatedFrom: cb6e8c086aa5
 ---
 
 # 在你的 Go 服务运行时，从命令行打开 SQLite 数据库 {#open-a-sqlite-database-from-the-command-line-while-your-go-server-runs}
@@ -39,7 +39,7 @@ sqlite app.db .dump > app.sql                     # 整个数据库导出成 SQL
 
 文件不存在就新建，和驱动新建的文件一样用 WAL 模式。已经有的数据库保持它原来的日志模式：看一眼文件不会把它改成 WAL。不给文件名就打开一个内存数据库。
 
-在终端里的会话中，方向键可以在行内移动，也可以往回翻历史。历史存在 `sqlite3` 存的地方（`~/.sqlite_history`，或者 `SQLITE_HISTORY` 指定的文件），两个命令行共用。一条语句可以写好几行，哪一行用 `;` 把它结束了，它就执行。Ctrl-C 清掉当前这一行，或者停下正在跑的语句和它所在的 `.read`，会话继续。被 Ctrl-C 停下的写入什么都没写，显示做完了的写入就是真的做完了。Ctrl-D、`.quit` 或 `.exit` 结束会话。
+在终端里的会话中，方向键可以在行内移动，也可以往回翻历史。历史存在 `sqlite3` 存的地方（`~/.sqlite_history`，或者 `SQLITE_HISTORY` 指定的文件），两个命令行共用。一条语句可以写好几行，哪一行用 `;` 把它结束了，它就执行。Ctrl-C 清掉当前这一行，或者停下正在跑的语句和它所在的 `.read`，会话继续。被 Ctrl-C 停下的写入什么都没写，显示做完了的写入就是真的做完了。唯一的例外是程序开了 `replica.SyncCommit()` 复制，又给自己配了这个命令行：写入在等上传时被 Ctrl-C 停下，可能已经提交了，它的错误会说明这一点（`replica.ErrOutcomeUnknown`）。Ctrl-D、`.quit` 或 `.exit` 结束会话。
 
 ```
 sqlite> .tables
