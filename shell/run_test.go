@@ -156,3 +156,15 @@ func TestStdoutFull(t *testing.T) {
 		t.Errorf("-help: Run %v, want exit 1", err)
 	}
 }
+
+// csv and tabs write empty text as "", so that it is not read back as NULL,
+// as the sqlite3 shell does.
+func TestCSVEmptyText(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	for mode, want := range map[string]string{"-csv": "\"\",,a\r\n", "-tabs": "\"\"\t\ta\n"} {
+		out, errOut, err := runShell(t, db, []string{mode}, "SELECT '', NULL, 'a';\n")
+		if err != nil || errOut != "" || out != want {
+			t.Errorf("%s: %v %q, stdout %q, want %q", mode, err, errOut, out, want)
+		}
+	}
+}

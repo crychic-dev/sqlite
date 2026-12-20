@@ -218,7 +218,7 @@ func (o *output) encodeText(s string, enc encoding) string {
 	case encSQL:
 		return sqlQuote(s)
 	case encCSV:
-		if csvNeedsQuote(s) || strings.Contains(s, o.colSep) {
+		if s == "" || csvNeedsQuote(s) || strings.Contains(s, o.colSep) {
 			return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 		}
 		return s
