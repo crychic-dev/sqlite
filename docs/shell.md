@@ -9,8 +9,7 @@ read_when:
 audience: users
 ---
 
-<!-- Placeholder title: the owner picks the final one. -->
-# The sqlite command line shell
+# Open a SQLite database from the command line while your Go server runs
 
 English · [简体中文](shell.zh-CN.md)
 
@@ -35,9 +34,9 @@ sqlite app.db < fix.sql                           # run a script: exit status 1 
 sqlite app.db .dump > app.sql                     # the whole database as SQL
 ```
 
-A file that is not there is made. With no file name it opens a database in memory.
+A file that is not there is made, in WAL mode as the driver makes its files. A database that is there keeps its journal mode: looking at a file does not turn it to WAL. With no file name it opens a database in memory.
 
-In a session on a terminal, the arrow keys move in the line and go back through the history, which is kept where `sqlite3` keeps it (`~/.sqlite_history`, or the file `SQLITE_HISTORY` names), so both shells share it. A statement can go over several lines: it runs once a line ends it with `;`. Ctrl-C clears the line, or stops the statement that runs, and the session goes on. Ctrl-D, `.quit` or `.exit` ends it.
+In a session on a terminal, the arrow keys move in the line and go back through the history, which is kept where `sqlite3` keeps it (`~/.sqlite_history`, or the file `SQLITE_HISTORY` names), so both shells share it. A statement can go over several lines: it runs once a line ends it with `;`. Ctrl-C clears the line, or stops the statement that runs and the `.read` it is in, and the session goes on. A write that Ctrl-C stops wrote nothing, and one shown as done is done. Ctrl-D, `.quit` or `.exit` ends it.
 
 ```
 sqlite> .tables
@@ -70,7 +69,7 @@ sqlite> SELECT id, email FROM users WHERE id = 7;
 | `.show`, `.help ?PATTERN?` | Show the settings, show the commands |
 | `.quit`, `.exit ?CODE?` | End the session |
 
-Output modes: `qbox` (the default on a terminal), `list` (the default otherwise), `box`, `column`, `table`, `markdown`, `csv`, `tabs`, `json`, `line`, `quote`, `insert`, `count`, `off`.
+Output modes: `qbox` (the default when the output goes to a terminal), `list` (the default otherwise), `box`, `column`, `table`, `markdown`, `csv`, `tabs`, `json`, `line`, `quote`, `insert`, `count`, `off`.
 
 Options: `-readonly`, `-cmd COMMAND`, `-bail`, `-batch`, `-interactive`, `-echo`, `-header`, `-noheader`, `-separator SEP`, `-nullvalue TEXT`, `-box`, `-column`, `-csv`, `-json`, `-line`, `-list`, `-markdown`, `-quote`, `-table`, `-tabs`, `-version`, `-help`.
 
@@ -81,7 +80,8 @@ Options: `-readonly`, `-cmd COMMAND`, `-bail`, `-batch`, `-interactive`, `-echo`
 The shell is one more process of this driver, so its writes take their turn as the writes of another process of the driver do:
 
 - **No `database is locked`.** While the server writes at full speed, a write of the shell gets the write lock at the server's next pause, and the server's writes get it back right after. A write of the `sqlite3` shell sleeps as SQLite does between tries, and may wait its whole busy timeout.
-- **Keep transactions short.** A `BEGIN` you type holds the write lock from its first write to its `COMMIT`, and every write of the server waits for it. A write that waits past its busy timeout fails with `database is locked`, in the server too. `-readonly` and plain `SELECT`s take no write lock.
+- **Keep transactions short.** A `BEGIN` you type runs as `BEGIN IMMEDIATE`, as the driver begins its own transactions: it takes the write lock at once, so a transaction that reads and then writes does not fail with `database is locked` because the server wrote in between. It holds the lock to its `COMMIT`, and every write of the server waits for it. A write that waits past its busy timeout fails with `database is locked`, in the server too. `-readonly` and plain `SELECT`s take no write lock.
+- **The shell says what became of a transaction.** When an error ends the transaction (Ctrl-C during a write in it, a constraint with `ON CONFLICT ROLLBACK`), the shell says it was rolled back. A `COMMIT` that fails, on a deferred foreign key for one, leaves it open, and the shell says so. A session that ends with a transaction open rolls it back and says so.
 - **Replication goes on.** When the server replicates the database (package `replica`), the writes of the shell are staged and uploaded as the server's are, with no full copy of the database. A statement that would get in the way of the replicator is refused with the driver's error, such as `PRAGMA wal_checkpoint`.
 - **The functions are there.** A view or an index that uses `regexp_like`, `uuid`, `unicode_lower` or another function of `ext/` reads and writes as in the program. A function your program registers itself is there only in a shell your program runs (see below).
 
@@ -91,7 +91,11 @@ The names and their use are those of `sqlite3`. The output looks the same, and s
 
 - **Not there:** `.import`, `.open`, `.backup`, `.restore`, `.save`, `.recover`, `.system`, `.shell`, `.edit`, `.load`, `.width`, `.eqp`, `.parameter`, `.excel` and the other rarer commands, the options `-init`, `-ascii`, `-html` and the like, and `~/.sqliterc`. Each says it is not there and to use `sqlite3`, rather than doing nothing.
 - `.output` and `.once` write to a file, not to a pipe (`|command`).
-- `.dump` writes each real so that it reads back as the same value. `sqlite3` 3.54.1 writes 16 digits, so `0.30000000000000004` comes back as `0.3`, and `-2.0` as the integer `-2` in a column with no type.
+- `BEGIN`, `BEGIN DEFERRED` and `BEGIN TRANSACTION` run as `BEGIN IMMEDIATE` (see above), or as `BEGIN` with `-readonly`.
+- A new file is made in WAL mode. `sqlite3` makes it with a rollback journal.
+- The default mode is `qbox` only when the output goes to a terminal. `sqlite3` 3.54.1 also takes it when only the input is one, and writes boxes into a file.
+- `.dump` and the `json` and `insert` modes write each real so that it reads back as the same value, in as few digits as do. `sqlite3` 3.54.1 writes 16 digits, so `0.30000000000000004` comes back as `0.3`, and `-2.0` as the integer `-2` in a column with no type.
+- `.dump` of the whole database keeps `PRAGMA user_version` and `application_id`, which `sqlite3` 3.54.1 leaves out, so a program that reads them to know which migrations ran sees the same values after a restore.
 - An error says where it was (`Parse error near line 3: ...`) without the line under it that points at the place.
 - `DATE`, `DATETIME` and `TIMESTAMP` columns show what is stored, as in `sqlite3`.
 - `.databases` shows no `r/w`, `.timer` shows the time on the clock only, and `.show` and `.help` list what is here.
@@ -116,8 +120,8 @@ if errors.As(err, &exit) {
 
 `args` are what follows the file name on the command line of `sqlite3`: options, then SQL or dot commands to run instead of reading `stdin`. The session holds one connection of `db` for its whole run, so a transaction, a temporary table and a `PRAGMA` hold from one line to the next. It closes that connection at the end instead of giving it back to the pool.
 
-- `shell.WithInterrupt(ctx, c)`: each value sent on `c` while a statement runs stops that statement, as Ctrl-C does. Feed it from `signal.Notify`.
+- `shell.WithInterrupt(ctx, c)`: each value sent on `c` stops the statement that runs, and the `.read` it is in, as Ctrl-C does. Feed it from `signal.Notify`.
 - A `stdin` that is a `shell.LineReader` (`ReadLine(prompt string) (string, error)`) gets the prompts and does the line editing. The command builds one on `golang.org/x/term`. The package itself knows no terminal, so a session can run over any reader and writer.
-- `Run` returns `*shell.ExitError` for an exit status other than 0: 1 after an error when not on a terminal, or the code of `.exit`.
+- `Run` returns `*shell.ExitError` for an exit status other than 0: 1 after an error when not on a terminal, or when what it wrote could not all be written, or the code of `.exit`.
 
 The shell runs any SQL it is given, as the program's own code would. Only give it to people who may change the database.

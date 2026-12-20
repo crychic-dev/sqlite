@@ -7,11 +7,10 @@ read_when:
   - 想给程序加一个子命令，在它自己的数据库上打开 SQL 命令行（shell.Run）
   - 改 shell/ 或 cmd/sqlite
 audience: users
-translatedFrom: 099770028a8f
+translatedFrom: bc6f3e96b52d
 ---
 
-<!-- 临时标题：最终标题由负责人选定。 -->
-# sqlite 命令行
+# 在你的 Go 服务运行时，从命令行打开 SQLite 数据库
 
 [English](shell.md) · 简体中文
 
@@ -36,9 +35,9 @@ sqlite app.db < fix.sql                           # 跑一个脚本：出错后�
 sqlite app.db .dump > app.sql                     # 整个数据库导出成 SQL
 ```
 
-文件不存在就新建。不给文件名就打开一个内存数据库。
+文件不存在就新建，和驱动新建的文件一样用 WAL 模式。已经有的数据库保持它原来的日志模式：看一眼文件不会把它改成 WAL。不给文件名就打开一个内存数据库。
 
-在终端里的会话中，方向键可以在行内移动，也可以往回翻历史。历史存在 `sqlite3` 存的地方（`~/.sqlite_history`，或者 `SQLITE_HISTORY` 指定的文件），两个命令行共用。一条语句可以写好几行，哪一行用 `;` 把它结束了，它就执行。Ctrl-C 清掉当前这一行，或者停下正在跑的语句，会话继续。Ctrl-D、`.quit` 或 `.exit` 结束会话。
+在终端里的会话中，方向键可以在行内移动，也可以往回翻历史。历史存在 `sqlite3` 存的地方（`~/.sqlite_history`，或者 `SQLITE_HISTORY` 指定的文件），两个命令行共用。一条语句可以写好几行，哪一行用 `;` 把它结束了，它就执行。Ctrl-C 清掉当前这一行，或者停下正在跑的语句和它所在的 `.read`，会话继续。被 Ctrl-C 停下的写入什么都没写，显示做完了的写入就是真的做完了。Ctrl-D、`.quit` 或 `.exit` 结束会话。
 
 ```
 sqlite> .tables
@@ -71,7 +70,7 @@ sqlite> SELECT id, email FROM users WHERE id = 7;
 | `.show`、`.help ?PATTERN?` | 显示当前设置，显示命令列表 |
 | `.quit`、`.exit ?CODE?` | 结束会话 |
 
-输出格式：`qbox`（在终端里的默认格式）、`list`（不在终端时的默认格式）、`box`、`column`、`table`、`markdown`、`csv`、`tabs`、`json`、`line`、`quote`、`insert`、`count`、`off`。
+输出格式：`qbox`（输出到终端时的默认格式）、`list`（其他时候的默认格式）、`box`、`column`、`table`、`markdown`、`csv`、`tabs`、`json`、`line`、`quote`、`insert`、`count`、`off`。
 
 选项：`-readonly`、`-cmd COMMAND`、`-bail`、`-batch`、`-interactive`、`-echo`、`-header`、`-noheader`、`-separator SEP`、`-nullvalue TEXT`、`-box`、`-column`、`-csv`、`-json`、`-line`、`-list`、`-markdown`、`-quote`、`-table`、`-tabs`、`-version`、`-help`。
 
@@ -82,7 +81,8 @@ sqlite> SELECT id, email FROM users WHERE id = 7;
 这个命令行就是本驱动的又一个进程，所以它的写入和驱动的其他进程一样排队：
 
 - **不报 `database is locked`。** 服务全速写入的时候，命令行的写入在服务下一次停顿时拿到写锁，服务的写入紧接着又拿回去。`sqlite3` 命令行的写入在两次尝试之间按 SQLite 的做法睡一会儿，可能一直等到它的 busy timeout 用完。
-- **事务要短。** 你敲的 `BEGIN` 从第一次写入到 `COMMIT` 一直占着写锁，服务的每个写入都要等它。等过了 busy timeout 的写入会报 `database is locked`，服务那边也一样。`-readonly` 和单纯的 `SELECT` 不占写锁。
+- **事务要短。** 你敲的 `BEGIN` 按 `BEGIN IMMEDIATE` 执行，和驱动自己开事务的方式一样：它一开始就拿写锁，所以先读后写的事务不会因为服务在中间写了一次而报 `database is locked`。它一直占着写锁到 `COMMIT`，服务的每个写入都要等它。等过了 busy timeout 的写入会报 `database is locked`，服务那边也一样。`-readonly` 和单纯的 `SELECT` 不占写锁。
+- **命令行会说事务怎么样了。** 一个错误结束了事务时（事务里的写入被 Ctrl-C 停下，或者约束写了 `ON CONFLICT ROLLBACK`），命令行会说事务回滚了。`COMMIT` 失败时（比如延迟检查的外键没通过）事务还开着，命令行也会说。会话结束时还有事务开着，就回滚它，并且说出来。
 - **复制照常进行。** 服务开着复制（`replica` 包）的时候，命令行的写入和服务的一样被暂存、上传，不会触发整库拷贝。会妨碍复制的语句会被拒绝，报的是驱动的错误，比如 `PRAGMA wal_checkpoint`。
 - **函数都在。** 用了 `regexp_like`、`uuid`、`unicode_lower` 或 `ext/` 里其他函数的视图和索引，读写都和在程序里一样。程序自己注册的函数，只有在程序自己跑起来的命令行里才有（见下文）。
 
@@ -92,7 +92,11 @@ sqlite> SELECT id, email FROM users WHERE id = 7;
 
 - **没有的：** `.import`、`.open`、`.backup`、`.restore`、`.save`、`.recover`、`.system`、`.shell`、`.edit`、`.load`、`.width`、`.eqp`、`.parameter`、`.excel` 和其他更少用的命令，`-init`、`-ascii`、`-html` 这一类选项，以及 `~/.sqliterc`。用到它们时会说这里没有、请用 `sqlite3`，不会悄悄什么都不做。
 - `.output` 和 `.once` 只写文件，不接管道（`|command`）。
-- `.dump` 写出的每个实数读回来都是原来的值。`sqlite3` 3.54.1 只写 16 位，所以 `0.30000000000000004` 读回来是 `0.3`，在没有类型的列里，`-2.0` 读回来是整数 `-2`。
+- `BEGIN`、`BEGIN DEFERRED` 和 `BEGIN TRANSACTION` 按 `BEGIN IMMEDIATE` 执行（见上文），用了 `-readonly` 时按 `BEGIN` 执行。
+- 新文件用 WAL 模式建。`sqlite3` 建的新文件用回滚日志。
+- 只有输出到终端时，默认格式才是 `qbox`。`sqlite3` 3.54.1 只要输入是终端也用它，会把方框写进文件。
+- `.dump` 以及 `json`、`insert` 格式写出的每个实数读回来都是原来的值，而且位数尽量少。`sqlite3` 3.54.1 只写 16 位，所以 `0.30000000000000004` 读回来是 `0.3`，在没有类型的列里，`-2.0` 读回来是整数 `-2`。
+- 导出整个数据库时，`.dump` 会带上 `PRAGMA user_version` 和 `application_id`，`sqlite3` 3.54.1 不带。这样靠它们判断跑过哪些迁移的程序，恢复之后看到的还是原来的值。
 - 报错会说出错的位置（`Parse error near line 3: ...`），但下面没有那行指出具体位置的标记。
 - `DATE`、`DATETIME` 和 `TIMESTAMP` 列显示存的原样，和 `sqlite3` 一样。
 - `.databases` 不显示 `r/w`，`.timer` 只显示实际经过的时间，`.show` 和 `.help` 只列这里有的东西。
@@ -117,8 +121,8 @@ if errors.As(err, &exit) {
 
 `args` 是 `sqlite3` 命令行里文件名后面的那些参数：先是选项，然后是要执行的 SQL 或点命令，有了它们就不读 `stdin`。会话整个过程中占着 `db` 的一个连接，所以事务、临时表和 `PRAGMA` 从一行到下一行一直有效。会话结束时关掉这个连接，不还给连接池。
 
-- `shell.WithInterrupt(ctx, c)`：语句执行时每往 `c` 发一个值，就停下这条语句，和 Ctrl-C 一样。可以用 `signal.Notify` 往里送。
+- `shell.WithInterrupt(ctx, c)`：每往 `c` 发一个值，就停下正在执行的语句和它所在的 `.read`，和 Ctrl-C 一样。可以用 `signal.Notify` 往里送。
 - 如果 `stdin` 是一个 `shell.LineReader`（`ReadLine(prompt string) (string, error)`），提示符交给它，行编辑也由它来做。命令行版用 `golang.org/x/term` 做了一个。包本身不认终端，所以会话可以跑在任何 reader 和 writer 上。
-- 退出码不是 0 时，`Run` 返回 `*shell.ExitError`：不在终端里时出错后是 1，或者是 `.exit` 给的码。
+- 退出码不是 0 时，`Run` 返回 `*shell.ExitError`：不在终端里时出错后是 1，写出的内容没能全部写进去时也是 1，或者是 `.exit` 给的码。
 
 这个命令行会执行给它的任何 SQL，和程序自己的代码一样。只给可以改这个数据库的人用。
