@@ -49,6 +49,14 @@ type ExitError struct{ Code int }
 
 func (e *ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
 
+// A LineReader is a stdin that reads a line at a time and shows the prompt
+// itself, as a line editor does. Run gives it the prompts of an interactive
+// session in place of writing them to stdout. ReadLine gives the line
+// without its end, and io.EOF at the end of the input.
+type LineReader interface {
+	ReadLine(prompt string) (string, error)
+}
+
 type interruptKey struct{}
 
 // WithInterrupt is ctx with c: each value received on c while a statement
@@ -262,15 +270,25 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 		if s.ctx.Err() != nil {
 			return errs + 1, true
 		}
-		if prompt {
-			if buf.Len() > 0 {
-				s.w.WriteString("   ...> ")
-			} else {
-				s.w.WriteString("sqlite> ")
-			}
+		p := "sqlite> "
+		if buf.Len() > 0 {
+			p = "   ...> "
 		}
-		s.flush()
-		text, err := in.ReadString('\n')
+		var text string
+		var err error
+		if lr, ok := s.stdin.(LineReader); ok && prompt {
+			s.flush()
+			text, err = lr.ReadLine(p)
+			if err == nil {
+				text += "\n"
+			}
+		} else {
+			if prompt {
+				s.w.WriteString(p)
+			}
+			s.flush()
+			text, err = in.ReadString('\n')
+		}
 		if err != nil && text == "" {
 			if err != io.EOF {
 				s.errorf("Error: reading %s: %v", name, err)

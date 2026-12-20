@@ -6,7 +6,11 @@
 package shell
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
+	"slices"
 	"database/sql/driver"
 	"path/filepath"
 	"strings"
@@ -79,5 +83,45 @@ EXPLAIN QUERY PLAN SELECT a FROM t WHERE double(a) = 20;
 	want := "1|2\n3|6\n10|20\n10\nQUERY PLAN\n`--SEARCH t USING INDEX td (<expr>=?)\n"
 	if out != want {
 		t.Errorf("output %q, want %q", out, want)
+	}
+}
+
+// lines is a line editor of tests: it gives its lines one a call and keeps
+// the prompts it was given.
+type lines struct {
+	lines   []string
+	prompts []string
+}
+
+func (l *lines) Read([]byte) (int, error) { return 0, errors.New("read of a line editor") }
+
+func (l *lines) ReadLine(prompt string) (string, error) {
+	l.prompts = append(l.prompts, prompt)
+	if len(l.lines) == 0 {
+		return "", io.EOF
+	}
+	line := l.lines[0]
+	l.lines = l.lines[1:]
+	return line, nil
+}
+
+// An interactive session gives the prompts to a line editor, which shows
+// them, in place of writing them.
+func TestLineReader(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	in := &lines{lines: []string{"SELECT 1;", "SELECT", "2;", ".print x", "SELECT 3; SELECT"}}
+	var out, errOut bytes.Buffer
+	if err := Run(context.Background(), db, []string{"-interactive", "-list"}, in, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"sqlite> ", "sqlite> ", "   ...> ", "sqlite> ", "sqlite> ", "   ...> "}
+	if !slices.Equal(in.prompts, want) {
+		t.Errorf("prompts %q, want %q", in.prompts, want)
+	}
+	if got := out.String(); strings.Contains(got, ">") || !strings.HasSuffix(got, "\n1\n2\nx\n\n3\n") {
+		t.Errorf("stdout %q", got)
+	}
+	if errOut.String() != "Parse error near line 5: incomplete input\n" {
+		t.Errorf("stderr %q", errOut.String())
 	}
 }
