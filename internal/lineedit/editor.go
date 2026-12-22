@@ -58,6 +58,7 @@ type Editor struct {
 	off    int
 	wrap   bool
 	shown  bool // the prompt and the line are on the screen
+	pastes bool // the terminal marks what is pasted
 	screen []byte
 	// entry is the line of the history shown, -1 for none, and typed the
 	// line that was there before it.
@@ -91,7 +92,14 @@ func newEditor(in *input, out io.Writer, hist History) *Editor {
 // each Running to the ReadLine after it. The two functions must not block,
 // nor use the editor.
 func (e *Editor) Attach(ctx context.Context, interrupt, hangup func()) (detach func()) {
-	return e.in.attach(ctx, interrupt, hangup)
+	detached := e.in.attach(ctx, interrupt, hangup)
+	return func() {
+		detached()
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.pasteOff()
+		e.flush()
+	}
 }
 
 // Running says the line that was read runs from now on.
@@ -109,18 +117,26 @@ func (e *Editor) Drop() { e.in.drop() }
 //
 // The terminal is asked to mark what is pasted (bracketed paste), so that
 // the control characters in it are text and not keys. In a terminal that
-// does not mark it, those that are keys act as keys.
+// does not mark it, those that are keys act as keys. It does so from the
+// first line on, also while a statement runs: to the end of the session of
+// Attach, or of the line without one. On a local terminal the caller writes
+// PasteOff at the end.
 func (e *Editor) ReadLine(prompt string) (string, error) {
 	e.in.run(false)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	defer func() {
-		e.puts(pasteOff)
-		e.flush()
 		e.shown = false
+		if e.in.alone() {
+			e.pasteOff()
+		}
+		e.flush()
 	}()
 	e.prompt = runes(prompt)
-	e.puts(pasteOn)
+	if !e.pastes {
+		e.puts(pasteOn)
+		e.pastes = true
+	}
 	e.begin()
 	for {
 		if e.in.ended() {
@@ -159,6 +175,14 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 		default:
 			e.edit(k)
 		}
+	}
+}
+
+// pasteOff ends the mode in which the terminal marks what is pasted.
+func (e *Editor) pasteOff() {
+	if e.pastes {
+		e.puts(PasteOff)
+		e.pastes = false
 	}
 }
 

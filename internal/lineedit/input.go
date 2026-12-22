@@ -64,6 +64,13 @@ func (in *input) ended() bool {
 	return in.over()
 }
 
+// alone says a connection is read for no session.
+func (in *input) alone() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.connection && in.session == nil
+}
+
 func (in *input) over() bool { return in.session != nil && in.session.ctx.Err() != nil }
 
 func newInput(r io.Reader, connection bool) *input {

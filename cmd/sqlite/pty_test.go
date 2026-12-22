@@ -125,6 +125,27 @@ func (p *session) until(text string, each func()) {
 	}
 }
 
+// pasteOff fails the test unless the command, which ended, asked the terminal
+// to mark what is pasted once, and then to stop.
+func (p *session) pasteOff() {
+	p.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.mu.Lock()
+		out := p.out.String()
+		p.mu.Unlock()
+		on, off := strings.LastIndex(out, "\x1b[?2004h"), strings.LastIndex(out, "\x1b[?2004l")
+		if off > on && on >= 0 && strings.Count(out, "\x1b[?2004h") == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			p.t.Errorf("the terminal is left marking what is pasted: %q", out)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // closeWindow closes the terminal, as a person closes its window.
 func (p *session) closeWindow() {
 	close(p.closing)
@@ -197,6 +218,7 @@ func TestTerminal(t *testing.T) {
 		t.Errorf("the command: %v", err)
 	}
 	p.restored()
+	p.pasteOff()
 	b, err := os.ReadFile(hist)
 	if err != nil {
 		t.Fatal(err)
@@ -236,6 +258,7 @@ func TestTerminalSignal(t *testing.T) {
 			t.Errorf("the command ended with %v, want by %v", err, sig)
 		}
 		p.restored()
+		p.pasteOff()
 	}
 }
 
@@ -249,6 +272,7 @@ func TestTerminalQuit(t *testing.T) {
 	p.until("goroutine 1", func() { p.typed("\x1c") })
 	p.cmd.Wait()
 	p.restored()
+	p.pasteOff()
 }
 
 // What is pasted is what the database gets: tabs, control characters, long
@@ -304,12 +328,15 @@ func TestTerminalPasteAhead(t *testing.T) {
 	p.typed("SELECT 'one';\rWITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 8000000) SELECT count(*) FROM r;\r")
 	p.expect("FROM r;\r\n")
 	time.Sleep(100 * time.Millisecond)
-	p.typed("CREATE TABLE t AS SELECT '" + strings.Repeat("\tx", 5000) + "' AS a;\r")
+	// Characters that a terminal acts on are text too: it marks the paste.
+	p.typed("\x1b[200~CREATE TABLE t AS SELECT '" + strings.Repeat("\tx", 4998) + "\x13\x11\x15\x7f' AS a;\r\x1b[201~")
 	p.expect("8000000")
 	p.expect("sqlite> ")
 	p.expect("sqlite> ")
 	p.typed("SELECT 'n' || length(a) FROM t;\r")
 	p.expect("n10000 ")
+	p.typed("SELECT hex(substr(a, 9997)) FROM t;\r")
+	p.expect("1311157F")
 	p.typed("\x04")
 	if err := p.cmd.Wait(); err != nil {
 		t.Errorf("the command: %v", err)

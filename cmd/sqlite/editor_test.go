@@ -45,6 +45,7 @@ func testEditor(hist *history, typed ...string) (*editor, *bytes.Buffer, *[]stri
 	raw := mode("raw")
 	return &editor{
 		in:    &in,
+		out:   out,
 		lines: lineedit.New(&in, out, hist),
 		modes: modes{func() error { raw(); return nil }, mode("ahead"), mode("before")},
 	}, out, &set

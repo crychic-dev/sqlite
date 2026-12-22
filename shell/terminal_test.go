@@ -270,7 +270,7 @@ func TestTerminalContext(t *testing.T) {
 	f.stop()
 	f.ended()
 	f.rows(3)
-	if !strings.HasSuffix(f.output(), "\r\nNote: the open transaction was rolled back.\r\n") {
+	if !strings.HasSuffix(f.output(), "\r\nNote: the open transaction was rolled back.\r\n\x1b[?2004l") {
 		t.Errorf("output %q", tail(f.output()))
 	}
 }
@@ -376,6 +376,48 @@ func TestTerminalWrite(t *testing.T) {
 	f.expect("│ 123456 │\r\n")
 }
 
+// The other end is asked to mark what is pasted for the whole session, also
+// while a statement runs, and no longer after it, or after a line read
+// without a session.
+func TestTerminalPasteMode(t *testing.T) {
+	const on, off = "\x1b[?2004h", "\x1b[?2004l"
+	for end, typed := range map[string]string{
+		".quit": ".quit\r", "Ctrl-D": "\x04", "ctx": "", "ctx in a transaction": "BEGIN;\r",
+	} {
+		f, _ := startFar(t)
+		f.expect(on + "sqlite> ")
+		f.typed("SELECT 1;\rSELECT\r\x032;\r")
+		f.expect("│ 2 │")
+		f.expect("sqlite> ")
+		if out := f.output(); strings.Contains(out, off) || strings.Count(out, on) != 1 {
+			t.Errorf("the mode changed in the session: %q", out)
+		}
+		f.typed(typed)
+		if strings.HasPrefix(end, "ctx") {
+			if typed != "" {
+				f.expect("sqlite> ")
+			}
+			f.stop()
+		}
+		f.ended()
+		if out := f.output(); strings.Count(out, off) != 1 || strings.Contains(out[strings.Index(out, off):], on) {
+			t.Errorf("%s: the mode is left on: %q", end, tail(out))
+		}
+	}
+
+	near, conn := net.Pipe()
+	go io.WriteString(conn, "main\r")
+	read := make(chan string)
+	go func() { b, _ := io.ReadAll(conn); read <- string(b) }()
+	if _, err := NewTerminal(near).ReadLine("> "); err != nil {
+		t.Error(err)
+	}
+	near.Close()
+	if out := <-read; out != on+"> main\r\n"+off {
+		t.Errorf("a line without a session: %q", out)
+	}
+}
+
 // SetSize never waits, also while a write waits for the other end to read: a
 // program calls it where it reads what the other end says.
 func TestTerminalSetSizeBlocked(t *testing.T) {
@@ -425,7 +467,7 @@ func TestTerminalEmbedded(t *testing.T) {
 	conn.Close()
 	<-read
 	noListener(t)
-	if !strings.Contains(out.String(), "database: main\r\n") || !strings.Contains(out.String(), "\r\n\x1b[?2004l7\r\n") {
+	if !strings.Contains(out.String(), "database: main\r\n") || !strings.Contains(out.String(), "\r\n7\r\n") {
 		t.Errorf("output %q", out.String())
 	}
 }

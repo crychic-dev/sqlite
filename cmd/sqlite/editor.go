@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/liustack/sqlite/internal/lineedit"
 
@@ -23,6 +24,7 @@ import (
 // clears the line.
 type editor struct {
 	in    io.Reader
+	out   io.Writer
 	lines *lineedit.Editor
 	modes modes
 
@@ -43,7 +45,7 @@ type modes struct {
 
 // newEditor is the editor of the terminal of the files in and out.
 func newEditor(in, out *os.File, hist lineedit.History) *editor {
-	e := &editor{in: ttyInput{in}, lines: lineedit.New(in, out, hist), modes: terminalModes(int(in.Fd()))}
+	e := &editor{in: ttyInput{in}, out: out, lines: lineedit.New(in, out, hist), modes: terminalModes(int(in.Fd()))}
 	outFd := int(out.Fd())
 	e.lines.Size = func() int {
 		w, _, err := term.GetSize(outFd)
@@ -93,14 +95,24 @@ func (e *editor) ReadLine(prompt string) (string, error) {
 	return e.lines.ReadLine(prompt)
 }
 
-// restore puts the terminal in the mode it had before the first line. A
-// signal that ends the process calls it too.
+// restore puts the terminal in the mode it had before the first line, and
+// ends that it marks what is pasted. A signal that ends the process calls it
+// too: it waits no longer than a moment for a terminal that takes no output.
 func (e *editor) restore() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.changed {
 		e.modes.before()
 		e.reading, e.changed = false, false
+		written := make(chan struct{})
+		go func() {
+			io.WriteString(e.out, lineedit.PasteOff)
+			close(written)
+		}()
+		select {
+		case <-written:
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 }
 

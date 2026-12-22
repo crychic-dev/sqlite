@@ -46,7 +46,7 @@ const (
 	pasteStart = "\x1b[200~"
 	pasteEnd   = "\x1b[201~"
 	pasteOn    = "\x1b[?2004h"
-	pasteOff   = "\x1b[?2004l"
+	PasteOff   = "\x1b[?2004l"
 )
 
 const (

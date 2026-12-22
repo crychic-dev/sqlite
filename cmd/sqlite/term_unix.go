@@ -42,7 +42,7 @@ func terminalModes(fd int) modes {
 		},
 		ahead: func() {
 			t := *before
-			t.Iflag &^= unix.ICRNL | unix.INLCR | unix.IGNCR | unix.ISTRIP
+			t.Iflag &^= unix.ICRNL | unix.INLCR | unix.IGNCR | unix.ISTRIP | unix.IXON
 			t.Lflag &^= unix.ICANON | unix.ECHO | unix.ECHONL | unix.IEXTEN
 			t.Lflag |= unix.ISIG
 			t.Cc[unix.VMIN], t.Cc[unix.VTIME] = 1, 0
