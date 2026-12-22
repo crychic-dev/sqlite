@@ -201,3 +201,36 @@ func TestNUL(t *testing.T) {
 		t.Errorf("%d rows left, %v", n, err)
 	}
 }
+
+// failingReader gives its text and then an error, as a file on a disk that
+// fails does.
+type failingReader struct{ text string }
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if r.text == "" {
+		return 0, errors.New("the disk failed")
+	}
+	n := copy(p, r.text)
+	r.text = r.text[n:]
+	return n, nil
+}
+
+// The start of a statement does not run when the rest of it could not be
+// read.
+func TestReadError(t *testing.T) {
+	for _, in := range []string{"SELECT 1;\nDELETE FROM t\n", "SELECT 1;\nDELETE FROM t", "SELECT 1;\nDELETE FROM t; -- to"} {
+		for _, args := range [][]string{nil, {"-interactive"}} {
+			db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+			fill(t, db, 3)
+			var out, errOut bytes.Buffer
+			Run(context.Background(), db, args, &failingReader{in}, &out, &errOut)
+			if want := "Error: reading <stdin>: the disk failed\n"; errOut.String() != want {
+				t.Errorf("%q: stderr %q, want %q", in, errOut.String(), want)
+			}
+			var n int
+			if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 3 || !strings.Contains(out.String(), "1\n") {
+				t.Errorf("%q: %d rows left, %v, stdout %q", in, n, err, out.String())
+			}
+		}
+	}
+}

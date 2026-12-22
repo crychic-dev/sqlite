@@ -382,6 +382,11 @@ var (
 // line that starts with a dot is a command, and SQL runs once what was read
 // ends a statement. name is the input for errors. It gives the number of
 // errors, and stop when .quit or .exit ended it.
+//
+// What it read of a statement that the input does not end runs at the end of
+// the input, as in the sqlite3 shell, but not after an error of the input:
+// it may be the start of another statement, such as a DELETE with its WHERE
+// on the line that could not be read.
 func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int, stop bool) {
 	var buf strings.Builder
 	start, lineno := 0, 0
@@ -420,11 +425,11 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 			s.flush()
 			text, err = in.ReadString('\n')
 		}
+		if err != nil && err != io.EOF {
+			s.errorf("Error: reading %s: %v", name, err)
+			return errs + 1, false
+		}
 		if err != nil && text == "" {
-			if err != io.EOF {
-				s.errorf("Error: reading %s: %v", name, err)
-				errs++
-			}
 			if prompt {
 				s.w.WriteString("\n")
 			}
