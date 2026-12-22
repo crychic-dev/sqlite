@@ -202,6 +202,32 @@ func TestNUL(t *testing.T) {
 	}
 }
 
+// SQL and commands given as arguments are refused with a NUL too, and end the
+// session as an argument with an error does.
+func TestNULArgument(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		err  string
+	}{
+		{[]string{"DELETE FROM t\x00 WHERE a = 1;"}, "2nd"},
+		{[]string{"SELECT 1", "DELETE FROM t \x00"}, "3rd"},
+		{[]string{"-cmd", "DELETE FROM t\x00 WHERE a = 1", "-bail"}, "3rd"},
+		{[]string{"-cmd", ".print shown\x00", "-bail"}, "3rd"},
+	} {
+		db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+		fill(t, db, 3)
+		out, errOut, err := runShell(t, db, c.args, "")
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 3 {
+			t.Errorf("args %q: %d rows left, %v", c.args, n, err)
+		}
+		want := "Error in " + c.err + " command line argument: not run: it has a NUL character, which SQL cannot hold\n"
+		if errOut != want || exitText(err) != "exit 1" || strings.Contains(out, "shown") {
+			t.Errorf("args %q: Run %v, stdout %q, stderr %q, want %q", c.args, err, out, errOut, want)
+		}
+	}
+}
+
 // At the end of an interactive session, Ctrl-D, a statement with no end does
 // not run. sqlite3 runs it. From a file it runs, as in sqlite3.
 func TestHalfStatement(t *testing.T) {

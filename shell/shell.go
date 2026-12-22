@@ -569,6 +569,10 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 // processLine runs one command line argument: a dot command or SQL. arg is
 // its place on the command line, for errors, or 0.
 func (s *session) processLine(text, name string, arg int) (errs int, stop bool) {
+	if strings.IndexByte(text, 0) >= 0 {
+		s.errorf("Error in %s command line argument: not run: it has a NUL character, which SQL cannot hold", ordinal(arg))
+		return 1, false
+	}
 	if strings.HasPrefix(text, ".") {
 		s.echoLine(text)
 		quit, failed := s.dot(text)
