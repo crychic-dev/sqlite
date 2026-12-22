@@ -8,6 +8,7 @@ read_when:
   - Asked for a sqlite3 command line on a machine with no sqlite3 and no C compiler
   - The sqlite3 shell got "database is locked" beside the server, or a view or index of the schema uses a Go function sqlite3 does not have
   - Giving a program a subcommand that opens a SQL shell on its own database (shell.Run)
+  - Opening the database of a server from another machine, such as over SSH (shell.WithoutFiles)
   - Changing shell/ or cmd/sqlite
 ---
 
@@ -127,3 +128,29 @@ if errors.As(err, &exit) {
 - `Run` returns `*shell.ExitError` for an exit status other than 0: 1 after an error when not on a terminal, or when what it wrote could not all be written, or the code of `.exit`.
 
 The shell runs any SQL it is given, as the program's own code would. Only give it to people who may change the database.
+
+## Open it from another machine
+
+A session runs over any reader and writer, so your program can offer it over a connection of its own, such as SSH with `golang.org/x/crypto/ssh`. The driver opens no port: who may log in, and how, is your program's. With `ch`, the `ssh.Channel` of a person who logged in with a key you trust:
+
+```go
+// lines is the terminal of the person as a shell.LineReader.
+type lines struct{ *term.Terminal } // golang.org/x/term
+
+func (l lines) Read([]byte) (int, error) { return 0, errors.New("read a line") }
+
+func (l lines) ReadLine(prompt string) (string, error) {
+	l.SetPrompt(prompt)
+	return l.Terminal.ReadLine()
+}
+
+func session(ctx context.Context, ch ssh.Channel, db *sql.DB) error {
+	defer ch.Close()
+	t := lines{term.NewTerminal(ch, "")}
+	return shell.Run(shell.WithoutFiles(ctx), db, []string{"-interactive"}, t, t, t)
+}
+```
+
+- **`shell.WithoutFiles(ctx)` keeps the session off the files of the server.** Without it, whoever has the shell reads and writes any file the process can. With it, `.read`, `.output` and `.once` with a file, `ATTACH`, `VACUUM` and `VACUUM INTO` fail. The functions and modules your program added still do what they do: with the module of `ext/csv`, SQL can read a file it names.
+- **It does not narrow the SQL.** The session reads and changes the whole database. For SQL that may only read, or only some tables, see [Run SQL from an LLM or a user safely in SQLite](untrusted-sql.md).
+- **End a session whose person is gone.** A `BEGIN` left open keeps every other write waiting, your program's too, until the session ends. Close the connection when it stops answering (SSH has keepalive requests for this) and after a longest time, and cancel `ctx` then: the open transaction is rolled back.

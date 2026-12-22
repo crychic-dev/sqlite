@@ -71,6 +71,23 @@ func WithInterrupt(ctx context.Context, c <-chan struct{}) context.Context {
 	return context.WithValue(ctx, interruptKey{}, c)
 }
 
+type noFilesKey struct{}
+
+// WithoutFiles is ctx for a session that opens no file but the database,
+// for a program that gives its shell to people who are not on its machine,
+// such as over SSH: they could otherwise read and write the files the
+// process can. .read fails, and so do .output and .once with the name of a
+// file, ATTACH, VACUUM and VACUUM INTO (SQLite attaches a database to run
+// them). What the program attached before stays.
+//
+// The functions and modules the program registered on db do what they do: a
+// session on a database with the module of ext/csv reads the files its SQL
+// names. And the SQL still reads and changes the whole database, so the
+// program decides who gets a session.
+func WithoutFiles(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noFilesKey{}, true)
+}
+
 // Run runs a session of the shell on db: it reads input from stdin, writes
 // results to stdout and errors to stderr. args are what follows the file
 // name on the command line of the sqlite3 shell: options, then SQL or dot
@@ -84,6 +101,7 @@ func WithInterrupt(ctx context.Context, c <-chan struct{}) context.Context {
 func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	s := &session{ctx: ctx, stdin: stdin, stdout: stdout, stderr: stderr, db: db}
 	s.interrupt, _ = ctx.Value(interruptKey{}).(<-chan struct{})
+	s.noFiles, _ = ctx.Value(noFilesKey{}).(bool)
 	s.ttyOut = isTerminal(stdout)
 	opts, err := s.parseArgs(args)
 	if err != nil {
@@ -126,6 +144,12 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return &ExitError{1}
 	}
+	if s.noFiles {
+		if err := conn.Raw(func(dc any) error { return extapi.NoAttach(dc) }); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return &ExitError{1}
+		}
+	}
 	s.conn = conn
 	s.setOut(stdout)
 	err = s.start(opts)
@@ -167,6 +191,7 @@ type session struct {
 	stdin          io.Reader
 	stdout, stderr io.Writer
 	interrupt      <-chan struct{}
+	noFiles        bool // WithoutFiles
 
 	out     output
 	w       *bufio.Writer

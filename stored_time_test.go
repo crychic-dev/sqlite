@@ -56,3 +56,30 @@ func TestStoredTime(t *testing.T) {
 		t.Fatal("StoredTime of something that is not a connection of the driver")
 	}
 }
+
+// A connection told to (extapi.NoAttach) attaches no more, and keeps what
+// was attached before.
+func TestNoAttach(t *testing.T) {
+	ctx := context.Background()
+	db := mOpen(t, "file:"+mPath(t))
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, `ATTACH ':memory:' AS before; CREATE TABLE before.t(a)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Raw(func(dc any) error { return extapi.NoAttach(dc) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, `ATTACH ':memory:' AS after`); err == nil {
+		t.Error("ATTACH after NoAttach gave no error")
+	}
+	if _, err := c.ExecContext(ctx, `INSERT INTO before.t VALUES (1)`); err != nil {
+		t.Errorf("a write to a database attached before: %v", err)
+	}
+	if err := extapi.NoAttach(42); err == nil {
+		t.Error("NoAttach of something that is not a connection of the driver")
+	}
+}

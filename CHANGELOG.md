@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **Give people a SQL shell on the database of your server from another machine, without giving them the server's files: `shell.WithoutFiles(ctx)`.** A session of `shell.Run` with it opens no file but the database: `.read`, `.output` and `.once` with a file, `ATTACH`, `VACUUM` and `VACUUM INTO` fail. See [docs/guides/shell.md](docs/guides/shell.md#open-it-from-another-machine), which shows a session over SSH.
+
 ## v0.12.1 (2026-12-22)
 
 - **The `sqlite` command of v0.12.0 is on GitHub Releases, built for linux, macOS and Windows on amd64 and arm64, with the macOS builds signed and notarized.** The build of v0.12.0 stopped before it was published. Nothing else changed.

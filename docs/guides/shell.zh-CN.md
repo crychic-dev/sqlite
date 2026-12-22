@@ -8,8 +8,9 @@ read_when:
   - 有人要一个 sqlite3 命令行，而机器上没有 sqlite3，也没有 C 编译器
   - sqlite3 命令行在服务旁边报 database is locked，或者表结构里的视图、索引用了 sqlite3 没有的 Go 函数
   - 想给程序加一个子命令，在它自己的数据库上打开 SQL 命令行（shell.Run）
+  - 想从另一台机器打开服务器上的数据库，比如走 SSH（shell.WithoutFiles）
   - 改 shell/ 或 cmd/sqlite
-translatedFrom: cb6e8c086aa5
+translatedFrom: 450f2891d3a0
 ---
 
 # 在你的 Go 服务运行时，从命令行打开 SQLite 数据库 {#open-a-sqlite-database-from-the-command-line-while-your-go-server-runs}
@@ -128,3 +129,29 @@ if errors.As(err, &exit) {
 - 退出码不是 0 时，`Run` 返回 `*shell.ExitError`：不在终端里时出错后是 1，写出的内容没能全部写进去时也是 1，或者是 `.exit` 给的码。
 
 这个命令行会执行给它的任何 SQL，和程序自己的代码一样。只给可以改这个数据库的人用。
+
+## 从另一台机器打开 {#open-it-from-another-machine}
+
+会话可以跑在任何 reader 和 writer 上，所以你的程序可以通过自己的连接把它开放出去，比如用 `golang.org/x/crypto/ssh` 走 SSH。驱动不开任何端口：谁能登录、怎么登录，由你的程序决定。下面的 `ch` 是 `ssh.Channel`，对方已经用你信任的密钥登录：
+
+```go
+// lines is the terminal of the person as a shell.LineReader.
+type lines struct{ *term.Terminal } // golang.org/x/term
+
+func (l lines) Read([]byte) (int, error) { return 0, errors.New("read a line") }
+
+func (l lines) ReadLine(prompt string) (string, error) {
+	l.SetPrompt(prompt)
+	return l.Terminal.ReadLine()
+}
+
+func session(ctx context.Context, ch ssh.Channel, db *sql.DB) error {
+	defer ch.Close()
+	t := lines{term.NewTerminal(ch, "")}
+	return shell.Run(shell.WithoutFiles(ctx), db, []string{"-interactive"}, t, t, t)
+}
+```
+
+- **`shell.WithoutFiles(ctx)` 让会话碰不到服务器上的文件。** 不加它，拿到命令行的人能读写这个进程能读写的任何文件。加上以后，`.read`、带文件名的 `.output` 和 `.once`、`ATTACH`、`VACUUM` 和 `VACUUM INTO` 都会失败。你的程序自己加的函数和模块照常工作：加了 `ext/csv` 的模块，SQL 就能读它指定的文件。
+- **它不限制 SQL。** 会话能读、能改整个数据库。只许读，或者只许碰某些表，见[在 SQLite 里安全运行 LLM 或用户写的 SQL](untrusted-sql.zh-CN.md)。
+- **人走了，就结束会话。** 没结束的 `BEGIN` 会让其他所有写入一直等着，包括你程序自己的，直到会话结束。对方不再应答时关掉连接（SSH 有 keepalive 请求可以用来判断），再设一个最长时间，同时取消 `ctx`：没提交的事务会回滚。

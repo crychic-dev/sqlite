@@ -366,6 +366,9 @@ func (s *session) dotPrint(args []string) (bool, error) {
 	return false, nil
 }
 
+// errNoFiles ends the error of a command that WithoutFiles turns off.
+var errNoFiles = errors.New("is off: this shell opens no file but its database")
+
 // openOut sends results to the file name from now on.
 func (s *session) openOut(name string, once bool) error {
 	if strings.HasPrefix(name, "|") {
@@ -374,10 +377,16 @@ func (s *session) openOut(name string, once bool) error {
 	if strings.HasPrefix(name, "-") {
 		return fmt.Errorf("the option %s is not supported here: use the sqlite3 shell for it", name)
 	}
-	s.closeOut()
 	if name == "off" {
 		name = os.DevNull
+	} else if s.noFiles {
+		cmd := ".output"
+		if once {
+			cmd = ".once"
+		}
+		return fmt.Errorf("%s to a file %w", cmd, errNoFiles)
 	}
+	s.closeOut()
 	f, err := os.Create(name)
 	if err != nil {
 		return fmt.Errorf("cannot open \"%s\": %v", name, err)
@@ -424,6 +433,9 @@ func (s *session) dotRead(args []string) (bool, error) {
 	}
 	if strings.HasPrefix(args[1], "|") {
 		return false, errors.New("reading the output of a command is not supported here: use the sqlite3 shell for it")
+	}
+	if s.noFiles {
+		return false, fmt.Errorf(".read %w", errNoFiles)
 	}
 	f, err := os.Open(args[1])
 	if err != nil {
