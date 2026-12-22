@@ -8,9 +8,9 @@ read_when:
   - 有人要一个 sqlite3 命令行，而机器上没有 sqlite3，也没有 C 编译器
   - sqlite3 命令行在服务旁边报 database is locked，或者表结构里的视图、索引用了 sqlite3 没有的 Go 函数
   - 想给程序加一个子命令，在它自己的数据库上打开 SQL 命令行（shell.Run）
-  - 想从另一台机器打开服务器上的数据库，比如走 SSH（shell.WithoutFiles）
+  - 想从另一台机器打开服务器上的数据库，走你程序自己的连接（shell.NewTerminal、shell.WithoutFiles）
   - 改 shell/ 或 cmd/sqlite
-translatedFrom: 450f2891d3a0
+translatedFrom: b4dcfd066b8d
 ---
 
 # 在你的 Go 服务运行时，从命令行打开 SQLite 数据库 {#open-a-sqlite-database-from-the-command-line-while-your-go-server-runs}
@@ -125,33 +125,26 @@ if errors.As(err, &exit) {
 `args` 是 `sqlite3` 命令行里文件名后面的那些参数：先是选项，然后是要执行的 SQL 或点命令，有了它们就不读 `stdin`。会话整个过程中占着 `db` 的一个连接，所以事务、临时表和 `PRAGMA` 从一行到下一行一直有效。会话结束时关掉这个连接，不还给连接池。
 
 - `shell.WithInterrupt(ctx, c)`：每往 `c` 发一个值，就停下正在执行的语句和它所在的 `.read`，和 Ctrl-C 一样。可以用 `signal.Notify` 往里送。
-- 如果 `stdin` 是一个 `shell.LineReader`（`ReadLine(prompt string) (string, error)`），提示符交给它，行编辑也由它来做。命令行版用 `golang.org/x/term` 做了一个。包本身不认终端，所以会话可以跑在任何 reader 和 writer 上。
+- 如果 `stdin` 是一个 `shell.LineReader`（`ReadLine(prompt string) (string, error)`），提示符交给它，行编辑也由它来做。`shell.NewTerminal` 就是一个，用于连接另一头的终端（见下文）。
 - 退出码不是 0 时，`Run` 返回 `*shell.ExitError`：不在终端里时出错后是 1，写出的内容没能全部写进去时也是 1，或者是 `.exit` 给的码。
 
 这个命令行会执行给它的任何 SQL，和程序自己的代码一样。只给可以改这个数据库的人用。
 
 ## 从另一台机器打开 {#open-it-from-another-machine}
 
-会话可以跑在任何 reader 和 writer 上，所以你的程序可以通过自己的连接把它开放出去，比如用 `golang.org/x/crypto/ssh` 走 SSH。驱动不开任何端口：谁能登录、怎么登录，由你的程序决定。下面的 `ch` 是 `ssh.Channel`，对方已经用你信任的密钥登录：
+只要是能双向传字节的连接，你的程序都可以在上面开放这个命令行：当作字节流用的 WebSocket、SSH 通道、TCP 或 Unix socket。用什么协议、谁能登录、怎么登录，都由你的程序决定。驱动不开任何端口，也不检查来的是谁。你的程序放人进来之后，调用这个函数：
 
 ```go
-// lines is the terminal of the person as a shell.LineReader.
-type lines struct{ *term.Terminal } // golang.org/x/term
-
-func (l lines) Read([]byte) (int, error) { return 0, errors.New("read a line") }
-
-func (l lines) ReadLine(prompt string) (string, error) {
-	l.SetPrompt(prompt)
-	return l.Terminal.ReadLine()
-}
-
-func session(ctx context.Context, ch ssh.Channel, db *sql.DB) error {
-	defer ch.Close()
-	t := lines{term.NewTerminal(ch, "")}
-	return shell.Run(shell.WithoutFiles(ctx), db, []string{"-interactive"}, t, t, t)
+// session gives the person at the other end of conn a SQL shell on db.
+func session(ctx context.Context, conn io.ReadWriteCloser, db *sql.DB) error {
+	defer conn.Close()
+	t := shell.NewTerminal(conn)
+	return shell.Run(shell.WithoutFiles(ctx), db, nil, t, t, t)
 }
 ```
 
+`shell.NewTerminal(conn)` 给对方提示符、行编辑、历史记录和 Ctrl-C。另一头要是一个终端，每按一个键就发过来：你的服务端接受了 `ssh` 的终端请求之后，它就是这样，网页里的终端也是。协议告诉你窗口大小时，用 `SetSize` 传进来，在那之前宽度按 80 算。
+
 - **`shell.WithoutFiles(ctx)` 让会话碰不到服务器上的文件。** 不加它，拿到命令行的人能读写这个进程能读写的任何文件。加上以后，`.read`、带文件名的 `.output` 和 `.once`、`ATTACH`、`VACUUM` 和 `VACUUM INTO` 都会失败。你的程序自己加的函数和模块照常工作：加了 `ext/csv` 的模块，SQL 就能读它指定的文件。
 - **它不限制 SQL。** 会话能读、能改整个数据库。只许读，或者只许碰某些表，见[在 SQLite 里安全运行 LLM 或用户写的 SQL](untrusted-sql.zh-CN.md)。
-- **人走了，就结束会话。** 没结束的 `BEGIN` 会让其他所有写入一直等着，包括你程序自己的，直到会话结束。对方不再应答时关掉连接（SSH 有 keepalive 请求可以用来判断），再设一个最长时间，同时取消 `ctx`：没提交的事务会回滚。
+- **人走了，就结束会话。** 没结束的 `BEGIN` 会让其他所有写入一直等着，包括你程序自己的，直到会话结束。读连接出错，或者 `ctx` 结束，会话马上就结束，没提交的事务会回滚。对方的电脑睡眠或断网时，连接可能并不会关，所以要由你的程序检查对方还在不在应答（WebSocket 的 ping、SSH 的 keepalive 请求），不应答就关掉连接，再给每个会话设一个最长时间。
