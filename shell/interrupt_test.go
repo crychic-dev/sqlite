@@ -35,16 +35,11 @@ func started() (sqlite.Option, <-chan struct{}) {
 // endless never ends until it is interrupted, once it called started().
 const endless = "WITH RECURSIVE r(i) AS (SELECT started() UNION ALL SELECT i+1 FROM r) SELECT count(*) FROM r;\n"
 
-// interruptOnce sends one interrupt on c once begun is closed, and gives
-// it again so that it returns only once the session took the first.
+// interruptOnce sends one interrupt on c once begun is closed.
 func interruptOnce(c chan<- struct{}, begun <-chan struct{}) {
 	go func() {
 		<-begun
 		c <- struct{}{}
-		select {
-		case c <- struct{}{}:
-		case <-time.After(time.Second):
-		}
 	}()
 }
 
