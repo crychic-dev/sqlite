@@ -24,18 +24,18 @@ import (
 // editing and a history of the lines typed since it was made. What is pasted
 // reaches SQLite as it is, also tabs, control characters and long lines,
 // except that each end of a line is a \n and that a statement with a NUL
-// character is refused. In a terminal without
-// bracketed paste, a control character that is an editing key, such as
-// Ctrl-U, acts as that key.
+// character is refused. In a terminal without bracketed paste, a control
+// character that is an editing key, such as Ctrl-U, acts as that key.
 //
 // In a session Ctrl-C clears the line, or interrupts the statement that
 // runs as [WithInterrupt] does and drops what was typed ahead. Ctrl-D on an
 // empty line ends the session. So do the end of the connection, which is a
 // read that fails or gives io.EOF, and the end of the context of [Run], at
 // once: the statement that runs is interrupted, what was typed and has not
-// run does not, and a transaction left open is rolled back. A write that
-// waits because the other end does not read holds that up until the program
-// closes the connection, so do that too when the context is done.
+// run does not, and a transaction left open is rolled back. A statement that
+// was not ended does not run, also after Ctrl-D. A write that waits because
+// the other end does not read holds that up until the program closes the
+// connection, so do that too when the context is done.
 type Terminal struct {
 	lines *lineedit.Editor
 	rest  []byte // of the line that Read gives
@@ -52,9 +52,10 @@ type Terminal struct {
 //
 // It reads up to 4 MiB ahead of the session. With more than that typed ahead,
 // a Ctrl-C and the end of the connection are seen only as the session takes
-// the lines before them: until then statements run, as many as there is text
-// past the 4 MiB, which after the end of the connection is what the
-// connection itself still holds in its buffers.
+// the lines before them: the statement under way runs to its end, and of the
+// lines after it about as many run as there is text past the 4 MiB. After
+// the end of the connection that is what the connection itself still holds
+// in its buffers.
 func NewTerminal(rw io.ReadWriter) *Terminal {
 	return &Terminal{lines: lineedit.NewConn(rw, &history{})}
 }
