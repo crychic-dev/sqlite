@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.13.0 (2026-12-22)
 
 - **Open the database of your server from another machine, over the connection and the login your program already has: `shell.NewTerminal(conn)` and `shell.WithoutFiles(ctx)`.** `NewTerminal` turns any connection that carries bytes both ways (a WebSocket as a stream, an SSH channel, a socket) into a terminal for `shell.Run`, with the prompt, line editing, a history and Ctrl-C. A connection that ends stops its statement and rolls back its open transaction. A session with `WithoutFiles` opens no file but the database: `.read`, `.output` and `.once` with a file, `ATTACH`, `VACUUM` and `VACUUM INTO` fail. See [docs/guides/shell.md](docs/guides/shell.md#open-it-from-another-machine).
 - **SQL pasted into the `sqlite` command arrives whole.** In v0.12 a session on a terminal dropped tabs and everything after the first 4096 characters of a line without a word, so a long `INSERT` could store less than was pasted. If you pasted long lines or text with tabs into it, check what was stored. Scripts and piped input were not affected.
