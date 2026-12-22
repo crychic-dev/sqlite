@@ -38,6 +38,7 @@ type input struct {
 
 	// For a connection.
 	listening bool // the goroutine runs
+	full      bool // it ended with maxHeld bytes held
 	// buf[:seen] was looked at for a Ctrl-C, and seenPaste says it ends
 	// inside a paste.
 	seen      int
@@ -97,6 +98,9 @@ func (in *input) next() (text []rune, k key, have int) {
 func (in *input) take(n int) {
 	in.buf = in.buf[n:]
 	in.seen = max(0, in.seen-n)
+	if in.full {
+		in.listen()
+	}
 }
 
 // inputError is err as the error of a line. io.EOF is only for Ctrl-D: when
@@ -142,26 +146,25 @@ func (in *input) wait(have int) error {
 
 // listen starts the goroutine that reads the connection, unless it runs or
 // has nothing to do. The goroutine ends as the connection does, or with
-// maxHeld bytes held, until a line needs more.
+// maxHeld bytes held, until a line takes some of them.
 func (in *input) listen() {
 	if in.listening || in.err != nil || len(in.buf) >= maxHeld {
 		return
 	}
-	in.listening = true
+	in.listening, in.full = true, false
+	room := maxHeld - len(in.buf)
 	go func() {
 		b := make([]byte, 16<<10)
-		for {
-			n, err := in.r.Read(b)
-			if !in.read(b[:n], err) {
-				return
-			}
+		for room > 0 {
+			n, err := in.r.Read(b[:min(len(b), room)])
+			room = in.read(b[:n], err)
 		}
 	}()
 }
 
-// read takes in what a Read of the connection gave, and says whether to
-// read on.
-func (in *input) read(b []byte, err error) bool {
+// read takes in what a Read of the connection gave, and gives how much more
+// to read: 0 to end.
+func (in *input) read(b []byte, err error) int {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	in.buf = append(in.buf, b...)
@@ -175,8 +178,13 @@ func (in *input) read(b []byte, err error) bool {
 		}
 	}
 	in.grew.Broadcast()
-	in.listening = err == nil && len(in.buf) < maxHeld
-	return in.listening
+	room := maxHeld - len(in.buf)
+	in.full = room == 0
+	if err != nil {
+		room = 0
+	}
+	in.listening = room > 0
+	return room
 }
 
 // look finds a Ctrl-C in the bytes that just came. While a statement runs

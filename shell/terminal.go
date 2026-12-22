@@ -47,8 +47,12 @@ type Terminal struct {
 // Once a session or ReadLine began, a goroutine reads rw, so that Ctrl-C and
 // the end of the connection are seen while a statement runs. It ends when a
 // read of rw fails, so the program closes the connection once it is done.
-// It reads up to 4 MiB ahead of the session, and what comes after that,
-// also a Ctrl-C, only when the session has read some of it.
+//
+// It reads up to 4 MiB ahead of the session. With more than that typed ahead,
+// a Ctrl-C and the end of the connection are seen only as the session takes
+// the lines before them: until then statements run, as many as there is text
+// past the 4 MiB, which after the end of the connection is what the
+// connection itself still holds in its buffers.
 func NewTerminal(rw io.ReadWriter) *Terminal {
 	return &Terminal{lines: lineedit.NewConn(rw, &history{})}
 }

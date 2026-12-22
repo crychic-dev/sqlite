@@ -296,6 +296,53 @@ func TestTerminalAheadBound(t *testing.T) {
 	f.ended()
 }
 
+// With more typed ahead than the Terminal holds, the end of the connection and
+// a Ctrl-C are seen as the lines before them run, not once all of them did.
+func TestTerminalPastBound(t *testing.T) {
+	for _, end := range []string{"close", "\x03"} {
+		f, _ := startFar(t)
+		f.expect("sqlite> ")
+		f.typed("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 5000000) SELECT count(*) FROM r;\r")
+		f.expect("count(*) FROM r;")
+		const lines = 5000
+		line := "INSERT INTO t VALUES ('" + strings.Repeat("x", 970) + "');\r"
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			for range lines {
+				if _, err := io.WriteString(f.conn, line); err != nil {
+					return
+				}
+			}
+			io.WriteString(f.conn, end)
+		}()
+		if end == "close" {
+			// The Terminal is full, and the statement still runs.
+			time.Sleep(200 * time.Millisecond)
+			f.conn.Close()
+		} else {
+			<-sent
+			f.typed("SELECT 'next';\r\x04")
+		}
+		f.ended()
+		<-sent
+		var n int
+		if err := f.db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		n -= 3 // those of fill
+		// What was past the bound as Ctrl-C came is 5000 lines less 4 MiB.
+		most := 50
+		if end != "close" {
+			most = lines - 3500
+		}
+		if n > most {
+			t.Errorf("%q: %d lines of %d ran, want at most %d", end, n, lines, most)
+		}
+		t.Logf("%q: %d lines ran", end, n)
+	}
+}
+
 // With -batch the lines come through Read, with no prompt.
 func TestTerminalBatch(t *testing.T) {
 	f, begun := startFar(t, "-batch", "-csv")
