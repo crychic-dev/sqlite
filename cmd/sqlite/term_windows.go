@@ -32,6 +32,9 @@ func terminalModes(fd int) modes {
 	}
 }
 
+// hungUp says the console is gone: a console that closes ends the process.
+func hungUp(int) bool { return false }
+
 // endSignals are the signals that end the process, which must take the
 // console out of raw mode first: Go gives SIGTERM as the console closes.
 func endSignals() []os.Signal { return []os.Signal{syscall.SIGTERM} }

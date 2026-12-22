@@ -59,6 +59,9 @@ if the file does not previously exist. Defaults to :memory:.
 func main() {
 	tty := term.IsTerminal(int(os.Stdin.Fd()))
 	var in io.Reader = os.Stdin
+	if tty {
+		in = ttyInput{os.Stdin}
+	}
 	done := func() {}
 	if tty && term.IsTerminal(int(os.Stdout.Fd())) {
 		// A line editor, with the history sqlite3 keeps.

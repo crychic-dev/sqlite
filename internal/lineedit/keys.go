@@ -46,7 +46,7 @@ const (
 	pasteStart = "\x1b[200~"
 	pasteEnd   = "\x1b[201~"
 	pasteOn    = "\x1b[?2004h"
-	pasteOff   = "\x1b[?2004l"
+	PasteOff   = "\x1b[?2004l"
 )
 
 const (
@@ -148,6 +148,11 @@ func decodeOne(b []byte, paste bool) (rune, key, int) {
 	return r, keyText, n
 }
 
+// maxSequence is the longest sequence that is a key, well past those that
+// terminals send. A longer one is text, so that the editor does not wait for
+// the end of what has none.
+const maxSequence = 32
+
 // decodeEscape reads the escape at the start of b, outside a paste. Colors
 // (ESC [ ... m) are no key: they come with text that is pasted into a
 // terminal that does not mark a paste.
@@ -167,6 +172,9 @@ func decodeEscape(b []byte) (key, int) {
 			n++ // F1 to F5 of the Linux console: ESC [ [ A
 		}
 		n++
+	}
+	if n > maxSequence {
+		return keyText, 1
 	}
 	if n > len(b) {
 		return keyNone, 0

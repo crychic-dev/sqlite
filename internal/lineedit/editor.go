@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // A History is the lines typed before. At(0) is the last one added. Its
@@ -42,10 +43,13 @@ type Editor struct {
 	out  io.Writer
 	hist History
 
-	// mu guards what follows, the line on the screen: Write and SetSize
-	// may come from another goroutine while a line is read.
+	size atomic.Int64 // the width of SetSize
+
+	// mu guards what follows, the line on the screen: Write may come from
+	// another goroutine while a line is read. A write that waits for the
+	// other end to read holds it.
 	mu     sync.Mutex
-	width  int
+	width  int // of the rows on the screen
 	prompt []rune
 	line   []rune
 	pos    int // the cursor, in line
@@ -54,6 +58,7 @@ type Editor struct {
 	off    int
 	wrap   bool
 	shown  bool // the prompt and the line are on the screen
+	pastes bool // the terminal marks what is pasted
 	screen []byte
 	// entry is the line of the history shown, -1 for none, and typed the
 	// line that was there before it.
@@ -64,24 +69,37 @@ type Editor struct {
 // New is the editor of a local terminal. It reads in only while a line is
 // read.
 func New(in io.Reader, out io.Writer, hist History) *Editor {
-	return &Editor{in: newInput(in, false), out: out, hist: hist, width: 80}
+	return newEditor(newInput(in, false), out, hist)
 }
 
 // NewConn is the editor of the terminal at the other end of rw. From the
 // first line or Attach on it reads rw in a goroutine, which ends once a
 // read of rw fails.
 func NewConn(rw io.ReadWriter, hist History) *Editor {
-	return &Editor{in: newInput(rw, true), out: rw, hist: hist, width: 80}
+	return newEditor(newInput(rw, true), rw, hist)
+}
+
+func newEditor(in *input, out io.Writer, hist History) *Editor {
+	e := &Editor{in: in, out: out, hist: hist, width: 80}
+	e.size.Store(80)
+	return e
 }
 
 // Attach makes the editor of a connection serve a session until detach: a
 // Ctrl-C that comes while a statement runs calls interrupt, the end of the
-// connection calls hangup before ReadLine tells it, and ReadLine ends once
-// ctx is done. A statement runs from Attach to the first ReadLine, and from
+// connection calls hangup, which must end ctx, and once ctx is done ReadLine
+// gives no line and nothing is written until detach. A statement runs from Attach to the first ReadLine, and from
 // each Running to the ReadLine after it. The two functions must not block,
 // nor use the editor.
 func (e *Editor) Attach(ctx context.Context, interrupt, hangup func()) (detach func()) {
-	return e.in.attach(ctx, interrupt, hangup)
+	detached := e.in.attach(ctx, interrupt, hangup)
+	return func() {
+		detached()
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.pasteOff()
+		e.flush()
+	}
 }
 
 // Running says the line that was read runs from now on.
@@ -94,24 +112,37 @@ func (e *Editor) Drop() { e.in.drop() }
 // ReadLine reads a line after prompt, without its end. The line has every
 // byte that was typed or pasted, except those of the keys that edit it. CR,
 // LF and CR LF each end a line. Ctrl-C clears the line and asks again, and
-// Ctrl-D on an empty line is io.EOF.
+// Ctrl-D on an empty line is io.EOF, which nothing else is: the end of the
+// terminal is io.ErrUnexpectedEOF.
 //
 // The terminal is asked to mark what is pasted (bracketed paste), so that
 // the control characters in it are text and not keys. In a terminal that
-// does not mark it, those that are keys act as keys.
+// does not mark it, those that are keys act as keys. It does so from the
+// first line on, also while a statement runs: to the end of the session of
+// Attach, or of the line without one. On a local terminal the caller writes
+// PasteOff at the end.
 func (e *Editor) ReadLine(prompt string) (string, error) {
 	e.in.run(false)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	defer func() {
-		e.puts(pasteOff)
-		e.flush()
 		e.shown = false
+		if e.in.alone() {
+			e.pasteOff()
+		}
+		e.flush()
 	}()
 	e.prompt = runes(prompt)
-	e.puts(pasteOn)
+	if !e.pastes {
+		e.puts(pasteOn)
+		e.pastes = true
+	}
 	e.begin()
 	for {
+		if e.in.ended() {
+			return "", ErrEnded
+		}
+		e.fit()
 		text, k, have := e.in.next()
 		switch k {
 		case keyNone:
@@ -147,13 +178,22 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 	}
 }
 
+// pasteOff ends the mode in which the terminal marks what is pasted.
+func (e *Editor) pasteOff() {
+	if e.pastes {
+		e.puts(PasteOff)
+		e.pastes = false
+	}
+}
+
 // begin shows the prompt with an empty line.
 func (e *Editor) begin() {
 	if e.Size != nil {
 		if w := e.Size(); w > 0 {
-			e.width = w
+			e.size.Store(int64(w))
 		}
 	}
+	e.width = int(e.size.Load())
 	e.line, e.pos, e.entry, e.typed = nil, 0, -1, nil
 	e.off, e.wrap, e.shown = 0, false, true
 	e.paint()
@@ -283,10 +323,12 @@ func (e *Editor) set(line []rune, pos int) {
 }
 
 // Write writes p to the terminal, with each \n as \r\n. While a line is
-// read it goes above the prompt.
+// read it goes above the prompt. It is ErrEnded, and writes nothing, once
+// the session or the connection ended.
 func (e *Editor) Write(p []byte) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.fit()
 	if e.shown {
 		e.moveTo(0)
 		e.puts("\x1b[J")
@@ -306,11 +348,18 @@ func (e *Editor) Write(p []byte) (int, error) {
 }
 
 // SetSize sets the width of the terminal. A width of 0 or less is not
-// known, and changes nothing.
+// known, and changes nothing. It never waits: ReadLine or Write, whichever
+// is next, shows the line at the new width.
 func (e *Editor) SetSize(width int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if width <= 0 || width == e.width {
+	if width > 0 && int64(width) != e.size.Swap(int64(width)) {
+		e.in.wake()
+	}
+}
+
+// fit takes the size of SetSize, and shows the line at it.
+func (e *Editor) fit() {
+	width := int(e.size.Load())
+	if width == e.width {
 		return
 	}
 	e.width = width
@@ -321,7 +370,6 @@ func (e *Editor) SetSize(width int) {
 		e.moveTo(0)
 		e.puts("\x1b[J")
 		e.paint()
-		e.flush()
 	}
 }
 
@@ -332,6 +380,10 @@ func (e *Editor) puts(s string) { e.screen = append(e.screen, s...) }
 func (e *Editor) flush() error {
 	if len(e.screen) == 0 {
 		return nil
+	}
+	if e.in.closed() {
+		e.screen = e.screen[:0]
+		return ErrEnded
 	}
 	_, err := e.out.Write(e.screen)
 	e.screen = e.screen[:0]

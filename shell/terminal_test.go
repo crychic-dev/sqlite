@@ -6,6 +6,7 @@
 package shell
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -241,6 +242,98 @@ func TestTerminalHangupAtPrompt(t *testing.T) {
 	f.rows(3)
 }
 
+// The context ends while a long result is shown to someone who reads slowly:
+// the output stops after the piece under way, and the transaction is rolled
+// back before the session writes anything more, which may wait for long.
+func TestTerminalContextInOutput(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	fill(t, db, 3)
+	near, conn := net.Pipe()
+	defer conn.Close()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		term := NewTerminal(near)
+		done <- Run(ctx, db, nil, term, term, term)
+		near.Close()
+	}()
+	go io.WriteString(conn, "BEGIN;\rDELETE FROM t;\r"+
+		"WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 200000) SELECT i, 'xxxxxxxxxx' FROM r;\r")
+	r := bufio.NewReaderSize(conn, 16)
+	for i := 0; i < 1000; {
+		if b, err := r.ReadByte(); err != nil {
+			t.Fatal(err)
+		} else if b == 'x' {
+			i++
+		}
+	}
+	stop()
+	time.Sleep(50 * time.Millisecond)
+	// Up to the end of the marked pastes, the first thing after the rows.
+	n := 0
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b == 0x1b {
+			break
+		}
+		n++
+	}
+	if n > 32<<10 {
+		t.Errorf("%d bytes written after the end of the context", n)
+	}
+	f := &far{t: t, db: db}
+	f.rows(3)
+	select {
+	case err := <-done:
+		t.Errorf("Run ended with its last output not read: %v", err)
+	default:
+	}
+	rest, _ := io.ReadAll(r)
+	if err := <-done; err != nil || !strings.HasSuffix(string(rest), "\r\nNote: the open transaction was rolled back.\r\n") {
+		t.Errorf("Run %v, the end %q", err, rest)
+	}
+	noListener(t)
+}
+
+// Ctrl-C while a result that is computed is shown stops it.
+func TestTerminalInterruptOutput(t *testing.T) {
+	f, _ := startFar(t)
+	f.expect("sqlite> ")
+	f.typed("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 300000) SELECT i, 'xxxxxxxxxx' FROM r;\r")
+	f.expect("│ xxxxxxxxxx   │")
+	f.typed("\x03SELECT 'next';\r")
+	f.expect("\r\nError near line 1: interrupted\r\n")
+	f.expect("│ next   │")
+	if n := len(f.output()); n > 5<<20 {
+		t.Errorf("%d bytes written", n)
+	}
+}
+
+// The connection ends in the middle of a key, or of what looks like one that
+// never ends: the session ends too.
+func TestTerminalHangupInKey(t *testing.T) {
+	for _, key := range []string{"\x1b", "\x1b[", "\x1b[" + strings.Repeat("0", 5<<20)} {
+		f, _ := startFar(t)
+		f.expect("sqlite> ")
+		f.typed("BEGIN;\rDELETE FROM t;\r")
+		f.expect("sqlite> DELETE FROM t;")
+		f.expect("sqlite> ")
+		sent := make(chan struct{})
+		go func() { io.WriteString(f.conn, key); close(sent) }()
+		select {
+		case <-sent:
+		case <-time.After(2 * time.Second):
+		}
+		f.conn.Close()
+		f.ended()
+		f.rows(3)
+	}
+}
+
 // The end of the context ends the session also while it waits for a line.
 func TestTerminalContext(t *testing.T) {
 	f, _ := startFar(t)
@@ -273,6 +366,53 @@ func TestTerminalAheadBound(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	f.stop()
 	f.ended()
+}
+
+// With more typed ahead than the Terminal holds, the end of the connection and
+// a Ctrl-C are seen as the lines before them run, not once all of them did.
+func TestTerminalPastBound(t *testing.T) {
+	for _, end := range []string{"close", "\x03"} {
+		f, _ := startFar(t)
+		f.expect("sqlite> ")
+		f.typed("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 5000000) SELECT count(*) FROM r;\r")
+		f.expect("count(*) FROM r;")
+		const lines = 5000
+		line := "INSERT INTO t VALUES ('" + strings.Repeat("x", 970) + "');\r"
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			for range lines {
+				if _, err := io.WriteString(f.conn, line); err != nil {
+					return
+				}
+			}
+			io.WriteString(f.conn, end)
+		}()
+		if end == "close" {
+			// The Terminal is full, and the statement still runs.
+			time.Sleep(200 * time.Millisecond)
+			f.conn.Close()
+		} else {
+			<-sent
+			f.typed("SELECT 'next';\r\x04")
+		}
+		f.ended()
+		<-sent
+		var n int
+		if err := f.db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		n -= 3 // those of fill
+		// What was past the bound as Ctrl-C came is 5000 lines less 4 MiB.
+		most := 50
+		if end != "close" {
+			most = lines - 3500
+		}
+		if n > most {
+			t.Errorf("%q: %d lines of %d ran, want at most %d", end, n, lines, most)
+		}
+		t.Logf("%q: %d lines ran", end, n)
+	}
 }
 
 // With -batch the lines come through Read, with no prompt.
@@ -308,6 +448,78 @@ func TestTerminalWrite(t *testing.T) {
 	f.expect("│ 123456 │\r\n")
 }
 
+// The other end is asked to mark what is pasted for the whole session, also
+// while a statement runs, and no longer after it, or after a line read
+// without a session.
+func TestTerminalPasteMode(t *testing.T) {
+	const on, off = "\x1b[?2004h", "\x1b[?2004l"
+	for end, typed := range map[string]string{
+		".quit": ".quit\r", "Ctrl-D": "\x04", "ctx": "", "ctx in a transaction": "BEGIN;\r",
+	} {
+		f, _ := startFar(t)
+		f.expect(on + "sqlite> ")
+		f.typed("SELECT 1;\rSELECT\r\x032;\r")
+		f.expect("│ 2 │")
+		f.expect("sqlite> ")
+		if out := f.output(); strings.Contains(out, off) || strings.Count(out, on) != 1 {
+			t.Errorf("the mode changed in the session: %q", out)
+		}
+		f.typed(typed)
+		if strings.HasPrefix(end, "ctx") {
+			if typed != "" {
+				f.expect("sqlite> ")
+			}
+			f.stop()
+		}
+		f.ended()
+		if out := f.output(); strings.Count(out, off) != 1 || strings.Contains(out[strings.Index(out, off):], on) {
+			t.Errorf("%s: the mode is left on: %q", end, tail(out))
+		}
+	}
+
+	near, conn := net.Pipe()
+	go io.WriteString(conn, "main\r")
+	read := make(chan string)
+	go func() { b, _ := io.ReadAll(conn); read <- string(b) }()
+	if _, err := NewTerminal(near).ReadLine("> "); err != nil {
+		t.Error(err)
+	}
+	near.Close()
+	if out := <-read; out != on+"> main\r\n"+off {
+		t.Errorf("a line without a session: %q", out)
+	}
+}
+
+// SetSize never waits, also while a write waits for the other end to read: a
+// program calls it where it reads what the other end says.
+func TestTerminalSetSizeBlocked(t *testing.T) {
+	near, conn := net.Pipe()
+	defer conn.Close()
+	term := NewTerminal(near)
+	written := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(term, "nobody reads this")
+		written <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	set := make(chan struct{})
+	go func() {
+		for i := range 100 {
+			term.SetSize(100+i, 24)
+		}
+		close(set)
+	}()
+	select {
+	case <-set:
+	case <-time.After(5 * time.Second):
+		t.Error("SetSize waits for the write")
+	}
+	near.Close()
+	if err := <-written; err == nil {
+		t.Error("the write that nobody read gave no error")
+	}
+}
+
 // Without a session a Terminal reads lines too, such as the name of the
 // database to open, and its type may be of the program.
 func TestTerminalEmbedded(t *testing.T) {
@@ -327,7 +539,7 @@ func TestTerminalEmbedded(t *testing.T) {
 	conn.Close()
 	<-read
 	noListener(t)
-	if !strings.Contains(out.String(), "database: main\r\n") || !strings.Contains(out.String(), "\r\n\x1b[?2004l7\r\n") {
+	if !strings.Contains(out.String(), "database: main\r\n") || !strings.Contains(out.String(), "\r\n7\r\n") {
 		t.Errorf("output %q", out.String())
 	}
 }

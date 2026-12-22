@@ -42,7 +42,7 @@ func terminalModes(fd int) modes {
 		},
 		ahead: func() {
 			t := *before
-			t.Iflag &^= unix.ICRNL | unix.INLCR | unix.IGNCR | unix.ISTRIP
+			t.Iflag &^= unix.ICRNL | unix.INLCR | unix.IGNCR | unix.ISTRIP | unix.IXON
 			t.Lflag &^= unix.ICANON | unix.ECHO | unix.ECHONL | unix.IEXTEN
 			t.Lflag |= unix.ISIG
 			t.Cc[unix.VMIN], t.Cc[unix.VTIME] = 1, 0
@@ -50,6 +50,13 @@ func terminalModes(fd int) modes {
 		},
 		before: func() { set(before) },
 	}
+}
+
+// hungUp says the other end of the terminal fd is closed.
+func hungUp(fd int) bool {
+	p := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(p, 0)
+	return n > 0 && err == nil && p[0].Revents&(unix.POLLHUP|unix.POLLERR) != 0
 }
 
 // endSignals are the signals that end the process, which must put the

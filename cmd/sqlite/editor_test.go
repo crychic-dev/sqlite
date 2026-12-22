@@ -45,6 +45,7 @@ func testEditor(hist *history, typed ...string) (*editor, *bytes.Buffer, *[]stri
 	raw := mode("raw")
 	return &editor{
 		in:    &in,
+		out:   out,
 		lines: lineedit.New(&in, out, hist),
 		modes: modes{func() error { raw(); return nil }, mode("ahead"), mode("before")},
 	}, out, &set
@@ -55,7 +56,7 @@ func readLines(t *testing.T, e *editor) []string {
 	var got []string
 	for {
 		line, err := e.ReadLine("sqlite> ")
-		if err == io.EOF {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return got
 		}
 		if err != nil {

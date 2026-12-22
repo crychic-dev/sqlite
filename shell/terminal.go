@@ -24,16 +24,18 @@ import (
 // editing and a history of the lines typed since it was made. What is pasted
 // reaches SQLite as it is, also tabs, control characters and long lines,
 // except that each end of a line is a \n and that a statement with a NUL
-// character is refused. In a terminal without
-// bracketed paste, a control character that is an editing key, such as
-// Ctrl-U, acts as that key.
+// character is refused. In a terminal without bracketed paste, a control
+// character that is an editing key, such as Ctrl-U, acts as that key.
 //
 // In a session Ctrl-C clears the line, or interrupts the statement that
 // runs as [WithInterrupt] does and drops what was typed ahead. Ctrl-D on an
 // empty line ends the session. So do the end of the connection, which is a
 // read that fails or gives io.EOF, and the end of the context of [Run], at
 // once: the statement that runs is interrupted, what was typed and has not
-// run does not, and a transaction left open is rolled back.
+// run does not, and a transaction left open is rolled back. A statement that
+// was not ended does not run, also after Ctrl-D. A write that waits because
+// the other end does not read holds that up until the program closes the
+// connection, so do that too when the context is done.
 type Terminal struct {
 	lines *lineedit.Editor
 	rest  []byte // of the line that Read gives
@@ -47,14 +49,20 @@ type Terminal struct {
 // Once a session or ReadLine began, a goroutine reads rw, so that Ctrl-C and
 // the end of the connection are seen while a statement runs. It ends when a
 // read of rw fails, so the program closes the connection once it is done.
-// It reads up to 4 MiB ahead of the session, and what comes after that,
-// also a Ctrl-C, only when the session has read some of it.
+//
+// It reads up to 4 MiB ahead of the session. With more than that typed ahead,
+// a Ctrl-C and the end of the connection are seen only as the session takes
+// the lines before them: the statement under way runs to its end, and of the
+// lines after it about as many run as there is text past the 4 MiB. After
+// the end of the connection that is what the connection itself still holds
+// in its buffers.
 func NewTerminal(rw io.ReadWriter) *Terminal {
 	return &Terminal{lines: lineedit.NewConn(rw, &history{})}
 }
 
 // ReadLine shows prompt and reads a line, without its end. It makes the
-// Terminal a [LineReader].
+// Terminal a [LineReader]. It gives io.EOF for Ctrl-D only, and
+// io.ErrUnexpectedEOF when the connection ended.
 func (t *Terminal) ReadLine(prompt string) (string, error) { return t.lines.ReadLine(prompt) }
 
 // Read reads what is typed, a line at a time with no prompt, as a session
@@ -77,7 +85,10 @@ func (t *Terminal) Read(p []byte) (int, error) {
 }
 
 // Write writes p with each \n as \r\n. While a line is read it goes above
-// the prompt, so the program can tell the person something at any time.
+// the prompt, so the program can tell the person something at any time. Once
+// the connection ended, or the context of the session that uses it, it
+// writes nothing and gives an error. It does not end a write that waits for
+// the other end to read: closing the connection does.
 func (t *Terminal) Write(p []byte) (int, error) { return t.lines.Write(p) }
 
 // SetSize sets the size of the terminal, in characters, also while a line is

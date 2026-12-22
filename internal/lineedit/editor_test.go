@@ -7,9 +7,11 @@ package lineedit
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -42,7 +44,7 @@ func readAll(t testing.TB, e *Editor) []string {
 	var got []string
 	for {
 		line, err := e.ReadLine("> ")
-		if err == io.EOF {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return got
 		}
 		if err != nil {
@@ -50,6 +52,57 @@ func readAll(t testing.TB, e *Editor) []string {
 		}
 		got = append(got, line)
 	}
+}
+
+// Only Ctrl-D is the end of the input. The end of the terminal, such as a
+// window that is closed, is an error: what was typed is not all there.
+func TestReadLineEnd(t *testing.T) {
+	for _, c := range []struct {
+		in   typed
+		want error
+	}{
+		{typed{"\x04"}, io.EOF},
+		{typed{""}, io.ErrUnexpectedEOF},
+		{typed{"WHERE a"}, io.ErrUnexpectedEOF},
+	} {
+		e := New(&c.in, io.Discard, nil)
+		for range 2 {
+			if line, err := e.ReadLine("> "); line != "" || err != c.want {
+				t.Errorf("ReadLine: %q, %v, want %v", line, err, c.want)
+			}
+			c.want = io.ErrUnexpectedEOF
+		}
+	}
+}
+
+// A Ctrl-C that comes between two lines typed ahead, where no statement runs,
+// drops those that are left. One that came with the lines is a key of the
+// last.
+func TestCtrlCBetweenLines(t *testing.T) {
+	near, far := net.Pipe()
+	defer far.Close()
+	go io.Copy(io.Discard, far)
+	e := NewConn(near, nil)
+	defer near.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer e.Attach(ctx, func() { t.Error("interrupted with no statement") }, cancel)()
+	read := func(want string) {
+		t.Helper()
+		if line, err := e.ReadLine("> "); line != want || err != nil {
+			t.Fatalf("ReadLine: %q, %v, want %q", line, err, want)
+		}
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond) // while the first line is read
+		io.WriteString(far, "a\rb\rjunk\x03c\rd\re\r")
+	}()
+	read("a")
+	read("b")
+	read("c")
+	io.WriteString(far, "\x03")
+	io.WriteString(far, "f\r")
+	read("f")
 }
 
 func paste(s string) string { return pasteStart + s + pasteEnd }
@@ -81,6 +134,7 @@ func TestReadLine(t *testing.T) {
 		{"not UTF-8", typed{"\xe9\r", "a\xe4\xb8b\r", "\xff\xfe\x7f\r"}, []string{"\xe9", "a\xe4\xb8b", "\xff"}},
 		{"controls that are no keys", typed{"\x00\x07\x0f\x13\x1a\x1c\r"}, []string{"\x00\x07\x0f\x13\x1a\x1c"}},
 		{"colors", typed{"\x1b[1;31mred\x1b[0m\r"}, []string{"\x1b[1;31mred\x1b[0m"}},
+		{"a sequence that does not end", typed{"\x1b[" + strings.Repeat("0", 40), "A\r"}, []string{"\x1b[" + strings.Repeat("0", 40) + "A"}},
 		{"an escape in text", typed{"'\x1b' FROM t\r"}, []string{"'\x1b' FROM t"}},
 		{"keys in a paste", typed{paste("a\x01\x03\x04\x08\x0b\x15\x7f\x1b[A\x1b") + "\r"}, []string{"a\x01\x03\x04\x08\x0b\x15\x7f\x1b[A\x1b"}},
 		{"a paste in pieces", typed{"x\x1b[20", "0~a\x1b[2", "01", "~\x1b[Dy\r"}, []string{"xya"}},
@@ -259,7 +313,7 @@ func TestScreen(t *testing.T) {
 		v := &vt{t: t, width: width}
 		v.row(0)
 		e := New(nil, v, &lines{"SELECT 1;", "a line of the history that is longer than a row"})
-		e.width = width
+		e.SetSize(width)
 		e.prompt = runes("sqlite> ")
 		e.begin()
 		e.flush()
@@ -275,12 +329,13 @@ func TestScreen(t *testing.T) {
 				// line shown at the new width.
 				w := &vt{t: t, width: width}
 				w.row(0)
-				f := *New(nil, w, nil)
+				f := New(nil, w, nil)
 				f.width, f.prompt, f.line, f.pos = width, e.prompt, e.line, e.pos
 				f.paint()
 				f.flush()
 				*v = *w
 				e.SetSize(width)
+				e.fit()
 			case 1:
 				hit = append(hit, "Write")
 				e.Write([]byte("message\n"))
