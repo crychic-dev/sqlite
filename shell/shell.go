@@ -385,6 +385,12 @@ var (
 func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int, stop bool) {
 	var buf strings.Builder
 	start, lineno := 0, 0
+	nul := 0 // the first line of the statement with a NUL, or 0
+	refuse := func() {
+		s.errorf("Error near line %d: not run: line %d has a NUL character, which SQL cannot hold", start, nul)
+		nul = 0
+		errs++
+	}
 	prompt := primary && s.interactive
 	for errs == 0 || !s.bail || prompt {
 		if s.ctx.Err() != nil {
@@ -429,14 +435,29 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 		}
 		lineno++
 		line := strings.TrimSuffix(strings.TrimSuffix(text, "\n"), "\r")
+		if strings.IndexByte(line, 0) >= 0 {
+			// SQLite reads text up to a NUL, so that it would run the start
+			// of the statement. The statement is read to its end, with
+			// something else for the NUL, and does not run.
+			line = strings.ReplaceAll(line, "\x00", "?")
+			if nul == 0 {
+				nul = lineno
+			}
+		}
 		if buf.Len() == 0 {
+			start = lineno
 			if allWhitespace(line) {
+				nul = 0
 				s.echoLine(line)
 				continue
 			}
 			if line[0] == '.' || line[0] == '#' {
 				s.echoLine(line)
-				if line[0] == '.' {
+				if line[0] == '#' {
+					nul = 0
+				} else if nul > 0 {
+					refuse()
+				} else {
 					quit, failed := s.dot(line)
 					if failed {
 						errs++
@@ -449,7 +470,6 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 				continue
 			}
 			line = strings.TrimLeft(line, " \t\n\v\f\r")
-			start = lineno
 		} else {
 			buf.WriteByte('\n')
 		}
@@ -474,11 +494,14 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 			if allWhitespace(buf.String()) {
 				s.echoLine(buf.String())
 				buf.Reset()
+				nul = 0
 			}
 			continue
 		}
 		s.echoLine(buf.String())
-		if !s.runSQL(stmts, rest, name, start) {
+		if nul > 0 {
+			refuse()
+		} else if !s.runSQL(stmts, rest, name, start) {
 			errs++
 		}
 		buf.Reset()
@@ -489,6 +512,10 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 	if buf.Len() > 0 {
 		// What was left, which may not be complete: SQLite says.
 		s.echoLine(buf.String())
+		if nul > 0 {
+			refuse()
+			return errs, false
+		}
 		stmts, rest, _, err := splitSQL(buf.String())
 		if err != nil {
 			s.errorf("Error: %v", s.message(err))

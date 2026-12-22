@@ -168,3 +168,36 @@ func TestCSVEmptyText(t *testing.T) {
 		}
 	}
 }
+
+// SQL text has no NUL character: SQLite reads up to it. A statement or a
+// command with one does not run, and what follows it does.
+func TestNUL(t *testing.T) {
+	for _, c := range []struct{ name, in, err string }{
+		{"in a statement", "DELETE FROM t \x00 WHERE a = 1;\n",
+			"Error near line 1: not run: line 1 has a NUL character, which SQL cannot hold\n"},
+		{"on a line of its own", "DELETE FROM t\n\x00\nWHERE a = '\n;\nDELETE FROM t;\n';\n",
+			"Error near line 1: not run: line 2 has a NUL character, which SQL cannot hold\n"},
+		{"in text", "DELETE FROM t; SELECT 'a\x00';\n",
+			"Error near line 1: not run: line 1 has a NUL character, which SQL cannot hold\n"},
+		{"in a command", ".print shown\x00\n",
+			"Error near line 1: not run: line 1 has a NUL character, which SQL cannot hold\n"},
+		{"in a comment", "-- \x00\n", ""},
+	} {
+		for _, args := range [][]string{nil, {"-interactive"}} {
+			db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+			fill(t, db, 3)
+			out, errOut, _ := runShell(t, db, args, c.in+"SELECT 'rows', count(*) FROM t;\n")
+			if errOut != c.err || !strings.Contains(out, "rows|3") || strings.Contains(out, "shown") {
+				t.Errorf("%s, args %q: stdout %q, stderr %q", c.name, args, out, errOut)
+			}
+		}
+	}
+	// At the end of the input, with no end of the statement.
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	fill(t, db, 3)
+	runShell(t, db, nil, "DELETE FROM t \x00 WHERE a = 1")
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 3 {
+		t.Errorf("%d rows left, %v", n, err)
+	}
+}
