@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## v0.12.1 (2026-12-22)
+
+- **The `sqlite` command of v0.12.0 is on GitHub Releases, built for linux, macOS and Windows on amd64 and arm64, with the macOS builds signed and notarized.** The build of v0.12.0 stopped before it was published. Nothing else changed.
+
 ## v0.12.0 (2026-12-20)
 
 - **Open the database of a running server from the command line: `go install github.com/liustack/sqlite/cmd/sqlite@latest`, then `sqlite app.db`.** The command `sqlite` takes the options, dot commands and output modes of the sqlite3 shell, `.dump` included, and runs every statement through the driver, so a short write of it beside the server gets no "database is locked" and causes none, a replicated database stays replicated with no full copy, and the functions of `ext/` work, also in the views and indexes that use them. A `BEGIN` you type begins as the driver's own transactions do, with `BEGIN IMMEDIATE`, and a database that is there keeps its journal mode. It edits lines and keeps the history sqlite3 keeps. Package `shell` gives a program the same shell on its own database, with its own functions: `shell.Run(ctx, db, args, stdin, stdout, stderr)`. See [docs/guides/shell.md](docs/guides/shell.md).
