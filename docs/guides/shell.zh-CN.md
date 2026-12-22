@@ -10,7 +10,7 @@ read_when:
   - 想给程序加一个子命令，在它自己的数据库上打开 SQL 命令行（shell.Run）
   - 想从另一台机器打开服务器上的数据库，走你程序自己的连接（shell.NewTerminal、shell.WithoutFiles）
   - 改 shell/ 或 cmd/sqlite
-translatedFrom: b4dcfd066b8d
+translatedFrom: 9af87e614c2c
 ---
 
 # 在你的 Go 服务运行时，从命令行打开 SQLite 数据库 {#open-a-sqlite-database-from-the-command-line-while-your-go-server-runs}
@@ -138,6 +138,8 @@ if errors.As(err, &exit) {
 // session gives the person at the other end of conn a SQL shell on db.
 func session(ctx context.Context, conn io.ReadWriteCloser, db *sql.DB) error {
 	defer conn.Close()
+	// A person who reads nothing leaves the session in a write that only this ends.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	t := shell.NewTerminal(conn)
 	return shell.Run(shell.WithoutFiles(ctx), db, nil, t, t, t)
 }
@@ -147,4 +149,4 @@ func session(ctx context.Context, conn io.ReadWriteCloser, db *sql.DB) error {
 
 - **`shell.WithoutFiles(ctx)` 让会话碰不到服务器上的文件。** 不加它，拿到命令行的人能读写这个进程能读写的任何文件。加上以后，`.read`、带文件名的 `.output` 和 `.once`、`ATTACH`、`VACUUM` 和 `VACUUM INTO` 都会失败。你的程序自己加的函数和模块照常工作：加了 `ext/csv` 的模块，SQL 就能读它指定的文件。
 - **它不限制 SQL。** 会话能读、能改整个数据库。只许读，或者只许碰某些表，见[在 SQLite 里安全运行 LLM 或用户写的 SQL](untrusted-sql.zh-CN.md)。
-- **人走了，就结束会话。** 没结束的 `BEGIN` 会让其他所有写入一直等着，包括你程序自己的，直到会话结束。读连接出错，或者 `ctx` 结束，会话马上就结束，没提交的事务会回滚。对方的电脑睡眠或断网时，连接可能并不会关，所以要由你的程序检查对方还在不在应答（WebSocket 的 ping、SSH 的 keepalive 请求），不应答就关掉连接，再给每个会话设一个最长时间。
+- **人走了，就结束会话。** 没结束的 `BEGIN` 会让其他所有写入一直等着，包括你程序自己的，直到会话结束。读连接出错，或者 `ctx` 结束，会话就结束，没提交的事务会回滚。`ctx` 结束时要像上面那样把连接也关掉，不然对方一直不读数据，会话就卡在写上。对方的电脑睡眠或断网时，连接可能并不会关，所以要由你的程序检查对方还在不在应答（WebSocket 的 ping、SSH 的 keepalive 请求），不应答就关掉连接，再给每个会话设一个最长时间。

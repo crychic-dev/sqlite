@@ -137,6 +137,8 @@ Your program can offer the shell over any connection that carries bytes both way
 // session gives the person at the other end of conn a SQL shell on db.
 func session(ctx context.Context, conn io.ReadWriteCloser, db *sql.DB) error {
 	defer conn.Close()
+	// A person who reads nothing leaves the session in a write that only this ends.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	t := shell.NewTerminal(conn)
 	return shell.Run(shell.WithoutFiles(ctx), db, nil, t, t, t)
 }
@@ -146,4 +148,4 @@ func session(ctx context.Context, conn io.ReadWriteCloser, db *sql.DB) error {
 
 - **`shell.WithoutFiles(ctx)` keeps the session off the files of the server.** Without it, whoever has the shell reads and writes any file the process can. With it, `.read`, `.output` and `.once` with a file, `ATTACH`, `VACUUM` and `VACUUM INTO` fail. The functions and modules your program added still do what they do: with the module of `ext/csv`, SQL can read a file it names.
 - **It does not narrow the SQL.** The session reads and changes the whole database. For SQL that may only read, or only some tables, see [Run SQL from an LLM or a user safely in SQLite](untrusted-sql.md).
-- **End a session whose person is gone.** A `BEGIN` left open keeps every other write waiting, your program's too, until the session ends. The session ends at once when a read of the connection fails or `ctx` is done, and the open transaction is rolled back. A machine that went to sleep or lost its network may close nothing, so have your program check that the other end still answers (a ping of the WebSocket, a keepalive request of SSH), close the connection when it does not, and give each session a longest time.
+- **End a session whose person is gone.** A `BEGIN` left open keeps every other write waiting, your program's too, until the session ends. The session ends when a read of the connection fails or `ctx` is done, and its open transaction is rolled back. Close the connection too when `ctx` is done, as above, or a person who reads nothing keeps the session in a write. A machine that went to sleep or lost its network may close nothing, so have your program check that the other end still answers (a ping of the WebSocket, a keepalive request of SSH), close the connection when it does not, and give each session a longest time.
