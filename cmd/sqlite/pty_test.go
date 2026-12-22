@@ -351,7 +351,10 @@ func TestTerminalClosed(t *testing.T) {
 		p := startCommand(t, filepath.Join(t.TempDir(), "history"), func(db string) *exec.Cmd {
 			return exec.Command("/bin/sh", "-c", `trap "" HUP; exec "$0" $1 "$2"`, os.Args[0], args, db)
 		})
-		p.typed("CREATE TABLE t AS SELECT 1 AS a;\r")
+		// What the command has not read is lost with the window: the table is
+		// there first.
+		p.typed("CREATE TABLE t AS SELECT 1 AS a; SELECT 'ma' || 'de';\r")
+		p.expect("made")
 		p.typed("DELETE FROM t\r")
 		p.expect("DELETE FROM t\r\n")
 		if args == "" {

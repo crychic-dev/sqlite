@@ -31,7 +31,9 @@ permissions:
 jobs:
   release:
     # codesign and notarytool run only on macOS: every target is built here.
-    runs-on: macos-15
+    # GitHub had no arm64 machine for hours when v0.13.0 was tagged, and has
+    # had an Intel one.
+    runs-on: macos-15-intel
     permissions:
       contents: write
       id-token: write
@@ -108,12 +110,12 @@ jobs:
       - name: remove the keychain
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/sign.keychain-db" 2>/dev/null || true
-      # The darwin/arm64 build runs here: it opens a database and says what
+      # The darwin/amd64 build runs here: it opens a database and says what
       # it was built from.
       - name: smoke test
         run: |
           set -eu
-          bin=dist/bin/darwin_arm64/sqlite
+          bin=dist/bin/darwin_amd64/sqlite
           "$bin" -version
           # A tag pushed is the version go build stamps. A dry run builds a
           # commit the tag does not name yet.
