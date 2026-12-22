@@ -313,7 +313,7 @@ func TestScreen(t *testing.T) {
 		v := &vt{t: t, width: width}
 		v.row(0)
 		e := New(nil, v, &lines{"SELECT 1;", "a line of the history that is longer than a row"})
-		e.width = width
+		e.SetSize(width)
 		e.prompt = runes("sqlite> ")
 		e.begin()
 		e.flush()
@@ -329,12 +329,13 @@ func TestScreen(t *testing.T) {
 				// line shown at the new width.
 				w := &vt{t: t, width: width}
 				w.row(0)
-				f := *New(nil, w, nil)
+				f := New(nil, w, nil)
 				f.width, f.prompt, f.line, f.pos = width, e.prompt, e.line, e.pos
 				f.paint()
 				f.flush()
 				*v = *w
 				e.SetSize(width)
+				e.fit()
 			case 1:
 				hit = append(hit, "Write")
 				e.Write([]byte("message\n"))

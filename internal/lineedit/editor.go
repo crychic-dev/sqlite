@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 )
 
 // A History is the lines typed before. At(0) is the last one added. Its
@@ -42,10 +43,13 @@ type Editor struct {
 	out  io.Writer
 	hist History
 
-	// mu guards what follows, the line on the screen: Write and SetSize
-	// may come from another goroutine while a line is read.
+	size atomic.Int64 // the width of SetSize
+
+	// mu guards what follows, the line on the screen: Write may come from
+	// another goroutine while a line is read. A write that waits for the
+	// other end to read holds it.
 	mu     sync.Mutex
-	width  int
+	width  int // of the rows on the screen
 	prompt []rune
 	line   []rune
 	pos    int // the cursor, in line
@@ -64,14 +68,20 @@ type Editor struct {
 // New is the editor of a local terminal. It reads in only while a line is
 // read.
 func New(in io.Reader, out io.Writer, hist History) *Editor {
-	return &Editor{in: newInput(in, false), out: out, hist: hist, width: 80}
+	return newEditor(newInput(in, false), out, hist)
 }
 
 // NewConn is the editor of the terminal at the other end of rw. From the
 // first line or Attach on it reads rw in a goroutine, which ends once a
 // read of rw fails.
 func NewConn(rw io.ReadWriter, hist History) *Editor {
-	return &Editor{in: newInput(rw, true), out: rw, hist: hist, width: 80}
+	return newEditor(newInput(rw, true), rw, hist)
+}
+
+func newEditor(in *input, out io.Writer, hist History) *Editor {
+	e := &Editor{in: in, out: out, hist: hist, width: 80}
+	e.size.Store(80)
+	return e
 }
 
 // Attach makes the editor of a connection serve a session until detach: a
@@ -116,6 +126,7 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 		if e.in.ended() {
 			return "", errStopped
 		}
+		e.fit()
 		text, k, have := e.in.next()
 		switch k {
 		case keyNone:
@@ -155,9 +166,10 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 func (e *Editor) begin() {
 	if e.Size != nil {
 		if w := e.Size(); w > 0 {
-			e.width = w
+			e.size.Store(int64(w))
 		}
 	}
+	e.width = int(e.size.Load())
 	e.line, e.pos, e.entry, e.typed = nil, 0, -1, nil
 	e.off, e.wrap, e.shown = 0, false, true
 	e.paint()
@@ -291,6 +303,7 @@ func (e *Editor) set(line []rune, pos int) {
 func (e *Editor) Write(p []byte) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.fit()
 	if e.shown {
 		e.moveTo(0)
 		e.puts("\x1b[J")
@@ -310,11 +323,18 @@ func (e *Editor) Write(p []byte) (int, error) {
 }
 
 // SetSize sets the width of the terminal. A width of 0 or less is not
-// known, and changes nothing.
+// known, and changes nothing. It never waits: ReadLine or Write, whichever
+// is next, shows the line at the new width.
 func (e *Editor) SetSize(width int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if width <= 0 || width == e.width {
+	if width > 0 && int64(width) != e.size.Swap(int64(width)) {
+		e.in.wake()
+	}
+}
+
+// fit takes the size of SetSize, and shows the line at it.
+func (e *Editor) fit() {
+	width := int(e.size.Load())
+	if width == e.width {
 		return
 	}
 	e.width = width
@@ -325,7 +345,6 @@ func (e *Editor) SetSize(width int) {
 		e.moveTo(0)
 		e.puts("\x1b[J")
 		e.paint()
-		e.flush()
 	}
 }
 

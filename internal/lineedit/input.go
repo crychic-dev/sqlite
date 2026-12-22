@@ -30,9 +30,11 @@ type input struct {
 	connection bool
 
 	mu   sync.Mutex
-	grew sync.Cond // buf or err changed, or the session is over
-	buf  []byte
-	err  error // what ended the input, given once buf is used
+	grew sync.Cond // buf, err or woken changed, or the session is over
+	// woken says wait is to give up once.
+	woken bool
+	buf   []byte
+	err   error // what ended the input, given once buf is used
 	// paste says buf starts inside a paste, and afterCR that a CR was the
 	// last byte used: a LF after it is the same line end.
 	paste, afterCR bool
@@ -114,8 +116,8 @@ func inputError(err error) error {
 	return err
 }
 
-// wait waits for more bytes than have, and gives the error that ended the
-// input when none will come.
+// wait waits for more bytes than have, or for wake, and gives the error that
+// ended the input when none will come.
 func (in *input) wait(have int) error {
 	in.mu.Lock()
 	defer in.mu.Unlock()
@@ -136,13 +138,22 @@ func (in *input) wait(have int) error {
 		switch {
 		case in.over():
 			return errStopped
-		case len(in.buf) > have:
+		case len(in.buf) > have || in.woken:
+			in.woken = false
 			return nil
 		case in.err != nil:
 			return in.err
 		}
 		in.grew.Wait()
 	}
+}
+
+// wake ends the wait for more bytes, if there is one.
+func (in *input) wake() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.woken = true
+	in.grew.Broadcast()
 }
 
 // listen starts the goroutine that reads the connection, unless it runs or

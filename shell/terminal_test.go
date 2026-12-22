@@ -376,6 +376,36 @@ func TestTerminalWrite(t *testing.T) {
 	f.expect("│ 123456 │\r\n")
 }
 
+// SetSize never waits, also while a write waits for the other end to read: a
+// program calls it where it reads what the other end says.
+func TestTerminalSetSizeBlocked(t *testing.T) {
+	near, conn := net.Pipe()
+	defer conn.Close()
+	term := NewTerminal(near)
+	written := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(term, "nobody reads this")
+		written <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	set := make(chan struct{})
+	go func() {
+		for i := range 100 {
+			term.SetSize(100+i, 24)
+		}
+		close(set)
+	}()
+	select {
+	case <-set:
+	case <-time.After(5 * time.Second):
+		t.Error("SetSize waits for the write")
+	}
+	near.Close()
+	if err := <-written; err == nil {
+		t.Error("the write that nobody read gave no error")
+	}
+}
+
 // Without a session a Terminal reads lines too, such as the name of the
 // database to open, and its type may be of the program.
 func TestTerminalEmbedded(t *testing.T) {
