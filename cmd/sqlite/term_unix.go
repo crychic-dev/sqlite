@@ -52,6 +52,13 @@ func terminalModes(fd int) modes {
 	}
 }
 
+// hungUp says the other end of the terminal fd is closed.
+func hungUp(fd int) bool {
+	p := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(p, 0)
+	return n > 0 && err == nil && p[0].Revents&(unix.POLLHUP|unix.POLLERR) != 0
+}
+
 // endSignals are the signals that end the process, which must put the
 // terminal back in its mode first. One the process started with ignored, as
 // SIGHUP under nohup, is left ignored: a handler would end the process on a

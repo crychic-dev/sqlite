@@ -56,7 +56,8 @@ func (e *ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code
 // A LineReader is a stdin that reads a line at a time and shows the prompt
 // itself, as a line editor does. Run gives it the prompts of an interactive
 // session in place of writing them to stdout. ReadLine gives the line
-// without its end, and io.EOF at the end of the input.
+// without its end, and io.EOF at the end of the input. After another error
+// the session ends too, and says so.
 type LineReader interface {
 	ReadLine(prompt string) (string, error)
 }
@@ -401,9 +402,9 @@ var (
 // errors, and stop when .quit or .exit ended it.
 //
 // What it read of a statement that the input does not end runs at the end of
-// the input, as in the sqlite3 shell, but not after an error of the input:
-// it may be the start of another statement, such as a DELETE with its WHERE
-// on the line that could not be read.
+// the input, as in the sqlite3 shell, but not after an error of the input,
+// nor in an interactive session: it may be the start of another statement,
+// such as a DELETE without the WHERE of the line that did not come.
 func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int, stop bool) {
 	var buf strings.Builder
 	start, lineno := 0, 0
@@ -548,6 +549,10 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 		if nul > 0 {
 			refuse()
 			return errs, false
+		}
+		if prompt {
+			s.errorf("Error near line %d: not run: the input ended before the statement did", start)
+			return errs + 1, false
 		}
 		stmts, rest, _, err := splitSQL(buf.String())
 		if err != nil {

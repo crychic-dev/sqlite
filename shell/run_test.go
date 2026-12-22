@@ -100,10 +100,10 @@ func TestLineReader(t *testing.T) {
 	if !slices.Equal(in.prompts, want) {
 		t.Errorf("prompts %q, want %q", in.prompts, want)
 	}
-	if got := out.String(); strings.Contains(got, ">") || !strings.HasSuffix(got, "\n1\n2\nx\n\n3\n") {
+	if got := out.String(); strings.Contains(got, ">") || !strings.HasSuffix(got, "\n1\n2\nx\n\n") {
 		t.Errorf("stdout %q", got)
 	}
-	if errOut.String() != "Parse error near line 5: incomplete input\n" {
+	if errOut.String() != "Error near line 5: not run: the input ended before the statement did\n" {
 		t.Errorf("stderr %q", errOut.String())
 	}
 }
@@ -199,6 +199,30 @@ func TestNUL(t *testing.T) {
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 3 {
 		t.Errorf("%d rows left, %v", n, err)
+	}
+}
+
+// At the end of an interactive session, Ctrl-D, a statement with no end does
+// not run. sqlite3 runs it. From a file it runs, as in sqlite3.
+func TestHalfStatement(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		rows int
+		err  string
+	}{
+		{[]string{"-interactive"}, 3, "Error near line 2: not run: the input ended before the statement did\n"},
+		{nil, 0, ""},
+	} {
+		db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+		fill(t, db, 3)
+		_, errOut, err := runShell(t, db, c.args, "SELECT 1;\nDELETE\nFROM t\n")
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != c.rows {
+			t.Errorf("args %q: %d rows left, want %d: %v", c.args, n, c.rows, err)
+		}
+		if errOut != c.err || err != nil {
+			t.Errorf("args %q: Run %v, stderr %q", c.args, err, errOut)
+		}
 	}
 }
 

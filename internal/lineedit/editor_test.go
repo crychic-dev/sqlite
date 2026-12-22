@@ -42,13 +42,34 @@ func readAll(t testing.TB, e *Editor) []string {
 	var got []string
 	for {
 		line, err := e.ReadLine("> ")
-		if err == io.EOF {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return got
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
 		got = append(got, line)
+	}
+}
+
+// Only Ctrl-D is the end of the input. The end of the terminal, such as a
+// window that is closed, is an error: what was typed is not all there.
+func TestReadLineEnd(t *testing.T) {
+	for _, c := range []struct {
+		in   typed
+		want error
+	}{
+		{typed{"\x04"}, io.EOF},
+		{typed{""}, io.ErrUnexpectedEOF},
+		{typed{"WHERE a"}, io.ErrUnexpectedEOF},
+	} {
+		e := New(&c.in, io.Discard, nil)
+		for range 2 {
+			if line, err := e.ReadLine("> "); line != "" || err != c.want {
+				t.Errorf("ReadLine: %q, %v, want %v", line, err, c.want)
+			}
+			c.want = io.ErrUnexpectedEOF
+		}
 	}
 }
 

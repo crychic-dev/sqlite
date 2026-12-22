@@ -54,7 +54,8 @@ func NewTerminal(rw io.ReadWriter) *Terminal {
 }
 
 // ReadLine shows prompt and reads a line, without its end. It makes the
-// Terminal a [LineReader].
+// Terminal a [LineReader]. It gives io.EOF for Ctrl-D only, and
+// io.ErrUnexpectedEOF when the connection ended.
 func (t *Terminal) ReadLine(prompt string) (string, error) { return t.lines.ReadLine(prompt) }
 
 // Read reads what is typed, a line at a time with no prompt, as a session

@@ -32,12 +32,20 @@ type session struct {
 	cmd    *exec.Cmd
 	db     string // the database
 	before *unix.Termios
-	mu     sync.Mutex
-	out    strings.Builder
-	pos    int // what expect read up to
+	// closing ends the goroutine that reads m, which closes read.
+	closing, read chan struct{}
+	mu            sync.Mutex
+	out           strings.Builder
+	pos           int // what expect read up to
 }
 
 func startSession(t *testing.T, hist string) *session {
+	return startCommand(t, hist, func(db string) *exec.Cmd { return exec.Command(os.Args[0], db) })
+}
+
+// startCommand is startSession with the command that command gives for the
+// database.
+func startCommand(t *testing.T, hist string, command func(db string) *exec.Cmd) *session {
 	m, s := openPTY(t)
 	t.Cleanup(func() { m.Close(); s.Close() })
 	before, err := unix.IoctlGetTermios(int(m.Fd()), getTermios)
@@ -45,23 +53,37 @@ func startSession(t *testing.T, hist string) *session {
 		t.Fatal(err)
 	}
 	db := filepath.Join(t.TempDir(), "test.db")
-	cmd := exec.Command(os.Args[0], db)
+	cmd := command(db)
 	cmd.Env = append(os.Environ(), mainEnv+"=1", "SQLITE_HISTORY="+hist)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s, s, s
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	p := &session{t: t, m: m, s: s, cmd: cmd, db: db, before: before}
+	p := &session{t: t, m: m, s: s, cmd: cmd, db: db, before: before,
+		closing: make(chan struct{}), read: make(chan struct{})}
 	t.Cleanup(func() {
 		if cmd.ProcessState == nil {
 			cmd.Process.Kill()
 			cmd.Wait()
 		}
 	})
+	fds := []unix.PollFd{{Fd: int32(m.Fd()), Events: unix.POLLIN}}
 	go func() {
+		defer close(p.read)
 		b := make([]byte, 4096)
 		for {
+			// A Read under way would keep the file open past its Close.
+			for {
+				select {
+				case <-p.closing:
+					return
+				default:
+				}
+				if n, err := unix.Poll(fds, 20); n > 0 || err != nil && err != unix.EINTR {
+					break
+				}
+			}
 			n, err := m.Read(b)
 			p.mu.Lock()
 			p.out.Write(b[:n])
@@ -101,6 +123,14 @@ func (p *session) until(text string, each func()) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// closeWindow closes the terminal, as a person closes its window.
+func (p *session) closeWindow() {
+	close(p.closing)
+	<-p.read
+	p.s.Close()
+	p.m.Close()
 }
 
 func (p *session) typed(text string) {
@@ -283,5 +313,35 @@ func TestTerminalPasteAhead(t *testing.T) {
 	p.typed("\x04")
 	if err := p.cmd.Wait(); err != nil {
 		t.Errorf("the command: %v", err)
+	}
+}
+
+// The window of the terminal is closed with half a statement typed: that
+// half does not run. SIGHUP is ignored here, as under nohup, or it would end
+// the command first, most of the time.
+func TestTerminalClosed(t *testing.T) {
+	for _, args := range []string{"", "-batch"} {
+		p := startCommand(t, filepath.Join(t.TempDir(), "history"), func(db string) *exec.Cmd {
+			return exec.Command("/bin/sh", "-c", `trap "" HUP; exec "$0" $1 "$2"`, os.Args[0], args, db)
+		})
+		p.typed("CREATE TABLE t AS SELECT 1 AS a;\r")
+		p.typed("DELETE FROM t\r")
+		p.expect("DELETE FROM t\r\n")
+		if args == "" {
+			p.expect("...> ")
+		}
+		p.typed("WHERE a")
+		p.expect("WHERE a")
+		p.closeWindow()
+		p.cmd.Wait()
+		db, err := sqlite.Open(p.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 1 {
+			t.Errorf("%q: %d rows left of 1: %v", args, n, err)
+		}
 	}
 }

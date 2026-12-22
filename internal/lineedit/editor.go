@@ -94,7 +94,8 @@ func (e *Editor) Drop() { e.in.drop() }
 // ReadLine reads a line after prompt, without its end. The line has every
 // byte that was typed or pasted, except those of the keys that edit it. CR,
 // LF and CR LF each end a line. Ctrl-C clears the line and asks again, and
-// Ctrl-D on an empty line is io.EOF.
+// Ctrl-D on an empty line is io.EOF, which nothing else is: the end of the
+// terminal is io.ErrUnexpectedEOF.
 //
 // The terminal is asked to mark what is pasted (bracketed paste), so that
 // the control characters in it are text and not keys. In a terminal that

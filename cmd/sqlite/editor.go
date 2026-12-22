@@ -43,7 +43,7 @@ type modes struct {
 
 // newEditor is the editor of the terminal of the files in and out.
 func newEditor(in, out *os.File, hist lineedit.History) *editor {
-	e := &editor{in: in, lines: lineedit.New(in, out, hist), modes: terminalModes(int(in.Fd()))}
+	e := &editor{in: ttyInput{in}, lines: lineedit.New(in, out, hist), modes: terminalModes(int(in.Fd()))}
 	outFd := int(out.Fd())
 	e.lines.Size = func() int {
 		w, _, err := term.GetSize(outFd)
@@ -58,6 +58,19 @@ func newEditor(in, out *os.File, hist lineedit.History) *editor {
 // Read is the input read as it comes, for a session that reads it without
 // prompts.
 func (e *editor) Read(p []byte) (int, error) { return e.in.Read(p) }
+
+// A ttyInput is the terminal as an input read a line at a time. The end of
+// the terminal, a window that is closed, reads as Ctrl-D does, which ends
+// the input: here it is an error, so that half a statement does not run.
+type ttyInput struct{ f *os.File }
+
+func (t ttyInput) Read(p []byte) (int, error) {
+	n, err := t.f.Read(p)
+	if err == io.EOF && hungUp(int(t.f.Fd())) {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
 
 // ReadLine reads a line after prompt. Ctrl-C clears the line and asks
 // again, Ctrl-D on an empty line is the end of the input.

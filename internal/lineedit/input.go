@@ -90,6 +90,16 @@ func (in *input) take(n int) {
 	in.seen = max(0, in.seen-n)
 }
 
+// inputError is err as the error of a line. io.EOF is only for Ctrl-D: when
+// the terminal itself ends, what was typed of a statement may be half of it.
+// A console of Windows gives it for Ctrl-Z too.
+func inputError(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
 // wait waits for more bytes than have, and gives the error that ended the
 // input when none will come.
 func (in *input) wait(have int) error {
@@ -104,7 +114,7 @@ func (in *input) wait(have int) error {
 		n, err := in.r.Read(b)
 		in.mu.Lock()
 		in.buf = append(in.buf, b[:n]...)
-		in.err = err
+		in.err = inputError(err)
 		return nil
 	}
 	in.listen()
@@ -148,7 +158,7 @@ func (in *input) read(b []byte, err error) bool {
 	in.buf = append(in.buf, b...)
 	in.look()
 	if err != nil {
-		in.err = err
+		in.err = inputError(err)
 		// Before the reader of a line can see the error: what it holds of
 		// a statement must not run.
 		if in.session != nil {

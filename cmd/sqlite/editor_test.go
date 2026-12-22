@@ -55,7 +55,7 @@ func readLines(t *testing.T, e *editor) []string {
 	var got []string
 	for {
 		line, err := e.ReadLine("sqlite> ")
-		if err == io.EOF {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return got
 		}
 		if err != nil {
