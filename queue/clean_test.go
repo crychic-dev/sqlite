@@ -623,3 +623,41 @@ func TestCleanFailsTold(t *testing.T) {
 		t.Fatalf("the Consume: %+v, want it failing", c)
 	}
 }
+
+// Close of the database ends the round of cleanup that runs and waits for
+// it: a round that went on would open the file again, as the program deletes
+// or moves it. The round waits here for the write lock,
+// which another process may hold for long.
+func TestCloseEndsRound(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	db, other := openPath(t, path), openPath(t, path)
+	q := newQueue(t, db, "jobs")
+	expired(t, db, "a") // the round writes
+	q.cl.wait()
+	tx, err := other.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	began := make(chan struct{})
+	q.hook = &cleanHook{begin: func(string) { close(began) }}
+	q.cl.due()
+	q.startClean()
+	<-began
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if q.cl.running() {
+		t.Error("Close returned while a round of cleanup runs")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Close took %v: it waited for the write lock with the round", d)
+	}
+	q.cl.due()
+	q.startClean()
+	if q.cl.running() {
+		t.Error("a round started once the database was closed")
+	}
+}

@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **`db.Close()` now ends the background cleanup of `queue` and `cdc` before it returns.** A round of cleanup that ran at that moment went on and could open the database again, so a program that then deleted or moved the file found a new `-shm` or `-wal` beside it, and a Go test that uses `t.TempDir()` failed now and then with "directory not empty".
+
 ## v0.13.0 (2026-12-22)
 
 - **Open the database of your server from another machine, over the connection and the login your program already has: `shell.NewTerminal(conn)` and `shell.WithoutFiles(ctx)`.** `NewTerminal` turns any connection that carries bytes both ways (a WebSocket as a stream, an SSH channel, a socket) into a terminal for `shell.Run`, with the prompt, line editing, a history and Ctrl-C. A connection that ends stops its statement and rolls back its open transaction. A session with `WithoutFiles` opens no file but the database: `.read`, `.output` and `.once` with a file, `ATTACH`, `VACUUM` and `VACUUM INTO` fail. See [docs/guides/shell.md](docs/guides/shell.md#open-it-from-another-machine).

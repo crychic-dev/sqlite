@@ -171,18 +171,32 @@ func (c *cleaner) wait() {
 // own, unless one runs, or one started within every with the database of
 // q, or the queue was first used with it within every. It does not wait
 // for it, and the round writes outside any transaction of the caller. A
-// round that fails stops: the next one tries again. Once the program
-// closes the database, the round finds it closed and stops, but a
-// statement of it that runs then still ends: database/sql does not wait
-// for it.
+// round that fails stops: the next one tries again. As the program closes
+// the database, the round ends, and the close waits for it: a statement
+// that runs ends first, and one that waits for the write lock does not run.
+// database/sql may still be closing the connection of a transaction that this
+// ended.
 func (q *Queue) startClean() {
 	done, ok := q.cl.claim(q.lim.every, false)
 	if !ok {
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	remove, ok := q.reg.OnClose(func() error {
+		cancel()
+		<-done
+		return nil
+	})
+	if !ok {
+		cancel()
+		q.cl.end(done)
+		return
+	}
 	go func() {
+		defer remove()
 		defer q.cl.end(done)
-		q.round(context.Background(), "publish")
+		defer cancel()
+		q.round(ctx, "publish")
 	}()
 }
 

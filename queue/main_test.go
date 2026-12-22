@@ -33,15 +33,12 @@ func openPath(t *testing.T, path string, params ...string) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		waitRounds()
-		db.Close()
-	})
+	t.Cleanup(func() { db.Close() })
 	return db
 }
 
-// waitRounds waits for the rounds of cleanup that run to end, so that none
-// writes once the test closed its database and deletes its directory.
+// waitRounds waits for the rounds of cleanup that run to end, for a test that
+// looks at what is there once none writes.
 func waitRounds() {
 	cleaners.Range(func(_, c any) bool {
 		c.(*cleaner).wait()
