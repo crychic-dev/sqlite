@@ -412,6 +412,17 @@ func init() {
 		c.storedTime = true
 		return nil
 	}
+	extapi.NoAttach = func(dc any) error {
+		c, ok := dc.(*conn)
+		if !ok {
+			return fmt.Errorf("sqlite: NoAttach: %T is not a connection of this driver", dc)
+		}
+		n, err := c.c.SetLimit(int(LimitAttached), 0)
+		if err == nil && n != 0 {
+			err = fmt.Errorf("sqlite: NoAttach: SQLite kept a limit of %d attached databases", n)
+		}
+		return err
+	}
 	extapi.ReadOnly = func(ds any) bool {
 		s, ok := ds.(*stmt)
 		return ok && s.readOnly

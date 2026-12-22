@@ -2,6 +2,12 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## v0.13.0 (2026-12-22)
+
+- **Open the database of your server from another machine, over the connection and the login your program already has: `shell.NewTerminal(conn)` and `shell.WithoutFiles(ctx)`.** `NewTerminal` turns any connection that carries bytes both ways (a WebSocket as a stream, an SSH channel, a socket) into a terminal for `shell.Run`, with the prompt, line editing, a history and Ctrl-C. A connection that ends stops its statement and rolls back its open transaction. A session with `WithoutFiles` opens no file but the database: `.read`, `.output` and `.once` with a file, `ATTACH`, `VACUUM` and `VACUUM INTO` fail. See [docs/guides/shell.md](docs/guides/shell.md#open-it-from-another-machine).
+- **SQL pasted into the `sqlite` command arrives whole.** In v0.12 a session on a terminal dropped tabs and everything after the first 4096 characters of a line without a word, so a long `INSERT` could store less than was pasted. If you pasted long lines or text with tabs into it, check what was stored. Scripts and piped input were not affected.
+- **The `sqlite` command and `shell.Run` never run part of a statement.** A statement with a NUL character in it ran up to that character, and one whose input failed halfway ran the lines read so far, so a `DELETE` could run without its `WHERE`. So did one left half typed when the terminal window was closed, or at Ctrl-D. None of them runs now, and the shell says so.
+
 ## v0.12.1 (2026-12-22)
 
 - **The `sqlite` command of v0.12.0 is on GitHub Releases, built for linux, macOS and Windows on amd64 and arm64, with the macOS builds signed and notarized.** The build of v0.12.0 stopped before it was published. Nothing else changed.

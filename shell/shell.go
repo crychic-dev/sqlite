@@ -22,6 +22,9 @@
 //	// myapp db shell [OPTIONS] [SQL...]
 //	err := shell.Run(ctx, db, os.Args[3:], os.Stdin, os.Stdout, os.Stderr)
 //
+// or offer one over a connection of its own, to a person at a terminal: see
+// [Terminal].
+//
 // The command github.com/liustack/sqlite/cmd/sqlite opens a file with the
 // functions of every package of ext/ and runs the shell on it.
 package shell
@@ -40,6 +43,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/extapi"
+	"github.com/liustack/sqlite/internal/lineedit"
 	"golang.org/x/term"
 )
 
@@ -53,7 +57,8 @@ func (e *ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code
 // A LineReader is a stdin that reads a line at a time and shows the prompt
 // itself, as a line editor does. Run gives it the prompts of an interactive
 // session in place of writing them to stdout. ReadLine gives the line
-// without its end, and io.EOF at the end of the input.
+// without its end, and io.EOF at the end of the input. After another error
+// the session ends too, and says so.
 type LineReader interface {
 	ReadLine(prompt string) (string, error)
 }
@@ -71,12 +76,31 @@ func WithInterrupt(ctx context.Context, c <-chan struct{}) context.Context {
 	return context.WithValue(ctx, interruptKey{}, c)
 }
 
+type noFilesKey struct{}
+
+// WithoutFiles is ctx for a session that opens no file but the database,
+// for a program that gives its shell to people who are not on its machine,
+// over a connection of the program such as SSH or a WebSocket: they could
+// otherwise read and write the files the process can. .read fails, and so
+// do .output and .once with the name of a file, ATTACH, VACUUM and VACUUM
+// INTO (SQLite attaches a database to run them). What the program attached
+// before stays.
+//
+// The functions and modules the program registered on db do what they do: a
+// session on a database with the module of ext/csv reads the files its SQL
+// names. And the SQL still reads and changes the whole database, so the
+// program decides who gets a session.
+func WithoutFiles(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noFilesKey{}, true)
+}
+
 // Run runs a session of the shell on db: it reads input from stdin, writes
 // results to stdout and errors to stderr. args are what follows the file
 // name on the command line of the sqlite3 shell: options, then SQL or dot
 // commands to run in place of reading stdin. The session ends at the end of
 // stdin, .quit or .exit, or when ctx is done: that interrupts the statement
-// that runs, and the session ends before the next line it reads.
+// that runs, and the session ends before the next line it reads, or, with a
+// [Terminal], also while it waits for a line.
 //
 // The session holds one connection of db until it returns, and closes it
 // then: it changed the connection (a PRAGMA, a temporary table), which the
@@ -84,7 +108,9 @@ func WithInterrupt(ctx context.Context, c <-chan struct{}) context.Context {
 func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	s := &session{ctx: ctx, stdin: stdin, stdout: stdout, stderr: stderr, db: db}
 	s.interrupt, _ = ctx.Value(interruptKey{}).(<-chan struct{})
+	s.noFiles, _ = ctx.Value(noFilesKey{}).(bool)
 	s.ttyOut = isTerminal(stdout)
+	s.person, s.interactive = stdin.(person)
 	opts, err := s.parseArgs(args)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\nUse -help for a list of options.\n", err)
@@ -96,6 +122,15 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 			return &ExitError{1}
 		}
 		return nil
+	}
+	detach := func() {}
+	if s.person != nil {
+		var end context.CancelCauseFunc
+		ctx, end = context.WithCancelCause(ctx)
+		defer end(nil)
+		s.ctx = ctx
+		detach = s.person.attach(ctx, s.interruptNow, func() { end(errHangup) })
+		defer func() { detach() }()
 	}
 	if s.interrupt != nil {
 		done := make(chan struct{})
@@ -114,17 +149,30 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 			open, _ = extapi.InTx(dc)
 			return nil
 		})
+		// The session changed the connection: it goes, and the pool opens
+		// another. That comes before the last output, which may wait for a
+		// person who does not read while the transaction holds the write
+		// lock.
+		conn.Raw(func(any) error { return driver.ErrBadConn })
+		conn.Close()
+		if s.person != nil && ctx.Err() != nil {
+			// Nothing was written since ctx was done, not the end of the line.
+			detach()
+			fmt.Fprintln(stderr)
+		}
 		if open {
 			fmt.Fprintln(stderr, "Note: the open transaction was rolled back.")
 		}
-		// The session changed the connection: it goes, and the pool opens
-		// another.
-		conn.Raw(func(any) error { return driver.ErrBadConn })
-		conn.Close()
 	}()
 	if err := conn.Raw(func(dc any) error { return extapi.StoredTime(dc) }); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return &ExitError{1}
+	}
+	if s.noFiles {
+		if err := conn.Raw(func(dc any) error { return extapi.NoAttach(dc) }); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return &ExitError{1}
+		}
 	}
 	s.conn = conn
 	s.setOut(stdout)
@@ -166,13 +214,16 @@ type session struct {
 	conn           *sql.Conn
 	stdin          io.Reader
 	stdout, stderr io.Writer
+	person         person // stdin, when it is one
 	interrupt      <-chan struct{}
+	noFiles        bool // WithoutFiles
 
 	out     output
 	w       *bufio.Writer
-	outFile *os.File // what .output or .once opened, or nil
-	outName string   // its name, for .show
-	once    bool     // outFile is for the next SQL only
+	dest    *outWriter // what w writes to
+	outFile *os.File   // what .output or .once opened, or nil
+	outName string     // its name, for .show
+	once    bool       // outFile is for the next SQL only
 
 	interactive bool
 	// ttyOut says stdout is a terminal: the default output mode is then
@@ -281,8 +332,55 @@ func (s *session) setOut(w io.Writer) {
 	if s.w != nil {
 		s.flush()
 	}
-	s.w = bufio.NewWriter(w)
+	s.dest = &outWriter{w: w}
+	s.w = bufio.NewWriter(s.dest)
 	s.wFailed = false
+}
+
+// An outWriter is where results go. It stops the output of a statement that
+// is interrupted: its rows may all be there already, and take long to show.
+type outWriter struct {
+	w io.Writer
+	// ctx is that of the statement whose output is written, or nil, and
+	// stopped says some of it was not.
+	ctx     context.Context
+	stopped bool
+}
+
+// outPiece is how much is written before the next look at the context.
+const outPiece = 16 << 10
+
+func (o *outWriter) Write(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		if o.ctx != nil && o.ctx.Err() != nil {
+			o.stopped = true
+			return n, o.ctx.Err()
+		}
+		k, err := o.w.Write(p[n:min(len(p), n+outPiece)])
+		n += k
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// output makes what is written from now on the output of the statement of
+// ctx, until done, which says whether it was stopped.
+func (s *session) output(ctx context.Context) (done func() (stopped bool)) {
+	s.dest.ctx = ctx
+	return func() bool {
+		stopped := s.dest.stopped
+		s.dest.ctx, s.dest.stopped = nil, false
+		if stopped {
+			// Without the rows left in it. What follows starts on a line of
+			// its own.
+			s.w.Reset(s.dest)
+			s.w.WriteByte('\n')
+		}
+		return stopped
+	}
 }
 
 // flush writes what is on its way to where results go.
@@ -296,6 +394,9 @@ func (s *session) flush() {
 // could not be written, and makes the session end with an exit status of
 // 1.
 func (s *session) writeError(err error) {
+	if errors.Is(err, lineedit.ErrEnded) {
+		return // the end of the session, which is no failure
+	}
 	s.writeFailed = true
 	if s.wFailed {
 		return
@@ -339,6 +440,9 @@ func (s *session) message(err error) string {
 		// Only an interrupt cancels the context of a statement.
 		return "interrupted"
 	}
+	if errors.Is(err, context.Canceled) && context.Cause(s.ctx) == errHangup {
+		return errHangup.Error()
+	}
 	var e *csqlite.Error
 	if errors.As(err, &e) {
 		return csqlite.Message(e)
@@ -357,9 +461,20 @@ var (
 // line that starts with a dot is a command, and SQL runs once what was read
 // ends a statement. name is the input for errors. It gives the number of
 // errors, and stop when .quit or .exit ended it.
+//
+// What it read of a statement that the input does not end runs at the end of
+// the input, as in the sqlite3 shell, but not after an error of the input,
+// nor in an interactive session: it may be the start of another statement,
+// such as a DELETE without the WHERE of the line that did not come.
 func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int, stop bool) {
 	var buf strings.Builder
 	start, lineno := 0, 0
+	nul := 0 // the first line of the statement with a NUL, or 0
+	refuse := func() {
+		s.errorf("Error near line %d: not run: line %d has a NUL character, which SQL cannot hold", start, nul)
+		nul = 0
+		errs++
+	}
 	prompt := primary && s.interactive
 	for errs == 0 || !s.bail || prompt {
 		if s.ctx.Err() != nil {
@@ -389,11 +504,19 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 			s.flush()
 			text, err = in.ReadString('\n')
 		}
-		if err != nil && text == "" {
-			if err != io.EOF {
-				s.errorf("Error: reading %s: %v", name, err)
-				errs++
+		if err != nil && s.ctx.Err() != nil {
+			// The session ended as it waited for the line: what it holds of
+			// a statement does not run.
+			if prompt {
+				s.w.WriteString("\n")
 			}
+			return errs + 1, true
+		}
+		if err != nil && err != io.EOF {
+			s.errorf("Error: reading %s: %v", name, err)
+			return errs + 1, false
+		}
+		if err != nil && text == "" {
 			if prompt {
 				s.w.WriteString("\n")
 			}
@@ -401,17 +524,35 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 		}
 		if prompt {
 			s.forgetInterrupt()
+			if s.person != nil {
+				s.person.running()
+			}
 		}
 		lineno++
 		line := strings.TrimSuffix(strings.TrimSuffix(text, "\n"), "\r")
+		if strings.IndexByte(line, 0) >= 0 {
+			// SQLite reads text up to a NUL, so that it would run the start
+			// of the statement. The statement is read to its end, with
+			// something else for the NUL, and does not run.
+			line = strings.ReplaceAll(line, "\x00", "?")
+			if nul == 0 {
+				nul = lineno
+			}
+		}
 		if buf.Len() == 0 {
+			start = lineno
 			if allWhitespace(line) {
+				nul = 0
 				s.echoLine(line)
 				continue
 			}
 			if line[0] == '.' || line[0] == '#' {
 				s.echoLine(line)
-				if line[0] == '.' {
+				if line[0] == '#' {
+					nul = 0
+				} else if nul > 0 {
+					refuse()
+				} else {
 					quit, failed := s.dot(line)
 					if failed {
 						errs++
@@ -424,7 +565,6 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 				continue
 			}
 			line = strings.TrimLeft(line, " \t\n\v\f\r")
-			start = lineno
 		} else {
 			buf.WriteByte('\n')
 		}
@@ -449,11 +589,14 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 			if allWhitespace(buf.String()) {
 				s.echoLine(buf.String())
 				buf.Reset()
+				nul = 0
 			}
 			continue
 		}
 		s.echoLine(buf.String())
-		if !s.runSQL(stmts, rest, name, start) {
+		if nul > 0 {
+			refuse()
+		} else if !s.runSQL(stmts, rest, name, start) {
 			errs++
 		}
 		buf.Reset()
@@ -464,6 +607,14 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 	if buf.Len() > 0 {
 		// What was left, which may not be complete: SQLite says.
 		s.echoLine(buf.String())
+		if nul > 0 {
+			refuse()
+			return errs, false
+		}
+		if prompt {
+			s.errorf("Error near line %d: not run: the input ended before the statement did", start)
+			return errs + 1, false
+		}
 		stmts, rest, _, err := splitSQL(buf.String())
 		if err != nil {
 			s.errorf("Error: %v", s.message(err))
@@ -479,6 +630,10 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 // processLine runs one command line argument: a dot command or SQL. arg is
 // its place on the command line, for errors, or 0.
 func (s *session) processLine(text, name string, arg int) (errs int, stop bool) {
+	if strings.IndexByte(text, 0) >= 0 {
+		s.errorf("Error in %s command line argument: not run: it has a NUL character, which SQL cannot hold", ordinal(arg))
+		return 1, false
+	}
 	if strings.HasPrefix(text, ".") {
 		s.echoLine(text)
 		quit, failed := s.dot(text)

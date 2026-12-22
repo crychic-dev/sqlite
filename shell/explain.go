@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/liustack/sqlite/internal/lineedit"
 )
 
 // The EXPLAIN statements are shown as the sqlite3 shell shows them in
@@ -221,7 +223,7 @@ func pad(w *bufio.Writer, s string, width int) {
 func strWidth(s string) int {
 	n := 0
 	for _, r := range s {
-		n += runeWidth(r)
+		n += lineedit.RuneWidth(r)
 	}
 	return n
 }

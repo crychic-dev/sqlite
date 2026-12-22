@@ -55,7 +55,7 @@ func historyPath() string {
 }
 
 // A history is the lines of the file, the most recent last, and what was
-// typed since. It is the term.History of the editor.
+// typed since. It is the History of the line editor.
 type history struct {
 	path    string
 	lines   []string

@@ -100,10 +100,10 @@ func TestLineReader(t *testing.T) {
 	if !slices.Equal(in.prompts, want) {
 		t.Errorf("prompts %q, want %q", in.prompts, want)
 	}
-	if got := out.String(); strings.Contains(got, ">") || !strings.HasSuffix(got, "\n1\n2\nx\n\n3\n") {
+	if got := out.String(); strings.Contains(got, ">") || !strings.HasSuffix(got, "\n1\n2\nx\n\n") {
 		t.Errorf("stdout %q", got)
 	}
-	if errOut.String() != "Parse error near line 5: incomplete input\n" {
+	if errOut.String() != "Error near line 5: not run: the input ended before the statement did\n" {
 		t.Errorf("stderr %q", errOut.String())
 	}
 }
@@ -165,6 +165,122 @@ func TestCSVEmptyText(t *testing.T) {
 		out, errOut, err := runShell(t, db, []string{mode}, "SELECT '', NULL, 'a';\n")
 		if err != nil || errOut != "" || out != want {
 			t.Errorf("%s: %v %q, stdout %q, want %q", mode, err, errOut, out, want)
+		}
+	}
+}
+
+// SQL text has no NUL character: SQLite reads up to it. A statement or a
+// command with one does not run, and what follows it does.
+func TestNUL(t *testing.T) {
+	for _, c := range []struct{ name, in, err string }{
+		{"in a statement", "DELETE FROM t \x00 WHERE a = 1;\n",
+			"Error near line 1: not run: line 1 has a NUL character, which SQL cannot hold\n"},
+		{"on a line of its own", "DELETE FROM t\n\x00\nWHERE a = '\n;\nDELETE FROM t;\n';\n",
+			"Error near line 1: not run: line 2 has a NUL character, which SQL cannot hold\n"},
+		{"in text", "DELETE FROM t; SELECT 'a\x00';\n",
+			"Error near line 1: not run: line 1 has a NUL character, which SQL cannot hold\n"},
+		{"in a command", ".print shown\x00\n",
+			"Error near line 1: not run: line 1 has a NUL character, which SQL cannot hold\n"},
+		{"in a comment", "-- \x00\n", ""},
+	} {
+		for _, args := range [][]string{nil, {"-interactive"}} {
+			db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+			fill(t, db, 3)
+			out, errOut, _ := runShell(t, db, args, c.in+"SELECT 'rows', count(*) FROM t;\n")
+			if errOut != c.err || !strings.Contains(out, "rows|3") || strings.Contains(out, "shown") {
+				t.Errorf("%s, args %q: stdout %q, stderr %q", c.name, args, out, errOut)
+			}
+		}
+	}
+	// At the end of the input, with no end of the statement.
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	fill(t, db, 3)
+	runShell(t, db, nil, "DELETE FROM t \x00 WHERE a = 1")
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 3 {
+		t.Errorf("%d rows left, %v", n, err)
+	}
+}
+
+// SQL and commands given as arguments are refused with a NUL too, and end the
+// session as an argument with an error does.
+func TestNULArgument(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		err  string
+	}{
+		{[]string{"DELETE FROM t\x00 WHERE a = 1;"}, "2nd"},
+		{[]string{"SELECT 1", "DELETE FROM t \x00"}, "3rd"},
+		{[]string{"-cmd", "DELETE FROM t\x00 WHERE a = 1", "-bail"}, "3rd"},
+		{[]string{"-cmd", ".print shown\x00", "-bail"}, "3rd"},
+	} {
+		db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+		fill(t, db, 3)
+		out, errOut, err := runShell(t, db, c.args, "")
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 3 {
+			t.Errorf("args %q: %d rows left, %v", c.args, n, err)
+		}
+		want := "Error in " + c.err + " command line argument: not run: it has a NUL character, which SQL cannot hold\n"
+		if errOut != want || exitText(err) != "exit 1" || strings.Contains(out, "shown") {
+			t.Errorf("args %q: Run %v, stdout %q, stderr %q, want %q", c.args, err, out, errOut, want)
+		}
+	}
+}
+
+// At the end of an interactive session, Ctrl-D, a statement with no end does
+// not run. sqlite3 runs it. From a file it runs, as in sqlite3.
+func TestHalfStatement(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		rows int
+		err  string
+	}{
+		{[]string{"-interactive"}, 3, "Error near line 2: not run: the input ended before the statement did\n"},
+		{nil, 0, ""},
+	} {
+		db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+		fill(t, db, 3)
+		_, errOut, err := runShell(t, db, c.args, "SELECT 1;\nDELETE\nFROM t\n")
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != c.rows {
+			t.Errorf("args %q: %d rows left, want %d: %v", c.args, n, c.rows, err)
+		}
+		if errOut != c.err || err != nil {
+			t.Errorf("args %q: Run %v, stderr %q", c.args, err, errOut)
+		}
+	}
+}
+
+// failingReader gives its text and then an error, as a file on a disk that
+// fails does.
+type failingReader struct{ text string }
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if r.text == "" {
+		return 0, errors.New("the disk failed")
+	}
+	n := copy(p, r.text)
+	r.text = r.text[n:]
+	return n, nil
+}
+
+// The start of a statement does not run when the rest of it could not be
+// read.
+func TestReadError(t *testing.T) {
+	for _, in := range []string{"SELECT 1;\nDELETE FROM t\n", "SELECT 1;\nDELETE FROM t", "SELECT 1;\nDELETE FROM t; -- to"} {
+		for _, args := range [][]string{nil, {"-interactive"}} {
+			db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+			fill(t, db, 3)
+			var out, errOut bytes.Buffer
+			Run(context.Background(), db, args, &failingReader{in}, &out, &errOut)
+			if want := "Error: reading <stdin>: the disk failed\n"; errOut.String() != want {
+				t.Errorf("%q: stderr %q, want %q", in, errOut.String(), want)
+			}
+			var n int
+			if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != 3 || !strings.Contains(out.String(), "1\n") {
+				t.Errorf("%q: %d rows left, %v, stdout %q", in, n, err, out.String())
+			}
 		}
 	}
 }
