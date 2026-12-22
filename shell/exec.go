@@ -244,21 +244,26 @@ func (s *session) statementContext() (context.Context, context.CancelFunc) {
 }
 
 // watchInterrupts receives the interrupts of the session until done is
-// closed: each marks the session interrupted and ends the statement that
-// runs.
+// closed.
 func (s *session) watchInterrupts(done <-chan struct{}) {
 	for {
 		select {
 		case <-s.interrupt:
-			s.imu.Lock()
-			s.seen = true
-			if s.cancel != nil {
-				s.cancel()
-			}
-			s.imu.Unlock()
+			s.interruptNow()
 		case <-done:
 			return
 		}
+	}
+}
+
+// interruptNow marks the session interrupted and ends the statement that
+// runs.
+func (s *session) interruptNow() {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	s.seen = true
+	if s.cancel != nil {
+		s.cancel()
 	}
 }
 

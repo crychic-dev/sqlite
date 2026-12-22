@@ -22,6 +22,9 @@
 //	// myapp db shell [OPTIONS] [SQL...]
 //	err := shell.Run(ctx, db, os.Args[3:], os.Stdin, os.Stdout, os.Stderr)
 //
+// or offer one over a connection of its own, to a person at a terminal: see
+// [Terminal].
+//
 // The command github.com/liustack/sqlite/cmd/sqlite opens a file with the
 // functions of every package of ext/ and runs the shell on it.
 package shell
@@ -75,10 +78,11 @@ type noFilesKey struct{}
 
 // WithoutFiles is ctx for a session that opens no file but the database,
 // for a program that gives its shell to people who are not on its machine,
-// such as over SSH: they could otherwise read and write the files the
-// process can. .read fails, and so do .output and .once with the name of a
-// file, ATTACH, VACUUM and VACUUM INTO (SQLite attaches a database to run
-// them). What the program attached before stays.
+// over a connection of the program such as SSH or a WebSocket: they could
+// otherwise read and write the files the process can. .read fails, and so
+// do .output and .once with the name of a file, ATTACH, VACUUM and VACUUM
+// INTO (SQLite attaches a database to run them). What the program attached
+// before stays.
 //
 // The functions and modules the program registered on db do what they do: a
 // session on a database with the module of ext/csv reads the files its SQL
@@ -93,7 +97,8 @@ func WithoutFiles(ctx context.Context) context.Context {
 // name on the command line of the sqlite3 shell: options, then SQL or dot
 // commands to run in place of reading stdin. The session ends at the end of
 // stdin, .quit or .exit, or when ctx is done: that interrupts the statement
-// that runs, and the session ends before the next line it reads.
+// that runs, and the session ends before the next line it reads, or, with a
+// [Terminal], also while it waits for a line.
 //
 // The session holds one connection of db until it returns, and closes it
 // then: it changed the connection (a PRAGMA, a temporary table), which the
@@ -103,6 +108,7 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 	s.interrupt, _ = ctx.Value(interruptKey{}).(<-chan struct{})
 	s.noFiles, _ = ctx.Value(noFilesKey{}).(bool)
 	s.ttyOut = isTerminal(stdout)
+	s.person, s.interactive = stdin.(person)
 	opts, err := s.parseArgs(args)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\nUse -help for a list of options.\n", err)
@@ -114,6 +120,13 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 			return &ExitError{1}
 		}
 		return nil
+	}
+	if s.person != nil {
+		var end context.CancelCauseFunc
+		ctx, end = context.WithCancelCause(ctx)
+		defer end(nil)
+		s.ctx = ctx
+		defer s.person.attach(ctx, s.interruptNow, func() { end(errHangup) })()
 	}
 	if s.interrupt != nil {
 		done := make(chan struct{})
@@ -190,6 +203,7 @@ type session struct {
 	conn           *sql.Conn
 	stdin          io.Reader
 	stdout, stderr io.Writer
+	person         person // stdin, when it is one
 	interrupt      <-chan struct{}
 	noFiles        bool // WithoutFiles
 
@@ -364,6 +378,9 @@ func (s *session) message(err error) string {
 		// Only an interrupt cancels the context of a statement.
 		return "interrupted"
 	}
+	if errors.Is(err, context.Canceled) && context.Cause(s.ctx) == errHangup {
+		return errHangup.Error()
+	}
 	var e *csqlite.Error
 	if errors.As(err, &e) {
 		return csqlite.Message(e)
@@ -425,6 +442,14 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 			s.flush()
 			text, err = in.ReadString('\n')
 		}
+		if err != nil && s.ctx.Err() != nil {
+			// The session ended as it waited for the line: what it holds of
+			// a statement does not run.
+			if prompt {
+				s.w.WriteString("\n")
+			}
+			return errs + 1, true
+		}
 		if err != nil && err != io.EOF {
 			s.errorf("Error: reading %s: %v", name, err)
 			return errs + 1, false
@@ -437,6 +462,9 @@ func (s *session) process(in *bufio.Reader, name string, primary bool) (errs int
 		}
 		if prompt {
 			s.forgetInterrupt()
+			if s.person != nil {
+				s.person.running()
+			}
 		}
 		lineno++
 		line := strings.TrimSuffix(strings.TrimSuffix(text, "\n"), "\r")
