@@ -10,7 +10,7 @@ read_when:
   - 想给程序加一个子命令，在它自己的数据库上打开 SQL 命令行（shell.Run）
   - 想从另一台机器打开服务器上的数据库，走你程序自己的连接（shell.NewTerminal、shell.WithoutFiles）
   - 改 shell/ 或 cmd/sqlite
-translatedFrom: 9af87e614c2c
+translatedFrom: 74aff520145e
 ---
 
 # 在你的 Go 服务运行时，从命令行打开 SQLite 数据库 {#open-a-sqlite-database-from-the-command-line-while-your-go-server-runs}
@@ -40,7 +40,7 @@ sqlite app.db .dump > app.sql                     # 整个数据库导出成 SQL
 
 文件不存在就新建，和驱动新建的文件一样用 WAL 模式。已经有的数据库保持它原来的日志模式：看一眼文件不会把它改成 WAL。不给文件名就打开一个内存数据库。
 
-在终端里的会话中，方向键可以在行内移动，也可以往回翻历史。历史存在 `sqlite3` 存的地方（`~/.sqlite_history`，或者 `SQLITE_HISTORY` 指定的文件），两个命令行共用。一条语句可以写好几行，哪一行用 `;` 把它结束了，它就执行。Ctrl-C 清掉当前这一行，或者停下正在跑的语句和它所在的 `.read`，会话继续。被 Ctrl-C 停下的写入什么都没写，显示做完了的写入就是真的做完了。唯一的例外是程序开了 `replica.SyncCommit()` 复制，又给自己配了这个命令行：写入在等上传时被 Ctrl-C 停下，可能已经提交了，它的错误会说明这一点（`replica.ErrOutcomeUnknown`）。Ctrl-D、`.quit` 或 `.exit` 结束会话。
+在终端里的会话中，方向键可以在行内移动，也可以往回翻历史。历史存在 `sqlite3` 存的地方（`~/.sqlite_history`，或者 `SQLITE_HISTORY` 指定的文件），两个命令行共用。一条语句可以写好几行，哪一行用 `;` 把它结束了，它就执行。Ctrl-C 清掉当前这一行，或者停下正在跑的语句和它所在的 `.read`，会话继续。被 Ctrl-C 停下的写入什么都没写，显示做完了的写入就是真的做完了。结果很长时，Ctrl-C 也能停下输出，如果其中的写入已经做完，命令行会说出来。唯一的例外是程序开了 `replica.SyncCommit()` 复制，又给自己配了这个命令行：写入在等上传时被 Ctrl-C 停下，可能已经提交了，它的错误会说明这一点（`replica.ErrOutcomeUnknown`）。Ctrl-D、`.quit` 或 `.exit` 结束会话，还没写完的语句不会执行。
 
 ```
 sqlite> .tables
@@ -100,6 +100,7 @@ sqlite> SELECT id, email FROM users WHERE id = 7;
 - 只有输出到终端时，默认格式才是 `qbox`。`sqlite3` 3.54.1 只要输入是终端也用它，会把方框写进文件。
 - `.dump` 以及 `json`、`insert` 格式写出的每个实数读回来都是原来的值，而且位数尽量少。`sqlite3` 3.54.1 只写 16 位，所以 `0.30000000000000004` 读回来是 `0.3`，在没有类型的列里，`-2.0` 读回来是整数 `-2`。
 - 导出整个数据库时，`.dump` 会带上 `PRAGMA user_version` 和 `application_id`，`sqlite3` 3.54.1 不带。这样靠它们判断跑过哪些迁移的程序，恢复之后看到的还是原来的值。
+- 在会话里按 Ctrl-D 时，还没用 `;` 结束的语句不会执行。`sqlite3` 会执行它，所以一条还没写上 `WHERE` 的 `DELETE` 会删掉所有行。
 - 报错会说出错的位置（`Parse error near line 3: ...`），但下面没有那行指出具体位置的标记。
 - `DATE`、`DATETIME` 和 `TIMESTAMP` 列显示存的原样，和 `sqlite3` 一样。
 - `.databases` 不显示 `r/w`，`.timer` 只显示实际经过的时间，`.show` 和 `.help` 只列这里有的东西。

@@ -39,7 +39,7 @@ sqlite app.db .dump > app.sql                     # the whole database as SQL
 
 A file that is not there is made, in WAL mode as the driver makes its files. A database that is there keeps its journal mode: looking at a file does not turn it to WAL. With no file name it opens a database in memory.
 
-In a session on a terminal, the arrow keys move in the line and go back through the history, which is kept where `sqlite3` keeps it (`~/.sqlite_history`, or the file `SQLITE_HISTORY` names), so both shells share it. A statement can go over several lines: it runs once a line ends it with `;`. Ctrl-C clears the line, or stops the statement that runs and the `.read` it is in, and the session goes on. A write that Ctrl-C stops wrote nothing, and one shown as done is done. The one exception is a program that replicates with `replica.SyncCommit()` and gives itself the shell: a write that Ctrl-C stops while it waits for the upload may have committed, and its error says so (`replica.ErrOutcomeUnknown`). Ctrl-D, `.quit` or `.exit` ends it.
+In a session on a terminal, the arrow keys move in the line and go back through the history, which is kept where `sqlite3` keeps it (`~/.sqlite_history`, or the file `SQLITE_HISTORY` names), so both shells share it. A statement can go over several lines: it runs once a line ends it with `;`. Ctrl-C clears the line, or stops the statement that runs and the `.read` it is in, and the session goes on. A write that Ctrl-C stops wrote nothing, and one shown as done is done. Ctrl-C also stops the output of a long result, and if its write was already done, the shell says so. The one exception is a program that replicates with `replica.SyncCommit()` and gives itself the shell: a write that Ctrl-C stops while it waits for the upload may have committed, and its error says so (`replica.ErrOutcomeUnknown`). Ctrl-D, `.quit` or `.exit` ends it, and a statement you had not ended does not run.
 
 ```
 sqlite> .tables
@@ -99,6 +99,7 @@ The names and their use are those of `sqlite3`. The output looks the same, and s
 - The default mode is `qbox` only when the output goes to a terminal. `sqlite3` 3.54.1 also takes it when only the input is one, and writes boxes into a file.
 - `.dump` and the `json` and `insert` modes write each real so that it reads back as the same value, in as few digits as do. `sqlite3` 3.54.1 writes 16 digits, so `0.30000000000000004` comes back as `0.3`, and `-2.0` as the integer `-2` in a column with no type.
 - `.dump` of the whole database keeps `PRAGMA user_version` and `application_id`, which `sqlite3` 3.54.1 leaves out, so a program that reads them to know which migrations ran sees the same values after a restore.
+- At Ctrl-D in a session, a statement without its `;` does not run. `sqlite3` runs it, so a `DELETE` still waiting for its `WHERE` deletes every row.
 - An error says where it was (`Parse error near line 3: ...`) without the line under it that points at the place.
 - `DATE`, `DATETIME` and `TIMESTAMP` columns show what is stored, as in `sqlite3`.
 - `.databases` shows no `r/w`, `.timer` shows the time on the clock only, and `.show` and `.help` list what is here.
