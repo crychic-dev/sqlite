@@ -88,9 +88,9 @@ func newEditor(in *input, out io.Writer, hist History) *Editor {
 // Attach makes the editor of a connection serve a session until detach: a
 // Ctrl-C that comes while a statement runs calls interrupt, the end of the
 // connection calls hangup, which must end ctx, and once ctx is done ReadLine
-// gives no line and nothing is written until detach. A statement runs from Attach to the first ReadLine, and from
-// each Running to the ReadLine after it. The two functions must not block,
-// nor use the editor.
+// gives no line and nothing is written until detach. A statement runs from
+// Attach to the first ReadLine, and from each Running to the ReadLine after
+// it. The two functions must not block, nor use the editor.
 func (e *Editor) Attach(ctx context.Context, interrupt, hangup func()) (detach func()) {
 	detached := e.in.attach(ctx, interrupt, hangup)
 	return func() {
