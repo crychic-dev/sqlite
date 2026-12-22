@@ -276,7 +276,7 @@ The engine is slower than the same C built by clang. On an Apple M4, work inside
 - **The same bits on every target.** The math functions stay without fused multiply-add, so every platform gives the same result.
 - **SQLite's C stays as released.** Changes go in the generator, `engine/libc` or the Go host.
 
-beastjs keeps the same rules, with the reasons it learned them: [Making the engine faster](https://github.com/liustack/beastjs/blob/main/docs/how-it-works/architecture.md#making-the-engine-faster). Before trying an idea, check the list of what beastjs tried and did not do: [What was tried and not done](https://github.com/liustack/beastjs/blob/main/docs/internals/performance.md#what-was-tried-and-not-done).
+beastjs keeps the same rules, with the reasons it learned them: [Making the engine faster](https://github.com/liustack/beastjs/blob/main/docs/internals/architecture.md#making-the-engine-faster). Before trying an idea, check the list of what beastjs tried and did not do: [What was tried and not done](https://github.com/liustack/beastjs/blob/main/docs/internals/performance.md#what-was-tried-and-not-done).
 
 Before the two changes below, measurements compared SQLite against the same C built natively across the ten workloads of `bench/native/engine.sql`. On darwin/arm64, missing compiler builtins and libc cost nothing: the full 31% is lowering to Go assembly. On linux/amd64, missing builtins cost 6 points, musl compared to glibc costs 4 more, and lowering costs 17.
 

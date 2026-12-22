@@ -3,7 +3,7 @@ summary: '驱动是怎么做的：从 SQLite 的 C 到 database/sql 的分层、
 description: '了解驱动是怎么做的：从 SQLite 的 C 到 database/sql 的分层、C 怎样变成 Go 汇编，以及为什么不用 cgo、wasm 或动态库。'
 audience: app
 order: 1
-translatedFrom: a4c0268992de
+translatedFrom: 913ff78af915
 read_when:
   - 刚开始在这个仓库里工作
   - 要改生成器、C 源码树或 SQLite 的编译选项
