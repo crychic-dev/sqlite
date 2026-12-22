@@ -33,7 +33,9 @@ import (
 // empty line ends the session. So do the end of the connection, which is a
 // read that fails or gives io.EOF, and the end of the context of [Run], at
 // once: the statement that runs is interrupted, what was typed and has not
-// run does not, and a transaction left open is rolled back.
+// run does not, and a transaction left open is rolled back. A write that
+// waits because the other end does not read holds that up until the program
+// closes the connection, so do that too when the context is done.
 type Terminal struct {
 	lines *lineedit.Editor
 	rest  []byte // of the line that Read gives
@@ -82,7 +84,10 @@ func (t *Terminal) Read(p []byte) (int, error) {
 }
 
 // Write writes p with each \n as \r\n. While a line is read it goes above
-// the prompt, so the program can tell the person something at any time.
+// the prompt, so the program can tell the person something at any time. Once
+// the connection ended, or the context of the session that uses it, it
+// writes nothing and gives an error. It does not end a write that waits for
+// the other end to read: closing the connection does.
 func (t *Terminal) Write(p []byte) (int, error) { return t.lines.Write(p) }
 
 // SetSize sets the size of the terminal, in characters, also while a line is

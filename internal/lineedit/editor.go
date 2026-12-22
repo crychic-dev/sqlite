@@ -87,8 +87,8 @@ func newEditor(in *input, out io.Writer, hist History) *Editor {
 
 // Attach makes the editor of a connection serve a session until detach: a
 // Ctrl-C that comes while a statement runs calls interrupt, the end of the
-// connection calls hangup, which must end ctx, and ReadLine gives no line
-// once ctx is done. A statement runs from Attach to the first ReadLine, and from
+// connection calls hangup, which must end ctx, and once ctx is done ReadLine
+// gives no line and nothing is written until detach. A statement runs from Attach to the first ReadLine, and from
 // each Running to the ReadLine after it. The two functions must not block,
 // nor use the editor.
 func (e *Editor) Attach(ctx context.Context, interrupt, hangup func()) (detach func()) {
@@ -140,7 +140,7 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 	e.begin()
 	for {
 		if e.in.ended() {
-			return "", errStopped
+			return "", ErrEnded
 		}
 		e.fit()
 		text, k, have := e.in.next()
@@ -323,7 +323,8 @@ func (e *Editor) set(line []rune, pos int) {
 }
 
 // Write writes p to the terminal, with each \n as \r\n. While a line is
-// read it goes above the prompt.
+// read it goes above the prompt. It is ErrEnded, and writes nothing, once
+// the session or the connection ended.
 func (e *Editor) Write(p []byte) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -379,6 +380,10 @@ func (e *Editor) puts(s string) { e.screen = append(e.screen, s...) }
 func (e *Editor) flush() error {
 	if len(e.screen) == 0 {
 		return nil
+	}
+	if e.in.closed() {
+		e.screen = e.screen[:0]
+		return ErrEnded
 	}
 	_, err := e.out.Write(e.screen)
 	e.screen = e.screen[:0]

@@ -113,9 +113,9 @@ func ordinal(n int) string {
 // either stops the statement, which then wrote nothing, or finishes it.
 //
 // A statement that may write gives all its rows before the shell shows
-// one, so that the time it takes to show them is not time an interrupt
-// can stop the statement in: an interrupt that comes after leaves the
-// statement done, and the shell says nothing of it.
+// one, so that the time it takes to show them is not time an interrupt can
+// stop the statement in: an interrupt that comes after stops the output, and
+// the shell says that the statement is done.
 func (s *session) exec(q string) error {
 	ctx, cancel := s.statementContext()
 	defer cancel()
@@ -195,6 +195,7 @@ func (s *session) query(ctx context.Context, dc any, q string) error {
 		if err := dr.Close(); err != nil {
 			return &sqlError{"Error", err}
 		}
+		done := s.output(ctx)
 		switch {
 		case explain && kind == explainPlan:
 			writePlan(s.w, all)
@@ -207,8 +208,16 @@ func (s *session) query(ctx context.Context, dc any, q string) error {
 			}
 			r.end()
 		}
+		switch stopped := done(); {
+		case stopped && explain:
+			return &sqlError{"Error", ctx.Err()}
+		case stopped:
+			s.errorf("Note: the output was stopped. The statement ran to its end.")
+		}
 		return nil
 	}
+	done := s.output(ctx)
+	defer done()
 	r := s.out.start(s.w, names)
 	for {
 		vals, err := next()
@@ -221,6 +230,9 @@ func (s *session) query(ctx context.Context, dc any, q string) error {
 		r.row(vals)
 	}
 	r.end()
+	if s.dest.stopped {
+		return &sqlError{"Error", ctx.Err()}
+	}
 	return nil
 }
 

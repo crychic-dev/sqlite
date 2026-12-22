@@ -18,8 +18,9 @@ import (
 // reading the connection. No byte is lost: they wait at the other end.
 const maxHeld = 4 << 20
 
-// errStopped is the error of a line that a session no longer waits for.
-var errStopped = errors.New("the session ended")
+// ErrEnded is the error of a line, and of a write, after the end of the
+// session or of the connection.
+var ErrEnded = errors.New("the session ended")
 
 // An input is what was typed and not used yet. It reads the terminal as a
 // line needs it, or, for a connection, in a goroutine, so that Ctrl-C and
@@ -62,6 +63,14 @@ func (in *input) ended() bool {
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	return in.over()
+}
+
+// closed says nothing more is written: the session is over, or the
+// connection ended.
+func (in *input) closed() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.over() || in.connection && in.err != nil
 }
 
 // alone says a connection is read for no session.
@@ -144,7 +153,7 @@ func (in *input) wait(have int) error {
 	for {
 		switch {
 		case in.over():
-			return errStopped
+			return ErrEnded
 		case len(in.buf) > have || in.woken:
 			in.woken = false
 			return nil

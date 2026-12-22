@@ -43,6 +43,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/internal/extapi"
+	"github.com/liustack/sqlite/internal/lineedit"
 	"golang.org/x/term"
 )
 
@@ -122,12 +123,14 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 		}
 		return nil
 	}
+	detach := func() {}
 	if s.person != nil {
 		var end context.CancelCauseFunc
 		ctx, end = context.WithCancelCause(ctx)
 		defer end(nil)
 		s.ctx = ctx
-		defer s.person.attach(ctx, s.interruptNow, func() { end(errHangup) })()
+		detach = s.person.attach(ctx, s.interruptNow, func() { end(errHangup) })
+		defer func() { detach() }()
 	}
 	if s.interrupt != nil {
 		done := make(chan struct{})
@@ -146,13 +149,20 @@ func Run(ctx context.Context, db *sql.DB, args []string, stdin io.Reader, stdout
 			open, _ = extapi.InTx(dc)
 			return nil
 		})
+		// The session changed the connection: it goes, and the pool opens
+		// another. That comes before the last output, which may wait for a
+		// person who does not read while the transaction holds the write
+		// lock.
+		conn.Raw(func(any) error { return driver.ErrBadConn })
+		conn.Close()
+		if s.person != nil && ctx.Err() != nil {
+			// Nothing was written since ctx was done, not the end of the line.
+			detach()
+			fmt.Fprintln(stderr)
+		}
 		if open {
 			fmt.Fprintln(stderr, "Note: the open transaction was rolled back.")
 		}
-		// The session changed the connection: it goes, and the pool opens
-		// another.
-		conn.Raw(func(any) error { return driver.ErrBadConn })
-		conn.Close()
 	}()
 	if err := conn.Raw(func(dc any) error { return extapi.StoredTime(dc) }); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
@@ -210,9 +220,10 @@ type session struct {
 
 	out     output
 	w       *bufio.Writer
-	outFile *os.File // what .output or .once opened, or nil
-	outName string   // its name, for .show
-	once    bool     // outFile is for the next SQL only
+	dest    *outWriter // what w writes to
+	outFile *os.File   // what .output or .once opened, or nil
+	outName string     // its name, for .show
+	once    bool       // outFile is for the next SQL only
 
 	interactive bool
 	// ttyOut says stdout is a terminal: the default output mode is then
@@ -321,8 +332,55 @@ func (s *session) setOut(w io.Writer) {
 	if s.w != nil {
 		s.flush()
 	}
-	s.w = bufio.NewWriter(w)
+	s.dest = &outWriter{w: w}
+	s.w = bufio.NewWriter(s.dest)
 	s.wFailed = false
+}
+
+// An outWriter is where results go. It stops the output of a statement that
+// is interrupted: its rows may all be there already, and take long to show.
+type outWriter struct {
+	w io.Writer
+	// ctx is that of the statement whose output is written, or nil, and
+	// stopped says some of it was not.
+	ctx     context.Context
+	stopped bool
+}
+
+// outPiece is how much is written before the next look at the context.
+const outPiece = 16 << 10
+
+func (o *outWriter) Write(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		if o.ctx != nil && o.ctx.Err() != nil {
+			o.stopped = true
+			return n, o.ctx.Err()
+		}
+		k, err := o.w.Write(p[n:min(len(p), n+outPiece)])
+		n += k
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// output makes what is written from now on the output of the statement of
+// ctx, until done, which says whether it was stopped.
+func (s *session) output(ctx context.Context) (done func() (stopped bool)) {
+	s.dest.ctx = ctx
+	return func() bool {
+		stopped := s.dest.stopped
+		s.dest.ctx, s.dest.stopped = nil, false
+		if stopped {
+			// Without the rows left in it. What follows starts on a line of
+			// its own.
+			s.w.Reset(s.dest)
+			s.w.WriteByte('\n')
+		}
+		return stopped
+	}
 }
 
 // flush writes what is on its way to where results go.
@@ -336,6 +394,9 @@ func (s *session) flush() {
 // could not be written, and makes the session end with an exit status of
 // 1.
 func (s *session) writeError(err error) {
+	if errors.Is(err, lineedit.ErrEnded) {
+		return // the end of the session, which is no failure
+	}
 	s.writeFailed = true
 	if s.wFailed {
 		return

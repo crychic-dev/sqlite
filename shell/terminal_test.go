@@ -6,6 +6,7 @@
 package shell
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -241,6 +242,77 @@ func TestTerminalHangupAtPrompt(t *testing.T) {
 	f.rows(3)
 }
 
+// The context ends while a long result is shown to someone who reads slowly:
+// the output stops after the piece under way, and the transaction is rolled
+// back before the session writes anything more, which may wait for long.
+func TestTerminalContextInOutput(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+	fill(t, db, 3)
+	near, conn := net.Pipe()
+	defer conn.Close()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		term := NewTerminal(near)
+		done <- Run(ctx, db, nil, term, term, term)
+		near.Close()
+	}()
+	go io.WriteString(conn, "BEGIN;\rDELETE FROM t;\r"+
+		"WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 200000) SELECT i, 'xxxxxxxxxx' FROM r;\r")
+	r := bufio.NewReaderSize(conn, 16)
+	for i := 0; i < 1000; {
+		if b, err := r.ReadByte(); err != nil {
+			t.Fatal(err)
+		} else if b == 'x' {
+			i++
+		}
+	}
+	stop()
+	time.Sleep(50 * time.Millisecond)
+	// Up to the end of the marked pastes, the first thing after the rows.
+	n := 0
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b == 0x1b {
+			break
+		}
+		n++
+	}
+	if n > 32<<10 {
+		t.Errorf("%d bytes written after the end of the context", n)
+	}
+	f := &far{t: t, db: db}
+	f.rows(3)
+	select {
+	case err := <-done:
+		t.Errorf("Run ended with its last output not read: %v", err)
+	default:
+	}
+	rest, _ := io.ReadAll(r)
+	if err := <-done; err != nil || !strings.HasSuffix(string(rest), "\r\nNote: the open transaction was rolled back.\r\n") {
+		t.Errorf("Run %v, the end %q", err, rest)
+	}
+	noListener(t)
+}
+
+// Ctrl-C while a result that is computed is shown stops it.
+func TestTerminalInterruptOutput(t *testing.T) {
+	f, _ := startFar(t)
+	f.expect("sqlite> ")
+	f.typed("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 300000) SELECT i, 'xxxxxxxxxx' FROM r;\r")
+	f.expect("│ xxxxxxxxxx   │")
+	f.typed("\x03SELECT 'next';\r")
+	f.expect("\r\nError near line 1: interrupted\r\n")
+	f.expect("│ next   │")
+	if n := len(f.output()); n > 5<<20 {
+		t.Errorf("%d bytes written", n)
+	}
+}
+
 // The connection ends in the middle of a key, or of what looks like one that
 // never ends: the session ends too.
 func TestTerminalHangupInKey(t *testing.T) {
@@ -270,7 +342,7 @@ func TestTerminalContext(t *testing.T) {
 	f.stop()
 	f.ended()
 	f.rows(3)
-	if !strings.HasSuffix(f.output(), "\r\nNote: the open transaction was rolled back.\r\n\x1b[?2004l") {
+	if !strings.HasSuffix(f.output(), "\r\nNote: the open transaction was rolled back.\r\n") {
 		t.Errorf("output %q", tail(f.output()))
 	}
 }

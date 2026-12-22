@@ -133,8 +133,8 @@ func fill(t *testing.T, db *sql.DB, n int) {
 }
 
 // A write the shell shows as interrupted wrote nothing, and one it shows
-// as done wrote all: an interrupt as its rows are shown does not leave the
-// shell saying it failed when it committed.
+// as done wrote all: an interrupt as its rows are shown stops them, and does
+// not leave the shell saying the write failed when it committed.
 func TestInterruptReturning(t *testing.T) {
 	db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
 	const n = 20000
@@ -156,8 +156,41 @@ func TestInterruptReturning(t *testing.T) {
 		}
 		return
 	}
-	if sum != before+n || shown != n {
+	if note := strings.Contains(errOut.String(), "The statement ran to its end."); sum != before+n || shown >= n || !note {
 		t.Errorf("Run %v %q: sum %d (before %d), %d rows shown of %d", err, errOut.String(), sum, before, shown, n)
+	}
+}
+
+// An interrupt while the rows of a statement that ran to its end are shown
+// stops the output. A read is then interrupted, and of a write the shell says
+// that it is done.
+func TestInterruptOutput(t *testing.T) {
+	const n = 50000
+	for sql, want := range map[string]string{
+		"SELECT a FROM t;\n":                    "Error near line 1: interrupted\n",
+		"UPDATE t SET a = a + 1 RETURNING a;\n": "Note: the output was stopped. The statement ran to its end.\n",
+	} {
+		for _, mode := range []string{"-box", "-list"} {
+			db := openDB(t, filepath.Join(t.TempDir(), "test.db"))
+			fill(t, db, n)
+			interrupt := make(chan struct{})
+			w := &interruptingWriter{interrupt: interrupt}
+			var errOut bytes.Buffer
+			ctx := WithInterrupt(context.Background(), interrupt)
+			if err := Run(ctx, db, []string{"-interactive", mode}, strings.NewReader(sql+"SELECT 'next';\n"), w, &errOut); err != nil {
+				t.Errorf("%s: Run %v", sql, err)
+			}
+			if errOut.String() != want {
+				t.Errorf("%s %s: stderr %q, want %q", sql, mode, errOut.String(), want)
+			}
+			if out := w.b.String(); len(out) > 20000 || !strings.Contains(out[strings.LastIndex(out, "sqlite> ")-60:], "next") {
+				t.Errorf("%s %s: %d bytes shown, the last %q", sql, mode, len(out), tail(out))
+			}
+			var sum int64
+			if err := db.QueryRow("SELECT sum(a) FROM t").Scan(&sum); err != nil || (sum == n*(n+1)/2) != (sql[0] == 'S') {
+				t.Errorf("%s: sum %d %v", sql, sum, err)
+			}
+		}
 	}
 }
 
