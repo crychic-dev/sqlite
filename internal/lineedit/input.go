@@ -1,0 +1,246 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package lineedit
+
+import (
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"sync"
+)
+
+// maxHeld is how many bytes typed ahead are held before the editor stops
+// reading the connection. No byte is lost: they wait at the other end.
+const maxHeld = 4 << 20
+
+// errStopped is the error of a line that a session no longer waits for.
+var errStopped = errors.New("the session ended")
+
+// An input is what was typed and not used yet. It reads the terminal as a
+// line needs it, or, for a connection, in a goroutine, so that Ctrl-C and
+// the end of the connection are seen while a statement runs.
+type input struct {
+	r io.Reader
+	// connection says the input is read in a goroutine.
+	connection bool
+
+	mu   sync.Mutex
+	grew sync.Cond // buf, err, or session.stopped changed
+	buf  []byte
+	err  error // what ended the input, given once buf is used
+	// paste says buf starts inside a paste, and afterCR that a CR was the
+	// last byte used: a LF after it is the same line end.
+	paste, afterCR bool
+
+	// For a connection.
+	listening bool // the goroutine runs
+	// buf[:seen] was looked at for a Ctrl-C, and seenPaste says it ends
+	// inside a paste.
+	seen      int
+	seenPaste bool
+	session   *session
+	// running says a statement runs: Ctrl-C is then no key of the line.
+	running bool
+}
+
+// A session is what Attach was given.
+type session struct {
+	interrupt, hangup func()
+	stopped           bool
+}
+
+func newInput(r io.Reader, connection bool) *input {
+	in := &input{r: r, connection: connection}
+	in.grew.L = &in.mu
+	return in
+}
+
+// next takes the next key, or the next run of text, from what was read.
+// With keyNone it takes nothing: have is how many bytes there are.
+func (in *input) next() (text []rune, k key, have int) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.afterCR && len(in.buf) > 0 {
+		in.afterCR = false
+		if in.buf[0] == '\n' {
+			in.take(1)
+		}
+	}
+	text, k, n := decode(in.buf, in.paste)
+	switch k {
+	case keyNone:
+		return nil, k, len(in.buf)
+	case keyEnter:
+		in.afterCR = in.buf[0] == '\r'
+	case keyPasteStart:
+		in.paste = true
+	case keyPasteEnd:
+		in.paste = false
+	}
+	in.take(n)
+	return text, k, 0
+}
+
+func (in *input) take(n int) {
+	in.buf = in.buf[n:]
+	in.seen = max(0, in.seen-n)
+}
+
+// wait waits for more bytes than have, and gives the error that ended the
+// input when none will come.
+func (in *input) wait(have int) error {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if !in.connection {
+		if in.err != nil {
+			return in.err
+		}
+		b := make([]byte, 4096)
+		in.mu.Unlock()
+		n, err := in.r.Read(b)
+		in.mu.Lock()
+		in.buf = append(in.buf, b[:n]...)
+		in.err = err
+		return nil
+	}
+	in.listen()
+	for {
+		switch {
+		case in.session != nil && in.session.stopped:
+			return errStopped
+		case len(in.buf) > have:
+			return nil
+		case in.err != nil:
+			return in.err
+		}
+		in.grew.Wait()
+	}
+}
+
+// listen starts the goroutine that reads the connection, unless it runs or
+// has nothing to do. The goroutine ends as the connection does, or with
+// maxHeld bytes held, until a line needs more.
+func (in *input) listen() {
+	if in.listening || in.err != nil || len(in.buf) >= maxHeld {
+		return
+	}
+	in.listening = true
+	go func() {
+		b := make([]byte, 16<<10)
+		for {
+			n, err := in.r.Read(b)
+			if !in.read(b[:n], err) {
+				return
+			}
+		}
+	}()
+}
+
+// read takes in what a Read of the connection gave, and says whether to
+// read on.
+func (in *input) read(b []byte, err error) bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.buf = append(in.buf, b...)
+	in.look()
+	if err != nil {
+		in.err = err
+		// Before the reader of a line can see the error: what it holds of
+		// a statement must not run.
+		if in.session != nil {
+			in.session.hangup()
+		}
+	}
+	in.grew.Broadcast()
+	in.listening = err == nil && len(in.buf) < maxHeld
+	return in.listening
+}
+
+// look finds a Ctrl-C in the bytes that just came. While a statement runs
+// it interrupts it, and what was typed before it is dropped, as a terminal
+// drops it. In a paste it is text.
+func (in *input) look() {
+	end := 0
+	for in.seen < len(in.buf) {
+		b := in.buf[in.seen:]
+		n := 1
+		switch {
+		case b[0] == ctrlC && !in.seenPaste:
+			end = in.seen + 1
+		case b[0] == escape:
+			mark := pasteStart
+			if in.seenPaste {
+				mark = pasteEnd
+			}
+			if len(b) < len(mark) && strings.HasPrefix(mark, string(b)) {
+				b = nil // the rest of it may follow
+			} else if len(b) >= len(mark) && string(b[:len(mark)]) == mark {
+				in.seenPaste = !in.seenPaste
+				n = len(mark)
+			}
+		}
+		if b == nil {
+			break
+		}
+		in.seen += n
+	}
+	if end > 0 && in.running && in.session != nil {
+		in.interrupted(end)
+	}
+}
+
+// interrupted drops buf[:n], which ends with a Ctrl-C, and interrupts the
+// statement that runs.
+func (in *input) interrupted(n int) {
+	in.take(n)
+	in.paste, in.afterCR = false, false
+	in.session.interrupt()
+}
+
+// run says whether a statement runs from now on, or a line is read.
+func (in *input) run(running bool) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.running = running
+	// A Ctrl-C right after the line that came with it, as over a slow
+	// connection, is for the statement of that line.
+	if running && in.session != nil && !in.paste && len(in.buf) > 0 && in.buf[0] == ctrlC {
+		in.interrupted(1)
+	}
+}
+
+// attach starts to read a connection for a session: see Editor.Attach.
+func (in *input) attach(ctx context.Context, interrupt, hangup func()) (detach func()) {
+	s := &session{interrupt: interrupt, hangup: hangup}
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.session, in.running = s, true
+	if in.err != nil {
+		hangup()
+	}
+	in.listen()
+	stop := context.AfterFunc(ctx, func() {
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		s.stopped = true
+		in.grew.Broadcast()
+	})
+	return func() {
+		stop()
+		in.mu.Lock()
+		defer in.mu.Unlock()
+		in.session, in.running = nil, false
+	}
+}
+
+// drop forgets what was typed ahead.
+func (in *input) drop() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.take(len(in.buf))
+	in.paste, in.afterCR = false, false
+}

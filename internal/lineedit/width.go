@@ -3,9 +3,6 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-// Package lineedit is the line editor of the shell: the command
-// github.com/liustack/sqlite/cmd/sqlite uses it on a local terminal, and
-// shell.Terminal on a connection.
 package lineedit
 
 import "unicode"

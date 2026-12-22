@@ -10,7 +10,27 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/term"
 )
+
+// terminalModes are the modes of the console fd for a session. While a
+// statement runs it is in the mode it had, where Ctrl-C interrupts: the
+// console keeps what is typed ahead as keys, whatever the mode.
+func terminalModes(fd int) modes {
+	var before *term.State
+	restore := func() { term.Restore(fd, before) }
+	return modes{
+		raw: func() error {
+			st, err := term.MakeRaw(fd)
+			if err == nil && before == nil {
+				before = st
+			}
+			return err
+		},
+		ahead:  restore,
+		before: restore,
+	}
+}
 
 // endSignals are the signals that end the process, which must take the
 // console out of raw mode first: Go gives SIGTERM as the console closes.

@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/liustack/sqlite/internal/lineedit"
 )
 
 // chunks gives its strings one a Read, as a terminal gives what was typed.
@@ -33,20 +35,19 @@ func (c *chunks) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// testEditor is an editor on typed input, and the times it was in raw
-// mode and out of it.
-func testEditor(hist *history, typed ...string) (*editor, *bytes.Buffer, *[2]int) {
+// testEditor is an editor on typed input, and the modes it put the terminal
+// in.
+func testEditor(hist *history, typed ...string) (*editor, *bytes.Buffer, *[]string) {
 	in := chunks(typed)
 	out := &bytes.Buffer{}
-	modes := &[2]int{}
-	e := &editor{in: &in, out: out, hist: hist}
-	e.raw = func() (func(), error) {
-		modes[0]++
-		return func() { modes[1]++ }, nil
-	}
-	e.width = func() int { return 80 }
-	e.start()
-	return e, out, modes
+	var set []string
+	mode := func(name string) func() { return func() { set = append(set, name) } }
+	raw := mode("raw")
+	return &editor{
+		in:    &in,
+		lines: lineedit.New(&in, out, hist),
+		modes: modes{func() error { raw(); return nil }, mode("ahead"), mode("before")},
+	}, out, &set
 }
 
 func readLines(t *testing.T, e *editor) []string {
@@ -83,32 +84,25 @@ func TestEditor(t *testing.T) {
 	if n := strings.Count(out.String(), "^C\r\n"); n != 3 {
 		t.Errorf("%d ^C in the output, want 3: %q", n, out.String())
 	}
-	if modes[0] != len(want)+1 || modes[1] != modes[0] {
-		t.Errorf("raw mode %d times, out of it %d times, want %d each", modes[0], modes[1], len(want)+1)
+	e.restore()
+	e.restore()
+	if want := append(slices.Repeat([]string{"raw", "ahead"}, len(want)+1), "before"); !slices.Equal(*modes, want) {
+		t.Errorf("modes %q, want %q", *modes, want)
 	}
 	if h := hist.lines; !slices.Equal(h, want) {
 		t.Errorf("history %q, want %q", h, want)
 	}
 }
 
-func TestKeys(t *testing.T) {
-	in := chunks{"ab\x03cd\x03", "ef"}
-	k := &keys{r: &in}
-	var got []string
-	p := make([]byte, 16)
-	for {
-		n, err := k.Read(p)
-		got = append(got, string(p[:n]))
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			got = append(got, err.Error())
-		}
+// Ctrl-C while a statement runs drops the lines the editor read ahead.
+func TestEditorInterrupted(t *testing.T) {
+	e, _, _ := testEditor(loadHistory(""), "SELECT 1;\rSELECT 2;\rSELE", "SELECT 3;\r")
+	if line, err := e.ReadLine("> "); line != "SELECT 1;" || err != nil {
+		t.Fatal(line, err)
 	}
-	want := []string{"ab", "^C", "cd", "^C", "ef", ""}
-	if !slices.Equal(got, want) {
-		t.Errorf("%q, want %q", got, want)
+	e.interrupted()
+	if got := readLines(t, e); !slices.Equal(got, []string{"SELECT 3;"}) {
+		t.Errorf("lines %q", got)
 	}
 }
 

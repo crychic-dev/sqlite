@@ -13,8 +13,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const getTermios = unix.TCGETS
-
 // openPTY opens a new pseudo terminal: its master and its slave.
 func openPTY(t *testing.T) (*os.File, *os.File) {
 	t.Helper()

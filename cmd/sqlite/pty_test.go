@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite"
+
 	"golang.org/x/sys/unix"
 )
 
@@ -28,6 +30,7 @@ type session struct {
 	t      *testing.T
 	m, s   *os.File
 	cmd    *exec.Cmd
+	db     string // the database
 	before *unix.Termios
 	mu     sync.Mutex
 	out    strings.Builder
@@ -41,14 +44,15 @@ func startSession(t *testing.T, hist string) *session {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], filepath.Join(t.TempDir(), "test.db"))
+	db := filepath.Join(t.TempDir(), "test.db")
+	cmd := exec.Command(os.Args[0], db)
 	cmd.Env = append(os.Environ(), mainEnv+"=1", "SQLITE_HISTORY="+hist)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s, s, s
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	p := &session{t: t, m: m, s: s, cmd: cmd, before: before}
+	p := &session{t: t, m: m, s: s, cmd: cmd, db: db, before: before}
 	t.Cleanup(func() {
 		if cmd.ProcessState == nil {
 			cmd.Process.Kill()
@@ -202,5 +206,82 @@ func TestTerminalSignal(t *testing.T) {
 			t.Errorf("the command ended with %v, want by %v", err, sig)
 		}
 		p.restored()
+	}
+}
+
+// SIGQUIT ends the command with the stacks of its goroutines, as it ends a
+// Go program, and leaves the terminal as it was, also while a statement
+// runs.
+func TestTerminalQuit(t *testing.T) {
+	p := startSession(t, filepath.Join(t.TempDir(), "history"))
+	p.expect("sqlite> ")
+	p.typed("SELECT 1;\rWITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r) SELECT count(*) FROM r;\r")
+	p.until("goroutine 1", func() { p.typed("\x1c") })
+	p.cmd.Wait()
+	p.restored()
+}
+
+// What is pasted is what the database gets: tabs, control characters, long
+// lines, a text of many lines, and lines that come while a statement runs,
+// in a terminal that marks a paste and in one that does not.
+func TestTerminalPaste(t *testing.T) {
+	long := strings.Repeat("0123456\t9 abcde", 1<<16)
+	want := []string{"a\tb\tc", "bell\x07 and \x1b[1mbold", long, "x\ty\n\n\tz" + long[:5000]}
+	// slow runs for long enough that the lines after it come meanwhile.
+	const slow = "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 1000000) SELECT count(*) FROM r;\r"
+	text := "CREATE TABLE t(a);\r"
+	for _, w := range want {
+		text += slow + "INSERT INTO t VALUES ('" + strings.ReplaceAll(w, "\n", "\r") + "');\r"
+	}
+	for _, marked := range []bool{false, true} {
+		p := startSession(t, filepath.Join(t.TempDir(), "history"))
+		// A command that lost the end of the paste waits for more.
+		late := time.AfterFunc(40*time.Second, func() { p.cmd.Process.Kill() })
+		defer late.Stop()
+		p.expect("sqlite> ")
+		if marked {
+			p.typed("\x1b[200~" + text + "\x1b[201~")
+		} else {
+			p.typed(text)
+		}
+		p.typed(".print the end\r\x04")
+		if err := p.cmd.Wait(); err != nil {
+			t.Errorf("the command: %v", err)
+		}
+		p.restored()
+		db, err := sqlite.Open(p.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for i, w := range want {
+			var got string
+			if err := db.QueryRow("SELECT a FROM t WHERE rowid = ?", i+1).Scan(&got); err != nil {
+				t.Fatalf("marked %v, row %d: %v", marked, i, err)
+			}
+			if got != w {
+				t.Errorf("marked %v, row %d has %d bytes that begin %.40q, pasted %d that begin %.40q", marked, i, len(got), got, len(w), w)
+			}
+		}
+	}
+}
+
+// A long line that comes while a statement runs is whole: a terminal in the
+// mode of a line at a time drops the end of it.
+func TestTerminalPasteAhead(t *testing.T) {
+	p := startSession(t, filepath.Join(t.TempDir(), "history"))
+	p.expect("sqlite> ")
+	p.typed("SELECT 'one';\rWITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r LIMIT 8000000) SELECT count(*) FROM r;\r")
+	p.expect("FROM r;\r\n")
+	time.Sleep(100 * time.Millisecond)
+	p.typed("CREATE TABLE t AS SELECT '" + strings.Repeat("\tx", 5000) + "' AS a;\r")
+	p.expect("8000000")
+	p.expect("sqlite> ")
+	p.expect("sqlite> ")
+	p.typed("SELECT 'n' || length(a) FROM t;\r")
+	p.expect("n10000 ")
+	p.typed("\x04")
+	if err := p.cmd.Wait(); err != nil {
+		t.Errorf("the command: %v", err)
 	}
 }

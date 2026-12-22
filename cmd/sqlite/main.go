@@ -78,6 +78,7 @@ func main() {
 			}()
 		}
 		done = func() {
+			ed.restore()
 			signal.Stop(sig)
 			hist.close()
 			undoVT()
@@ -127,6 +128,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) int
 		interrupt := make(chan struct{})
 		go func() {
 			for range sig {
+				if ed, ok := stdin.(*editor); ok {
+					ed.interrupted()
+				}
 				select {
 				case interrupt <- struct{}{}:
 				default:
