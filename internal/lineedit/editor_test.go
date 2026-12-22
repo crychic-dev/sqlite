@@ -7,9 +7,11 @@ package lineedit
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -71,6 +73,36 @@ func TestReadLineEnd(t *testing.T) {
 			c.want = io.ErrUnexpectedEOF
 		}
 	}
+}
+
+// A Ctrl-C that comes between two lines typed ahead, where no statement runs,
+// drops those that are left. One that came with the lines is a key of the
+// last.
+func TestCtrlCBetweenLines(t *testing.T) {
+	near, far := net.Pipe()
+	defer far.Close()
+	go io.Copy(io.Discard, far)
+	e := NewConn(near, nil)
+	defer near.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer e.Attach(ctx, func() { t.Error("interrupted with no statement") }, cancel)()
+	read := func(want string) {
+		t.Helper()
+		if line, err := e.ReadLine("> "); line != want || err != nil {
+			t.Fatalf("ReadLine: %q, %v, want %q", line, err, want)
+		}
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond) // while the first line is read
+		io.WriteString(far, "a\rb\rjunk\x03c\rd\re\r")
+	}()
+	read("a")
+	read("b")
+	read("c")
+	io.WriteString(far, "\x03")
+	io.WriteString(far, "f\r")
+	read("f")
 }
 
 func paste(s string) string { return pasteStart + s + pasteEnd }

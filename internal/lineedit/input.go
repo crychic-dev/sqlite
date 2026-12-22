@@ -6,6 +6,7 @@
 package lineedit
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -167,8 +168,9 @@ func (in *input) listen() {
 func (in *input) read(b []byte, err error) int {
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	held := len(in.buf)
 	in.buf = append(in.buf, b...)
-	in.look()
+	in.look(held)
 	if err != nil {
 		in.err = inputError(err)
 		// Before the reader of a line can see the error: what it holds of
@@ -187,10 +189,11 @@ func (in *input) read(b []byte, err error) int {
 	return room
 }
 
-// look finds a Ctrl-C in the bytes that just came. While a statement runs
-// it interrupts it, and what was typed before it is dropped, as a terminal
-// drops it. In a paste it is text.
-func (in *input) look() {
+// look finds a Ctrl-C in the bytes that just came, those after held. While a
+// statement runs it interrupts it, and what was typed before it is dropped,
+// as a terminal drops it. Between two lines that were typed ahead it drops
+// the ones left. Else it is a key of the line, and in a paste it is text.
+func (in *input) look(held int) {
 	end := 0
 	for in.seen < len(in.buf) {
 		b := in.buf[in.seen:]
@@ -215,8 +218,13 @@ func (in *input) look() {
 		}
 		in.seen += n
 	}
-	if end > 0 && in.running && in.session != nil {
+	switch {
+	case end == 0 || in.session == nil:
+	case in.running:
 		in.interrupted(end)
+	case bytes.ContainsAny(in.buf[:min(held, end)], "\r\n"):
+		in.take(end - 1)
+		in.paste, in.afterCR = false, false
 	}
 }
 
