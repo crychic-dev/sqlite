@@ -102,6 +102,7 @@ func TestReadLine(t *testing.T) {
 		{"not UTF-8", typed{"\xe9\r", "a\xe4\xb8b\r", "\xff\xfe\x7f\r"}, []string{"\xe9", "a\xe4\xb8b", "\xff"}},
 		{"controls that are no keys", typed{"\x00\x07\x0f\x13\x1a\x1c\r"}, []string{"\x00\x07\x0f\x13\x1a\x1c"}},
 		{"colors", typed{"\x1b[1;31mred\x1b[0m\r"}, []string{"\x1b[1;31mred\x1b[0m"}},
+		{"a sequence that does not end", typed{"\x1b[" + strings.Repeat("0", 40), "A\r"}, []string{"\x1b[" + strings.Repeat("0", 40) + "A"}},
 		{"an escape in text", typed{"'\x1b' FROM t\r"}, []string{"'\x1b' FROM t"}},
 		{"keys in a paste", typed{paste("a\x01\x03\x04\x08\x0b\x15\x7f\x1b[A\x1b") + "\r"}, []string{"a\x01\x03\x04\x08\x0b\x15\x7f\x1b[A\x1b"}},
 		{"a paste in pieces", typed{"x\x1b[20", "0~a\x1b[2", "01", "~\x1b[Dy\r"}, []string{"xya"}},

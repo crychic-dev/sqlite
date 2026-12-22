@@ -241,6 +241,27 @@ func TestTerminalHangupAtPrompt(t *testing.T) {
 	f.rows(3)
 }
 
+// The connection ends in the middle of a key, or of what looks like one that
+// never ends: the session ends too.
+func TestTerminalHangupInKey(t *testing.T) {
+	for _, key := range []string{"\x1b", "\x1b[", "\x1b[" + strings.Repeat("0", 5<<20)} {
+		f, _ := startFar(t)
+		f.expect("sqlite> ")
+		f.typed("BEGIN;\rDELETE FROM t;\r")
+		f.expect("sqlite> DELETE FROM t;")
+		f.expect("sqlite> ")
+		sent := make(chan struct{})
+		go func() { io.WriteString(f.conn, key); close(sent) }()
+		select {
+		case <-sent:
+		case <-time.After(2 * time.Second):
+		}
+		f.conn.Close()
+		f.ended()
+		f.rows(3)
+	}
+}
+
 // The end of the context ends the session also while it waits for a line.
 func TestTerminalContext(t *testing.T) {
 	f, _ := startFar(t)

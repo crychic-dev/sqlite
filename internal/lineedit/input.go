@@ -29,7 +29,7 @@ type input struct {
 	connection bool
 
 	mu   sync.Mutex
-	grew sync.Cond // buf, err, or session.stopped changed
+	grew sync.Cond // buf or err changed, or the session is over
 	buf  []byte
 	err  error // what ended the input, given once buf is used
 	// paste says buf starts inside a paste, and afterCR that a CR was the
@@ -49,9 +49,18 @@ type input struct {
 
 // A session is what Attach was given.
 type session struct {
+	ctx               context.Context
 	interrupt, hangup func()
-	stopped           bool
 }
+
+// ended says the session is over: its context is done, as hangup makes it.
+func (in *input) ended() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.over()
+}
+
+func (in *input) over() bool { return in.session != nil && in.session.ctx.Err() != nil }
 
 func newInput(r io.Reader, connection bool) *input {
 	in := &input{r: r, connection: connection}
@@ -120,7 +129,7 @@ func (in *input) wait(have int) error {
 	in.listen()
 	for {
 		switch {
-		case in.session != nil && in.session.stopped:
+		case in.over():
 			return errStopped
 		case len(in.buf) > have:
 			return nil
@@ -225,10 +234,9 @@ func (in *input) run(running bool) {
 
 // attach starts to read a connection for a session: see Editor.Attach.
 func (in *input) attach(ctx context.Context, interrupt, hangup func()) (detach func()) {
-	s := &session{interrupt: interrupt, hangup: hangup}
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	in.session, in.running = s, true
+	in.session, in.running = &session{ctx, interrupt, hangup}, true
 	if in.err != nil {
 		hangup()
 	}
@@ -236,7 +244,6 @@ func (in *input) attach(ctx context.Context, interrupt, hangup func()) (detach f
 	stop := context.AfterFunc(ctx, func() {
 		in.mu.Lock()
 		defer in.mu.Unlock()
-		s.stopped = true
 		in.grew.Broadcast()
 	})
 	return func() {

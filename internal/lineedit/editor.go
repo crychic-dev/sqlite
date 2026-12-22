@@ -76,8 +76,8 @@ func NewConn(rw io.ReadWriter, hist History) *Editor {
 
 // Attach makes the editor of a connection serve a session until detach: a
 // Ctrl-C that comes while a statement runs calls interrupt, the end of the
-// connection calls hangup before ReadLine tells it, and ReadLine ends once
-// ctx is done. A statement runs from Attach to the first ReadLine, and from
+// connection calls hangup, which must end ctx, and ReadLine gives no line
+// once ctx is done. A statement runs from Attach to the first ReadLine, and from
 // each Running to the ReadLine after it. The two functions must not block,
 // nor use the editor.
 func (e *Editor) Attach(ctx context.Context, interrupt, hangup func()) (detach func()) {
@@ -113,6 +113,9 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 	e.puts(pasteOn)
 	e.begin()
 	for {
+		if e.in.ended() {
+			return "", errStopped
+		}
 		text, k, have := e.in.next()
 		switch k {
 		case keyNone:
