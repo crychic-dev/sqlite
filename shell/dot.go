@@ -384,6 +384,8 @@ func (s *session) openOut(name string, once bool) error {
 		if once {
 			cmd = ".once"
 		}
+		// As a file that cannot be opened: results go to stdout again.
+		s.closeOut()
 		return fmt.Errorf("%s to a file %w", cmd, errNoFiles)
 	}
 	s.closeOut()

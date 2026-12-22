@@ -94,3 +94,26 @@ SELECT 3;
 		t.Errorf("ATTACH of the program after the session: %v", err)
 	}
 }
+
+// A file refused leaves the results on stdout, as one that cannot be
+// opened does in any session: not in the .output off before it.
+func TestWithoutFilesOutputRefused(t *testing.T) {
+	dir := t.TempDir()
+	db := openDB(t, filepath.Join(dir, "test.db"))
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+		file string
+	}{
+		{"cannot be opened", context.Background(), filepath.Join(dir, "no", "such")},
+		{"refused", WithoutFiles(context.Background()), filepath.Join(dir, "made")},
+	} {
+		for _, cmd := range []string{".output", ".once"} {
+			in := ".output off\nSELECT 'hidden';\n" + cmd + " '" + c.file + "'\nSELECT 'shown';\n"
+			out, errOut, _ := runShellCtx(c.ctx, db, nil, in)
+			if out != "shown\n" || errOut == "" {
+				t.Errorf("%s of a file that is %s: stdout %q, stderr %q", cmd, c.name, out, errOut)
+			}
+		}
+	}
+}
