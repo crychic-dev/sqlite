@@ -2,8 +2,9 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.13.1 (2026-12-23)
 
+- **The `sqlite` command of v0.13 is on GitHub Releases, built for linux, macOS and Windows on amd64 and arm64.** The build of v0.13.0 found no machine to run on.
 - **`db.Close()` now ends the background cleanup of `queue` and `cdc` before it returns.** A round of cleanup that ran at that moment went on and could open the database again, so a program that then deleted or moved the file found a new `-shm` or `-wal` beside it, and a Go test that uses `t.TempDir()` failed now and then with "directory not empty".
 
 ## v0.13.0 (2026-12-22)
