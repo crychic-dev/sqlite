@@ -58,39 +58,49 @@ func Parse(sql string) (*Table, error) {
 		return nil, errors.New("an FTS5 table without columns")
 	}
 	// The arguments, as SQLite cuts them: at the commas that are in no
-	// string and no parentheses.
+	// string and no parentheses. An argument is the text from its first
+	// token to its last (sqlite3VtabArgExtend), so the white space and the
+	// comments before and after it are no part of it. A comment between two
+	// of its tokens is, and FTS5 reads none: such an argument is not read
+	// here either.
 	i++
-	from, depth := i, 0
-	for ; ; i++ {
-		if i >= len(sql) {
+	a, b, depth := -1, 0, 0 // the argument so far is sql[a:b]
+	for {
+		if i = space(sql, i); i >= len(sql) {
 			return nil, errors.New("the arguments of the table do not end")
 		}
-		switch c := sql[i]; {
-		case c == '\'' || c == '"' || c == '`' || c == '[':
-			if i = quoted(sql, i) - 1; i < 0 {
-				return nil, errors.New("a string of the arguments does not end")
-			}
-		case c == '-' && strings.HasPrefix(sql[i:], "--"), c == '/' && strings.HasPrefix(sql[i:], "/*"):
-			return nil, errors.New("a comment in the arguments of the table")
-		case c == '(':
-			depth++
-		case c == ')' && depth > 0:
-			depth--
-		case c == ')' || c == ',':
-			a, b := from, i
-			for a < b && white(sql[a]) {
-				a++
-			}
-			for b > a && white(sql[b-1]) {
-				b--
+		c := sql[i]
+		if depth == 0 && (c == ')' || c == ',') {
+			if a < 0 {
+				a, b = i, i
 			}
 			t.args = append(t.args, [2]int{a, b})
-			from = i + 1
+			a = -1
 			if c == ')' {
 				t.end = i
 				return t, t.options()
 			}
+			i++
+			continue
 		}
+		if a < 0 {
+			a = i
+		}
+		switch {
+		case c == '\'' || c == '"' || c == '`' || c == '[':
+			if i = quoted(sql, i); i < 0 {
+				return nil, errors.New("a string of the arguments does not end")
+			}
+		case c == '(':
+			depth++
+			i++
+		case c == ')':
+			depth--
+			i++
+		default:
+			i++
+		}
+		b = i
 	}
 }
 

@@ -545,3 +545,13 @@ func snippet(t testing.TB, text, query string, size int) []Part {
 	}
 	return p
 }
+
+// A table whose statement has comments between its columns is searched.
+func TestTableWithComments(t *testing.T) {
+	db := openDB(t, "CREATE VIRTUAL TABLE ft USING fts5(\n\ttitle, -- what the page is called\n\tbody, /* all of it */\n\ttokenize='multilingual1' -- every language\n)")
+	exec(t, db, `INSERT INTO ft(rowid, title, body) VALUES (1, '北京', '我们明天去北京开会')`)
+	hits, err := Find(t.Context(), db, Query{Table: "ft", Text: "北京"})
+	if err != nil || len(hits) != 1 || hits[0].RowID != 1 {
+		t.Fatalf("%+v, %v", hits, err)
+	}
+}

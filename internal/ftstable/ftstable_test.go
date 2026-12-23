@@ -60,6 +60,10 @@ func TestLikeFTS5(t *testing.T) {
 		{`CREATE VIRTUAL TABLE t USING fts5(a, "tokenize", tokenize='rec q', detail=full, columnsize=1)`, "-"},
 		{`CREATE VIRTUAL TABLE t /* the table */ USING fts5(a, 'b,)' , tokenize='rec')`, "-"},
 		{`CREATE VIRTUAL TABLE "a ""using"" fts5(x, tokenize='no')" USING fts5(a, tokenize='rec z')`, "-"},
+		// Comments before and after an argument are no part of it.
+		{"CREATE VIRTUAL TABLE t USING fts5(a, -- the title\n\tb, /* how it is cut */ tokenize='rec x' -- as rec\n\t, content='posts' /* from, posts) */)", "posts"},
+		{"CREATE VIRTUAL TABLE t USING fts5( /* one */ a -- the last\n)", "-"},
+		{"CREATE VIRTUAL TABLE t USING fts5(a, tokenize='rec' -- which\n\t)", "-"},
 	} {
 		got = nil
 		if _, err := db.Exec(c.stmt); err != nil {
@@ -132,8 +136,8 @@ func TestNotRead(t *testing.T) {
 		`CREATE VIRTUAL TABLE t USING rtree(id, a, b)`,
 		`CREATE VIRTUAL TABLE t USING fts5`,
 		`CREATE VIRTUAL TABLE t USING fts5(a, tokenize='x'`,
-		`CREATE VIRTUAL TABLE t USING fts5(a, tokenize='x' -- which
-			)`,
+		`CREATE VIRTUAL TABLE t USING fts5(a, tokenize= /* which */ 'x')`,
+		`CREATE VIRTUAL TABLE t USING fts5(a, tokenize='x' /* does not end )`,
 		`CREATE VIRTUAL TABLE t USING fts5(a, tokenize='x' y)`,
 		`CREATE VIRTUAL TABLE t USING fts5(a, tokenize='"x"')`,
 	} {
