@@ -221,8 +221,11 @@ var custom = map[rune][]rune{
 
 	// The letters of Malayalam without a vowel. Before Unicode 5.1 they were
 	// typed as the letter, a virama and a ZWJ, and both are common (chapter
-	// 12.9 of the standard). The last four are in old texts alone. ൎ is what ർ
-	// was before 1970.
+	// 12.9 of the standard). The ZWJ goes, so ൻ is then written as the letter
+	// and a virama alone, which is also how a word ends in a short u: the
+	// dative അവന് (to him) becomes one word with അവൻ (he), as every noun in ൻ
+	// does. That only finds more. The last four are in old texts alone. ൎ is
+	// what ർ was before 1970.
 	0x0D7A: {0x0D23, 0x0D4D}, 0x0D7B: {0x0D28, 0x0D4D}, 0x0D7C: {0x0D30, 0x0D4D}, // ൺ ൻ ർ
 	0x0D7D: {0x0D32, 0x0D4D}, 0x0D7E: {0x0D33, 0x0D4D}, 0x0D7F: {0x0D15, 0x0D4D}, // ൽ ൾ ൿ
 	0x0D54: {0x0D2E, 0x0D4D}, 0x0D55: {0x0D2F, 0x0D4D}, 0x0D56: {0x0D34, 0x0D4D}, 0x0D4E: {0x0D30, 0x0D4D},

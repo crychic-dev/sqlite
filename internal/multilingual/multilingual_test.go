@@ -198,7 +198,9 @@ func TestRules(t *testing.T) {
 // that must not to different ones.
 func TestSame(t *testing.T) {
 	for _, c := range [][]string{
-		// Malayalam: the chillu letters, and the two older ways to type them.
+		// Malayalam: the chillu letters and how they were typed before Unicode
+		// 5.1, with a ZWJ. അവന് is the dative, to him, and becomes one word
+		// with അവൻ, he, on purpose.
 		{"അവൻ", "അവന്‍", "അവന്"},
 		{"എന്റെ", "എൻ്റെ", "എന്‍റെ"},
 		{"കേരളത്തിൽ", "കേരളത്തില്‍"},
@@ -228,7 +230,7 @@ func TestSame(t *testing.T) {
 		{"太郞", "太郎"}, {"和尙", "和尚"}, {"愼", "慎"}, {"兪", "俞"}, {"裵", "裴"}, {"硏究", "研究"}, {"飮", "飲"},
 
 		{"牠們", "它们"},
-		{"甚麼時候", "什么时候", "什麼時候"},
+		{"什麼時候", "什么时候"},
 		{"霞ヶ関", "霞ケ関"}, {"ヶ\u3099", "ゲ"}, {"ヵ国", "カ国"},
 
 		// Vowels of Burmese above and below the letter, in either order.
@@ -246,7 +248,7 @@ func TestSame(t *testing.T) {
 		}
 	}
 	for _, c := range [][2]string{
-		{"斉", "斎"}, {"崎", "埼"}, {"崎", "碕"}, {"栃", "橡"}, {"祐", "佑"}, {"鮏", "鮭"}, {"国", "囗"},
+		{"斉", "斎"}, {"甚", "什"}, {"崎", "埼"}, {"崎", "碕"}, {"栃", "橡"}, {"祐", "佑"}, {"鮏", "鮭"}, {"国", "囗"},
 		{"や", "ゃ"}, {"ツ", "ッ"}, {"か", "ゕ"}, {"カ", "ケ"},
 		{"അവന", "അവൻ"}, // without a vowel and with one
 		{"അവൻ", "അവൾ"},
@@ -812,7 +814,7 @@ func TestFrozen(t *testing.T) {
 			fmt.Fprintf(h, "%x %d %d\n", w.text, w.start, w.end)
 		}
 	}
-	const all = "8f1677e05b506039"
+	const all = "9c00b3ba22ee9955"
 	if got := hex8(h.Sum(nil)); got != all {
 		t.Errorf("the sum of all characters is %s, want %s", got, all)
 	}

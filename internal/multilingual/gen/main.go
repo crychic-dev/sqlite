@@ -286,7 +286,8 @@ var apart = map[[2]rune]bool{{'連', '聯'}: true, {'坏', '坯'}: true, {'俱',
 // links the two (kSemanticVariant, kZVariant). Where it does not, it gives both
 // the same readings and definition, unless something else is said. Two characters
 // that can be two words stay apart, however often one is taken for the other:
-// 斉 (齊) and 斎 (齋), 崎 and 埼 and 碕, 祐 and 佑.
+// 斉 (齊) and 斎 (齋), 崎 and 埼 and 碕, 祐 and 佑. 甚 and 什 too, which are one
+// only in 甚麼, how Hong Kong writes 什麼: 分布甚广 would be found by 布什.
 var variants = []string{
 	// Names of people and places in Japan.
 	"髙高",  // sem
@@ -329,9 +330,6 @@ var variants = []string{
 
 	// 牠 is 它 for an animal, in Taiwan. sem
 	"牠它",
-	// 甚麼 is how Hong Kong writes 什麼. Of the words in the dictionaries of
-	// jieba and IK, only 不甚 and the 不什 of 不什么 become one by mistake.
-	"甚什",
 }
 
 // hanClasses makes the Han characters one that are written for one another,
