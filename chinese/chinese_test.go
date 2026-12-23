@@ -360,3 +360,34 @@ func TestRebuild(t *testing.T) {
 		t.Errorf("a set that is not there: %v", err)
 	}
 }
+
+// A database in memory lives in its connections: Rebuild leaves it whole.
+func TestRebuildInMemory(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec(t, db, `CREATE TABLE posts(id INTEGER PRIMARY KEY, body);
+		INSERT INTO posts VALUES (1, '美国总统布什访问北京'), (2, '他宣布什么时候出发');
+		CREATE VIRTUAL TABLE ext USING fts5(body, content='posts', content_rowid='id', tokenize='multilingual1');
+		INSERT INTO ext(ext) VALUES ('rebuild');
+		CREATE VIRTUAL TABLE own USING fts5(body, tokenize='multilingual1');
+		INSERT INTO own(rowid, body) SELECT id, body FROM posts`)
+	for _, table := range []string{"ext", "own"} {
+		if err := Rebuild(ctx, db, table, ""); err != nil {
+			t.Fatalf("%s: %v", table, err)
+		}
+		if got := list(t, db, `SELECT count(*) FROM posts`); got != "2" {
+			t.Fatalf("after %s the table posts has %q rows", table, got)
+		}
+		if got := list(t, db, `SELECT rowid FROM `+table+` WHERE `+table+` MATCH '布什'`); got != "1" {
+			t.Errorf("%s: 布什 finds %q", table, got)
+		}
+	}
+	// Nothing of the work is left in the database.
+	if got := list(t, db, `SELECT count(*) FROM sqlite_schema WHERE name LIKE '%rebuild%'`); got != "0" {
+		t.Errorf("%s tables of the rebuild are left", got)
+	}
+}

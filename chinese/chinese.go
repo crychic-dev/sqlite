@@ -26,7 +26,6 @@ package chinese
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"slices"
@@ -81,10 +80,11 @@ func Words(name string, words []string) (set string, err error) {
 // The table is made again in one transaction, which holds the write lock
 // of the database as long as it takes: about a minute for 500,000
 // paragraphs. A table that reads its text from another (content='posts')
-// is indexed again from it. A table that keeps its own text is copied
-// aside and filled again. A table that keeps no text (an empty content option) cannot
-// be made again from itself, and is an error. What the program set on the
-// table (its rank, automerge and the like) is kept.
+// is indexed again from it, every row of it. A table that keeps its own
+// text is copied aside in the database and filled again, so the file grows
+// by about that text. A table that keeps no text (an empty content option)
+// cannot be made again from itself, and is an error. What the program set
+// on the table (its rank, automerge and the like) is kept.
 func Rebuild(ctx context.Context, db *sql.DB, table, set string) error {
 	want := []string{ichinese.Name}
 	if set != "" {
@@ -96,20 +96,7 @@ func Rebuild(ctx context.Context, db *sql.DB, table, set string) error {
 	if t, err := read(ctx, db, table); err != nil || made(t, want) {
 		return err
 	}
-	// A connection of its own: the rows set aside are in a temporary
-	// table, and a connection that had one is not used again.
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	spent := false
-	defer func() {
-		if spent {
-			conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-	}()
-	tx, err := conn.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -118,7 +105,6 @@ func Rebuild(ctx context.Context, db *sql.DB, table, set string) error {
 	if err != nil || made(t, want) {
 		return err
 	}
-	spent = true
 	if err := rebuild(ctx, tx, table, t, want); err != nil {
 		return fmt.Errorf("chinese: making table %s again: %w", table, err)
 	}
@@ -159,7 +145,11 @@ func inner(tokenize []string) []string {
 	return tokenize
 }
 
-const aside = "temp.`_liustack_chinese_rebuild`"
+// aside holds the text of a table while the table is made again. It is a
+// table of the database and not a temporary one: a connection that had a
+// temporary table is no longer one the driver merges writes on, and giving
+// it up would end a database in memory that lives in it.
+const aside = "main.`_liustack_chinese_rebuild`"
 
 func rebuild(ctx context.Context, tx querier, table string, t *ftstable.Table, want []string) error {
 	if t.HasContent && t.Content == "" {
@@ -205,9 +195,6 @@ func rebuild(ctx context.Context, tx querier, table string, t *ftstable.Table, w
 		}
 		for _, c := range names {
 			columns += ", " + quote(c)
-		}
-		if err := exec(`DROP TABLE IF EXISTS ` + aside); err != nil {
-			return err
 		}
 		if err := exec(`CREATE TABLE ` + aside + ` AS SELECT rowid` + columns + ` FROM main.` + name); err != nil {
 			return err
