@@ -1,5 +1,5 @@
 ---
-summary: '怎么给 SQLite 应用加上全文搜索，中文、日文、韩文、泰文和其他语言都行：用内置分词器 multilingual1 建 FTS5 表，用 search.Find 搜用户打的字，怎么高亮、怎么过滤，有多快，有哪些限制'
+summary: '怎么给 SQLite 应用加上全文搜索，中文、日文、韩文、泰文和其他语言都行：用内置分词器 multilingual1 建 FTS5 表，中文可以用 chinese1 像 jieba 那样按词典切词，用 search.Find 搜用户打的字，怎么高亮、怎么过滤，怎么用 Go 写自己的分词器，有多快，有哪些限制'
 description: '给你的 Go 应用加上 SQLite 全文搜索：中文、日文、韩文、泰文和用空格的语言放在一张表里，不用装分词扩展。'
 audience: app
 order: 8
@@ -9,14 +9,15 @@ read_when:
   - 有人问 SQLite 怎么用 jieba、simple、IK 这类中文分词
   - 用户打的搜索词报 fts5 syntax error
   - 别的工具报 no such tokenizer，名字是 multilingual1
-  - 改 search/ 或 internal/multilingual
-translatedFrom: ed2dc5612807
+  - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
+  - 改 search/、chinese/、internal/multilingual 或 internal/chinese
+translatedFrom: 6db444a2e024
 
 ---
 
 # SQLite 全文检索：中文、日文、韩文和其他语言 {#sqlite-full-text-search-in-chinese-japanese-korean-and-other-languages}
 
-SQLite 的 FTS5 在「我们明天去北京开会」里搜不到「北京」。它默认的分词器把一整句中文当成一个词，`trigram` 又搜不到不足三个字的词。本驱动内置了一个管所有语言的分词器 `multilingual1`，还有一个包，把用户打的字变成排好序的结果。不用装扩展，不用加载词典，也不用告诉它是什么语言。
+SQLite 的 FTS5 在「我们明天去北京开会」里搜不到「北京」。它默认的分词器把一整句中文当成一个词，`trigram` 又搜不到不足三个字的词。本驱动内置了两个分词器：`multilingual1` 管所有语言，`chinese1` 像 jieba 那样用词典把中文切成词。`search` 包把用户打的字变成排好序的结果。不用装扩展。
 
 ## 给一张表加上搜索 {#add-search-to-a-table}
 
@@ -42,6 +43,8 @@ _, err := db.ExecContext(ctx, `
 	INSERT INTO posts_fts(posts_fts) VALUES ('rebuild');
 `)
 ```
+
+正文以中文为主时，把 `multilingual1` 换成 `chinese1`，见[中文分词：用词典切词](#chinese-word-segmentation-with-a-dictionary)。
 
 `id` 必须是这张表的 `INTEGER PRIMARY KEY`。作为一次数据库迁移运行一遍就行。`rebuild` 运行期间一直占着写锁，50 万段中文大约一分钟。
 
@@ -71,11 +74,14 @@ for _, h := range hits {
 	if err != nil {
 		return nil, err
 	}
-	results = append(results, Result{
-		ID:    h.RowID,
-		Title: search.Snippet(title, text, 0),
-		Body:  search.Snippet(body, text, 120),
-	})
+	r := Result{ID: h.RowID}
+	if r.Title, err = search.Snippet("multilingual1", title, text, 0); err != nil {
+		return nil, err
+	}
+	if r.Body, err = search.Snippet("multilingual1", body, text, 120); err != nil {
+		return nil, err
+	}
+	results = append(results, r)
 }
 return results, nil
 ```
@@ -87,7 +93,7 @@ return results, nil
 
 ## 在正文里标出对上的字 {#show-the-match-in-the-text}
 
-`search.Snippet(text, query, size)` 给出正文里最对得上搜索词的一段，长约 `size` 个字，切成几截。对上的那几截 `Hit` 是 true。每一截都是普通文字，由模板转义，帖子里的 HTML 标签进不了你的页面：
+`search.Snippet("multilingual1", text, query, size)` 给出正文里最对得上搜索词的一段，长约 `size` 个字，切成几截。对上的那几截 `Hit` 是 true。每一截都是普通文字，由模板转义，帖子里的 HTML 标签进不了你的页面：
 
 ```html
 <p>{{range .Body}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</p>
@@ -110,22 +116,149 @@ hits, err := search.Find(ctx, db, search.Query{
 
 ## 自己写 SQL {#write-your-own-sql}
 
-`search.Expr(text)` 给出一条安全的 `MATCH` 语句，找出每个词都有的行：
+`search.Expr("multilingual1", text)` 给出一条安全的 `MATCH` 语句，找出每个词都有的行：
 
 ```go
+expr, err := search.Expr("multilingual1", text)
+if err != nil {
+	return nil, err
+}
 rows, err := db.QueryContext(ctx,
-	`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, search.Expr(text))
+	`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, expr)
 ```
 
-如果 `MATCH` 语句也自己写，要知道一点：末尾只有一个中日韩文字时，后面要加 `*`。`'"第5条"*'` 找得到「第5条规定」，`'"第5条"'` 找不到。
+如果 `multilingual1` 的表的 `MATCH` 语句也自己写，要知道一点：末尾只有一个中日韩文字时，后面要加 `*`。`'"第5条"*'` 找得到「第5条规定」，`'"第5条"'` 找不到。
 
 ## 哪些算同一个词 {#what-counts-as-the-same-word}
 
-- **没有空格的文字**（中文、日文、韩文、泰文、老挝文、高棉文、缅甸文）：任意一串连着的字，能找到所有含有它的正文。搜「京都」也会找到「東京都」，因为没有词典告诉它词在哪里断开。
+- **没有空格的文字**（中文、日文、韩文、泰文、老挝文、高棉文、缅甸文）：任意一串连着的字，能找到所有含有它的正文。用 `multilingual1` 时，搜「京都」也会找到「東京都」，因为没有词典告诉它词在哪里断开。用 `chinese1` 时，中文先按词找。
 - **用空格的语言**：按整个词找，自己写 SQL 时可以用 `*` 找词的开头。搜 `book` 找不到 `books`。英文可以用 `tokenize='porter multilingual1'` 解决。这时 `search.Snippet` 只标出和输入相同的词，搜 `book` 不会标 `books`。
 - **写法不同**：大小写、音标（`resume` 和 `résumé`）、繁体和简体（臺灣和台湾）、全角和半角、阿拉伯字母的几种写法，都算一样。
 
 它找的是词，不懂意思：搜「二战是什么时候开始的」，找到的是有这些字的正文。
+
+## 中文分词：用词典切词 {#chinese-word-segmentation-with-a-dictionary}
+
+`multilingual1` 不认识词。只要搜的几个字在正文里连着出现就算找到，所以搜「布什」也会找到「他宣布什么时候出发」。正文以中文为主时，用分词器 `chinese1`。它按 jieba 的切法、用 jieba 的词典把中文切成词，搜「布什」先给出讲布什的行。
+
+引入装着词典的包 `github.com/liustack/sqlite/chinese`，建表时写上这个分词器的名字。触发器不用改：
+
+```sql
+CREATE VIRTUAL TABLE posts_fts USING fts5(title, body,
+	content='posts', content_rowid='id', tokenize='chinese1');
+```
+
+`search.Find` 搜这张表和搜别的表一样。`search.Snippet` 和 `search.Expr` 要告诉它们表的分词器：`"chinese1"`。
+
+### 加自己的词 {#add-your-own-words}
+
+词典是 2014 年的。里面没有微信、抖音、区块链，也不认识你的产品名。一个词没加进去之前，分词器把它当成一个个单字，搜「微信」时「稍微信任」也会排在前面。程序启动时把你的词交给分词器，每次启动都给同一批词：
+
+```go
+// 词典里没有的词。
+var words = []string{"微信", "抖音", "区块链"}
+
+func openChinese(ctx context.Context, path string) (db *sql.DB, tokenize string, err error) {
+	if db, err = sqlite.Open(path); err != nil {
+		return nil, "", err
+	}
+	set, err := chinese.Words("app", words)
+	if err != nil {
+		return nil, "", err
+	}
+	// 表是用别的词建的，或者是用别的分词器建的，就重建一遍。
+	// 表已经是用这批词建的，就不动它。
+	if err := chinese.Rebuild(ctx, db, "posts_fts", set); err != nil {
+		return nil, "", err
+	}
+	return db, "chinese1 " + set, nil
+}
+```
+
+`chinese.Words` 用这批词的指纹给它们起名，比如 `app_8c1f2a3b9d0e`，`chinese.Rebuild` 用 `tokenize='chinese1 app_8c1f2a3b9d0e'` 建表。表就是靠这个名字记住自己用的是哪批词。词改了，名字就变，下次启动时 `Rebuild` 会把表重新索引一遍，这期间一直占着写锁。把 `multilingual1` 的表换成 `chinese1` 也用 `Rebuild`：没有自己的词时，词集那个参数传 `""`。
+
+一个词至少两个汉字，而且只能有汉字。想加「问界M9」就加「问界」：M9 本来就是一个词，每一串连着的字母和数字都是。
+
+### 搜索会找到什么 {#what-a-search-finds}
+
+`search.Find` 按切正文的办法切用户打的字，按下面的顺序给出行：
+
+| `Hit.Match` | 这一行有什么 | 搜「布什」的例子 |
+| :-- | :-- | :-- |
+| `Phrase` | 原样有用户打的这段文字 | 美国总统布什访问北京 |
+| `All` | 每个词都有，位置不限 | |
+| `Characters` | 每个词的那几个字都连着出现，但是在别的词里面 | 他宣布什么时候出发 |
+| `Some` | 有其中一些词，或者这些词里面的词 | |
+
+- **只是字面上有这几个字的行，排在所有按词找到的行后面**，`Match` 也是单独的一级，页面可以不显示它们。留着它们，是因为没有哪本词典能把每句话都切对：「奥地利经济学派」会切成「奥地利」「经济」「学派」，按词搜「经济学」找不到它。
+- **长词也会按它里面的词去找**，排在最后：搜「北京大学」会找到写着「北京的大学」的行，算 `Some`。
+- **词典里没有的词，要这几个字连着出现才算找到**，只沾到其中一个字不算。所以搜「猫狗」找得到「猫狗大战」，找不到「我养了猫也养了狗」。想找两个字都有的行，就打「猫 狗」，中间加一个空格。
+- **自己写 SQL 时**，`MATCH '布什'` 是按词找，`MATCH '"布" + "什"'` 是找这两个字连着出现的地方。不是一个词的字符串，比如 `'"北京大学图书馆看书"'`，是找原样写着这段文字的行。
+
+
+## 用 Go 写自己的 FTS5 分词器 {#write-your-own-fts5-tokenizer-in-go}
+
+正文需要自己的切法时，用 Go 写一个分词器，用 `sqlite.WithTokenizer` 交给驱动。下面这个在大写字母处把标识符切开，搜 `detector` 就能找到 `NewDetectorConfig`：
+
+```go
+type camelCase struct{}
+
+func (camelCase) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) error {
+	start, last := -1, ' ' // 正在读的词从哪里开始，和前一个字符
+	for i, r := range text {
+		in := unicode.IsLetter(r) || unicode.IsDigit(r)
+		// 字母断了，词就结束。小写字母后面来了大写字母，词也结束。
+		if start >= 0 && (!in || unicode.IsUpper(r) && !unicode.IsUpper(last)) {
+			if err := add(strings.ToLower(text[start:i]), start, i, false); err != nil {
+				return err
+			}
+			start = -1
+		}
+		if in && start < 0 {
+			start = i
+		}
+		last = r
+	}
+	if start >= 0 {
+		return add(strings.ToLower(text[start:]), start, len(text), false)
+	}
+	return nil
+}
+
+func init() {
+	sqlite.Register(sqlite.WithTokenizer("camelcase",
+		func(args []string) (sqlite.Tokenizer, error) { return camelCase{}, nil }))
+}
+```
+
+建表时像写别的分词器一样写它的名字，`snippet()` 和 `highlight()` 标的是原来的正文：
+
+```go
+func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
+	if _, err := db.ExecContext(ctx,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS code USING fts5(body, tokenize='camelcase')`); err != nil {
+		return nil, err
+	}
+	// 放进双引号里，不管词里有什么，都只当文字。
+	return db.QueryContext(ctx,
+		`SELECT highlight(code, 0, '[', ']') FROM code WHERE code MATCH ?`,
+		`"`+strings.ReplaceAll(word, `"`, `""`)+`"`)
+}
+```
+
+搜 `detector` 得到 `New[Detector]Config`。`tokenize='camelcase a b'` 里名字后面的部分，会作为 `args` 交给那个函数。`tokenize='porter camelcase'` 会给它切出的词再做词干还原。`search.Find` 和 `search.Expr` 按 `multilingual1` 的规则切词，所以这种表要自己写 SQL 来搜。
+
+一个词在正文里的位置是 `text[start:end]`。有三种词驱动不收：位置超出正文的，开头或结尾比前一个词还靠前的，第一个词就标了 `colocated` 的。标了 `colocated` 的词和前一个词占同一个位置，想让一个词多一种写法就用它：先给 `new`，再给标了 `colocated` 的 `newdetectorconfig`，搜 `new` 和搜 `newdetectorconfig` 都能找到这一行。
+
+**分词器是你的代码，跑在 SQLite 里面。它把索引弄成什么样，驱动不做任何保证。** 它返回错误或者 panic 时，这条语句失败，语句写的东西一点不留。其余的要你自己守住：
+
+- **同一段正文，每次切出的词都一样。** FTS5 删一行时会把它的正文再切一遍，搜索也只找得到当初切出来的词。规则改了、读的词典变了、结果跟时间有关，都会留下搜不到又删不干净的行。规则变了就换个名字，把表重建一遍。
+- **以前切过的正文，以后不要对它报错。** 一报错，这一行就删不掉也改不了，直到分词器重新肯切它。切不了的正文就不给词，不要返回错误。
+- **不要等待，也不要用数据库。** 写的时候分词器在写锁里面跑，它跑多久，这个文件的所有写就等多久，取消 context 也停不下它。在分词器里对这个数据库跑语句，它可能要等正在跑分词器的那次写，结果两边都结束不了。
+- **它不在调用方的 goroutine 里跑**。那个函数每次返回同一个分词器时，它还会在几个 goroutine 里同时跑。`add` 只能在 `Tokenize` 里调，而且只能在调 `Tokenize` 的那个 goroutine 里调。分词器自己开的 goroutine 里 panic，整个进程会退出。
+- **每条连接都要有它。** 打开数据库时没带它，搜这张表和写这张表都报 `no such tokenizer`。写失败以后事务还是提交了，可能留下一行没有索引的正文。在 `init` 函数里用 `sqlite.Register` 注册，程序打开的每个数据库就都有了。
+- **[`sqlite` 命令](shell.zh-CN.md)里没有它。** 程序可以用 `shell.Run` 给自己做一个带分词器的命令行。
+
 
 ## 有多快 {#how-fast-is-it}
 
@@ -135,19 +268,24 @@ rows, err := db.QueryContext(ctx,
 | :-- | --: | --: | --: |
 | 中文短词 | 498,438 | 1 毫秒 | 40 毫秒 |
 | 中文问句 | 498,438 | 23 毫秒 | 87 毫秒 |
+| 中文短词，用 `chinese1` | 498,438 | 3 毫秒 | 72 毫秒 |
+| 中文问句，用 `chinese1` | 498,438 | 41 毫秒 | 150 毫秒 |
 | 英文问句 | 208,217 | 72 毫秒 | 152 毫秒 |
 | 日文问句 | 207,431 | 80 毫秒 | 253 毫秒 |
 | 韩文问句 | 202,528 | 29 毫秒 | 282 毫秒 |
 
 表越大，问句越慢，大致和行数成正比：只要有一个词对上，FTS5 就给这一行打分。Elasticsearch 会跳过其中大部分，1 到 2 毫秒就有结果。
 
-中文正文的索引和正文差不多大，是 `trigram` 的一半。写入 50 万段用了 79 秒。
+中文正文的索引和正文差不多大，是 `trigram` 的一半。写入 50 万段用了 79 秒。用 `chinese1` 时索引大 7%，写入一样快。
 
 ## 限制 {#limits}
 
-- **中文、日文和韩文每两个字切一次，不用词典。** Elasticsearch 自带的 `cjk` 也是这种切法。只要这几个字在正文里连着出现就算找到，跨了词的边界也算：搜「京都」会找到「東京都」，搜「布什」会找到「宣布什么」。
-- **这张表只有本驱动能用。** 用别的驱动或者 `sqlite3` 命令行，搜索会报 `no such tokenizer: multilingual1`，写这张表也会报，所以经过触发器写 `posts` 也会失败。对整个库跑 `PRAGMA integrity_check` 在那里也会报错。读 `posts` 和 `VACUUM` 没问题。命令行请用本驱动的 [`sqlite` 命令](shell.zh-CN.md)。
+- **`multilingual1` 把中文、日文和韩文每两个字切一次，不用词典。** Elasticsearch 自带的 `cjk` 也是这种切法。只要这几个字在正文里连着出现就算找到，跨了词的边界也算：搜「京都」会找到「東京都」，搜「布什」会找到「宣布什么」。中文可以用 `chinese1`，它按词找。
+- **`chinese1` 只有中文词典，而且是旧的。** 词典是 2014 年的，之后出现的词和你自己的词要[自己加](#add-your-own-words)。日文里的汉字它也拿中文词典去切，所以以日文或韩文为主的表请继续用 `multilingual1`。词典让程序大 2.9 MB。自己加的词里不能有字母和数字。
+- **在 `chinese1` 的表上，FTS5 自带的 `highlight()` 和 `snippet()` 只标出第一个字**，如果这个词是按词找到的。`search.Snippet` 会把整个词标出来。
+- **用了自己的词的表，只有给出同一批词的程序能用。** 别的程序搜它、写它都会失败，错误里会写明缺的是哪个词集。本驱动的 [`sqlite` 命令](shell.zh-CN.md)也是这样，它带着词典，但没有你的词。恢复副本时会检查这张表，也是这样：先用同一批词调一次 `chinese.Words`。
+- **这张表只有本驱动能用。** 用别的驱动或者 `sqlite3` 命令行，搜索会报 `no such tokenizer: multilingual1`（或者 `chinese1`），写这张表也会报，所以经过触发器写 `posts` 也会失败。对整个库跑 `PRAGMA integrity_check` 在那里也会报错。读 `posts` 和 `VACUUM` 没问题。命令行请用本驱动的 [`sqlite` 命令](shell.zh-CN.md)。
 - **开了复制的数据库**，恢复和检查时搜索表都正常，因为复制就是驱动的一部分。
-- **`detail=column` 和 `detail=none`** 不能用：那样 FTS5 就没有短语了，而这个分词器离不开短语。
+- **`detail=column` 和 `detail=none`** 不能用：那样 FTS5 就没有短语了，而这两个分词器都离不开短语。
 - **`content=''` 的表**可以搜，但是中日韩文的问句排序会粗一些，因为没有正文可以再读一遍。
-- **分词规则永远不变。** 索引里存的是当时切出来的词，换一套规则就会弄坏它。新规则会用新名字，`multilingual1` 一直保留。
+- **分词规则和词典永远不变。** 索引里存的是当时切出来的词，换一套规则或者换一本词典就会弄坏它。新的会用新名字，`multilingual1` 和 `chinese1` 一直保留。

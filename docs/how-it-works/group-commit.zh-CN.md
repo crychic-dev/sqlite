@@ -3,7 +3,7 @@ summary: '合并提交（group commit）的全部规则：哪些语句能合并�
 description: '了解合并提交的全部规则：哪些语句会合并、一批怎么跑，以及某一步失败时谁收到什么错误。'
 audience: app
 order: 2
-translatedFrom: 8f1ffbf3fdd6
+translatedFrom: 631b5f5b3618
 read_when:
   - 改 writer.go、stmt.go 里提交写入的路径，或 engine/os.c 的 goClassify
   - 改 Go 函数、聚合、窗口函数、排序规则、虚表的注册或回调
@@ -50,7 +50,7 @@ read_when:
 
 ## 二、哪些连接能互相代跑 {#2-which-connections-run-statements-for-each-other}
 
-5. **只有同一个文件、同一个合并 key 的连接才会合批代跑。** key 由规范化后的文件名和 URI 参数、按顺序的 `_pragma` 设置，以及 Go 函数和虚表模块的那一组构成（`sqlite.go` 的 `NewConnector`）。DSN 相同、用同一批 `Register` 建的两个连接器共用一个 key。用 `NewConnector(dsn, opts...)` 自带选项的连接器有自己的 key。注册在建连接器那一刻读取，之后的 `Register` 不改变已有的连接器。代跑的连接必须有调用方连接的一切，语句才能得到同样的结果。连接器的上限和 defensive 模式（`WithLimit`、`WithDefensive`）是它自己的选项，所以合并的语句碰到的和单独跑时一样，它的连接照样合并。
+5. **只有同一个文件、同一个合并 key 的连接才会合批代跑。** key 由规范化后的文件名和 URI 参数、按顺序的 `_pragma` 设置，以及 Go 函数、FTS5 分词器和虚表模块的那一组构成（`sqlite.go` 的 `NewConnector`）。DSN 相同、用同一批 `Register` 建的两个连接器共用一个 key。用 `NewConnector(dsn, opts...)` 自带选项的连接器有自己的 key。注册在建连接器那一刻读取，之后的 `Register` 不改变已有的连接器。代跑的连接必须有调用方连接的一切，语句才能得到同样的结果。连接器的上限和 defensive 模式（`WithLimit`、`WithDefensive`）是它自己的选项，所以合并的语句碰到的和单独跑时一样，它的连接照样合并。
 6. **永久退出合并的连接**（不把语句交进队列，也不替别人跑）：
    - 准备过会改连接的语句：ATTACH、DETACH、建或删临时对象，或者带参数的 PRAGMA。带参数的 PRAGMA 即使只写文件也算，比如 `user_version=1`、`journal_mode=WAL`。例外是只读表或索引的那些（`table_info`、`table_xinfo`、`index_info`、`index_xinfo`、`index_list`、`foreign_key_list`、`foreign_key_check`、`integrity_check`、`quick_check`），`optimize`，以及不带 schema 或带 `main.` 的 `wal_checkpoint` 和 `table_list`。从准备那一刻算，不管它有没有执行、准备有没有成功
    - 以只读方式打开

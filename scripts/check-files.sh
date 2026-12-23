@@ -9,8 +9,9 @@
 # benchrun or a database left in the tree would otherwise go into a commit
 # unseen, and stay in the history of every clone.
 #
-# Allowed: engine/sqlite3.c, the amalgamation as released, and the images of
-# assets/. Data that tests need and that is larger goes in a download pinned
+# Allowed: engine/sqlite3.c, the amalgamation as released, the images of
+# assets/, and the dictionary of the tokenizer chinese1, which programs embed.
+# Data that tests need and that is larger goes in a download pinned
 # by its hash, as engine/vendor.sh does.
 set -eu
 cd "$(dirname "$0")/.."
@@ -27,6 +28,7 @@ while IFS="$(printf '\t')" read -r eol path; do
 	case $path in
 	engine/sqlite3.c) continue ;;
 	assets/*.png) continue ;;
+	internal/chinese/jieba/jieba.dict) continue ;;
 	esac
 	if [ "$eol" = "w/-text" ]; then
 		echo "check-files.sh: $path is binary" >&2

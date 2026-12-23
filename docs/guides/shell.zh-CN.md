@@ -10,7 +10,7 @@ read_when:
   - 想给程序加一个子命令，在它自己的数据库上打开 SQL 命令行（shell.Run）
   - 想从另一台机器打开服务器上的数据库，走你程序自己的连接（shell.NewTerminal、shell.WithoutFiles）
   - 改 shell/ 或 cmd/sqlite
-translatedFrom: 74aff520145e
+translatedFrom: e8e7361a336d
 ---
 
 # 在你的 Go 服务运行时，从命令行打开 SQLite 数据库 {#open-a-sqlite-database-from-the-command-line-while-your-go-server-runs}
@@ -87,7 +87,7 @@ sqlite> SELECT id, email FROM users WHERE id = 7;
 - **事务要短。** 你敲的 `BEGIN` 按 `BEGIN IMMEDIATE` 执行，和驱动自己开事务的方式一样：它一开始就拿写锁，所以先读后写的事务不会因为服务在中间写了一次而报 `database is locked`。它一直占着写锁到 `COMMIT`，服务的每个写入都要等它。等过了 busy timeout 的写入会报 `database is locked`，服务那边也一样。`-readonly` 和单纯的 `SELECT` 不占写锁。
 - **命令行会说事务怎么样了。** 一个错误结束了事务时（事务里的写入被 Ctrl-C 停下，或者约束写了 `ON CONFLICT ROLLBACK`），命令行会说事务回滚了。`COMMIT` 失败时（比如延迟检查的外键没通过）事务还开着，命令行也会说。会话结束时还有事务开着，就回滚它，并且说出来。
 - **复制照常进行。** 服务开着复制（`replica` 包）的时候，命令行的写入和服务的一样被暂存、上传，不会触发整库拷贝。会妨碍复制的语句会被拒绝，报的是驱动的错误，比如 `PRAGMA wal_checkpoint`。
-- **函数都在。** 用了 `regexp_like`、`uuid`、`unicode_lower` 或 `ext/` 里其他函数的视图和索引，读写都和在程序里一样。程序自己注册的函数，只有在程序自己跑起来的命令行里才有（见下文）。
+- **函数都在。** 用了 `regexp_like`、`uuid`、`unicode_lower` 或 `ext/` 里其他函数的视图和索引，读写都和在程序里一样。程序自己注册的函数，只有在程序自己跑起来的命令行里才有（见下文）。[全文检索](full-text-search.zh-CN.md)的分词器 `multilingual1` 和带词典的 `chinese1` 也都在，但程序自己加的词和自己写的分词器没有。
 
 ## 和 sqlite3 有什么不同 {#what-differs-from-sqlite3}
 

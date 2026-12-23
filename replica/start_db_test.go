@@ -1623,15 +1623,39 @@ func TestNewDatabaseCookie(t *testing.T) {
 }
 
 // schemaOptions are a collation and a function that the indexes of
-// schemaQueries need.
+// schemaQueries need, and the tokenizer of its search table.
 var schemaOptions = []sqlite.Option{
+	sqlite.WithTokenizer("words", func([]string) (sqlite.Tokenizer, error) { return words{}, nil }),
 	sqlite.WithCollation("rev", func(a, b string) int { return strings.Compare(b, a) }),
 	sqlite.WithFunction("up", 1, func(args []driver.Value) (driver.Value, error) {
 		return strings.ToUpper(fmt.Sprint(args[0])), nil
 	}, sqlite.Deterministic),
 }
 
+// words cuts a text at its spaces.
+type words struct{}
+
+func (words) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) error {
+	for i := 0; i < len(text); {
+		if text[i] == ' ' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(text) && text[j] != ' ' {
+			j++
+		}
+		if err := add("", i, j, false); err != nil {
+			return err
+		}
+		i = j
+	}
+	return nil
+}
+
 var schemaQueries = []string{
+	"CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='words')",
+	"INSERT INTO ft VALUES ('one two'), ('two three')",
 	"CREATE TABLE t(x)",
 	"CREATE INDEX t_rev ON t(x COLLATE rev)",
 	"CREATE INDEX t_up ON t(up(x))",
@@ -1648,6 +1672,10 @@ func checkSchema(t *testing.T, db *sql.DB) {
 	}
 	if err := db.QueryRow("SELECT group_concat(x, '') FROM (SELECT x FROM t ORDER BY x COLLATE rev)").Scan(&xs); err != nil || xs != "cba" {
 		t.Fatalf("rows %q %v", xs, err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM ft('two')").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("%d rows of the search table, %v", n, err)
 	}
 }
 

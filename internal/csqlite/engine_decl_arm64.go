@@ -548,6 +548,7 @@ func goSync(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func goTableModule(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func goTokCreate(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
 func goTokDelete(a0 uintptr, a1 uintptr)
+func goTokDestroy(a0 uintptr, a1 uintptr)
 func goTokTokenize_block(a0 uintptr, a1 uintptr) uintptr
 func goTruncate(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func goUnlock(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
@@ -585,9 +586,9 @@ func go_create_aggregate(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uint
 func go_create_collation(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func go_create_function(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
 func go_create_module(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
-func go_create_tokenizer(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
+func go_create_tokenizer(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func go_create_window(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
-func go_fts5_token(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
+func go_fts5_token_block(a0 uintptr, a1 uintptr) uintptr
 func go_init(a0 uintptr) uintptr
 func go_page_count(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func go_page_size(a0 uintptr, a1 uintptr) uintptr
@@ -2034,8 +2035,9 @@ var missingNames = []string{}
 //   host_sleep ii>v
 //   host_step iiii>v
 //   host_sync iii>i
-//   host_tok_create iiii>i
+//   host_tok_create iiiii>i
 //   host_tok_delete ii>v
+//   host_tok_destroy ii>v
 //   host_tok_tokenize iii>i
 //   host_truncate iii>i
 //   host_unlock iii>i
@@ -2744,6 +2746,21 @@ func goWritableCreate(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr
 	*(*uintptr)(packedSlot(a0 + 32)) = a5
 	*(*uintptr)(packedSlot(a0 + 40)) = a6
 	return goWritableCreate_block(a0+48, a0)
+}
+
+// go_fts5_token stores its arguments in a block at the shadow pointer for
+// go_fts5_token_block (gen.PackedGo).
+func go_fts5_token(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr, a6 uintptr) uintptr {
+	if (a0+48)&(1<<shadowSizeLog2-1) < 48 {
+		panic("cengine: the block of go_fts5_token ends past the shadow-stack region")
+	}
+	*(*uintptr)(packedSlot(a0 + 0)) = a1
+	*(*uintptr)(packedSlot(a0 + 8)) = a2
+	*(*uintptr)(packedSlot(a0 + 16)) = a3
+	*(*uintptr)(packedSlot(a0 + 24)) = a4
+	*(*uintptr)(packedSlot(a0 + 32)) = a5
+	*(*uintptr)(packedSlot(a0 + 40)) = a6
+	return go_fts5_token_block(a0+48, a0)
 }
 
 // insertCell stores its arguments in a block at the shadow pointer for

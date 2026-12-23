@@ -29,8 +29,16 @@ type Part struct {
 //
 // A part "…" stands where text is left out before or after. A text with
 // nothing of query gives its beginning, and a size of 0 the whole text.
-func Snippet(text, query string, size int) []Part {
-	marks := findMarks(text, cut(query))
+//
+// tokenize is the tokenizer of the table the text is of, as for Expr. For
+// chinese1 the hits are the words of query wherever their characters stand
+// side by side, and the words of the dictionary inside them.
+func Snippet(tokenize, text, query string, size int) ([]Part, error) {
+	t, err := named(tokenize)
+	if err != nil {
+		return nil, err
+	}
+	marks := t.marks(text, query)
 	from, to := 0, len(text)
 	if size > 0 {
 		from, to = window(text, marks, size)
@@ -57,7 +65,7 @@ func Snippet(text, query string, size int) []Part {
 	if to < len(text) {
 		add("…", false)
 	}
-	return parts
+	return parts, nil
 }
 
 // A mark is a stretch of the text with words looked for.

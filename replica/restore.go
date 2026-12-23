@@ -89,12 +89,14 @@ func TakeOver() RestoreOption {
 	return func(o *restoreOptions) { o.takeOver = true }
 }
 
-// DriverOptions gives the check of the restored database the functions and
-// collations among opts, the options the program opens the database with
-// (sqlite.Open), which its indexes may need: an index on x COLLATE name, or
-// on an expression that calls a function of the program. Without them,
-// PRAGMA integrity_check fails on such an index. Those sqlite.Register
-// gave are taken without it. The other options are not used.
+// DriverOptions gives the check of the restored database the functions,
+// collations and tokenizers among opts, the options the program opens the
+// database with (sqlite.Open), which its indexes and search tables may need:
+// an index on x COLLATE name, or on an expression that calls a function of
+// the program, or an FTS5 table made with a tokenizer of the program.
+// Without them, PRAGMA integrity_check fails on such an index or table.
+// Those sqlite.Register gave are taken without it. The other options are
+// not used.
 func DriverOptions(opts ...sqlite.Option) RestoreOption {
 	return func(o *restoreOptions) {
 		for _, opt := range opts {

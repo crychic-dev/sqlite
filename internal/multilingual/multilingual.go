@@ -62,6 +62,7 @@ type Tokenizer struct {
 	pend  bool   // the last one read is still to be given
 	more  bool   // it is not the first of its run
 	pair  []byte
+	apart bool // see Apart
 
 	token              []byte
 	tokStart, tokEnd   int
@@ -152,6 +153,31 @@ func (t *Tokenizer) Next() bool {
 	t.pend, t.more = true, false
 	return t.Next()
 }
+
+// NextSingle is Next for a tokenizer that makes no pairs: in a script without
+// spaces it moves to the next character alone. A text is read with Next or
+// with NextSingle, not with both.
+func (t *Tokenizer) NextSingle() bool {
+	// All that goes with a character was read with it, so what comes next is
+	// a letter or separates.
+	t.apart = t.kind != kindWord && t.kind != kindShort && t.kind != kindJamo
+	switch t.skip(); t.kind {
+	case kindWord:
+		t.readWord()
+	case kindEnd:
+		t.text, t.token, t.nchars = nil, nil, 0
+		return false
+	default:
+		t.char(&t.chars[0])
+		t.single(&t.chars[0])
+	}
+	return true
+}
+
+// Apart reports whether something that separates stands before the word or
+// character NextSingle moved to. It may be a part of one symbol, such as the
+// parentheses of ㈱, so that the offsets do not tell it.
+func (t *Tokenizer) Apart() bool { return t.apart }
 
 // skip moves to the next letter or to the end. A mark with no letter before it
 // is on nothing, and is skipped.

@@ -93,6 +93,111 @@ func TestTokenizerInstancesFreed(t *testing.T) {
 	}
 }
 
+// words cuts a text at its spaces.
+type words struct{}
+
+func (words) Tokenize(text []byte, flags int, out *Tokens) error {
+	for i := 0; i < len(text); {
+		if text[i] == ' ' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(text) && text[j] != ' ' {
+			j++
+		}
+		if !out.Add(text[i:j], i, j, false) {
+			break
+		}
+		i = j
+	}
+	return nil
+}
+
+// A connection that closes gives back the tokenizers it was given, also one
+// whose name a later one took, and keeps those of the driver.
+func TestTokenizerRegistrationsFreed(t *testing.T) {
+	live := func() uint32 {
+		tokenizerRegs.mu.Lock()
+		defer tokenizerRegs.mu.Unlock()
+		return tokenizerRegs.n - uint32(len(tokenizerRegs.free))
+	}
+	before := live()
+	c, err := Open(":memory:", OpenReadWrite|OpenCreate|OpenMemory, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	made := 0
+	for range 2 {
+		if err := c.CreateTokenizer("words", func(args []string) (Tokenizer, error) {
+			made++
+			return words{}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustExec(t, c, `CREATE VIRTUAL TABLE a USING fts5(x, tokenize='words');
+		CREATE VIRTUAL TABLE b USING fts5(x, tokenize='multilingual1');
+		INSERT INTO a VALUES ('one two'); INSERT INTO b VALUES ('x')`)
+	if v := mustOne(t, c, `SELECT count(*) FROM a WHERE a MATCH 'two'`); v != "1" || made != 1 {
+		t.Errorf("%s rows, the tokenizer made %d times", v, made)
+	}
+	if n := live() - before; n != 2 {
+		t.Errorf("%d registrations for two", n)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := live() - before; n != 0 {
+		t.Errorf("%d registrations left after Close", n)
+	}
+	c = open(t, filepath.Join(t.TempDir(), "t.db"))
+	mustExec(t, c, `CREATE VIRTUAL TABLE b USING fts5(x, tokenize='multilingual1'); INSERT INTO b VALUES ('x')`)
+}
+
+const noDictionary = `the tokenizer chinese1 needs its dictionary: import _ "github.com/liustack/sqlite/chinese" in the program`
+
+// Every connection has the name chinese1, and a program that does not import
+// the dictionary has nothing behind it: making a table fails and says what to
+// import, and a table that is there can be neither written nor searched, with
+// nothing of a write left.
+func TestChineseWithoutItsDictionary(t *testing.T) {
+	c := open(t, ":memory:")
+	err := c.Exec(`CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='chinese1')`)
+	if err == nil || !strings.Contains(err.Error(), noDictionary) {
+		t.Fatalf("got %v", err)
+	}
+	if v := mustOne(t, c, `SELECT count(*) FROM sqlite_schema`); v != "0" {
+		t.Errorf("%s objects left", v)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO ft VALUES ('new')`,
+		`DELETE FROM ft WHERE rowid = 1`,
+	} {
+		for _, begin := range []string{"", "BEGIN; INSERT INTO beside VALUES (1);"} {
+			path := filepath.Join(t.TempDir(), "t.db")
+			c := open(t, path)
+			mustExec(t, c, `CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='multilingual1');
+				INSERT INTO ft VALUES ('seed');
+				CREATE TABLE beside(x);
+				PRAGMA writable_schema = ON;
+				UPDATE sqlite_schema SET sql = replace(sql, 'multilingual1', 'chinese1') WHERE name = 'ft'`)
+			c = open(t, path)
+			mustExec(t, c, begin)
+			if err := c.Exec(stmt); err == nil || !strings.Contains(err.Error(), noDictionary) {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+			c.Exec(`COMMIT`) // fails when the whole transaction is gone
+			if v := mustOne(t, c, `SELECT group_concat(c0) FROM ft_content`); v != "seed" {
+				t.Errorf("%s%s leaves %q in the table", begin, stmt, v)
+			}
+			if _, err := one(t, c, `SELECT count(*) FROM ft WHERE ft MATCH 'seed'`); err == nil || !strings.Contains(err.Error(), noDictionary) {
+				t.Errorf("a search: %v", err)
+			}
+		}
+	}
+}
+
 // newerTable makes a table of a newer version of the driver, with an argument
 // this one does not know, and gives a new connection to its file.
 func newerTable(t *testing.T) *Conn {
@@ -166,7 +271,6 @@ func TestTokenizerPanic(t *testing.T) {
 		`INSERT INTO ft SELECT 'fine' UNION ALL SELECT 'boom'`,
 		`UPDATE ft SET b = 'boom' WHERE rowid = 1`,
 		`DELETE FROM ft WHERE rowid = 2`,
-		`SELECT count(*) FROM ft('boom')`,
 	} {
 		for _, begin := range []string{"", "BEGIN; INSERT INTO beside VALUES (1);"} {
 			tokenizing = nil
@@ -232,5 +336,59 @@ func BenchmarkOpenMemory(b *testing.B) {
 			b.Fatal(err)
 		}
 		c.Close()
+	}
+}
+
+// A statement that only reads writes nothing a failed tokenizer could leave
+// half done: it fails alone, and the transaction it runs in goes on.
+func TestTokenizerFailsARead(t *testing.T) {
+	defer func() { tokenizing = nil }()
+	for _, stmt := range []string{
+		`SELECT count(*) FROM ft('boom')`,
+		`SELECT highlight(ft, 0, '[', ']') FROM ft('seed') ORDER BY rowid DESC`,
+	} {
+		tokenizing = nil
+		c := open(t, ":memory:")
+		mustExec(t, c, `CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='multilingual1');
+			INSERT INTO ft VALUES ('seed'), ('boom seed'); CREATE TABLE beside(x);
+			BEGIN; INSERT INTO beside VALUES (1);`)
+		tokenizing = func(text []byte) {
+			if strings.Contains(string(text), "boom") {
+				panic("no words for this")
+			}
+		}
+		_, err := one(t, c, stmt)
+		var e *Error
+		if !errors.As(err, &e) || e.Code() != 1 || !strings.Contains(e.Error(), "panic in the tokenizer multilingual1: no words for this") {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+		if c.Broken() || c.Spent() {
+			t.Errorf("%s: broken %v, spent %v", stmt, c.Broken(), c.Spent())
+		}
+		tokenizing = nil
+		mustExec(t, c, `INSERT INTO beside VALUES (2); COMMIT`)
+		if v := mustOne(t, c, `SELECT count(*) FROM beside`); v != "2" {
+			t.Errorf("%s: %s rows of the transaction, want 2", stmt, v)
+		}
+		checkIndex(t, c)
+	}
+}
+
+// A table of a newer version fails a search as it fails a write, and the
+// transaction the search runs in goes on.
+func TestTokenizerUnknownArgumentAsItReads(t *testing.T) {
+	c := newerTable(t)
+	mustExec(t, c, `BEGIN; INSERT INTO beside VALUES (1)`)
+	_, err := one(t, c, `SELECT count(*) FROM ft('seed')`)
+	var e *Error
+	if !errors.As(err, &e) || e.Code() != 1 || !strings.Contains(e.Error(), unknownArgument) {
+		t.Fatalf("got %v", err)
+	}
+	if c.Spent() {
+		t.Error("the connection is given up")
+	}
+	mustExec(t, c, `COMMIT`)
+	if v := mustOne(t, c, `SELECT count(*) FROM beside`); v != "1" {
+		t.Errorf("%s rows of the transaction, want 1", v)
 	}
 }

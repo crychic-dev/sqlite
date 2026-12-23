@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/chinese"
+	ichinese "github.com/liustack/sqlite/internal/chinese"
 	"github.com/liustack/sqlite/internal/csqlite"
 	"github.com/liustack/sqlite/replica/internal/headcas"
 	"github.com/liustack/sqlite/replica/internal/history"
@@ -690,5 +692,27 @@ func TestSearchTable(t *testing.T) {
 	e := newEnv(t, g.exec("INSERT INTO ft VALUES('one two')"))
 	must(t, e.b.Commit(g.exec("INSERT INTO ft VALUES('two three')")))
 	e.restore(Latest(), 2).Remove()
+	e.clean()
+}
+
+// A search table of chinese1 made with words of the program restores in a
+// program that gives the same words. In one that does not, the check fails
+// and says which set of words is missing, and nothing is put in place.
+func TestSearchTableOfChinese(t *testing.T) {
+	set, err := chinese.Words("restore", []string{"微信"})
+	must(t, err)
+	g := newSQL(t, 4096)
+	g.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='chinese1 " + set + "')")
+	e := newEnv(t, g.exec("INSERT INTO ft VALUES('用微信发消息')"))
+	must(t, e.b.Commit(g.exec("INSERT INTO ft VALUES('北京大学图书馆')")))
+	e.restore(Latest(), 2).Remove()
+	e.clean()
+
+	ichinese.AddSet(set, nil)
+	defer chinese.Words("restore", []string{"微信"})
+	_, err = Restore(context.Background(), e.cfg, Latest())
+	if !errors.Is(err, ErrIntegrity) || !strings.Contains(err.Error(), "does not have the set of words "+set) {
+		t.Errorf("without the words: %v", err)
+	}
 	e.clean()
 }
