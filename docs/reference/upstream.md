@@ -37,7 +37,7 @@ read_when:
 
 `make gen` compiles the C code using `engine/pgo/profile.txt` ([architecture.md](../how-it-works/architecture.md#the-profile)). Because a profile only records branch counts, an old one never produces wrong code: at worst, code layout uses outdated counts. Each function in the profile carries a hash of its branches and loops. If those change, the function is compiled without its profile, while changes inside them (a constant or an expression) keep using it. `make gen` prints how many functions no longer match (`profile engine/pgo/profile.txt: 3393 functions, 0 it no longer fits ...`), and warns if more than 30 do not match or if `sqlite3VdbeExec` (the loop that runs every statement) is among them.
 
-Retrain the profile (`engine/pgo/train.sh`, then `make gen` for both targets) on every new SQLite release, after changing compile options in `engine/sqlite.c` or editing `engine/os.c`, and whenever `make gen` prints that warning. A change to `engine/libc` only needs retraining for the function that changed. If the training check fails after a new release, see [engine/pgo/README.md](../../engine/pgo/README.md#the-check).
+Retrain the profile (`engine/pgo/train.sh`, then `make gen` for both targets) on every new SQLite release, after changing compile options in `engine/sqlite.c` or editing `engine/os.c` (except to add functions the training never runs, such as those of the tokenizer), and whenever `make gen` prints that warning. A change to `engine/libc` only needs retraining for the function that changed. If the training check fails after a new release, see [engine/pgo/README.md](../../engine/pgo/README.md#the-check).
 
 ## A new libc function
 

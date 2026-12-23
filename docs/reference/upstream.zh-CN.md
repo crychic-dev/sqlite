@@ -3,7 +3,7 @@ summary: '代码从哪里来（SQLite、musl、beastjs 的生成器）、各是�
 description: '了解代码从哪里来、用的是哪个 SQLite 版本、怎样升级到新的 SQLite 或 Go 版本，以及什么时候重新训练 profile。'
 audience: app
 order: 3
-translatedFrom: cdaadb3d9d37
+translatedFrom: c03765b96fd0
 read_when:
   - 要升级到新的 SQLite 版本
   - 要给 engine/libc 加函数
@@ -37,7 +37,7 @@ read_when:
 
 `make gen` 编译 C 代码时会用 `engine/pgo/profile.txt`（[architecture.zh-CN.md](../how-it-works/architecture.zh-CN.md#the-profile)）。因为 profile 只记录每个分支的执行次数，旧的 profile 不会编出错的代码：最坏也只是按过时的次数排布代码。profile 里每个函数带有分支和循环结构的哈希。这些结构变了时，该函数编译时不用它的 profile，而只改里面的常量或表达式时照常使用。`make gen` 会打印对不上的函数数量（`profile engine/pgo/profile.txt: 3393 functions, 0 it no longer fits ...`），超过 30 个，或者执行每条语句的循环 `sqlite3VdbeExec` 在其中时，会发出警告。
 
-以下情况需要重新训练（跑 `engine/pgo/train.sh`，再为两个目标跑 `make gen`）：每次升级 SQLite、改了 `engine/sqlite.c` 的编译选项或 `engine/os.c`，以及 `make gen` 打印上面的警告时。改 `engine/libc` 只需要为改到的那个函数重新训练。升级后如果训练检查失败，见 [engine/pgo/README.md](../../engine/pgo/README.md#the-check)。
+以下情况需要重新训练（跑 `engine/pgo/train.sh`，再为两个目标跑 `make gen`）：每次升级 SQLite、改了 `engine/sqlite.c` 的编译选项或 `engine/os.c`（只是新加训练跑不到的函数时不用，比如分词器的那几个），以及 `make gen` 打印上面的警告时。改 `engine/libc` 只需要为改到的那个函数重新训练。升级后如果训练检查失败，见 [engine/pgo/README.md](../../engine/pgo/README.md#the-check)。
 
 ## 新增 libc 函数 {#a-new-libc-function}
 

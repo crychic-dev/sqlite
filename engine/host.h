@@ -75,6 +75,22 @@ int host_queue_table(const char *table);
 int host_collate(long h, int n1, const void *p1, int n2, const void *p2);
 void host_collate_destroy(long h);
 
+/* The FTS5 tokenizer multilingual1, written in Go (internal/multilingual).
+   Each instance FTS5 makes of it is a handle of the Go table, which stands
+   for the Fts5Tokenizer. host_tok_tokenize cuts text and gives each token to
+   FTS5 with go_fts5_token. The Go side reads the fields at these offsets
+   (os.c checks them). */
+struct host_tok_args {
+  void *ctx;                                               /* 0 */
+  int (*xToken)(void *, int, const char *, int, int, int); /* 8 */
+  const char *text;                                        /* 16 */
+  int n;                                                   /* 24 */
+  int flags;                                               /* 28: FTS5_TOKENIZE_* */
+};
+int host_tok_create(const char **argv, int argc, long *tok);
+void host_tok_delete(long tok);
+int host_tok_tokenize(long tok, struct host_tok_args *a);
+
 /* Virtual tables written in Go. A module is a handle of the Go table, the
    user data of its sqlite3_create_module_v2. host_vtab_connect reads db,
    module, argv and argc, and writes the handle of the table, the

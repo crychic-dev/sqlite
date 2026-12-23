@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## v0.14.0 (2026-12-23)
+
+- **Search your app's text in Chinese, Japanese, Korean, Thai and languages with spaces, best match first, with nothing to install: `tokenize='multilingual1'` and `search.Find`.** Every connection has the FTS5 tokenizer `multilingual1`, which cuts text without spaces into every two characters and the rest into words, and takes upper and lower case, accents, Traditional and Simplified Chinese and full and half width as the same. Package `search` turns what a person typed into rows of the table, best first, with `Snippet` to mark the hits and `Expr` for SQL of your own. A table made with it can be used only through this driver. See [docs/guides/full-text-search.md](docs/guides/full-text-search.md).
+
 ## v0.13.1 (2026-12-23)
 
 - **The `sqlite` command of v0.13 is on GitHub Releases, built for linux, macOS and Windows on amd64 and arm64.** The build of v0.13.0 found no machine to run on.

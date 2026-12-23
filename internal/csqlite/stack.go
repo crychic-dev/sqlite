@@ -83,6 +83,10 @@ type stack struct {
 	// collatePanic is the panic of a Go collation during the call of C
 	// running now, or "". Only the goroutine that runs the C touches it.
 	collatePanic string
+	// tokenizerErr is why the tokenizer failed during the call of C running
+	// now, or "" (tokenizerFailed). Only the goroutine that runs the C
+	// touches it.
+	tokenizerErr string
 	// db is the connection on the stack, for go_collate_failed.
 	db uintptr
 	// open holds the handles of the files SQLite opened for the connection

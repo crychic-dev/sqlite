@@ -546,6 +546,9 @@ func goSleep(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func goStep(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr)
 func goSync(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func goTableModule(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
+func goTokCreate(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func goTokDelete(a0 uintptr, a1 uintptr)
+func goTokTokenize_block(a0 uintptr, a1 uintptr) uintptr
 func goTruncate(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func goUnlock(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func goValue(a0 uintptr, a1 uintptr)
@@ -582,7 +585,9 @@ func go_create_aggregate(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uint
 func go_create_collation(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr
 func go_create_function(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
 func go_create_module(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr) uintptr
+func go_create_tokenizer(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func go_create_window(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
+func go_fts5_token(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr) uintptr
 func go_init(a0 uintptr) uintptr
 func go_page_count(a0 uintptr, a1 uintptr, a2 uintptr) uintptr
 func go_page_size(a0 uintptr, a1 uintptr) uintptr
@@ -2029,6 +2034,9 @@ var missingNames = []string{}
 //   host_sleep ii>v
 //   host_step iiii>v
 //   host_sync iii>i
+//   host_tok_create iiii>i
+//   host_tok_delete ii>v
+//   host_tok_tokenize iii>i
 //   host_truncate iii>i
 //   host_unlock iii>i
 //   host_value ii>v
@@ -2674,6 +2682,23 @@ func goClassify(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 u
 	*(*uintptr)(packedSlot(a0 + 32)) = a5
 	*(*uintptr)(packedSlot(a0 + 40)) = a6
 	return goClassify_block(a0+48, a0)
+}
+
+// goTokTokenize stores its arguments in a block at the shadow pointer for
+// goTokTokenize_block (gen.PackedGo).
+func goTokTokenize(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr, a4 uintptr, a5 uintptr, a6 uintptr, a7 uintptr, a8 uintptr) uintptr {
+	if (a0+64)&(1<<shadowSizeLog2-1) < 64 {
+		panic("cengine: the block of goTokTokenize ends past the shadow-stack region")
+	}
+	*(*uintptr)(packedSlot(a0 + 0)) = a1
+	*(*uintptr)(packedSlot(a0 + 8)) = a2
+	*(*uintptr)(packedSlot(a0 + 16)) = a3
+	*(*uintptr)(packedSlot(a0 + 24)) = a4
+	*(*uintptr)(packedSlot(a0 + 32)) = a5
+	*(*uintptr)(packedSlot(a0 + 40)) = a6
+	*(*uintptr)(packedSlot(a0 + 48)) = a7
+	*(*uintptr)(packedSlot(a0 + 56)) = a8
+	return goTokTokenize_block(a0+64, a0)
 }
 
 // goVtabConnect stores its arguments in a block at the shadow pointer for
