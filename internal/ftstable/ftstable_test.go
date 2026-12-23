@@ -64,6 +64,10 @@ func TestLikeFTS5(t *testing.T) {
 		{"CREATE VIRTUAL TABLE t USING fts5(a, -- the title\n\tb, /* how it is cut */ tokenize='rec x' -- as rec\n\t, content='posts' /* from, posts) */)", "posts"},
 		{"CREATE VIRTUAL TABLE t USING fts5( /* one */ a -- the last\n)", "-"},
 		{"CREATE VIRTUAL TABLE t USING fts5(a, tokenize='rec' -- which\n\t)", "-"},
+		{"CREATE VIRTUAL TABLE t USING fts5/* the module */(a, tokenize='rec y')", "-"},
+		{"CREATE VIRTUAL TABLE t-- the name\nUSING fts5--the module\n(a, tokenize='rec')", "-"},
+		// SQLite takes a byte order mark for white space.
+		{"CREATE VIRTUAL TABLE t USING fts5(a, /* how */ \uFEFFtokenize='rec z'\uFEFF)", "-"},
 	} {
 		got = nil
 		if _, err := db.Exec(c.stmt); err != nil {

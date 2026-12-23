@@ -194,6 +194,9 @@ func space(s string, i int) int {
 		switch {
 		case white(s[i]):
 			i++
+		case strings.HasPrefix(s[i:], "\uFEFF"):
+			// A byte order mark is white space to SQLite (CC_BOM).
+			i += 3
 		case strings.HasPrefix(s[i:], "--"):
 			if n := strings.IndexByte(s[i:], '\n'); n >= 0 {
 				i += n + 1
@@ -214,7 +217,7 @@ func space(s string, i int) int {
 }
 
 // word gives where the name at i ends: a quoted one at its last quote, and
-// any other at white space or a parenthesis.
+// any other at white space, a comment or a parenthesis.
 func word(s string, i int) int {
 	if i < len(s) && (s[i] == '\'' || s[i] == '"' || s[i] == '`' || s[i] == '[') {
 		if j := quoted(s, i); j >= 0 {
@@ -222,7 +225,7 @@ func word(s string, i int) int {
 		}
 		return len(s)
 	}
-	for i < len(s) && !white(s[i]) && s[i] != '(' && s[i] != ')' {
+	for i < len(s) && !white(s[i]) && s[i] != '(' && s[i] != ')' && space(s, i) == i {
 		i++
 	}
 	return i
