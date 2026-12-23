@@ -1,5 +1,5 @@
 ---
-summary: 'How to add full-text search to a SQLite app in any language, Chinese, Japanese, Korean and Thai included: the FTS5 table with the built-in tokenizer multilingual1, search.Find for what a person typed, highlights, filters, how good the results are beside Elasticsearch, how fast it is, and its limits'
+summary: 'How to add full-text search to a SQLite app in any language, Chinese, Japanese, Korean and Thai included: the FTS5 table with the built-in tokenizer multilingual1, search.Find for what a person typed, highlights, filters, how fast it is, and its limits'
 description: 'Add full-text search to your Go app on SQLite: Chinese, Japanese, Korean, Thai and languages with spaces in one table, with no extension to install.'
 audience: app
 order: 8
@@ -125,24 +125,6 @@ If you write the expression yourself, know that a single character of Chinese, J
 
 It looks for the words, not for what they mean: "when did the war start" finds texts with those words.
 
-## How good are the results?
-
-The measure is nDCG@10, from 0 to 1: how near to the top the right texts are. The Chinese questions and what is right come from [MIRACL](https://github.com/project-miracl/miracl), 1,705 questions on 498,438 paragraphs of Wikipedia. The short searches are 422 names and nouns, most of them titles of Wikipedia. Elasticsearch 9.5.9 ran on the same texts.
-
-| | `search.Find` | Elasticsearch with IK | FTS5 `trigram` |
-| :-- | --: | --: | --: |
-| Chinese, questions | **0.37** | 0.28 | 0.18 |
-| Chinese, short searches | **0.85** | 0.73 | 0.53 |
-
-| Questions in | `search.Find` | Elasticsearch, analyzer of the language |
-| :-- | --: | --: |
-| Japanese | 0.53 | 0.54 (kuromoji) |
-| Korean | 0.50 | **0.57** (nori) |
-| English | 0.55 | **0.59** (english) |
-| Russian | 0.43 | **0.48** (russian) |
-
-About 60 in 100 of the Chinese paragraphs have Traditional characters, which IK does not turn into Simplified ones by itself. With that done for it first, IK gets 0.32 and 0.80. Try it on your own texts before you decide.
-
 ## How fast is it?
 
 On a 4-core cloud server (AMD EPYC 7B13), 10 results, the texts in the cache of the system:
@@ -161,6 +143,7 @@ The index of a Chinese text is about as large as the text, half of what `trigram
 
 ## Limits
 
+- **Chinese, Japanese and Korean are cut every two characters, with no dictionary.** The `cjk` analyzer of Elasticsearch cuts the same way. A search finds every row that holds its characters side by side, also across the end of a word: 京都 finds 東京都, and 布什 finds 宣布什么. A tokenizer with a dictionary, such as IK or jieba, does not find those.
 - **Only this driver can use the table.** With another driver or the `sqlite3` shell, a search, a write to the table, and so a write to `posts` through the triggers, fail with `no such tokenizer: multilingual1`. `PRAGMA integrity_check` of the whole database fails there too. Reading `posts` and `VACUUM` work. Use the [`sqlite` command](shell.md) of this driver.
 - **A replicated database** is restored and checked with its search tables, as the replicator is part of the driver.
 - **`detail=column` and `detail=none`** do not work: FTS5 then has no phrases, which this tokenizer needs.

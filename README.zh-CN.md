@@ -1,4 +1,4 @@
-<!-- translatedFrom: e7f69b644b3d -->
+<!-- translatedFrom: 84ba025297d8 -->
 <h1 align="center"><img src="assets/brand/sqlite-banner.png" alt="SQLite driver for Go"></h1>
 
 <p align="center"><b>全网最快的 cgo-free SQLite 驱动，完全兼容 Go 的 <code>database/sql</code>。<br>自带数据实时备到 Cloudflare R2，让你的应用在单台 VPS 上也能稳定可靠。<br>并发写按顺序排队，<code>database is locked</code> 只代表真过载，不再是运气不好。</b></p>
@@ -32,7 +32,6 @@
 | 一次只能一个写入者 | 64 个 goroutine、`synchronous=FULL`，每秒 54,149 次写，mattn 804 次（[合并提交](docs/how-it-works/group-commit.zh-CN.md)） |
 | 数据只在一台机器上 | 每次提交约一秒后就在 R2 里。换台机器从旧机器停下的地方接着跑，上线删错了数据，一个调用就能拿到删之前的一份拷贝（[复制](docs/backup/replication.zh-CN.md)） |
 | 后台任务得上 Redis 或 RabbitMQ | 每条消息落盘后调用才返回：64 个 goroutine 每秒发布 31,785 条，RabbitMQ 仲裁队列 17,809 条，取走 15,458 条，它是 18,976 条（[队列](docs/performance/queue-compared.zh-CN.md)） |
-| 搜索得上 Elasticsearch | 中文比 Elasticsearch 加 IK 找得更准（0.37 对 0.28），日文差不多，英文稍差（0.55 对 0.59）。什么都不用装（[全文检索](docs/guides/full-text-search.zh-CN.md)） |
 | PostgreSQL 更快 | 按主键读一行 3.8 µs，通过 pgx 连的 PostgreSQL 51 µs。调用返回前已落盘的写基本打平，64 个 goroutine 时每秒 48,700 次对 29,500 次（[对比](docs/performance/postgres.zh-CN.md)） |
 | cgo | 不用 cgo，不用 C 编译器，按主键读一行 3.83 µs，mattn（cgo）7.36 µs（[基准测试](#基准测试)） |
 
@@ -335,7 +334,7 @@ sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 | [不用 cgo 的纯 Go SQLite：这个驱动是怎么做的](docs/how-it-works/architecture.zh-CN.md) | 想知道 C 怎么变成 Go 汇编，或者合并提交怎么工作 |
 | [database is locked](docs/guides/database-is-locked.zh-CN.md) | 有写操作报了 `database is locked`，或者想知道事务怎么写才不会碰上 |
 | [改表结构，写入不报 locked](docs/guides/migrations.zh-CN.md) | 你要给一个正在被服务使用的数据库改表结构或回填数据，想知道什么会占着写锁、占多久 |
-| [SQLite 全文检索：中文、日文、韩文和其他语言](docs/guides/full-text-search.zh-CN.md) | 想要一个搜索框，不管用户打什么语言都找得到，不用 Elasticsearch |
+| [SQLite 全文检索：中文、日文、韩文和其他语言](docs/guides/full-text-search.zh-CN.md) | 想要一个搜索框，不管用户打什么语言都找得到 |
 | [从命令行打开 SQLite 数据库](docs/guides/shell.zh-CN.md) | 想查看或修一修正在运行的服务的数据库，用 sqlite3 的命令，不报 "database is locked"，副本照常保留 |
 | [一个 SQLite 文件写不动了怎么办](docs/guides/scaling.zh-CN.md) | 写入量快到一个文件的上限，想知道是什么在限制它，拆成多个文件有没有用 |
 | [SQLite 的 -wal 文件越涨越大：原因和让它变小的办法](docs/guides/wal-growth.zh-CN.md) | `-wal` 文件很大或一直在涨，或者程序会长时间开着读 |

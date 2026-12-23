@@ -1,5 +1,5 @@
 ---
-summary: '怎么给 SQLite 应用加上全文搜索，中文、日文、韩文、泰文和其他语言都行：用内置分词器 multilingual1 建 FTS5 表，用 search.Find 搜用户打的字，怎么高亮、怎么过滤，效果和 Elasticsearch 比怎么样，有多快，有哪些限制'
+summary: '怎么给 SQLite 应用加上全文搜索，中文、日文、韩文、泰文和其他语言都行：用内置分词器 multilingual1 建 FTS5 表，用 search.Find 搜用户打的字，怎么高亮、怎么过滤，有多快，有哪些限制'
 description: '给你的 Go 应用加上 SQLite 全文搜索：中文、日文、韩文、泰文和用空格的语言放在一张表里，不用装分词扩展。'
 audience: app
 order: 8
@@ -10,7 +10,7 @@ read_when:
   - 用户打的搜索词报 fts5 syntax error
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 改 search/ 或 internal/multilingual
-translatedFrom: e5b814201ecb
+translatedFrom: 06d1d72f9cbc
 
 ---
 
@@ -127,24 +127,6 @@ rows, err := db.QueryContext(ctx,
 
 它找的是词，不懂意思：搜「二战是什么时候开始的」，找到的是有这些字的正文。
 
-## 搜得准不准 {#how-good-are-the-results}
-
-用的指标是 nDCG@10，从 0 到 1，越高说明对的正文排得越靠前。中文问句和标准答案来自 [MIRACL](https://github.com/project-miracl/miracl)，1,705 个问题，498,438 段维基百科。短词是 422 个名称和名词，大多是维基百科的条目名。Elasticsearch 9.5.9 跑的是同样的正文。
-
-| | `search.Find` | Elasticsearch 加 IK | FTS5 `trigram` |
-| :-- | --: | --: | --: |
-| 中文问句 | **0.37** | 0.28 | 0.18 |
-| 中文短词 | **0.85** | 0.73 | 0.53 |
-
-| 问句 | `search.Find` | Elasticsearch，用这种语言的分析器 |
-| :-- | --: | --: |
-| 日文 | 0.53 | 0.54（kuromoji） |
-| 韩文 | 0.50 | **0.57**（nori） |
-| 英文 | 0.55 | **0.59**（english） |
-| 俄文 | 0.43 | **0.48**（russian） |
-
-中文正文里大约六成含有繁体字，IK 自己不会把它们转成简体。先替它转好，IK 是 0.32 和 0.80。做决定之前，先拿你自己的正文试一试。
-
 ## 有多快 {#how-fast-is-it}
 
 4 核云服务器（AMD EPYC 7B13），取 10 条结果，正文已经在系统缓存里：
@@ -163,6 +145,7 @@ rows, err := db.QueryContext(ctx,
 
 ## 限制 {#limits}
 
+- **中文、日文和韩文每两个字切一次，不用词典。** Elasticsearch 自带的 `cjk` 也是这种切法。只要这几个字在正文里连着出现就算找到，跨了词的边界也算：搜「京都」会找到「東京都」，搜「布什」会找到「宣布什么」。IK、jieba 这类带词典的分词不会。
 - **这张表只有本驱动能用。** 用别的驱动或者 `sqlite3` 命令行，搜索会报 `no such tokenizer: multilingual1`，写这张表也会报，所以经过触发器写 `posts` 也会失败。对整个库跑 `PRAGMA integrity_check` 在那里也会报错。读 `posts` 和 `VACUUM` 没问题。命令行请用本驱动的 [`sqlite` 命令](shell.zh-CN.md)。
 - **开了复制的数据库**，恢复和检查时搜索表都正常，因为复制就是驱动的一部分。
 - **`detail=column` 和 `detail=none`** 不能用：那样 FTS5 就没有短语了，而这个分词器离不开短语。
