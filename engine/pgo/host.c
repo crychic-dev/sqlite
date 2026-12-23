@@ -456,6 +456,17 @@ int host_queue_table(const char *table) {
   unused("host_queue_table");
   return 0;
 }
+int host_tok_create(const char **argv, int argc, long *tok) {
+  (void)argv, (void)argc, (void)tok;
+  unused("host_tok_create");
+  return SQLITE_ERROR;
+}
+void host_tok_delete(long tok) { (void)tok; }
+int host_tok_tokenize(long tok, struct host_tok_args *a) {
+  (void)tok, (void)a;
+  unused("host_tok_tokenize");
+  return SQLITE_ERROR;
+}
 int host_vtab_connect(struct host_vtab_connect_args *a) {
   (void)a;
   unused("host_vtab_connect");

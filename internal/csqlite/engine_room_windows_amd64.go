@@ -271,6 +271,26 @@ func host_sync_room(a0 uintptr, a1 uintptr, a2 uintptr) uintptr {
 }
 
 //go:norace
+func host_tok_create_room(a0 uintptr, a1 uintptr, a2 uintptr, a3 uintptr) uintptr {
+	r := host_tok_create(a0, a1, a2, a3)
+	goasm_room()
+	return r
+}
+
+//go:norace
+func host_tok_delete_room(a0 uintptr, a1 uintptr) {
+	host_tok_delete(a0, a1)
+	goasm_room()
+}
+
+//go:norace
+func host_tok_tokenize_room(a0 uintptr, a1 uintptr, a2 uintptr) uintptr {
+	r := host_tok_tokenize(a0, a1, a2)
+	goasm_room()
+	return r
+}
+
+//go:norace
 func host_truncate_room(a0 uintptr, a1 uintptr, a2 uintptr) uintptr {
 	r := host_truncate(a0, a1, a2)
 	goasm_room()

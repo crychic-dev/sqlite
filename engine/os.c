@@ -96,6 +96,58 @@ int go_create_collation(sqlite3 *db, const char *name, long h) {
   return sqlite3_create_collation_v2(db, name, SQLITE_UTF8, (void *)h, goCollate, goCollateDestroy);
 }
 
+/* ---- the FTS5 tokenizer written in Go ---- */
+
+_Static_assert(__builtin_offsetof(struct host_tok_args, ctx) == 0, "tok.ctx");
+_Static_assert(__builtin_offsetof(struct host_tok_args, xToken) == 8, "tok.xToken");
+_Static_assert(__builtin_offsetof(struct host_tok_args, text) == 16, "tok.text");
+_Static_assert(__builtin_offsetof(struct host_tok_args, n) == 24, "tok.n");
+_Static_assert(__builtin_offsetof(struct host_tok_args, flags) == 28, "tok.flags");
+
+static int goTokCreate(void *unused, const char **argv, int argc, Fts5Tokenizer **pp) {
+  long h = 0;
+  int rc = host_tok_create(argv, argc, &h);
+  (void)unused;
+  *pp = rc == SQLITE_OK ? (Fts5Tokenizer *)h : 0;
+  return rc;
+}
+
+static void goTokDelete(Fts5Tokenizer *t) {
+  if (t) host_tok_delete((long)t);
+}
+
+static int goTokTokenize(Fts5Tokenizer *t, void *ctx, int flags, const char *text, int n, const char *locale,
+                         int nlocale, int (*xToken)(void *, int, const char *, int, int, int)) {
+  struct host_tok_args a;
+  (void)locale, (void)nlocale;
+  if (n <= 0) return SQLITE_OK;
+  a.ctx = ctx;
+  a.xToken = xToken;
+  a.text = text;
+  a.n = n;
+  a.flags = flags;
+  return host_tok_tokenize((long)t, &a);
+}
+
+/* go_fts5_token gives FTS5 one token of the call of goTokTokenize that made
+   a: the n bytes at token, cut from the bytes start to end of its text. */
+int go_fts5_token(struct host_tok_args *a, const char *token, int n, int start, int end) {
+  return a->xToken(a->ctx, 0, token, n, start, end);
+}
+
+/* go_create_tokenizer adds the tokenizer name to FTS5 on db. The API of FTS5
+   is the user data of its function fts5(), which SELECT fts5(?1) gives to a
+   program. Taken from the function itself, opening a connection prepares no
+   statement for it. */
+int go_create_tokenizer(sqlite3 *db, const char *name) {
+  static const fts5_tokenizer_v2 tok = {2, goTokCreate, goTokDelete, goTokTokenize};
+  FuncDef *f = sqlite3FindFunction(db, "fts5", 1, SQLITE_UTF8, 0);
+  fts5_api *api;
+  if (!f || !f->pUserData) return SQLITE_ERROR;
+  api = &((Fts5Global *)f->pUserData)->api;
+  return api->xCreateTokenizer_v2(api, name, 0, (fts5_tokenizer_v2 *)&tok, 0);
+}
+
 /* ---- virtual tables written in Go ---- */
 
 /* A table and a cursor of a Go module are handles of the Go tables, kept

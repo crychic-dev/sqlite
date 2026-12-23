@@ -331,6 +331,15 @@ At the end, every message must be handled by each of its subscriptions, dead, or
 
 A failure logs its seed, and `QUEUE_SEED=<seed>` replays the same operations (though not the same order of goroutines). A change to how Consume writes a result or how a queue hands messages to its first subscriptions must keep `TestRandom` failing if a dead message is deleted instead or if the handover copies nothing (which fails in about half of runs).
 
+## Full-text search
+
+The rules of the tokenizer `multilingual1` must never change, so its tests hold them still:
+
+- `internal/multilingual` has a sample for each rule, and a hash of the words of a text in each language. A change that fails the hash is a new tokenizer with a new name, never a new hash. Its tables are made by `go run ./internal/multilingual/gen <folder>`, which downloads fixed versions of Unicode and OpenCC and checks their SHA-256.
+- Random text checks what the index relies on: every text is cut without an error, the same text always gives the same words, start and end never go back, texts Unicode calls equal give the same words, and for text without spaces a phrase finds the rows that hold it and no others.
+- `internal/csqlite`'s `TestTokenizer*` check the bridge to FTS5: a panic or an unknown argument in the middle of a write leaves nothing of it, and the index still matches the table. `TestMergeNewerSearchTable` checks the same in a merged batch, and `TestSearchTable` (`replica/internal/restore`) that a restored database with a search table passes its check.
+- `search` is tested on any text a person may type, on filters that allow many rows, and on pages. `TestDocExamples` holds the examples of the guide to code that runs.
+
 ## The generated engine
 
 `internal/csqlite` holds the engine generated from `engine/`. After changing `engine/` (including `engine/pgo/profile.txt`), the generator or `scripts/gen-engine.sh`, run `make gen ARCH=amd64` and `make gen ARCH=arm64` and commit the files they write with the change. Then run:
