@@ -271,6 +271,9 @@ func OpenAllowed(name string, flags int, vfs string, allow any) (*Conn, error) {
 	if r == OK {
 		r = int32(go_count_rollbacks(c.sp, c.db, c.st.base+rollbackOffset))
 	}
+	if r == OK {
+		r = c.createTokenizer()
+	}
 	if r != OK {
 		err := c.err(int(r))
 		switch {
@@ -381,8 +384,15 @@ func (c *Conn) errOf(r int) error {
 		}
 		return &Error{code: r, msg: "panic in a Go collation: " + msg, err: ErrCollationPanic}
 	}
+	tokErr := c.st.tokenizerErr
+	c.st.tokenizerErr = ""
 	if r == OK || r == Row || r == Done {
 		return nil
+	}
+	if tokErr != "" && r&0xff == sqliteNoMem {
+		// The tokenizer failed the statement (host_tok_create,
+		// host_tok_tokenize): memory did not run out.
+		return &Error{code: r, msg: tokErr}
 	}
 	if guarded && r&0xff == sqliteAuth {
 		// goClassify refused a PRAGMA of a replicated database. Its refusal

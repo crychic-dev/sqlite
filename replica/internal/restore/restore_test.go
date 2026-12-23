@@ -681,3 +681,14 @@ func TestBesideSymlink(t *testing.T) {
 		t.Errorf("left in a: %v %v", entries, err)
 	}
 }
+
+// TestSearchTable: the connection that checks a restored database has the
+// tokenizer of the driver, without which the check of a search table fails.
+func TestSearchTable(t *testing.T) {
+	g := newSQL(t, 4096)
+	g.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='multilingual1')")
+	e := newEnv(t, g.exec("INSERT INTO ft VALUES('one two')"))
+	must(t, e.b.Commit(g.exec("INSERT INTO ft VALUES('two three')")))
+	e.restore(Latest(), 2).Remove()
+	e.clean()
+}
