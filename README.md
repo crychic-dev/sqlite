@@ -31,7 +31,6 @@ It is for Go programs that keep their data in SQLite and want to stay pure Go: o
 | One writer at a time | 64 goroutines, `synchronous=FULL`: 54,149 writes/s, mattn 804 ([group commit](docs/how-it-works/group-commit.md)) |
 | Data on one machine | Every commit is in R2 about a second later. A new machine goes on where the old one stopped, and if a deploy deletes the wrong rows, a copy from just before it is one call away ([replication](docs/backup/replication.md)) |
 | Background jobs need Redis or RabbitMQ | Every message on the disk before the call returns: 64 goroutines publish 31,785 a second, a RabbitMQ quorum queue 17,809, and take 15,458 against its 18,976 ([queue](docs/performance/queue-compared.md)) |
-| Search needs Elasticsearch | People find Chinese text better than in Elasticsearch with IK (0.37 against 0.28), Japanese about as well, English a little less well (0.55 against 0.59). Nothing to install ([full-text search](docs/guides/full-text-search.md)) |
 | PostgreSQL is faster | Reading one row by key: 3.8 µs, PostgreSQL through pgx 51 µs. Writes on the disk before the call returns are about even, 48,700 a second against 29,500 with 64 goroutines ([compared](docs/performance/postgres.md)) |
 | cgo | No cgo, no C compiler, and reading one row by key takes 3.83 µs, mattn (cgo) 7.36 µs ([benchmarks](#benchmarks)) |
 
@@ -335,7 +334,7 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 | [Pure Go SQLite without cgo: how this driver is built](docs/how-it-works/architecture.md) | You want to know how C becomes Go assembly, or how group commit works |
 | [database is locked](docs/guides/database-is-locked.md) | A write got `database is locked`, or you want to know how to write transactions so that none does |
 | [Migrations without locked errors](docs/guides/migrations.md) | You are about to change the schema or backfill data of a database a server is using, and want to know what holds the write lock and for how long |
-| [SQLite full-text search in Chinese, Japanese, Korean and other languages](docs/guides/full-text-search.md) | You want a search box that finds what people type in any language, without Elasticsearch |
+| [SQLite full-text search in Chinese, Japanese, Korean and other languages](docs/guides/full-text-search.md) | You want a search box that finds what people type, in any language |
 | [Open a SQLite database from the command line](docs/guides/shell.md) | You want to look at or fix the database of a running server, with sqlite3's commands, no "database is locked" and the replica kept |
 | [When one SQLite file can't keep up with your writes](docs/guides/scaling.md) | Your writes are getting close to what one file takes, and you want to know what limits them and whether more files would help |
 | [SQLite -wal file keeps growing: why, and how to keep it small](docs/guides/wal-growth.md) | The `-wal` file is large or keeps growing, or your program holds reads open for long |
