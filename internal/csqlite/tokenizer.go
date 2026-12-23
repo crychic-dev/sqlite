@@ -10,6 +10,7 @@ package csqlite
 import (
 	"fmt"
 
+	"github.com/liustack/sqlite/internal/chinese"
 	"github.com/liustack/sqlite/internal/multilingual"
 )
 
@@ -115,6 +116,7 @@ var (
 // neither searched, nor written, nor checked (PRAGMA integrity_check).
 var builtinTokenizers = []uintptr{
 	tokenizerRegs.add(&tokenizerReg{name: multilingual.Name, make: makeMultilingual}),
+	tokenizerRegs.add(&tokenizerReg{name: chinese.Name, make: makeChinese}),
 }
 
 // tokenizing runs before each text is cut. It is a variable so that a test
@@ -256,6 +258,34 @@ func (m *multilingualTokenizer) Tokenize(text []byte, flags int, out *Tokens) er
 	for m.t.Next() {
 		token, start, end := m.t.Token()
 		if !out.Add(token, start, end, false) {
+			break
+		}
+	}
+	return nil
+}
+
+// chineseTokenizer is chinese1 for FTS5.
+type chineseTokenizer struct{ t *chinese.Tokenizer }
+
+// makeChinese makes the tokenizer of a table made with tokenize='chinese1',
+// or with the name of a set of words of the program after it. Every
+// connection has the name, and the dictionary only in a program that
+// imports it: without it, or without the words the table was made with,
+// the table fails as one with an argument this version does not know, since
+// its rows would be cut into other words than its index holds.
+func makeChinese(args []string) (Tokenizer, error) {
+	d, err := chinese.Lookup(args)
+	if err != nil {
+		return nil, err
+	}
+	return &chineseTokenizer{d.Tokenizer()}, nil
+}
+
+func (c *chineseTokenizer) Tokenize(text []byte, flags int, out *Tokens) error {
+	c.t.Reset(text, flags&TokenizeQuery != 0)
+	for c.t.Next() {
+		token, start, end := c.t.Token()
+		if !out.Add(token, start, end, c.t.Colocated()) {
 			break
 		}
 	}

@@ -155,6 +155,49 @@ func TestTokenizerRegistrationsFreed(t *testing.T) {
 	mustExec(t, c, `CREATE VIRTUAL TABLE b USING fts5(x, tokenize='multilingual1'); INSERT INTO b VALUES ('x')`)
 }
 
+const noDictionary = `the tokenizer chinese1 needs its dictionary: import _ "github.com/liustack/sqlite/chinese" in the program`
+
+// Every connection has the name chinese1, and a program that does not import
+// the dictionary has nothing behind it: making a table fails and says what to
+// import, and a table that is there can be neither written nor searched, with
+// nothing of a write left.
+func TestChineseWithoutItsDictionary(t *testing.T) {
+	c := open(t, ":memory:")
+	err := c.Exec(`CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='chinese1')`)
+	if err == nil || !strings.Contains(err.Error(), noDictionary) {
+		t.Fatalf("got %v", err)
+	}
+	if v := mustOne(t, c, `SELECT count(*) FROM sqlite_schema`); v != "0" {
+		t.Errorf("%s objects left", v)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO ft VALUES ('new')`,
+		`DELETE FROM ft WHERE rowid = 1`,
+	} {
+		for _, begin := range []string{"", "BEGIN; INSERT INTO beside VALUES (1);"} {
+			path := filepath.Join(t.TempDir(), "t.db")
+			c := open(t, path)
+			mustExec(t, c, `CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='multilingual1');
+				INSERT INTO ft VALUES ('seed');
+				CREATE TABLE beside(x);
+				PRAGMA writable_schema = ON;
+				UPDATE sqlite_schema SET sql = replace(sql, 'multilingual1', 'chinese1') WHERE name = 'ft'`)
+			c = open(t, path)
+			mustExec(t, c, begin)
+			if err := c.Exec(stmt); err == nil || !strings.Contains(err.Error(), noDictionary) {
+				t.Fatalf("%s: %v", stmt, err)
+			}
+			c.Exec(`COMMIT`) // fails when the whole transaction is gone
+			if v := mustOne(t, c, `SELECT group_concat(c0) FROM ft_content`); v != "seed" {
+				t.Errorf("%s%s leaves %q in the table", begin, stmt, v)
+			}
+			if _, err := one(t, c, `SELECT count(*) FROM ft WHERE ft MATCH 'seed'`); err == nil || !strings.Contains(err.Error(), noDictionary) {
+				t.Errorf("a search: %v", err)
+			}
+		}
+	}
+}
+
 // newerTable makes a table of a newer version of the driver, with an argument
 // this one does not know, and gives a new connection to its file.
 func newerTable(t *testing.T) *Conn {
