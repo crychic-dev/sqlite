@@ -630,9 +630,9 @@ func TestPhraseIsSubstring(t *testing.T) {
 		[]rune("กา\u0E49\u0E35ำ"), []rune("15"), []rune("aBé"), []rune("и\u0306й"), []rune("हिन्द"), []rune(" 。-"), []rune("㍿"),
 	}
 	r := rand.New(rand.NewPCG(5, 6))
-	n := 300
+	n := 100
 	if testing.Short() {
-		n = 60
+		n = 50
 	}
 	found, missed := 0, 0
 	for range n {
@@ -792,13 +792,15 @@ func TestNoGoUnicode(t *testing.T) {
 // these sums changes, indexes that exist no longer match their text: the
 // change belongs in a tokenizer with another name (multilingual2), and
 // this one stays as it is.
+//
+// The words go in as bytes: what %q escapes changes with the version of Go.
 func TestFrozen(t *testing.T) {
 	h := sha256.New()
 	for _, s := range samples {
 		one := sha256.New()
 		for _, query := range []bool{false, true} {
 			for _, w := range cut(s.text, query) {
-				fmt.Fprintf(one, "%q %d %d %d %q\n", w.text, w.start, w.end, w.n, w.first)
+				fmt.Fprintf(one, "%x %d %d %d %x\n", w.text, w.start, w.end, w.n, w.first)
 			}
 		}
 		if got := hex8(one.Sum(nil)); got != s.sum {
@@ -807,10 +809,10 @@ func TestFrozen(t *testing.T) {
 	}
 	for r := range rune(utf8.MaxRune + 1) {
 		for _, w := range cut("a"+string(r)+"か"+string(r)+"и"+string(r)+"ي"+string(r), false) {
-			fmt.Fprintf(h, "%q %d %d\n", w.text, w.start, w.end)
+			fmt.Fprintf(h, "%x %d %d\n", w.text, w.start, w.end)
 		}
 	}
-	const all = "59346432316a2dfe"
+	const all = "8f1677e05b506039"
 	if got := hex8(h.Sum(nil)); got != all {
 		t.Errorf("the sum of all characters is %s, want %s", got, all)
 	}

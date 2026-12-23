@@ -227,12 +227,13 @@ func refChars(text string) []refChar {
 	return out
 }
 
+var nasals = map[string]string{"ङ्": "कखगघ", "ञ्": "चछजझ", "ण्": "टठडढ", "न्": "तथदध", "म्": "पफबभ"}
+
 // refWord writes a nasal without a vowel as ं before a stop of its group.
 func refWord(run []refChar) []refChar {
-	groups := map[string]string{"ङ्": "कखगघ", "ञ्": "चछजझ", "ण्": "टठडढ", "न्": "तथदध", "म्": "पफबभ"}
 	var out []refChar
 	for _, c := range run {
-		if n := len(out); n > 1 && groups[out[n-1].String()] != "" && strings.Contains(groups[out[n-1].String()], c.base) {
+		if n := len(out); n > 1 && nasals[out[n-1].String()] != "" && strings.Contains(nasals[out[n-1].String()], c.base) {
 			out = out[:n-1]
 			out[n-2].marks = append(out[n-2].marks, 0x0902)
 		}
@@ -255,15 +256,16 @@ func reference(text string, query bool) []token {
 		}
 		run := chars[i:j]
 		if run[0].kind == kindWord {
-			w, over := "", false
+			var w strings.Builder
+			over := false
 			for _, c := range refWord(run) {
-				if s := c.String(); !over && len(w)+len(s) <= maxToken {
-					w += s
+				if s := c.String(); !over && w.Len()+len(s) <= maxToken {
+					w.WriteString(s)
 				} else {
 					over = true
 				}
 			}
-			out = append(out, token{w, run[0].start, run[len(run)-1].end, 0, ""})
+			out = append(out, token{w.String(), run[0].start, run[len(run)-1].end, 0, ""})
 		} else {
 			for k := range run[1:] {
 				a, b := run[k].String(), run[k+1].String()
