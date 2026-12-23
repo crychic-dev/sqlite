@@ -3,283 +3,283 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
+// Package words cuts text into words with a dictionary, for languages written
+// without spaces, such as Chinese. A dictionary is data in a packed form that
+// is searched as it lies in the program (Dict), so that it takes little time to
+// load and next to no memory. A Cutter cuts with one, and with words of the
+// program beside it.
+//
+// The package knows nothing of any language. Which characters go to it, and
+// how they are folded, is for the caller to say.
 package words
 
-func (s *scratch) emit(i, end int, yield func(Piece) bool) bool {
-	return yield(Piece{s.atoms[i].start, s.atoms[end].start})
+import (
+	"cmp"
+	"math"
+	"math/bits"
+	"slices"
+	"sort"
+)
+
+// A Cutter cuts runs of characters into words. Of all the ways to cut a run it
+// takes the most probable one by the counts of the words, as jieba does
+// without its model for unknown words: the way with the largest product of
+// count/total, total being the sum of all counts of the dictionary. A character
+// no word covers counts 1. Of two ways that are as good, the one with the longer
+// word first is taken.
+//
+// A Cutter never changes, and any number of goroutines may use it at once, each
+// with a Run of its own. It works with integers only, so that the cut does not
+// depend on the machine.
+type Cutter struct {
+	dict *Dict
+	own  *Dict // the words of the program, nil without any
+	cost int64 // what a word costs: the logarithm of total
 }
 
-// finest gives every word, see Finest.
-func (s *scratch) finest(yield func(Piece) bool) {
-	last := 0 // the atom after the last piece
-	for {
-		s.fill()
-		ready := s.ready()
-		for i := range ready {
-			s.cands = s.cands[:0]
-			s.words(i)
-			for k := len(s.cands) - 1; k >= 0; k-- {
-				last = int(s.cands[k].end)
-				if !s.emit(i, last, yield) {
-					return
-				}
-			}
-			kind := s.atoms[i].kind
-			if inRun(kind) || kind == script && len(s.cands) == 0 && last <= i {
-				last = i + 1
-				if !s.emit(i, last, yield) {
-					return
-				}
+// New makes a cutter with a dictionary.
+func New(d *Dict) *Cutter { return &Cutter{dict: d, cost: log2(max(d.total, 1))} }
+
+// With gives a cutter that knows these words too, beside the dictionary, which
+// it shares with c. Neither the order of the words nor a word given twice
+// changes how it cuts, and words given to c by an earlier call are not kept.
+//
+// A word gets the smallest count with which it is cut as one word when it
+// stands alone, whatever the dictionary and the shorter words of the list make
+// of its parts (as suggest_freq of jieba does), or the count it has in the
+// dictionary when that is larger. In a sentence other cuts may still win.
+func (c *Cutter) With(list []string) (*Cutter, error) {
+	all := make([]Word, 0, len(list))
+	for _, w := range list {
+		all = append(all, Word{Text: w, Count: 1})
+	}
+	// Shorter words first, so that a longer one is weighed against them.
+	slices.SortFunc(all, func(a, b Word) int {
+		return cmp.Or(cmp.Compare(len(a.Text), len(b.Text)), cmp.Compare(a.Text, b.Text))
+	})
+	all = slices.Compact(all)
+	known := make(map[string]int64, len(all))
+	r := Run{}
+	for i := range all {
+		w := &all[i]
+		least := c.least(&r, w.Text, known)
+		w.Count = max(least, c.dict.Count(w.Text))
+		known[w.Text] = log2(uint64(w.Count))
+	}
+	data, err := Pack(all)
+	if err != nil {
+		return nil, err
+	}
+	own, err := Open(string(data))
+	if err != nil {
+		return nil, err
+	}
+	return &Cutter{dict: c.dict, own: own, cost: c.cost}, nil
+}
+
+// least gives the smallest count that beats every cut of the word into parts,
+// which are words of the dictionary, those known and characters alone.
+func (c *Cutter) least(r *Run, word string, known map[string]int64) uint32 {
+	r.Reset(&Cutter{dict: c.dict, cost: c.cost})
+	var at []int // where each character starts in word
+	for i, ch := range word {
+		r.Add(ch)
+		at = append(at, i)
+	}
+	n := len(at)
+	at = append(at, len(word))
+	best := make([]int64, n+1)
+	for i := n - 1; i >= 0; i-- {
+		best[i] = math.MinInt64
+		r.ends, r.scores = r.ends[:0], r.scores[:0]
+		r.find(i)
+		for k, end := range r.ends {
+			if int(end) < n || i > 0 {
+				best[i] = max(best[i], r.scores[k]+best[end])
 			}
 		}
-		if ready == s.n {
-			return
+		for j := i + 1; j <= n; j++ {
+			if log, ok := known[word[at[i]:at[j]]]; ok && (i > 0 || j < n) {
+				best[i] = max(best[i], log-c.cost+best[j])
+			}
 		}
-		s.drop(ready)
-		last -= ready
+	}
+	return uint32(sort.Search(math.MaxUint32, func(count int) bool {
+		return count > 0 && log2(uint64(count))-c.cost > best[0]
+	}))
+}
+
+// log2 gives the logarithm of n to base 2 in units of 1<<-32, rounded down. It
+// uses integers only.
+func log2(n uint64) int64 {
+	e := bits.Len64(n) - 1
+	m := n << (63 - e) // n/1<<e as m/1<<63, from 1 up to 2
+	w := int64(e)
+	for range 32 {
+		w <<= 1
+		if hi, lo := bits.Mul64(m, m); hi>>63 != 0 {
+			w |= 1
+			m = hi
+		} else {
+			m = hi<<1 | lo>>63
+		}
+	}
+	return w
+}
+
+// Window is how many characters of a run are looked at together at most.
+const Window = 2048
+
+// A Run is a run of characters being cut, and keeps the memory for it. A
+// caller adds characters until the run ends or Len is Window, calls Cut, reads
+// the pieces that are settled, drops them, and goes on in the same way until
+// the run is done. So a run of any length takes bounded memory and a time in
+// proportion to its length. The pieces depend on nothing but the characters of
+// the run, as long as the caller fills the window each time.
+type Run struct {
+	c          *Cutter
+	codes, own []uint16 // by character
+
+	// The words of character i are at first[i] up to first[i+1] in ends and
+	// scores, the shortest first. The first of them is the character alone.
+	first  []int32
+	ends   []int32 // the character after the word
+	scores []int64 // the logarithm of count/total
+
+	best []int64 // of the way from a character on
+	next []int32 // the end of the piece that starts there
+}
+
+// Reset starts a run to cut with c.
+func (r *Run) Reset(c *Cutter) {
+	r.c, r.codes, r.own = c, r.codes[:0], r.own[:0]
+}
+
+// Add adds a character.
+func (r *Run) Add(ch rune) {
+	r.codes = append(r.codes, r.c.dict.code(ch))
+	if r.c.own != nil {
+		r.own = append(r.own, r.c.own.code(ch))
 	}
 }
 
-// path gives one way through the text, see Coarsest and ByWeight. The text
-// falls into parts no word crosses, and the best way through the text is the
-// best way through each part.
-func (s *scratch) path(mode Mode, yield func(Piece) bool) {
-	if s.best == nil {
-		s.first = make([]int32, window+1)
-		s.one = make([]int32, window+1)
-		s.best = make([]node, window+1)
+// Len is the number of characters added and not dropped.
+func (r *Run) Len() int { return len(r.codes) }
+
+// Drop forgets the first n characters.
+func (r *Run) Drop(n int) {
+	r.codes = append(r.codes[:0], r.codes[n:]...)
+	if r.c.own != nil {
+		r.own = append(r.own[:0], r.own[n:]...)
 	}
-	for {
-		s.fill()
-		ready := s.ready()
-		s.cands = s.cands[:0]
-		from, end := 0, 0 // the part, up to the end of its words so far
-		for i := range ready {
-			s.first[i] = int32(len(s.cands))
-			s.one[i] = s.words(i)
-			end = max(end, i+1)
-			if k := len(s.cands); k > int(s.first[i]) {
-				end = max(end, int(s.cands[k-1].end))
-			}
-			if end > i+1 {
-				continue
-			}
-			s.first[end] = int32(len(s.cands))
-			if _, ok := s.solve(mode, from, end, end, yield); !ok {
-				return
-			}
+}
+
+// Cut cuts the characters added, and tells how many of them are settled:
+// characters to come do not change their pieces. done says that none come,
+// and then all are.
+//
+// The run falls into parts no word crosses, and the best way through the run
+// is the best way through each part.
+func (r *Run) Cut(done bool) (settled int) {
+	n := len(r.codes)
+	ready := n // the characters with all the words that start at them
+	if !done {
+		ready = n - MaxWord
+	}
+	r.first = slices.Grow(r.first[:0], n+1)[:n+1]
+	r.best = slices.Grow(r.best[:0], n+1)[:n+1]
+	r.next = slices.Grow(r.next[:0], n+1)[:n+1]
+	r.ends, r.scores = r.ends[:0], r.scores[:0]
+	from, end := 0, 0 // the part, up to the end of its words so far
+	for i := range ready {
+		r.first[i] = int32(len(r.ends))
+		r.find(i)
+		end = max(end, int(r.ends[len(r.ends)-1]))
+		if end == i+1 {
+			r.first[end] = int32(len(r.ends))
+			r.solve(from, end)
 			from = end
-			s.cands = s.cands[:0]
 		}
-		if ready == s.n {
-			return
-		}
-		if from == 0 {
-			// One part fills the window. Take the way through what is seen
-			// of it, and leave its end, where text not yet seen may change
-			// the way, for the next window. This happens in text that
-			// repeats itself for thousands of characters.
-			for i := ready; i <= end; i++ {
-				s.first[i] = int32(len(s.cands))
-				if i < end {
-					s.one[i] = s.unknown(i, i+1)
-				}
+	}
+	if done || from > 0 {
+		return from
+	}
+	// One part fills the window. Take the way through what is seen of it, and
+	// leave its end, where characters not yet seen may change the way, for
+	// the next window. This happens in text that repeats itself for
+	// thousands of characters.
+	for i := ready; i < end; i++ {
+		r.first[i] = int32(len(r.ends))
+		r.ends, r.scores = append(r.ends, int32(i+1)), append(r.scores, -r.c.cost)
+	}
+	r.first[end] = int32(len(r.ends))
+	r.solve(0, end)
+	for from < ready-MaxWord {
+		from = int(r.next[from])
+	}
+	return from
+}
+
+// solve finds the best way from a to b, which no word crosses.
+func (r *Run) solve(a, b int) {
+	r.best[b] = 0
+	for i := b - 1; i >= a; i-- {
+		best, next := int64(math.MinInt64), int32(0)
+		for k := r.first[i]; k < r.first[i+1]; k++ {
+			if s := r.scores[k] + r.best[r.ends[k]]; s >= best {
+				best, next = s, r.ends[k]
 			}
-			var ok bool
-			if from, ok = s.solve(mode, 0, end, ready-lookahead, yield); !ok {
-				return
-			}
 		}
-		s.drop(from)
+		r.best[i], r.next[i] = best, next
 	}
 }
 
-// node is what is known of a way from an atom to the end of a part.
-type node struct {
-	next  int32 // the atom after the piece that starts here
-	word  bool  // that piece is a word or run, not an atom no word covers
-	count int32 // ByWeight: pieces
-	score int64 // ByWeight: the sum of the scores
-	way         // Coarsest
-}
+// End gives the end of the piece that starts at i, one of the settled
+// characters where a piece does.
+func (r *Run) End(i int) int { return int(r.next[i]) }
 
-// solve gives the pieces of the atoms from a up to b, in which no word crosses
-// a or b. It stops at the first piece that ends at stop or later, and gives
-// the atom after it.
-func (s *scratch) solve(mode Mode, a, b, stop int, yield func(Piece) bool) (int, bool) {
-	if b == a+1 {
-		if s.atoms[a].kind == separator {
-			return b, true
-		}
-		return b, s.emit(a, b, yield)
-	}
-	if mode == ByWeight {
-		s.solveWeight(a, b)
-	} else {
-		s.solveCoarsest(a, b)
-	}
-	i := a
-	for i < b {
-		n := s.best[i-a]
-		if n.word || s.atoms[i].kind != separator {
-			if !s.emit(i, int(n.next), yield) {
-				return 0, false
+// Words gives the ends of all the words of two characters and more that start
+// at i, one of the settled characters, the shortest first. They are valid until
+// the next call of Cut.
+func (r *Run) Words(i int) []int32 { return r.ends[r.first[i]+1 : r.first[i+1]] }
+
+// find appends the character i alone and the words that start there.
+func (r *Run) find(i int) {
+	from := len(r.ends)
+	r.ends, r.scores = append(r.ends, int32(i+1)), append(r.scores, -r.c.cost)
+	d := r.c.dict
+	for state, j := uint32(0), i; j < len(r.codes); j++ {
+		e, count := d.step(state, r.codes[j])
+		if e&wordEnds != 0 {
+			score := d.logs[count] - r.c.cost
+			if j == i {
+				r.scores[from] = score
+			} else {
+				r.ends, r.scores = append(r.ends, int32(j+1)), append(r.scores, score)
 			}
 		}
-		i = int(n.next)
-		if i >= stop {
+		if state = e & targetMask; state == 0 {
 			break
 		}
 	}
-	return i, true
-}
-
-func (s *scratch) solveWeight(a, b int) {
-	s.best[b-a] = node{}
-	for i := b - 1; i >= a; i-- {
-		rest := &s.best[i+1-a]
-		best := node{next: int32(i + 1), count: 1 + rest.count, score: int64(s.one[i]) + rest.score}
-		for _, c := range s.cands[s.first[i]:s.first[i+1]] {
-			rest := &s.best[int(c.end)-a]
-			score, count := int64(c.score)+rest.score, 1+rest.count
-			// Of two that are as good the longer word goes first, as in jieba.
-			if score > best.score || score == best.score && count <= best.count {
-				best = node{next: c.end, word: true, count: count, score: score}
-			}
-		}
-		s.best[i-a] = best
-	}
-}
-
-// Of logarithms to base 2, those of the lengths 1 to 10, times 1<<32. They
-// are built from those of the primes, so that equal products are equal sums.
-const (
-	log2 = 1 << 32
-	log3 = 6807362106
-	log5 = 9972605231
-	log7 = 12057497579
-)
-
-var logs = [11]int64{0, 0, log2, log3, 2 * log2, log5, log2 + log3, log7, 3 * log2, 2 * log3, log2 + log5}
-
-// A way is some words after each other, none over another, as the rules of
-// Coarsest see them.
-type way struct {
-	words  int64
-	chars  int64 // in the words
-	start  int64 // of the first word, in characters
-	end    int64 // of the last
-	even   int64 // the product of the lengths, none over 10, as a logarithm
-	weight int64 // the length of each word times its place, 1 for the first
-}
-
-// join puts w before o.
-func (w way) join(o *way) way {
-	if w.words == 0 {
-		return *o
-	}
-	if o.words == 0 {
-		return w
-	}
-	return way{
-		words:  w.words + o.words,
-		chars:  w.chars + o.chars,
-		start:  w.start,
-		end:    o.end,
-		even:   w.even + o.even,
-		weight: w.weight + o.weight + w.words*o.chars,
-	}
-}
-
-// better compares two ways by the rules of IK (compareTo of its LexemePath).
-func (w *way) better(o *way) bool {
-	// IK counts products past 1<<31-1 as equal.
-	const most = 31 * log2
-	switch even, oeven := min(w.even, most), min(o.even, most); {
-	case w.chars != o.chars:
-		return w.chars > o.chars
-	case w.words != o.words:
-		return w.words < o.words
-	case w.end-w.start != o.end-o.start:
-		return w.end-w.start > o.end-o.start
-	case w.end != o.end:
-		return w.end > o.end
-	case even != oeven:
-		return even > oeven
-	}
-	return w.weight > o.weight
-}
-
-// single gives the way of a single word.
-func (s *scratch) single(i, end int) way {
-	start, stop := int64(s.atoms[i].pos), int64(s.atoms[end].pos)
-	n := stop - start
-	return way{words: 1, chars: n, start: start, end: stop, even: logs[min(n, 10)], weight: n}
-}
-
-// solveCoarsest finds the way ik_smart takes. IK does not compare all ways,
-// and the best of all by its rules is often worse: 中华人民共和国是 would be
-// 中华人民, 共和, 国是, which has all characters in words. It compares the
-// greedy way, which takes the longest word at the first place that has one, and
-// goes on after it, with those that leave it once: the greedy words that end
-// before some word starts, that word, and then the greedy way from its end.
-// It walks each of these ways, and gives up on parts of more than 50 words.
-// Here what the rules ask of the greedy words before and after every atom is
-// summed up once, so the time is linear and no part is too long.
-func (s *scratch) solveCoarsest(a, b int) {
-	if s.before == nil {
-		s.before = make([]way, window+1)
-	}
-	s.best[b-a] = node{next: int32(b)}
-	for i := b - 1; i >= a; i-- {
-		end := i
-		if k := s.first[i+1]; k > s.first[i] {
-			end = int(s.cands[k-1].end)
-		} else if inRun(s.atoms[i].kind) {
-			end = i + 1
-		}
-		if end == i {
-			s.best[i-a] = node{next: int32(i + 1), way: s.best[i+1-a].way}
-			continue
-		}
-		s.best[i-a] = node{next: int32(end), word: true, way: s.single(i, end).join(&s.best[end-a].way)}
-	}
-	// s.before is the way of the greedy words that end at an atom or before.
-	var sum way
-	for i := a; i < b; {
-		n := &s.best[i-a]
-		for k := i; k < int(n.next); k++ {
-			s.before[k-a] = sum
-		}
-		if n.word {
-			w := s.single(i, int(n.next))
-			sum = sum.join(&w)
-		}
-		i = int(n.next)
-	}
-
-	// Of ways as good as each other IK keeps the greedy one, then the one
-	// that leaves it last, by the shortest word.
-	top, from, to := s.best[0].way, -1, 0
-	try := func(i, end int) {
-		w := s.single(i, end).join(&s.best[end-a].way)
-		if w = s.before[i-a].join(&w); w.better(&top) {
-			top, from, to = w, i, end
-		}
-	}
-	for i := b - 1; i >= a; i-- {
-		if inRun(s.atoms[i].kind) {
-			try(i, i+1)
-		}
-		for _, c := range s.cands[s.first[i]:s.first[i+1]] {
-			try(i, int(c.end))
-		}
-	}
-	if from < 0 {
+	if d = r.c.own; d == nil {
 		return
 	}
-	for i := from - 1; i >= a && int64(s.atoms[i].pos) >= s.before[from-a].end; i-- {
-		s.best[i-a] = node{next: int32(i + 1)}
+	for state, j := uint32(0), i; j < len(r.own); j++ {
+		e, count := d.step(state, r.own[j])
+		if e&wordEnds != 0 {
+			// Its count is never below the one in the dictionary.
+			score := d.logs[count] - r.c.cost
+			k, found := slices.BinarySearch(r.ends[from:], int32(j+1))
+			if found {
+				r.scores[from+k] = score
+			} else {
+				r.ends = slices.Insert(r.ends, from+k, int32(j+1))
+				r.scores = slices.Insert(r.scores, from+k, score)
+			}
+		}
+		if state = e & targetMask; state == 0 {
+			break
+		}
 	}
-	s.best[from-a] = node{next: int32(to), word: true}
 }
