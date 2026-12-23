@@ -10,7 +10,7 @@ read_when:
   - 用户打的搜索词报 fts5 syntax error
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 改 search/ 或 internal/multilingual
-translatedFrom: f0dfe7fac01e
+translatedFrom: e5b814201ecb
 
 ---
 
@@ -80,7 +80,7 @@ for _, h := range hits {
 return results, nil
 ```
 
-- **顺序。** 先是原样含有这段文字的行（大小写、重音和标点不计），再是每个词都有的行，最后是只有一部分词的行里最好的那些。`Hit.Match` 说明是哪一种（`Phrase`、`All`、`Some`），页面可以在它们之间画一条线，也可以不要最后一种。
+- **顺序。** 先是原样含有这段文字的行（大小写和重音不计，用空格的语言标点也不计），再是每个词都有的行，最后是只有一部分词的行里最好的那些。`Hit.Match` 说明是哪一种（`Phrase`、`All`、`Some`），页面可以在它们之间画一条线，也可以不要最后一种。
 - **打什么都不会出错。** 引号、`*`、`AND`、表情、空的搜索框，都当普通文字，不当 FTS5 的查询语法。没有语法错误要处理。
 - **翻页。** 用 `Offset` 取下一页。只有一部分词的行最多给最好的 100 条，之后就没有下一页了。
 - **时限。** 几百万行的表上，一个问句可能要几秒。谁都能用的搜索，请给它一个带超时的 `ctx`，时间一到搜索就停。

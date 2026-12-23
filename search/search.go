@@ -62,7 +62,11 @@ type Match int
 
 const (
 	// Phrase: the text is in the row as it was typed, but for upper and
-	// lower case, accents, spaces and punctuation.
+	// lower case and accents. Between words with spaces, any spaces and
+	// punctuation are the same. In Chinese, Japanese, Korean and Thai,
+	// where a space or a punctuation mark ends a run of characters, a row
+	// with them in another place is All: 北京 大学 is not a Phrase of
+	// 北京大学.
 	Phrase Match = iota + 1
 	// All: every word of the text is in the row, in any order.
 	All

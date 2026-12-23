@@ -14,7 +14,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/liustack/sqlite"
@@ -500,20 +499,30 @@ func TestNames(t *testing.T) {
 	}
 }
 
-// A snippet does not end between a letter and its marks.
+// A snippet neither starts nor ends between a letter and its marks, ำ of
+// Thai and ຳ of Lao included, which Unicode does not call marks.
 func TestSnippetKeepsMarks(t *testing.T) {
-	const text = "ที่นี่มีน้ำดื่มสะอาดและที่นั่งสำหรับนักท่องเที่ยวทุกคนที่มาเยือนเมืองนี้"
-	for size := 5; size < 60; size++ {
-		at := 0
-		for _, p := range Snippet(text, "น้ำดื่ม", size) {
-			if p.Text == "…" {
-				continue
-			}
-			if i := strings.Index(text[at:], p.Text); i >= 0 {
-				at += i + len(p.Text)
-			}
-			if r, _ := utf8.DecodeRuneInString(text[at:]); at < len(text) && unicode.IsMark(r) && !p.Hit {
-				t.Errorf("size %d: %q ends before the mark %U", size, p.Text, r)
+	for _, text := range []string{
+		"ที่นี่มีน้ำดื่มสะอาดและที่นั่งสำหรับนักท่องเที่ยวทุกคนที่มาเยือนเมืองนี้ทำงานกำลังจำนวนน้ำตาล",
+		"ຂ້ອຍກິນນ້ຳຢູ່ບ້ານທຳງານຈຳນວນຫຼາຍນ້ຳຕານແລະນ້ຳມັນຢູ່ເມືອງນີ້",
+	} {
+		for _, query := range []string{"น้ำดื่ม", "เมือง", "สะอาด", "ນ້ຳ", "ເມືອງ"} {
+			for size := 4; size < 70; size++ {
+				var b strings.Builder
+				for _, p := range Snippet(text, query, size) {
+					b.WriteString(p.Text)
+				}
+				for _, piece := range strings.Split(b.String(), "…") {
+					if piece == "" {
+						continue
+					}
+					i := strings.Index(text, piece)
+					first, _ := utf8.DecodeRuneInString(piece)
+					next, _ := utf8.DecodeRuneInString(text[i+len(piece):])
+					if joined(first) || i+len(piece) < len(text) && joined(next) {
+						t.Errorf("%s, size %d: %q cuts a letter from its mark", query, size, piece)
+					}
+				}
 			}
 		}
 	}

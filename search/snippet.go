@@ -166,7 +166,7 @@ func window(text string, marks []mark, size int) (from, to int) {
 		}
 		for from < to {
 			r, w := utf8.DecodeRuneInString(text[from:])
-			if !unicode.IsMark(r) {
+			if !joined(r) {
 				break
 			}
 			from += w
@@ -187,7 +187,7 @@ func window(text string, marks []mark, size int) (from, to int) {
 	// Nor does the end cut a letter from its marks.
 	for to < len(text) {
 		r, w := utf8.DecodeRuneInString(text[to:])
-		if !unicode.IsMark(r) {
+		if !joined(r) {
 			break
 		}
 		to += w
@@ -213,3 +213,7 @@ func firstMark(marks []mark, from int) int {
 	}
 	return int(^uint(0) >> 1)
 }
+
+// joined says r belongs to the letter before it: a mark, or the vowel am of
+// Thai and Lao (U+0E33, U+0EB3), a letter to Unicode but a mark to the eye.
+func joined(r rune) bool { return unicode.IsMark(r) || r == 0x0E33 || r == 0x0EB3 }

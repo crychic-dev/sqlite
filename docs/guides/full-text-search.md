@@ -78,7 +78,7 @@ for _, h := range hits {
 return results, nil
 ```
 
-- **Order.** First the rows with the text as it was typed (case, accents and punctuation aside), then those with all of its words, then the best of those with some. `Hit.Match` says which of the three (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out.
+- **Order.** First the rows with the text as it was typed (case and accents aside, and in languages with spaces, punctuation too), then those with all of its words, then the best of those with some. `Hit.Match` says which of the three (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out.
 - **Any text is safe.** Quotes, `*`, `AND`, emoji and an empty box are text, not the query language of FTS5. There is no syntax error to handle.
 - **Pages.** Set `Offset` for the next page. The pages end after at most 100 rows with only some of the words.
 - **A time limit.** A question on a table of millions of rows can take seconds. Give a search anyone can run a `ctx` with a timeout: the search stops when it ends.
