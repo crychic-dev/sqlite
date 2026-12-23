@@ -1,0 +1,215 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package search
+
+import (
+	"math/bits"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/liustack/sqlite/internal/multilingual"
+)
+
+// Part is a stretch of a snippet.
+type Part struct {
+	Text string
+	// Hit says the text was looked for.
+	Hit bool
+}
+
+// Snippet gives the stretch of text that fits query best, of about size
+// characters, in parts: what was looked for, and what stands between. The
+// parts are the text as it is stored, never HTML: a page escapes each and
+// puts its own mark around the hits.
+//
+//	{{range .Parts}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}
+//
+// A part "…" stands where text is left out before or after. A text with
+// nothing of query gives its beginning, and a size of 0 the whole text.
+func Snippet(text, query string, size int) []Part {
+	marks := findMarks(text, cut(query))
+	from, to := 0, len(text)
+	if size > 0 {
+		from, to = window(text, marks, size)
+	}
+	var parts []Part
+	add := func(s string, hit bool) {
+		if s != "" {
+			parts = append(parts, Part{s, hit})
+		}
+	}
+	if from > 0 {
+		add("…", false)
+	}
+	at := from
+	for _, m := range marks {
+		start, end := max(m.start, at), min(m.end, to)
+		if start < end {
+			add(text[at:start], false)
+			add(text[start:end], true)
+			at = end
+		}
+	}
+	add(text[at:to], false)
+	if to < len(text) {
+		add("…", false)
+	}
+	return parts
+}
+
+// A mark is a stretch of the text with words looked for.
+type mark struct {
+	start, end int
+	terms      uint64 // which: a bit for each of cutText.terms (maxTerms)
+}
+
+// findMarks gives the stretches of text with a word of c, in order. Those that
+// touch are one.
+func findMarks(text string, c cutText) []mark {
+	if len(c.terms) == 0 {
+		return nil
+	}
+	words, alone := map[string]int{}, map[string]int{}
+	for i, t := range c.terms {
+		if t.prefix {
+			alone[t.token] = i
+		} else {
+			words[t.token] = i
+		}
+	}
+	var marks []mark
+	add := func(start, end, term int) {
+		if n := len(marks); n > 0 && start <= marks[n-1].end {
+			marks[n-1].end = max(marks[n-1].end, end)
+			marks[n-1].terms |= 1 << term
+			return
+		}
+		marks = append(marks, mark{start, end, 1 << term})
+	}
+	// A character looked for alone is the first of a pair, and ends where
+	// the next word starts: it is marked once that is known.
+	wait, waitStart, waitEnd := -1, 0, 0
+	var t multilingual.Tokenizer
+	for t.Reset([]byte(text), false); t.Next(); {
+		token, start, end := t.Token()
+		if wait >= 0 {
+			if start > waitStart {
+				waitEnd = min(waitEnd, start)
+			}
+			add(waitStart, waitEnd, wait)
+			wait = -1
+		}
+		if i, ok := words[string(token)]; ok {
+			add(start, end, i)
+		}
+		if n, first := t.Chars(); n > 0 {
+			if i, ok := alone[string(first)]; ok {
+				wait, waitStart, waitEnd = i, start, end
+			}
+		}
+	}
+	if wait >= 0 {
+		add(waitStart, waitEnd, wait)
+	}
+	return marks
+}
+
+// window gives the stretch of at most size characters with the most of the
+// words looked for, the first of equals.
+func window(text string, marks []mark, size int) (from, to int) {
+	if utf8.RuneCountInString(text) <= size {
+		return 0, len(text)
+	}
+	if len(marks) > 0 {
+		at := make([]int, len(marks)) // where each starts, in characters
+		pos, count := 0, 0
+		for i, m := range marks {
+			count += utf8.RuneCountInString(text[pos:m.start])
+			at[i], pos = count, m.start
+		}
+		best, bestWords, bestMarks := 0, 0, 0
+		for i := range marks {
+			var terms uint64
+			j := i
+			for ; j < len(marks) && at[j]-at[i] < size*3/4; j++ {
+				terms |= marks[j].terms
+			}
+			if w := bits.OnesCount64(terms); w > bestWords || w == bestWords && j-i > bestMarks {
+				best, bestWords, bestMarks = i, w, j-i
+			}
+		}
+		from = back(text, marks[best].start, size/4)
+	}
+	to = from
+	for n := 0; n < size && to < len(text); n++ {
+		_, w := utf8.DecodeRuneInString(text[to:])
+		to += w
+	}
+	if from > 0 && to == len(text) {
+		// The text ends before the stretch is full: more of what is before.
+		from = back(text, to, size)
+	}
+	// Neither end cuts a word between spaces, when there is a space near.
+	if from > 0 {
+		limit := to
+		if i := max(from, firstMark(marks, from)); i < limit {
+			limit = i
+		}
+		for i, r := range text[from:limit] {
+			if unicode.IsSpace(r) {
+				from += i + utf8.RuneLen(r)
+				break
+			}
+		}
+		for from < to {
+			r, w := utf8.DecodeRuneInString(text[from:])
+			if !unicode.IsMark(r) {
+				break
+			}
+			from += w
+		}
+	}
+	if to < len(text) {
+		if next, _ := utf8.DecodeRuneInString(text[to:]); !unicode.IsSpace(next) {
+			for i, n := to, 0; i > from && n < size/4; n++ {
+				r, w := utf8.DecodeLastRuneInString(text[:i])
+				i -= w
+				if unicode.IsSpace(r) {
+					to = i
+					break
+				}
+			}
+		}
+	}
+	// Nor does the end cut a letter from its marks.
+	for to < len(text) {
+		r, w := utf8.DecodeRuneInString(text[to:])
+		if !unicode.IsMark(r) {
+			break
+		}
+		to += w
+	}
+	return from, to
+}
+
+// back gives where the n characters before byte i of text start.
+func back(text string, i, n int) int {
+	for ; n > 0 && i > 0; n-- {
+		_, w := utf8.DecodeLastRuneInString(text[:i])
+		i -= w
+	}
+	return i
+}
+
+// firstMark is where the first of marks that ends after byte from starts.
+func firstMark(marks []mark, from int) int {
+	for _, m := range marks {
+		if m.end > from {
+			return m.start
+		}
+	}
+	return int(^uint(0) >> 1)
+}
