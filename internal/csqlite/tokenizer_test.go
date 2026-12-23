@@ -93,6 +93,68 @@ func TestTokenizerInstancesFreed(t *testing.T) {
 	}
 }
 
+// words cuts a text at its spaces.
+type words struct{}
+
+func (words) Tokenize(text []byte, flags int, out *Tokens) error {
+	for i := 0; i < len(text); {
+		if text[i] == ' ' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(text) && text[j] != ' ' {
+			j++
+		}
+		if !out.Add(text[i:j], i, j, false) {
+			break
+		}
+		i = j
+	}
+	return nil
+}
+
+// A connection that closes gives back the tokenizers it was given, also one
+// whose name a later one took, and keeps those of the driver.
+func TestTokenizerRegistrationsFreed(t *testing.T) {
+	live := func() uint32 {
+		tokenizerRegs.mu.Lock()
+		defer tokenizerRegs.mu.Unlock()
+		return tokenizerRegs.n - uint32(len(tokenizerRegs.free))
+	}
+	before := live()
+	c, err := Open(":memory:", OpenReadWrite|OpenCreate|OpenMemory, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	made := 0
+	for range 2 {
+		if err := c.CreateTokenizer("words", func(args []string) (Tokenizer, error) {
+			made++
+			return words{}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustExec(t, c, `CREATE VIRTUAL TABLE a USING fts5(x, tokenize='words');
+		CREATE VIRTUAL TABLE b USING fts5(x, tokenize='multilingual1');
+		INSERT INTO a VALUES ('one two'); INSERT INTO b VALUES ('x')`)
+	if v := mustOne(t, c, `SELECT count(*) FROM a WHERE a MATCH 'two'`); v != "1" || made != 1 {
+		t.Errorf("%s rows, the tokenizer made %d times", v, made)
+	}
+	if n := live() - before; n != 2 {
+		t.Errorf("%d registrations for two", n)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := live() - before; n != 0 {
+		t.Errorf("%d registrations left after Close", n)
+	}
+	c = open(t, filepath.Join(t.TempDir(), "t.db"))
+	mustExec(t, c, `CREATE VIRTUAL TABLE b USING fts5(x, tokenize='multilingual1'); INSERT INTO b VALUES ('x')`)
+}
+
 // newerTable makes a table of a newer version of the driver, with an argument
 // this one does not know, and gives a new connection to its file.
 func newerTable(t *testing.T) *Conn {

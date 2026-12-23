@@ -272,7 +272,7 @@ func OpenAllowed(name string, flags int, vfs string, allow any) (*Conn, error) {
 		r = int32(go_count_rollbacks(c.sp, c.db, c.st.base+rollbackOffset))
 	}
 	if r == OK {
-		r = c.createTokenizer()
+		r = c.createTokenizers()
 	}
 	if r != OK {
 		err := c.err(int(r))

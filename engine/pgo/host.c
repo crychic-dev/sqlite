@@ -456,12 +456,13 @@ int host_queue_table(const char *table) {
   unused("host_queue_table");
   return 0;
 }
-int host_tok_create(const char **argv, int argc, long *tok) {
-  (void)argv, (void)argc, (void)tok;
+int host_tok_create(long reg, const char **argv, int argc, long *tok) {
+  (void)reg, (void)argv, (void)argc, (void)tok;
   unused("host_tok_create");
   return SQLITE_ERROR;
 }
 void host_tok_delete(long tok) { (void)tok; }
+void host_tok_destroy(long reg) { (void)reg; }
 int host_tok_tokenize(long tok, struct host_tok_args *a) {
   (void)tok, (void)a;
   unused("host_tok_tokenize");

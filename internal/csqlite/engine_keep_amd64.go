@@ -531,6 +531,7 @@ var goasmKeep = []any{
 	goTableModule,
 	goTokCreate,
 	goTokDelete,
+	goTokDestroy,
 	goTokTokenize,
 	goTruncate,
 	goUnlock,
