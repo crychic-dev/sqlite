@@ -10,11 +10,11 @@ read_when:
   - 用户打的搜索词报 fts5 syntax error
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 改 search/ 或 internal/multilingual
-translatedFrom: cab059ff6dcf
+translatedFrom: f0dfe7fac01e
 
 ---
 
-# SQLite 全文搜索：中文、日文、韩文和其他语言 {#sqlite-full-text-search-in-chinese-japanese-korean-and-every-other-language}
+# SQLite 全文检索：中文、日文、韩文和其他语言 {#sqlite-full-text-search-in-chinese-japanese-korean-and-other-languages}
 
 SQLite 的 FTS5 在「我们明天去北京开会」里搜不到「北京」。它默认的分词器把一整句中文当成一个词，`trigram` 又搜不到不足三个字的词。本驱动内置了一个管所有语言的分词器 `multilingual1`，还有一个包，把用户打的字变成排好序的结果。不用装扩展，不用加载词典，也不用告诉它是什么语言。
 

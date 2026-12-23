@@ -12,7 +12,7 @@ read_when:
   - Changing search/ or internal/multilingual
 ---
 
-# SQLite full-text search in Chinese, Japanese, Korean and every other language
+# SQLite full-text search in Chinese, Japanese, Korean and other languages
 
 SQLite's FTS5 does not find 北京 in 我们明天去北京开会. Its default tokenizer takes a Chinese sentence as one word, and `trigram` finds nothing shorter than three characters. This driver has a tokenizer for all languages built in, `multilingual1`, and a package that turns what a person typed into sorted results. There is no extension to install, no dictionary to load, and no language to name.
 
