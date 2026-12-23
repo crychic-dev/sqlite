@@ -354,8 +354,44 @@ func check(t *testing.T, tok *Tokenizer, text string) {
 			}
 		}
 	}
+	singles(t, tok, text)
 	if string(b) != text {
 		t.Fatal("the text was written to")
+	}
+}
+
+// singles holds NextSingle to Next: the same words, every character of a script
+// without spaces once, and two of them apart where Next makes no pair of them.
+func singles(t *testing.T, tok *Tokenizer, text string) {
+	t.Helper()
+	ts := cutWith(tok, text, false)
+	i, end := 0, 0
+	for tok.Reset([]byte(text), false); tok.NextSingle(); i++ {
+		w, start, stop := tok.Token()
+		n, first := tok.Chars()
+		if i == len(ts) {
+			t.Fatalf("%q: %q comes after the last", text, w)
+		}
+		want := ts[i]
+		if want.n == 2 {
+			want.text, want.n, want.end = want.first, 1, stop
+		}
+		if got := (token{string(w), start, stop, n, string(first)}); got != want {
+			t.Fatalf("%q: number %d is %v, want %v", text, i, got, want)
+		}
+		if i > 0 && ts[i-1].n > 0 && n > 0 && tok.Apart() != (ts[i-1].n == 1) {
+			t.Fatalf("%q: %q is apart from the last: %v, and Next gives %v", text, w, tok.Apart(), ts[i-1])
+		}
+		if stop < end || start >= stop {
+			t.Fatalf("%q: %q is at %d-%d after one that ends at %d", text, w, start, stop, end)
+		}
+		if start > end && i > 0 && !tok.Apart() {
+			t.Fatalf("%q: %q is at %d after one that ends at %d, and not apart", text, w, start, end)
+		}
+		end = stop
+	}
+	if i != len(ts) {
+		t.Fatalf("%q: %d words and characters, want %d", text, i, len(ts))
 	}
 }
 
