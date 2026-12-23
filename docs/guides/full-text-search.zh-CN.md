@@ -10,7 +10,7 @@ read_when:
   - 用户打的搜索词报 fts5 syntax error
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 改 search/ 或 internal/multilingual
-translatedFrom: 06d1d72f9cbc
+translatedFrom: ed2dc5612807
 
 ---
 
@@ -145,7 +145,7 @@ rows, err := db.QueryContext(ctx,
 
 ## 限制 {#limits}
 
-- **中文、日文和韩文每两个字切一次，不用词典。** Elasticsearch 自带的 `cjk` 也是这种切法。只要这几个字在正文里连着出现就算找到，跨了词的边界也算：搜「京都」会找到「東京都」，搜「布什」会找到「宣布什么」。IK、jieba 这类带词典的分词不会。
+- **中文、日文和韩文每两个字切一次，不用词典。** Elasticsearch 自带的 `cjk` 也是这种切法。只要这几个字在正文里连着出现就算找到，跨了词的边界也算：搜「京都」会找到「東京都」，搜「布什」会找到「宣布什么」。
 - **这张表只有本驱动能用。** 用别的驱动或者 `sqlite3` 命令行，搜索会报 `no such tokenizer: multilingual1`，写这张表也会报，所以经过触发器写 `posts` 也会失败。对整个库跑 `PRAGMA integrity_check` 在那里也会报错。读 `posts` 和 `VACUUM` 没问题。命令行请用本驱动的 [`sqlite` 命令](shell.zh-CN.md)。
 - **开了复制的数据库**，恢复和检查时搜索表都正常，因为复制就是驱动的一部分。
 - **`detail=column` 和 `detail=none`** 不能用：那样 FTS5 就没有短语了，而这个分词器离不开短语。
