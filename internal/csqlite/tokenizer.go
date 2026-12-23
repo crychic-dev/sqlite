@@ -41,14 +41,13 @@ func (c *Conn) createTokenizer() int32 {
 // is of a newer version of the driver, which cuts the text in another way.
 // FTS5 makes the instance as a connection first needs it, which may be in the
 // middle of a write, after the row is in the table and before it is in the
-// index. So this fails as if memory ran out: SQLite then rolls back what the
-// statement did, where a plain error would leave the row without its index.
+// index: see tokenizerFailure.
 func host_tok_create(sp, argv, argc, tok uintptr) (ret uintptr) {
 	defer failWith(sp, &ret, sqliteNoMem)
 	if int32(argc) != 0 {
 		tokenizerFailed(sp, fmt.Sprintf("this version of the driver does not know the argument %q of the tokenizer %s",
 			cstring(*(*uintptr)(at(argv))), multilingual.Name))
-		return sqliteNoMem
+		return tokenizerFailure(sp)
 	}
 	*(*uintptr)(at(tok)) = tokenizers.add(new(multilingual.Tokenizer))
 	return OK
@@ -70,7 +69,7 @@ func host_tok_tokenize(sp, tok, a uintptr) (ret uintptr) {
 	defer func() {
 		if cutting {
 			tokenizerFailed(sp, fmt.Sprintf("panic in the tokenizer %s: %v", multilingual.Name, panicked(recover())))
-			ret = sqliteNoMem
+			ret = tokenizerFailure(sp)
 		}
 	}()
 	text := bytesAt(*(*uintptr)(at(a + 16)), int(*(*int32)(at(a + 24))))
@@ -103,4 +102,27 @@ func tokenizerFailed(sp uintptr, msg string) {
 	if v, ok := stacks.Load(stackBase(sp)); ok {
 		v.(*stack).tokenizerErr = msg
 	}
+}
+
+// tokenizerFailure is what a failed tokenizer returns to FTS5. FTS5 may ask
+// for tokens in the middle of a write, after the row is in the table and
+// before it is in the index, and a statement that writes one row of a
+// virtual table has no statement journal. So the failure is SQLITE_NOMEM:
+// SQLite then rolls back what the statement did, or the whole transaction
+// when it cannot undo the statement alone, where a plain error would leave
+// the row without its index.
+//
+// Two cases need no such thing, and get a plain error, which fails the
+// statement and nothing else. The statements of a batch each run in a
+// savepoint, which the driver rolls back for one the tokenizer failed
+// (Stmt.Kept), so the writes of the other callers of the batch commit. And
+// a statement that writes nothing has nothing to leave half done, so a
+// search that fails in a transaction leaves the transaction as it was.
+func tokenizerFailure(sp uintptr) uintptr {
+	if v, ok := stacks.Load(stackBase(sp)); ok {
+		if st := v.(*stack); st.merges || st.reads {
+			return sqliteError
+		}
+	}
+	return sqliteNoMem
 }

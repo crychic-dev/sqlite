@@ -166,7 +166,6 @@ func TestTokenizerPanic(t *testing.T) {
 		`INSERT INTO ft SELECT 'fine' UNION ALL SELECT 'boom'`,
 		`UPDATE ft SET b = 'boom' WHERE rowid = 1`,
 		`DELETE FROM ft WHERE rowid = 2`,
-		`SELECT count(*) FROM ft('boom')`,
 	} {
 		for _, begin := range []string{"", "BEGIN; INSERT INTO beside VALUES (1);"} {
 			tokenizing = nil
@@ -232,5 +231,59 @@ func BenchmarkOpenMemory(b *testing.B) {
 			b.Fatal(err)
 		}
 		c.Close()
+	}
+}
+
+// A statement that only reads writes nothing a failed tokenizer could leave
+// half done: it fails alone, and the transaction it runs in goes on.
+func TestTokenizerFailsARead(t *testing.T) {
+	defer func() { tokenizing = nil }()
+	for _, stmt := range []string{
+		`SELECT count(*) FROM ft('boom')`,
+		`SELECT highlight(ft, 0, '[', ']') FROM ft('seed') ORDER BY rowid DESC`,
+	} {
+		tokenizing = nil
+		c := open(t, ":memory:")
+		mustExec(t, c, `CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='multilingual1');
+			INSERT INTO ft VALUES ('seed'), ('boom seed'); CREATE TABLE beside(x);
+			BEGIN; INSERT INTO beside VALUES (1);`)
+		tokenizing = func(text []byte) {
+			if strings.Contains(string(text), "boom") {
+				panic("no words for this")
+			}
+		}
+		_, err := one(t, c, stmt)
+		var e *Error
+		if !errors.As(err, &e) || e.Code() != 1 || !strings.Contains(e.Error(), "panic in the tokenizer multilingual1: no words for this") {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+		if c.Broken() || c.Spent() {
+			t.Errorf("%s: broken %v, spent %v", stmt, c.Broken(), c.Spent())
+		}
+		tokenizing = nil
+		mustExec(t, c, `INSERT INTO beside VALUES (2); COMMIT`)
+		if v := mustOne(t, c, `SELECT count(*) FROM beside`); v != "2" {
+			t.Errorf("%s: %s rows of the transaction, want 2", stmt, v)
+		}
+		checkIndex(t, c)
+	}
+}
+
+// A table of a newer version fails a search as it fails a write, and the
+// transaction the search runs in goes on.
+func TestTokenizerUnknownArgumentAsItReads(t *testing.T) {
+	c := newerTable(t)
+	mustExec(t, c, `BEGIN; INSERT INTO beside VALUES (1)`)
+	_, err := one(t, c, `SELECT count(*) FROM ft('seed')`)
+	var e *Error
+	if !errors.As(err, &e) || e.Code() != 1 || !strings.Contains(e.Error(), unknownArgument) {
+		t.Fatalf("got %v", err)
+	}
+	if c.Spent() {
+		t.Error("the connection is given up")
+	}
+	mustExec(t, c, `COMMIT`)
+	if v := mustOne(t, c, `SELECT count(*) FROM beside`); v != "1" {
+		t.Errorf("%s rows of the transaction, want 1", v)
 	}
 }
