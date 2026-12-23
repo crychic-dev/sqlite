@@ -131,19 +131,14 @@ func (c *cutText) each() string {
 }
 
 // all asks for every word.
-func (c *cutText) all() string { return c.join(" AND ") }
-
-// some asks for any of the words.
-func (c *cutText) some() string { return c.join(" OR ") }
-
-func (c *cutText) join(op string) string {
+func (c *cutText) all() string {
 	s := make([]string, len(c.terms))
 	for i, t := range c.terms {
 		// Not what was typed: one character can be several words (½), and
 		// each would be cut into all of them again.
 		s[i] = quote(t.token, t.prefix)
 	}
-	return strings.Join(s, op)
+	return strings.Join(s, " AND ")
 }
 
 // quote makes text a string of the query language of FTS5.

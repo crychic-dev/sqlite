@@ -1,0 +1,204 @@
+// Copyright (c) 2026 The liustack/sqlite Authors.
+// SPDX-License-Identifier: MIT
+// Use of this source code is governed by the MIT license in LICENSE at the
+// root of this repository.
+
+package search
+
+import (
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/liustack/sqlite/internal/chinese"
+)
+
+// A table of chinese1 has each character of its text at a place of its own,
+// and the words the text was cut into at the place of their first character.
+// So a string of a query is looked for in one of two ways:
+//
+//   - as a word: the string alone, when it is one word (chinese1 gives the
+//     word for it). It finds the rows cut into that word.
+//   - as it is: the characters side by side, whatever words the row was
+//     cut into. 布什 as it is finds 宣布什么, and as a word it does not.
+//
+// What was typed is cut into items as a row is: a word, a run of letters
+// and digits, or characters that are in no word.
+
+// maxTyped is how many bytes of what was typed are read.
+const maxTyped = 8192
+
+// items cuts what was typed. Its first maxTerms characters and words count.
+func items(d *chinese.Dict, text string) []chinese.Item {
+	if len(text) > maxTyped {
+		end := maxTyped
+		for end > 0 && !utf8.RuneStart(text[end]) {
+			end--
+		}
+		text = text[:end]
+	}
+	all := d.Items(text)
+	total := 0
+	for i, it := range all {
+		n := 1
+		if it.Kind != chinese.Letters {
+			n = utf8.RuneCountInString(it.Text)
+		}
+		if total += n; total <= maxTerms {
+			continue
+		}
+		if i > 0 {
+			return all[:i]
+		}
+		if it.Kind == chinese.Chars {
+			// A run with no end, such as a sentence of Thai.
+			end := 0
+			for range maxTerms {
+				_, w := utf8.DecodeRuneInString(it.Text[end:])
+				end += w
+			}
+			all[0].Text = it.Text[:end]
+		}
+		return all[:1]
+	}
+	return all
+}
+
+// asWord asks for an item as the index has it: a word as a word.
+func asWord(it chinese.Item) string { return quote(it.Text, false) }
+
+// asItIs asks for the characters of an item side by side. Those of a word
+// are strings of their own: in one string they would be the word again.
+func asItIs(it chinese.Item) string {
+	if it.Kind != chinese.Word {
+		return quote(it.Text, false)
+	}
+	var s []string
+	for _, r := range it.Text {
+		s = append(s, quote(string(r), false))
+	}
+	return strings.Join(s, " + ")
+}
+
+func chinesePlan(d *chinese.Dict, text string) plan {
+	its := items(d, text)
+	if len(its) == 0 {
+		return plan{}
+	}
+	var words, each, eachAsItIs, some []string
+	add := func(list *[]string, s string) {
+		if !slices.Contains(*list, s) {
+			*list = append(*list, s)
+		}
+	}
+	for _, it := range its {
+		if it.Kind == chinese.Word {
+			add(&words, asWord(it))
+		}
+		add(&each, asWord(it))
+		add(&eachAsItIs, asItIs(it))
+		add(&some, asWord(it))
+	}
+	for _, it := range its {
+		for _, w := range it.Inside {
+			add(&some, quote(w, false))
+		}
+	}
+	p := plan{all: strings.Join(each, " AND ")}
+	if len(its) == 1 {
+		p.levels = []level{{asWord(its[0]), Phrase}}
+	} else {
+		// The text as it was typed, in one string: the punctuation in it
+		// stands between the characters, as it does in a row.
+		typed := quote(text[its[0].Start:its[len(its)-1].End], false)
+		p.levels = []level{{strings.Join(append([]string{typed}, words...), " AND "), Phrase}, {typed, Phrase}}
+	}
+	p.levels = append(p.levels, level{p.all, All}, level{strings.Join(eachAsItIs, " AND "), Characters})
+	if len(some) > 1 {
+		p.some = some
+	}
+	return p
+}
+
+// chineseMarks gives the stretches of text with the characters of an item of
+// query side by side, or those of a word inside one, in order. Those that
+// touch are one.
+func chineseMarks(d *chinese.Dict, text, query string) []mark {
+	// What is looked for, each as the tokens a row has at its places.
+	ids := map[string]int32{}
+	var needles [][]int32
+	starts := map[int32][]int{} // the needles by their first token
+	t := d.Tokenizer()
+	needle := func(s string) {
+		var n []int32
+		for t.Reset([]byte(s), false); t.Next(); {
+			if t.Colocated() {
+				continue
+			}
+			token, _, _ := t.Token()
+			id, ok := ids[string(token)]
+			if !ok {
+				id = int32(len(ids))
+				ids[string(token)] = id
+			}
+			n = append(n, id)
+		}
+		if len(n) == 0 || slices.ContainsFunc(needles, func(have []int32) bool { return slices.Equal(have, n) }) {
+			return
+		}
+		starts[n[0]] = append(starts[n[0]], len(needles))
+		needles = append(needles, n)
+	}
+	for _, it := range items(d, query) {
+		needle(it.Text)
+		for _, w := range it.Inside {
+			needle(w)
+		}
+	}
+	if len(needles) == 0 {
+		return nil
+	}
+	type token struct {
+		id         int32
+		start, end int
+	}
+	var tokens []token
+	for t.Reset([]byte(text), false); t.Next(); {
+		if t.Colocated() {
+			continue
+		}
+		b, start, end := t.Token()
+		id, ok := ids[string(b)]
+		if !ok {
+			id = -1
+		}
+		tokens = append(tokens, token{id, start, end})
+	}
+	var marks []mark
+	for i, tok := range tokens {
+		for _, n := range starts[tok.id] {
+			need := needles[n]
+			if i+len(need) > len(tokens) {
+				continue
+			}
+			found := true
+			for j, id := range need {
+				if tokens[i+j].id != id {
+					found = false
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+			start, end, term := tok.start, tokens[i+len(need)-1].end, uint64(1)<<min(n, maxTerms-1)
+			if k := len(marks); k > 0 && start <= marks[k-1].end {
+				marks[k-1].end = max(marks[k-1].end, end)
+				marks[k-1].terms |= term
+			} else {
+				marks = append(marks, mark{start, end, term})
+			}
+		}
+	}
+	return marks
+}

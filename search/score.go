@@ -44,7 +44,7 @@ func (f *finder) some(ctx context.Context) ([]int64, error) {
 		return nil, err
 	}
 	ids, err := f.score(ctx, expr, rowCount, sizes)
-	if full := f.text.some(); err == nil && len(ids) < candidates && expr != full {
+	if full := strings.Join(f.plan.some, " OR "); err == nil && len(ids) < candidates && expr != full {
 		// Few rows have the other words, or In allows few of them.
 		return f.score(ctx, full, rowCount, sizes)
 	}
@@ -53,9 +53,10 @@ func (f *finder) some(ctx context.Context) ([]int64, error) {
 
 // score gives the best rows that match expr, best first.
 func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes []uint64) ([]int64, error) {
-	ones := f.text.ones()
+	ones := f.plan.ones
 	if len(ones) == 0 {
-		// Words between spaces: the score of FTS5 is all there is.
+		// Words between spaces, or a table of chinese1, which has each
+		// character as a word: the score of FTS5 is all there is.
 		return f.ids(ctx, expr, candidates)
 	}
 	// The columns the index has words of, their weights, and the mean size
@@ -176,12 +177,13 @@ func scored(char string) bool {
 // such as the and of. FTS5 gives such a word no score, but scores every row
 // that has it, which is most of the time of a question in English.
 func (f *finder) telling(ctx context.Context, rowCount uint64) (string, error) {
+	all := strings.Join(f.plan.some, " OR ")
 	if rowCount < 1000 {
-		return f.text.some(), nil
+		return all, nil
 	}
-	var c cutText
-	for _, t := range f.text.terms {
-		rows, err := f.db.QueryContext(ctx, "SELECT count(*) FROM "+name(f.q.Table)+" WHERE "+name(f.q.Table)+" MATCH ?", quote(t.token, t.prefix))
+	var telling []string
+	for _, s := range f.plan.some {
+		rows, err := f.db.QueryContext(ctx, "SELECT count(*) FROM "+name(f.q.Table)+" WHERE "+name(f.q.Table)+" MATCH ?", s)
 		if err != nil {
 			return "", err
 		}
@@ -199,13 +201,13 @@ func (f *finder) telling(ctx context.Context, rowCount uint64) (string, error) {
 			return "", err
 		}
 		if n <= rowCount/2 {
-			c.terms = append(c.terms, t)
+			telling = append(telling, s)
 		}
 	}
-	if len(c.terms) == 0 {
-		return f.text.some(), nil
+	if len(telling) == 0 {
+		return all, nil
 	}
-	return c.some(), nil
+	return strings.Join(telling, " OR "), nil
 }
 
 // ones gives the characters of what was typed that are scored on their own,

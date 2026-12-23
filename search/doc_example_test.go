@@ -74,11 +74,14 @@ func results(ctx context.Context, db *sql.DB, text string) ([]Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		results = append(results, Result{
-			ID:    h.RowID,
-			Title: search.Snippet(title, text, 0),
-			Body:  search.Snippet(body, text, 120),
-		})
+		r := Result{ID: h.RowID}
+		if r.Title, err = search.Snippet("multilingual1", title, text, 0); err != nil {
+			return nil, err
+		}
+		if r.Body, err = search.Snippet("multilingual1", body, text, 120); err != nil {
+			return nil, err
+		}
+		results = append(results, r)
 	}
 	return results, nil
 }
@@ -94,8 +97,12 @@ func ofTenant(ctx context.Context, db *sql.DB, text string, tenantID int64) ([]s
 }
 
 func ownSQL(ctx context.Context, db *sql.DB, text string) (*sql.Rows, error) {
+	expr, err := search.Expr("multilingual1", text)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := db.QueryContext(ctx,
-		`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, search.Expr(text))
+		`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, expr)
 	return rows, err
 }
 

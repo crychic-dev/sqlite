@@ -70,11 +70,14 @@ for _, h := range hits {
 	if err != nil {
 		return nil, err
 	}
-	results = append(results, Result{
-		ID:    h.RowID,
-		Title: search.Snippet(title, text, 0),
-		Body:  search.Snippet(body, text, 120),
-	})
+	r := Result{ID: h.RowID}
+	if r.Title, err = search.Snippet("multilingual1", title, text, 0); err != nil {
+		return nil, err
+	}
+	if r.Body, err = search.Snippet("multilingual1", body, text, 120); err != nil {
+		return nil, err
+	}
+	results = append(results, r)
 }
 return results, nil
 ```
@@ -112,8 +115,12 @@ Use it and do not filter the hits afterwards, or a page can come back half empty
 `search.Expr(text)` gives a safe `MATCH` expression that finds the rows with every word:
 
 ```go
+expr, err := search.Expr("multilingual1", text)
+if err != nil {
+	return nil, err
+}
 rows, err := db.QueryContext(ctx,
-	`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, search.Expr(text))
+	`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, expr)
 ```
 
 If you write the expression yourself, know that a single character of Chinese, Japanese or Korean at the end needs a `*`: `'"第5条"*'` finds 第5条规定, and `'"第5条"'` does not.

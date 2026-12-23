@@ -5,7 +5,9 @@
 
 // Package search finds the rows of an FTS5 table that fit what a person
 // typed, in any language, best first. The table is made with the tokenizer
-// multilingual1, which every connection of the driver has:
+// multilingual1, which every connection of the driver has, or with
+// chinese1, which cuts Chinese into words with the dictionary of package
+// chinese:
 //
 //	CREATE VIRTUAL TABLE posts_fts USING fts5(title, body,
 //		content='posts', content_rowid='id', tokenize='multilingual1')
@@ -24,6 +26,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/liustack/sqlite/internal/ftstable"
 )
 
 // Querier runs a query: a *sql.DB, a *sql.Tx or a *sql.Conn.
@@ -33,11 +37,11 @@ type Querier interface {
 
 // Query says what to look for.
 type Query struct {
-	// Table is the FTS5 table, made with tokenize='multilingual1'.
+	// Table is the FTS5 table, made with tokenize='multilingual1' or
+	// tokenize='chinese1'.
 	Table string
-	// Text is what was typed, as it is. Its first 64 words count. In
-	// Chinese, Japanese, Korean and Thai each two characters that follow
-	// each other are a word.
+	// Text is what was typed, as it is. Its first 64 words count, a
+	// character of Chinese, Japanese, Korean or Thai as one.
 	Text string
 	// In limits the rows found: a SELECT that gives the rowids allowed,
 	// such as "SELECT id FROM posts WHERE tenant_id = ?". Empty allows
@@ -70,6 +74,11 @@ const (
 	Phrase Match = iota + 1
 	// All: every word of the text is in the row, in any order.
 	All
+	// Characters: the row has the characters of every word of the text
+	// side by side, but as parts of other words: 布什 in 宣布什么. Only a
+	// table of chinese1 gives it, which cuts its rows into words. A
+	// program that wants no such rows drops them.
+	Characters
 	// Some: a part of the text is in the row.
 	Some
 )
@@ -80,6 +89,8 @@ func (m Match) String() string {
 		return "phrase"
 	case All:
 		return "all"
+	case Characters:
+		return "characters"
 	case Some:
 		return "some"
 	}
@@ -109,11 +120,11 @@ func Find(ctx context.Context, db Querier, q Query) ([]Hit, error) {
 	if q.Offset < want-limit {
 		want = q.Offset + limit
 	}
-	f := finder{db: db, q: q, text: cut(q.Text)}
+	f := finder{db: db, q: q}
 	if err := f.table(ctx); err != nil {
 		return nil, err
 	}
-	if len(f.text.terms) == 0 {
+	if f.plan = f.tokenizer.plan(q.Text); len(f.plan.levels) == 0 {
 		return nil, nil
 	}
 	hits, err := f.find(ctx, want)
@@ -124,22 +135,28 @@ func Find(ctx context.Context, db Querier, q Query) ([]Hit, error) {
 }
 
 // Expr gives a MATCH expression of FTS5 for what a person typed, for a
-// program that writes its own SQL. It finds the rows with every word of the
-// text, is never a syntax error, and finds nothing for a text without a
-// letter or a digit.
-func Expr(text string) string {
-	c := cut(text)
-	if len(c.terms) == 0 {
-		return `""`
+// program that writes its own SQL. tokenize is the tokenizer of the table,
+// as its option tokenize names it: "multilingual1", "chinese1", or
+// "chinese1" and the name of a set of words. The expression finds the rows
+// with every word of the text, is never a syntax error, and finds nothing
+// for a text without a letter or a digit.
+func Expr(tokenize, text string) (string, error) {
+	t, err := named(tokenize)
+	if err != nil {
+		return "", err
 	}
-	return c.all()
+	if p := t.plan(text); p.all != "" {
+		return p.all, nil
+	}
+	return `""`, nil
 }
 
 type finder struct {
-	db      Querier
-	q       Query
-	text    cutText
-	columns []string
+	db        Querier
+	q         Query
+	tokenizer tokenizer
+	plan      plan
+	columns   []string
 }
 
 // table checks that the table is one Find can search, and reads its columns.
@@ -168,10 +185,12 @@ func (f *finder) table(ctx context.Context) error {
 	if made == "" {
 		return fmt.Errorf("search: no such table: %s", f.q.Table)
 	}
-	// Another tokenizer cuts other words, which would not be found: an
-	// empty result would say no row has them.
-	if made = strings.ToLower(made); !strings.Contains(made, "fts5") || !strings.Contains(made, "multilingual1") {
-		return fmt.Errorf("search: table %s is not an FTS5 table made with tokenize='multilingual1'", f.q.Table)
+	t, err := ftstable.Parse(made)
+	if err != nil {
+		return fmt.Errorf("search: table %s: %w", f.q.Table, err)
+	}
+	if f.tokenizer, err = tokenizerOf(t.Tokenize); err != nil {
+		return fmt.Errorf("search: table %s: %w", f.q.Table, err)
 	}
 	if rows, err = f.db.QueryContext(ctx, `SELECT * FROM `+name(f.q.Table)+` LIMIT 0`); err != nil {
 		return err
@@ -204,29 +223,26 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 			}
 		}
 	}
-	// Each level has every row of the one above: the best want rows of it
-	// hold all that are still missing. Of the rows with all the words, those
-	// with each piece as it was typed come first.
-	before := ""
-	for i, expr := range []string{f.text.phrase(), f.text.each(), f.text.all()} {
+	// The best want rows of a level hold all that are still missing: no
+	// more than the rows found so far are in the way. For multilingual1,
+	// of the rows with all the words, those with each piece as it was
+	// typed come first.
+	var asked []string
+	for _, l := range f.plan.levels {
 		if len(hits) >= want {
 			break
 		}
-		if expr == before {
+		if slices.Contains(asked, l.expr) {
 			continue
 		}
-		before = expr
-		ids, err := f.ids(ctx, expr, want)
+		asked = append(asked, l.expr)
+		ids, err := f.ids(ctx, l.expr, want)
 		if err != nil {
 			return nil, err
 		}
-		if i == 0 {
-			add(ids, Phrase)
-		} else {
-			add(ids, All)
-		}
+		add(ids, l.match)
 	}
-	if len(hits) < want && len(f.text.terms) > 1 {
+	if len(hits) < want && len(f.plan.some) > 1 {
 		ids, err := f.some(ctx)
 		if err != nil {
 			return nil, err

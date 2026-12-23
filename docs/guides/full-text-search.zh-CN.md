@@ -11,7 +11,7 @@ read_when:
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/ 或 internal/multilingual
-translatedFrom: fa12c803fd9f
+translatedFrom: d81fe29ba415
 
 ---
 
@@ -72,11 +72,14 @@ for _, h := range hits {
 	if err != nil {
 		return nil, err
 	}
-	results = append(results, Result{
-		ID:    h.RowID,
-		Title: search.Snippet(title, text, 0),
-		Body:  search.Snippet(body, text, 120),
-	})
+	r := Result{ID: h.RowID}
+	if r.Title, err = search.Snippet("multilingual1", title, text, 0); err != nil {
+		return nil, err
+	}
+	if r.Body, err = search.Snippet("multilingual1", body, text, 120); err != nil {
+		return nil, err
+	}
+	results = append(results, r)
 }
 return results, nil
 ```
@@ -114,8 +117,12 @@ hits, err := search.Find(ctx, db, search.Query{
 `search.Expr(text)` 给出一条安全的 `MATCH` 语句，找出每个词都有的行：
 
 ```go
+expr, err := search.Expr("multilingual1", text)
+if err != nil {
+	return nil, err
+}
 rows, err := db.QueryContext(ctx,
-	`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, search.Expr(text))
+	`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, expr)
 ```
 
 如果 `MATCH` 语句也自己写，要知道一点：末尾只有一个中日韩文字时，后面要加 `*`。`'"第5条"*'` 找得到「第5条规定」，`'"第5条"'` 找不到。

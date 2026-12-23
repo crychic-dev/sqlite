@@ -157,8 +157,8 @@ func TestAnyText(t *testing.T) {
 			t.Errorf("%q: %q, want %q", text, got, want)
 		}
 		var n int
-		if err := db.QueryRow(`SELECT count(*) FROM ft WHERE ft MATCH ?`, Expr(text)).Scan(&n); err != nil {
-			t.Errorf("Expr(%q) = %s: %v", text, Expr(text), err)
+		if err := db.QueryRow(`SELECT count(*) FROM ft WHERE ft MATCH ?`, expr(t, text)).Scan(&n); err != nil {
+			t.Errorf("Expr(%q) = %s: %v", text, expr(t, text), err)
 		}
 	}
 }
@@ -173,13 +173,13 @@ func FuzzFind(f *testing.F) {
 			t.Errorf("%q: %v", s, err)
 		}
 		text := ""
-		for _, p := range Snippet(s, s, 0) {
+		for _, p := range snippet(t, s, s, 0) {
 			text += p.Text
 		}
 		if text != s {
 			t.Errorf("the parts of %q are %q", s, text)
 		}
-		Snippet(s, s, 5)
+		snippet(t, s, s, 5)
 	})
 }
 
@@ -346,11 +346,11 @@ func TestWrongUse(t *testing.T) {
 	for want, q := range map[string]Query{
 		"Table is empty":      {Text: "a"},
 		"no such table: nope": {Table: "nope", Text: "a"},
-		"plain is not an FTS5 table made with tokenize='multilingual1'": {Table: "plain", Text: "a"},
-		"t is not an FTS5 table":      {Table: "t", Text: "a"},
-		"2 weights for the 1 columns": {Table: "ft", Text: "a", Weights: []float64{1, 2}},
-		"weight -1":                   {Table: "ft", Text: "a", Weights: []float64{-1}},
-		"Limit -1 and Offset 0":       {Table: "ft", Text: "a", Limit: -1},
+		`table plain: the tokenizer "" is neither multilingual1 nor chinese1`: {Table: "plain", Text: "a"},
+		"table t: not an FTS5 table":                                          {Table: "t", Text: "a"},
+		"2 weights for the 1 columns":                                         {Table: "ft", Text: "a", Weights: []float64{1, 2}},
+		"weight -1":                                                           {Table: "ft", Text: "a", Weights: []float64{-1}},
+		"Limit -1 and Offset 0":                                               {Table: "ft", Text: "a", Limit: -1},
 	} {
 		_, err := Find(t.Context(), db, q)
 		if err == nil || !strings.Contains(err.Error(), want) {
@@ -393,7 +393,7 @@ func TestSnippet(t *testing.T) {
 		{"one two three four five six seven eight nine ten", "seven", 20, "…six [seven] eight…"},
 		{"一二三四五六七八九十北京大学甲乙丙丁戊己庚辛壬癸", "北京大学", 8, "…九十[北京大学]甲乙…"},
 	} {
-		if got := parts(Snippet(c.text, c.query, c.size)); got != c.want {
+		if got := parts(snippet(t, c.text, c.query, c.size)); got != c.want {
 			t.Errorf("Snippet(%q, %q, %d) = %q, want %q", c.text, c.query, c.size, got, c.want)
 		}
 	}
@@ -484,8 +484,8 @@ func TestExprFindsItself(t *testing.T) {
 		exec(t, db, `DELETE FROM ft`)
 		exec(t, db, `INSERT INTO ft VALUES (?)`, s)
 		var n int
-		if err := db.QueryRow(`SELECT count(*) FROM ft(?)`, Expr(s)).Scan(&n); err != nil || n != 1 {
-			t.Errorf("%s: %s finds %d rows, %v", s, Expr(s), n, err)
+		if err := db.QueryRow(`SELECT count(*) FROM ft(?)`, expr(t, s)).Scan(&n); err != nil || n != 1 {
+			t.Errorf("%s: %s finds %d rows, %v", s, expr(t, s), n, err)
 		}
 	}
 }
@@ -509,7 +509,7 @@ func TestSnippetKeepsMarks(t *testing.T) {
 		for _, query := range []string{"น้ำดื่ม", "เมือง", "สะอาด", "ນ້ຳ", "ເມືອງ"} {
 			for size := 4; size < 70; size++ {
 				var b strings.Builder
-				for _, p := range Snippet(text, query, size) {
+				for _, p := range snippet(t, text, query, size) {
 					b.WriteString(p.Text)
 				}
 				for _, piece := range strings.Split(b.String(), "…") {
@@ -526,4 +526,22 @@ func TestSnippetKeepsMarks(t *testing.T) {
 			}
 		}
 	}
+}
+
+func expr(t testing.TB, text string) string {
+	t.Helper()
+	s, err := Expr("multilingual1", text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func snippet(t testing.TB, text, query string, size int) []Part {
+	t.Helper()
+	p, err := Snippet("multilingual1", text, query, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
