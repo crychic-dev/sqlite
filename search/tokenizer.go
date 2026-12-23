@@ -64,6 +64,9 @@ type plan struct {
 	all string
 	// some are strings of a query: a row with any of them fits in part.
 	some []string
+	// common says which of some are left out when the table is large:
+	// those in more than one in common of the rows (score.go).
+	common uint64
 	// ones are the characters that the rows with some are scored by again
 	// (score.go).
 	ones []string
@@ -72,6 +75,9 @@ type plan struct {
 type level struct {
 	expr  string
 	match Match
+	// within is an expression that every row of the level fits, and that
+	// costs no more to ask: when it finds nothing, the level is not asked.
+	within string
 }
 
 func (t tokenizer) plan(text string) plan {
@@ -83,9 +89,11 @@ func (t tokenizer) plan(text string) plan {
 		return plan{}
 	}
 	p := plan{
-		levels: []level{{c.phrase(), Phrase}, {c.each(), All}, {c.all(), All}},
+		levels: []level{{expr: c.phrase(), match: Phrase}, {expr: c.each(), match: All}, {expr: c.all(), match: All}},
 		all:    c.all(),
 		ones:   c.ones(),
+		// FTS5 gives a word in more than half of the rows no score.
+		common: 2,
 	}
 	if len(c.terms) > 1 {
 		for _, t := range c.terms {

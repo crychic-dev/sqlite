@@ -287,3 +287,26 @@ func TestChineseWords(t *testing.T) {
 		}
 	}
 }
+
+// In a large table a word that a quarter of the rows have does not choose
+// the rows with some of the words, unless the other words find too few.
+func TestChineseCommonWord(t *testing.T) {
+	db := openDB(t, zhTable)
+	exec(t, db, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+		INSERT INTO ft(rowid, x) SELECT i, CASE WHEN i % 3 = 0 THEN '是，是，是' WHEN i <= 500 THEN '北京的天气今天很好，适合出门散步和看书，晚上可能有小雨' ELSE '上海' END FROM n`)
+	// 是 is in a third of the rows and 北京 in a quarter: the rows of 北京
+	// are enough, and none with only 是 is among them.
+	hits, err := Find(t.Context(), db, Query{Table: "ft", Text: "北京 是 广州", Limit: 300})
+	if err != nil || len(hits) != candidates {
+		t.Fatalf("%d hits, %v", len(hits), err)
+	}
+	for _, h := range hits {
+		if h.Match != Some || h.RowID%3 == 0 || h.RowID > 500 {
+			t.Fatalf("a hit %+v", h)
+		}
+	}
+	// 是 alone, with a word no row has: it finds its rows.
+	if got := find(t, db, Query{Text: "是 广州", Limit: 2}); got != "3:some 6:some" {
+		t.Errorf("a word of a third of the rows and one of none: %q", got)
+	}
+}

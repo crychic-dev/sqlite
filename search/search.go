@@ -227,16 +227,29 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 	// more than the rows found so far are in the way. For multilingual1,
 	// of the rows with all the words, those with each piece as it was
 	// typed come first.
-	var asked []string
+	asked := map[string][]int64{}
+	ask := func(expr string) ([]int64, error) {
+		ids, ok := asked[expr]
+		if ok {
+			return ids, nil
+		}
+		ids, err := f.ids(ctx, expr, want)
+		asked[expr] = ids
+		return ids, err
+	}
 	for _, l := range f.plan.levels {
 		if len(hits) >= want {
 			break
 		}
-		if slices.Contains(asked, l.expr) {
-			continue
+		if l.within != "" {
+			if ids, err := ask(l.within); err != nil || len(ids) == 0 {
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
 		}
-		asked = append(asked, l.expr)
-		ids, err := f.ids(ctx, l.expr, want)
+		ids, err := ask(l.expr)
 		if err != nil {
 			return nil, err
 		}

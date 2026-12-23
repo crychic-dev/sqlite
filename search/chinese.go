@@ -104,16 +104,20 @@ func chinesePlan(d *chinese.Dict, text string) plan {
 			add(&some, quote(w, false))
 		}
 	}
-	p := plan{all: strings.Join(each, " AND ")}
+	// A word in more than a quarter of the rows, such as 是 or 在, has next
+	// to no score, and FTS5 would score every row that has it: with them a
+	// question takes five times as long in 500,000 rows, for 19 of 20 of
+	// the same first rows.
+	p := plan{all: strings.Join(each, " AND "), common: 4}
 	if len(its) == 1 {
-		p.levels = []level{{asWord(its[0]), Phrase}}
+		p.levels = []level{{expr: asWord(its[0]), match: Phrase}}
 	} else {
 		// The text as it was typed, in one string: the punctuation in it
 		// stands between the characters, as it does in a row.
 		typed := quote(text[its[0].Start:its[len(its)-1].End], false)
-		p.levels = []level{{strings.Join(append([]string{typed}, words...), " AND "), Phrase}, {typed, Phrase}}
+		p.levels = []level{{expr: strings.Join(append([]string{typed}, words...), " AND "), match: Phrase, within: typed}, {expr: typed, match: Phrase}}
 	}
-	p.levels = append(p.levels, level{p.all, All}, level{strings.Join(eachAsItIs, " AND "), Characters})
+	p.levels = append(p.levels, level{expr: p.all, match: All}, level{expr: strings.Join(eachAsItIs, " AND "), match: Characters})
 	if len(some) > 1 {
 		p.some = some
 	}

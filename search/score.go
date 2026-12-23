@@ -173,9 +173,10 @@ func scored(char string) bool {
 	return char != "" && r >= 0x3000 && (r < 0xa980 || r >= 0xab00)
 }
 
-// telling asks for any of the words but those in more than half of the rows,
-// such as the and of. FTS5 gives such a word no score, but scores every row
-// that has it, which is most of the time of a question in English.
+// telling asks for any of the words but those in too many of the rows
+// (plan.common), such as the and of. FTS5 gives such a word little or no
+// score, but scores every row that has it, which is most of the time of a
+// question.
 func (f *finder) telling(ctx context.Context, rowCount uint64) (string, error) {
 	all := strings.Join(f.plan.some, " OR ")
 	if rowCount < 1000 {
@@ -200,7 +201,7 @@ func (f *finder) telling(ctx context.Context, rowCount uint64) (string, error) {
 		if err := rows.Err(); err != nil {
 			return "", err
 		}
-		if n <= rowCount/2 {
+		if n <= rowCount/f.plan.common {
 			telling = append(telling, s)
 		}
 	}

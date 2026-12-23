@@ -11,6 +11,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"html/template"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"unicode"
 
 	"github.com/liustack/sqlite"
+	"github.com/liustack/sqlite/chinese"
 	"github.com/liustack/sqlite/search"
 )
 
@@ -190,6 +192,110 @@ func TestDocTokenizer(t *testing.T) {
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO code(code, rank) VALUES ('integrity-check', 1)`); err != nil {
 		t.Error(err)
+	}
+}
+
+// The words the dictionary does not have.
+var words = []string{"微信", "抖音", "区块链"}
+
+func openChinese(ctx context.Context, path string) (db *sql.DB, tokenize string, err error) {
+	if db, err = sqlite.Open(path); err != nil {
+		return nil, "", err
+	}
+	set, err := chinese.Words("app", words)
+	if err != nil {
+		return nil, "", err
+	}
+	// Makes the table again when it was made with other words, or with
+	// another tokenizer. A table made with these words is left as it is.
+	if err := chinese.Rebuild(ctx, db, "posts_fts", set); err != nil {
+		return nil, "", err
+	}
+	return db, "chinese1 " + set, nil
+}
+
+func TestDocChinese(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "app.db")
+	db, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL);
+		INSERT INTO posts VALUES (1, '访问', '美国总统布什访问北京'), (2, '出发', '他宣布什么时候出发'),
+			(3, '信任', '对他稍微信任一点'), (4, '消息', '用微信发消息'), (5, '学派', '奥地利经济学派的著作'),
+			(6, '大学', '北京的大学很多'), (7, '宠物', '我养了猫也养了狗'), (8, '电影', '猫狗大战')`); err != nil {
+		t.Fatal(err)
+	}
+	// The table of the guide, of multilingual1: 布什 finds both rows.
+	if err := addSearch(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	found := func(text string) string {
+		t.Helper()
+		hits, err := search.Find(ctx, db, search.Query{Table: "posts_fts", Text: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s []string
+		for _, h := range hits {
+			s = append(s, fmt.Sprint(h.RowID, ":", h.Match))
+		}
+		return strings.Join(s, " ")
+	}
+	if got := found("布什"); got != "2:phrase 1:phrase" {
+		t.Errorf("multilingual1: 布什 finds %s", got)
+	}
+	db.Close()
+
+	db, tokenize, err := openChinese(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var made string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_schema WHERE name = 'posts_fts'`).Scan(&made); err != nil || !strings.Contains(made, "tokenize='"+tokenize+"'") {
+		t.Errorf("the table is %s, %v", made, err)
+	}
+	for text, want := range map[string]string{
+		"布什":   "1:phrase 2:characters",
+		"微信":   "4:phrase 3:characters",
+		"经济学":  "5:characters",
+		"北京大学": "6:some 1:some",
+		"猫狗":   "8:phrase",
+		"猫 狗":  "8:all 7:all",
+	} {
+		if got := found(text); got != want {
+			t.Errorf("%s finds %s, want %s", text, got, want)
+		}
+	}
+	// The triggers of the guide keep the table in step.
+	if _, err := db.ExecContext(ctx, `INSERT INTO posts VALUES (9, '新', '布什又来了'); DELETE FROM posts WHERE id = 1;
+		INSERT INTO posts_fts(posts_fts, rank) VALUES ('integrity-check', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if got := found("布什"); got != "9:phrase 2:characters" {
+		t.Errorf("after the writes 布什 finds %s", got)
+	}
+	parts, err := search.Snippet(tokenize, "对他稍微信任一点，用微信发消息", "微信", 0)
+	if err != nil || len(parts) != 5 || !parts[1].Hit || !parts[3].Hit {
+		t.Errorf("Snippet gives %+v, %v", parts, err)
+	}
+	for expr, want := range map[string]string{`布什`: "9", `"布" + "什"`: "2,9", `"北京的大学很多"`: "6"} {
+		var got sql.NullString
+		if err := db.QueryRow(`SELECT group_concat(rowid) FROM (SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rowid)`, expr).Scan(&got); err != nil || got.String != want {
+			t.Errorf("MATCH %s finds %s, %v", expr, got.String, err)
+		}
+	}
+	// Started again with the same words, nothing is made again.
+	db.Close()
+	if db, _, err = openChinese(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var again string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_schema WHERE name = 'posts_fts'`).Scan(&again); err != nil || again != made {
+		t.Errorf("the table is now %s, %v", again, err)
 	}
 }
 
