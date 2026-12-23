@@ -143,7 +143,7 @@ The index of a Chinese text is about as large as the text, half of what `trigram
 
 ## Limits
 
-- **Chinese, Japanese and Korean are cut every two characters, with no dictionary.** The `cjk` analyzer of Elasticsearch cuts the same way. A search finds every row that holds its characters side by side, also across the end of a word: 京都 finds 東京都, and 布什 finds 宣布什么. A tokenizer with a dictionary, such as IK or jieba, does not find those.
+- **Chinese, Japanese and Korean are cut every two characters, with no dictionary.** The `cjk` analyzer of Elasticsearch cuts the same way. A search finds every row that holds its characters side by side, also across the end of a word: 京都 finds 東京都, and 布什 finds 宣布什么.
 - **Only this driver can use the table.** With another driver or the `sqlite3` shell, a search, a write to the table, and so a write to `posts` through the triggers, fail with `no such tokenizer: multilingual1`. `PRAGMA integrity_check` of the whole database fails there too. Reading `posts` and `VACUUM` work. Use the [`sqlite` command](shell.md) of this driver.
 - **A replicated database** is restored and checked with its search tables, as the replicator is part of the driver.
 - **`detail=column` and `detail=none`** do not work: FTS5 then has no phrases, which this tokenizer needs.
