@@ -149,9 +149,11 @@ On a 4-core cloud server (AMD EPYC 7B13), 10 results, the texts in the cache of 
 
 | | Rows | Half of the searches within | 99 in 100 within |
 | :-- | --: | --: | --: |
-| Chinese, short searches | 498,438 | 1 ms | 42 ms |
-| Chinese, questions | 498,438 | 23 ms | 90 ms |
-| English, questions | 208,217 | 70 ms | 145 ms |
+| Chinese, short searches | 498,438 | 1 ms | 40 ms |
+| Chinese, questions | 498,438 | 23 ms | 87 ms |
+| English, questions | 208,217 | 72 ms | 152 ms |
+| Japanese, questions | 207,431 | 80 ms | 253 ms |
+| Korean, questions | 202,528 | 29 ms | 282 ms |
 
 A question takes longer in a larger table, about in proportion to its rows: FTS5 scores each row with any of the words. Elasticsearch skips most of them and answers in 1 to 2 ms.
 
