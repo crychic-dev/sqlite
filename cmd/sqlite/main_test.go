@@ -67,6 +67,29 @@ SELECT word FROM w WHERE unicode_lower(word) = 'äpfel';
 	}
 }
 
+// The command has the search tables of the driver: those of multilingual1,
+// and those of chinese1 with its dictionary. A table made with words of a
+// program is the program's: the command says so, and still reads the rest.
+func TestSearchTables(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "test.db")
+	in := `CREATE VIRTUAL TABLE zh USING fts5(b, tokenize='chinese1');
+CREATE VIRTUAL TABLE any USING fts5(b, tokenize='multilingual1');
+INSERT INTO zh VALUES ('美国总统布什访问北京'), ('他宣布什么时候出发');
+INSERT INTO any SELECT b FROM zh;
+SELECT rowid FROM zh WHERE zh MATCH '布什';
+SELECT group_concat(rowid) FROM any WHERE any MATCH '布什';
+`
+	out, errOut, code := runCmd(t, in, file)
+	if code != 0 || errOut != "" || out != "1\n1,2\n" {
+		t.Fatalf("exit %d, output:\n%s\nstderr:\n%s", code, out, errOut)
+	}
+	runCmd(t, "PRAGMA writable_schema = ON;\nUPDATE sqlite_schema SET sql = replace(sql, 'chinese1', 'chinese1 shop_8c1f2a3b9d0e') WHERE name = 'zh';\n", file)
+	out, errOut, _ = runCmd(t, "SELECT count(*) FROM any;\nSELECT rowid FROM zh WHERE zh MATCH '布什';\n", file)
+	if out != "2\n" || !strings.Contains(errOut, "does not have the set of words shop_8c1f2a3b9d0e") {
+		t.Errorf("output:\n%s\nstderr:\n%s", out, errOut)
+	}
+}
+
 // -readonly opens the file read-only: reads go, writes fail with SQLite's
 // error.
 func TestReadOnly(t *testing.T) {

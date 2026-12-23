@@ -7,7 +7,8 @@
 // sqlite3 shell, that runs every statement through the driver
 // github.com/liustack/sqlite: beside a server of the driver it writes with
 // no "database is locked", it keeps a replicated database replicated, and
-// the functions of every package of ext/ are there. It needs no C compiler
+// the functions of every package of ext/ are there, and the tokenizers
+// multilingual1 and chinese1 for full-text search. It needs no C compiler
 // to build:
 //
 //	go install github.com/liustack/sqlite/cmd/sqlite@latest
@@ -38,6 +39,7 @@ import (
 	"strings"
 
 	"github.com/liustack/sqlite"
+	_ "github.com/liustack/sqlite/chinese" // the dictionary of the tokenizer chinese1
 	"github.com/liustack/sqlite/ext/csv"
 	"github.com/liustack/sqlite/ext/hash"
 	"github.com/liustack/sqlite/ext/regexp"
