@@ -3,7 +3,7 @@ summary: '怎样用 replica 包把数据库复制到 S3 协议存储，怎样在
 description: '把数据库的实时副本放进兼容 S3 的存储，在新机器上或回到更早的时间点恢复，并知道存储宕机时会怎样。'
 audience: app
 order: 1
-translatedFrom: e87ffd2b9470
+translatedFrom: 57020620429c
 read_when:
   - 给数据库配复制，或者恢复数据库
   - 被问到复制器保证什么，或者存储断开时会怎样
@@ -409,7 +409,7 @@ p, err := replica.Verify(ctx, store)
 
 副本的日志接不上它的头对象，再读一次头对象还是同一个时，`Start`、`Restore`、`RestoreFile` 和 `Verify` 报 `replica.ErrBroken`：驱动以外的东西写了或删了副本的对象。它们在写之前就停下，只有一种例外：`Start`，或者带 `TakeOver()` 的 `Restore`，刚写完头对象才发现日志接不上，这时它的 `Fenced` 说 `replica.HeadWritten`。`Start`、`Restore`、`Verify`，以及恢复最新状态或按时间恢复的 `RestoreFile`，都会读头对象之后的日志，再跑还是报错。`RestoreFile` 带 `AtTXID`、TXID 不超过头对象的末端时不读它：用它把那个状态拷出来，放到库的位置上，再从它在新路径上开一份新副本。
 
-如果有索引用到你程序里的排序规则或函数（`x COLLATE fold`，或者建在调用这种函数的表达式上的索引），`PRAGMA integrity_check` 就需要它们，就像 SQLite 读这个索引时也需要一样。用你程序里的分词器（`sqlite.WithTokenizer`）建的搜索表也一样，需要那个分词器。`Start` 从交给它的数据库那里拿。`Restore`、`RestoreFile`、`Verify` 和 `RemoveLocal` 要用 `replica.DriverOptions` 把它们交过去，也就是你传给 `sqlite.Open` 的那些选项（`sqlite.Register` 注册的不用传也算）。不给的话，核对会失败，错误里会提到 `DriverOptions`：
+如果有索引用到你程序里的排序规则或函数（`x COLLATE fold`，或者建在调用这种函数的表达式上的索引），`PRAGMA integrity_check` 就需要它们，就像 SQLite 读这个索引时也需要一样。用你程序里的分词器（`sqlite.WithTokenizer`）建的搜索表也一样，需要那个分词器。用了自己的词的 `chinese1` 表，要先用同一批词调一次 `chinese.Words`。`Start` 从交给它的数据库那里拿。`Restore`、`RestoreFile`、`Verify` 和 `RemoveLocal` 要用 `replica.DriverOptions` 把它们交过去，也就是你传给 `sqlite.Open` 的那些选项（`sqlite.Register` 注册的不用传也算）。不给的话，核对会失败，错误里会提到 `DriverOptions`：
 
 ```go
 p, err := replica.RestoreFile(ctx, "copy.db", store, replica.DriverOptions(sqlite.WithCollation("fold", fold)))

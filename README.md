@@ -291,7 +291,7 @@ Common functions come ready in packages under `ext/`: [`regexp`](https://pkg.go.
 sqlite.Register(sqlite.Join(regexp.Option(), uuid.Option()))
 ```
 
-Full-text search ([FTS5](https://sqlite.org/fts5.html), with the tokenizer `multilingual1` for every language and package [`search`](docs/guides/full-text-search.md)), the spatial index ([R*Tree](https://sqlite.org/rtree.html)), the [math functions](https://sqlite.org/lang_mathfunc.html) and `median` and `percentile` ([percentile](https://sqlite.org/percentile.html)) are built in, with nothing to import. The math functions give the same bits on every target.
+Full-text search ([FTS5](https://sqlite.org/fts5.html), with the tokenizer `multilingual1` for every language, `chinese1` for Chinese cut into words with a dictionary, and package [`search`](docs/guides/full-text-search.md)), the spatial index ([R*Tree](https://sqlite.org/rtree.html)), the [math functions](https://sqlite.org/lang_mathfunc.html) and `median` and `percentile` ([percentile](https://sqlite.org/percentile.html)) are built in, with nothing to import. The math functions give the same bits on every target.
 
 The driver registers as `sqlite`, as modernc.org/sqlite and glebarez/go-sqlite do, so a program that imports one of them as well panics at start.
 
@@ -318,7 +318,7 @@ For SQL your program did not write, from an LLM, an agent or a user, open the fi
 
 ## Left out on purpose
 
-- No loadable extensions: SQLite is built without `load_extension`, as the engine is Go assembly with nothing to load a C library into. Built in instead: JSON, FTS5 (full-text search, with a tokenizer for every language), R*Tree, the math functions and `median` and `percentile`, all compiled into the engine. The packages of `ext/` add regexp, uuid, hash, stats, unicode, csv, series and vec, and `sqlite.WithFunction` adds functions of your own in Go ([Use](#use)).
+- No loadable extensions: SQLite is built without `load_extension`, as the engine is Go assembly with nothing to load a C library into. Built in instead: JSON, FTS5 (full-text search, with a tokenizer for every language and one for Chinese with a dictionary), R*Tree, the math functions and `median` and `percentile`, all compiled into the engine. The packages of `ext/` add regexp, uuid, hash, stats, unicode, csv, series and vec, and `sqlite.WithFunction` adds functions of your own in Go ([Use](#use)).
 - No shared cache: `cache=shared` gives an error. SQLite calls shared cache obsolete and advises WAL in its place. Connections that share a cache lock each other at the level of tables and get `database table is locked`, and leaving it out of the build makes SQLite faster. For a memory database that all connections of a pool see, use `file:/name?vfs=memdb`.
 - Double-quoted strings are identifiers only (`SQLITE_DQS=0`, as SQLite advises): write string literals in single quotes. SQL moved from mattn/go-sqlite3 or modernc.org/sqlite that writes `WHERE name = "bob"` gets `no such column: "bob"`. Those drivers read `"bob"` as text when no column has that name, so a column name spelled wrong turns into a string, and the query gives a wrong result with no error.
 - Other targets (freebsd, 32-bit, riscv64, ...) do not build: the build stops with an error that names the supported ones.

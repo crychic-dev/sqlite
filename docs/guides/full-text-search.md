@@ -1,5 +1,5 @@
 ---
-summary: 'How to add full-text search to a SQLite app in any language, Chinese, Japanese, Korean and Thai included: the FTS5 table with the built-in tokenizer multilingual1, search.Find for what a person typed, highlights, filters, a tokenizer of your own written in Go, how fast it is, and its limits'
+summary: 'How to add full-text search to a SQLite app in any language, Chinese, Japanese, Korean and Thai included: the FTS5 table with the built-in tokenizer multilingual1, or chinese1 for Chinese cut into words with a dictionary as jieba does, search.Find for what a person typed, highlights, filters, a tokenizer of your own written in Go, how fast it is, and its limits'
 description: 'Add full-text search to your Go app on SQLite: Chinese, Japanese, Korean, Thai and languages with spaces in one table, with no extension to install.'
 audience: app
 order: 8
@@ -10,12 +10,12 @@ read_when:
   - A person's search text gives "fts5 syntax error"
   - Another tool says "no such tokenizer" with the name multilingual1
   - Writing a custom FTS5 tokenizer in Go, or moving one from another driver
-  - Changing search/ or internal/multilingual
+  - Changing search/, chinese/, internal/multilingual or internal/chinese
 ---
 
 # SQLite full-text search in Chinese, Japanese, Korean and other languages
 
-SQLite's FTS5 does not find 北京 in 我们明天去北京开会. Its default tokenizer takes a Chinese sentence as one word, and `trigram` finds nothing shorter than three characters. This driver has a tokenizer for all languages built in, `multilingual1`, and a package that turns what a person typed into sorted results. There is no extension to install, no dictionary to load, and no language to name.
+SQLite's FTS5 does not find 北京 in 我们明天去北京开会. Its default tokenizer takes a Chinese sentence as one word, and `trigram` finds nothing shorter than three characters. This driver has two tokenizers built in: `multilingual1` for every language, and `chinese1`, which cuts Chinese into words with a dictionary as jieba does. Package `search` turns what a person typed into sorted results. There is no extension to install.
 
 ## Add search to a table
 
@@ -41,6 +41,8 @@ _, err := db.ExecContext(ctx, `
 	INSERT INTO posts_fts(posts_fts) VALUES ('rebuild');
 `)
 ```
+
+For text that is mostly Chinese, name `chinese1` in place of `multilingual1`: see [Chinese word segmentation with a dictionary](#chinese-word-segmentation-with-a-dictionary).
 
 `id` must be the `INTEGER PRIMARY KEY` of the table. Run it once, as a migration. `rebuild` holds the write lock while it runs, about a minute for 500,000 paragraphs of Chinese.
 
@@ -82,14 +84,14 @@ for _, h := range hits {
 return results, nil
 ```
 
-- **Order.** First the rows with the text as it was typed (case and accents aside, and in languages with spaces, punctuation too), then those with all of its words, then the best of those with some. `Hit.Match` says which of the three (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out.
+- **Order.** First the rows with the text as it was typed (case and accents aside, and in languages with spaces, punctuation too), then those with all of its words, then the best of those with some. `Hit.Match` says which (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out.
 - **Any text is safe.** Quotes, `*`, `AND`, emoji and an empty box are text, not the query language of FTS5. There is no syntax error to handle.
 - **Pages.** Set `Offset` for the next page. The pages end after at most 100 rows with only some of the words.
 - **A time limit.** A question on a table of millions of rows can take seconds. Give a search anyone can run a `ctx` with a timeout: the search stops when it ends.
 
 ## Show the match in the text
 
-`search.Snippet(text, query, size)` gives the part of a text that fits the search best, of about `size` characters, cut into pieces. The pieces that match have `Hit` set. They are plain text, so a template escapes them and an HTML tag in a post cannot get into your page:
+`search.Snippet("multilingual1", text, query, size)` gives the part of a text that fits the search best, of about `size` characters, cut into pieces. The pieces that match have `Hit` set. They are plain text, so a template escapes them and an HTML tag in a post cannot get into your page:
 
 ```html
 <p>{{range .Body}}{{if .Hit}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</p>
@@ -112,7 +114,7 @@ Use it and do not filter the hits afterwards, or a page can come back half empty
 
 ## Write your own SQL
 
-`search.Expr(text)` gives a safe `MATCH` expression that finds the rows with every word:
+`search.Expr("multilingual1", text)` gives a safe `MATCH` expression that finds the rows with every word:
 
 ```go
 expr, err := search.Expr("multilingual1", text)
@@ -123,15 +125,74 @@ rows, err := db.QueryContext(ctx,
 	`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, expr)
 ```
 
-If you write the expression yourself, know that a single character of Chinese, Japanese or Korean at the end needs a `*`: `'"第5条"*'` finds 第5条规定, and `'"第5条"'` does not.
+If you write the expression yourself for a table of `multilingual1`, know that a single character of Chinese, Japanese or Korean at the end needs a `*`: `'"第5条"*'` finds 第5条规定, and `'"第5条"'` does not.
 
 ## What counts as the same word
 
-- **Scripts without spaces** (Chinese, Japanese, Korean, Thai, Lao, Khmer, Burmese): any run of characters finds the texts that hold it. 京都 also finds 東京都, as no dictionary says where a word ends.
+- **Scripts without spaces** (Chinese, Japanese, Korean, Thai, Lao, Khmer, Burmese): any run of characters finds the texts that hold it. With `multilingual1`, 京都 also finds 東京都, as no dictionary says where a word ends. With `chinese1`, Chinese is found by word first.
 - **Languages with spaces:** whole words, or their beginning with `*` in SQL of your own. Search for `book` does not find `books`. For English, `tokenize='porter multilingual1'` does that. `search.Snippet` then marks only the words that are the same as typed, not `books` for `book`.
 - **Written another way:** upper and lower case, accents (`resume` and `résumé`), Traditional and Simplified Chinese (臺灣 and 台湾), full and half width, and the forms of Arabic letters are the same.
 
 It looks for the words, not for what they mean: "when did the war start" finds texts with those words.
+
+## Chinese word segmentation with a dictionary
+
+`multilingual1` knows no words. A search finds every row that has its characters side by side, so 布什 also finds 他宣布什么时候出发. For text that is mostly Chinese, use the tokenizer `chinese1`. It cuts Chinese into words as jieba does, with the dictionary of jieba, so 布什 finds the rows about 布什 first.
+
+Import `github.com/liustack/sqlite/chinese`, which holds the dictionary, and name the tokenizer in the table. The triggers stay as they are:
+
+```sql
+CREATE VIRTUAL TABLE posts_fts USING fts5(title, body,
+	content='posts', content_rowid='id', tokenize='chinese1');
+```
+
+`search.Find` searches the table as it searches any other. Give `search.Snippet` and `search.Expr` the tokenizer of the table, `"chinese1"`.
+
+### Add your own words
+
+The dictionary is from 2014. It has no 微信, no 抖音 and no 区块链, and it does not know the names of your products. Until a word is added, it is single characters to the tokenizer, and a search for 微信 finds 稍微信任 among the first rows. Give the tokenizer your words when the program starts, the same words every time:
+
+```go
+// The words the dictionary does not have.
+var words = []string{"微信", "抖音", "区块链"}
+
+func openChinese(ctx context.Context, path string) (db *sql.DB, tokenize string, err error) {
+	if db, err = sqlite.Open(path); err != nil {
+		return nil, "", err
+	}
+	set, err := chinese.Words("app", words)
+	if err != nil {
+		return nil, "", err
+	}
+	// Makes the table again when it was made with other words, or with
+	// another tokenizer. A table made with these words is left as it is.
+	if err := chinese.Rebuild(ctx, db, "posts_fts", set); err != nil {
+		return nil, "", err
+	}
+	return db, "chinese1 " + set, nil
+}
+```
+
+`chinese.Words` names the set of words by a fingerprint of them, such as `app_8c1f2a3b9d0e`, and `chinese.Rebuild` makes the table with `tokenize='chinese1 app_8c1f2a3b9d0e'`. The name is how a table knows its words. When the list changes, the name changes, and `Rebuild` at the next start indexes the table again, which holds the write lock as long as it takes. `Rebuild` is also how a table of `multilingual1` becomes one of `chinese1`: with no words of your own, give it `""` for the set.
+
+A word is two Chinese characters or more and nothing else. For 问界M9 add 问界: M9 is a word already, as every run of letters and digits is.
+
+### What a search finds
+
+`search.Find` cuts what was typed as the rows are cut, and gives the rows in this order:
+
+| `Hit.Match` | The row has | For 布什 |
+| :-- | :-- | :-- |
+| `Phrase` | the text as it was typed | 美国总统布什访问北京 |
+| `All` | every word of the text, anywhere | |
+| `Characters` | the characters of every word side by side, as parts of other words | 他宣布什么时候出发 |
+| `Some` | some of the words, or of the words inside them | |
+
+- **Rows that only have the characters come after every row found by word**, with their own `Match`, so a page can leave them out. They are there because no dictionary cuts every sentence right: 奥地利经济学派 is cut into 奥地利, 经济 and 学派, and a search for 经济学 would not find it by word.
+- **A long word is also found by the words inside it**, last: 北京大学 finds a row with 北京的大学 as `Some`.
+- **A word the dictionary does not have is found where its characters stand side by side**, and never by one of them alone. So 猫狗 finds 猫狗大战 and not 我养了猫也养了狗. Type 猫 狗, with a space, for rows with both.
+- **In SQL of your own**, `MATCH '布什'` finds by word, and `MATCH '"布" + "什"'` finds the characters side by side. A string that is not one word, such as `'"北京大学图书馆看书"'`, finds the text as it is written.
+
 
 ## Write your own FTS5 tokenizer in Go
 
@@ -205,19 +266,24 @@ On a 4-core cloud server (AMD EPYC 7B13), 10 results, the texts in the cache of 
 | :-- | --: | --: | --: |
 | Chinese, short searches | 498,438 | 1 ms | 40 ms |
 | Chinese, questions | 498,438 | 23 ms | 87 ms |
+| Chinese with `chinese1`, short searches | 498,438 | 3 ms | 72 ms |
+| Chinese with `chinese1`, questions | 498,438 | 41 ms | 150 ms |
 | English, questions | 208,217 | 72 ms | 152 ms |
 | Japanese, questions | 207,431 | 80 ms | 253 ms |
 | Korean, questions | 202,528 | 29 ms | 282 ms |
 
 A question takes longer in a larger table, about in proportion to its rows: FTS5 scores each row with any of the words. Elasticsearch skips most of them and answers in 1 to 2 ms.
 
-The index of a Chinese text is about as large as the text, half of what `trigram` makes. Writing 500,000 paragraphs took 79 seconds.
+The index of a Chinese text is about as large as the text, half of what `trigram` makes. Writing 500,000 paragraphs took 79 seconds. With `chinese1` the index is 7% larger, and writing takes as long.
 
 ## Limits
 
-- **Chinese, Japanese and Korean are cut every two characters, with no dictionary.** The `cjk` analyzer of Elasticsearch cuts the same way. A search finds every row that holds its characters side by side, also across the end of a word: 京都 finds 東京都, and 布什 finds 宣布什么.
-- **Only this driver can use the table.** With another driver or the `sqlite3` shell, a search, a write to the table, and so a write to `posts` through the triggers, fail with `no such tokenizer: multilingual1`. `PRAGMA integrity_check` of the whole database fails there too. Reading `posts` and `VACUUM` work. Use the [`sqlite` command](shell.md) of this driver.
+- **`multilingual1` cuts Chinese, Japanese and Korean every two characters, with no dictionary.** The `cjk` analyzer of Elasticsearch cuts the same way. A search finds every row that holds its characters side by side, also across the end of a word: 京都 finds 東京都, and 布什 finds 宣布什么. For Chinese, `chinese1` finds by word.
+- **`chinese1` has a dictionary of Chinese only, and an old one.** It is from 2014, so [add the words](#add-your-own-words) made since and your own. It cuts the kanji of Japanese by the Chinese dictionary too, so keep a table that is mostly Japanese or Korean on `multilingual1`. The dictionary adds 2.9 MB to the program. A word of your own cannot hold letters or digits.
+- **On a table of `chinese1`, `highlight()` and `snippet()` of FTS5 mark only the first character** of a word that was found as a word. `search.Snippet` marks all of it.
+- **A table made with words of your own can be used only by a program that gives the same words.** Any other fails a search of it and a write to it, and says which set of words is missing. That goes for the [`sqlite` command](shell.md), which has the dictionary and not your words, and for restoring a replica, which checks the table: call `chinese.Words` with the same words first.
+- **Only this driver can use the table.** With another driver or the `sqlite3` shell, a search, a write to the table, and so a write to `posts` through the triggers, fail with `no such tokenizer: multilingual1` (or `chinese1`). `PRAGMA integrity_check` of the whole database fails there too. Reading `posts` and `VACUUM` work. Use the [`sqlite` command](shell.md) of this driver.
 - **A replicated database** is restored and checked with its search tables, as the replicator is part of the driver.
-- **`detail=column` and `detail=none`** do not work: FTS5 then has no phrases, which this tokenizer needs.
+- **`detail=column` and `detail=none`** do not work: FTS5 then has no phrases, which both tokenizers need.
 - **A table with `content=''`** can be searched, but questions in Chinese, Japanese and Korean get a coarser order, as their text cannot be read again.
-- **The tokenizer never changes.** An index holds the words as they were cut, so other rules would break it. New rules will come under a new name, and `multilingual1` stays.
+- **The tokenizers never change.** An index holds the words as they were cut, so other rules or another dictionary would break it. New ones will come under a new name, and `multilingual1` and `chinese1` stay.
