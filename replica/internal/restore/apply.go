@@ -186,12 +186,12 @@ func integrityCheck(f *os.File, schema func(*csqlite.Conn) error) error {
 		}
 		s, _, err := conn.Prepare("PRAGMA integrity_check")
 		if err != nil {
-			return fmt.Errorf("%w: %w (a collation or a function of the program that its indexes use is given with replica.DriverOptions)", ErrIntegrity, err)
+			return fmt.Errorf("%w: %w (a collation or a function of the program that its indexes use, or a tokenizer of its search tables, is given with replica.DriverOptions)", ErrIntegrity, err)
 		}
 		defer s.Finalize()
 		row, err := s.Step()
 		if err != nil {
-			return fmt.Errorf("%w: %w (a collation or a function of the program that its indexes use is given with replica.DriverOptions)", ErrIntegrity, err)
+			return fmt.Errorf("%w: %w (a collation or a function of the program that its indexes use, or a tokenizer of its search tables, is given with replica.DriverOptions)", ErrIntegrity, err)
 		}
 		said, err := s.ColumnText(0)
 		if err != nil {

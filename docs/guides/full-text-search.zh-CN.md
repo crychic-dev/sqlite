@@ -1,5 +1,5 @@
 ---
-summary: '怎么给 SQLite 应用加上全文搜索，中文、日文、韩文、泰文和其他语言都行：用内置分词器 multilingual1 建 FTS5 表，用 search.Find 搜用户打的字，怎么高亮、怎么过滤，有多快，有哪些限制'
+summary: '怎么给 SQLite 应用加上全文搜索，中文、日文、韩文、泰文和其他语言都行：用内置分词器 multilingual1 建 FTS5 表，用 search.Find 搜用户打的字，怎么高亮、怎么过滤，怎么用 Go 写自己的分词器，有多快，有哪些限制'
 description: '给你的 Go 应用加上 SQLite 全文搜索：中文、日文、韩文、泰文和用空格的语言放在一张表里，不用装分词扩展。'
 audience: app
 order: 8
@@ -9,8 +9,9 @@ read_when:
   - 有人问 SQLite 怎么用 jieba、simple、IK 这类中文分词
   - 用户打的搜索词报 fts5 syntax error
   - 别的工具报 no such tokenizer，名字是 multilingual1
+  - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/ 或 internal/multilingual
-translatedFrom: ed2dc5612807
+translatedFrom: fa12c803fd9f
 
 ---
 
@@ -126,6 +127,70 @@ rows, err := db.QueryContext(ctx,
 - **写法不同**：大小写、音标（`resume` 和 `résumé`）、繁体和简体（臺灣和台湾）、全角和半角、阿拉伯字母的几种写法，都算一样。
 
 它找的是词，不懂意思：搜「二战是什么时候开始的」，找到的是有这些字的正文。
+
+## 用 Go 写自己的 FTS5 分词器 {#write-your-own-fts5-tokenizer-in-go}
+
+正文需要自己的切法时，用 Go 写一个分词器，用 `sqlite.WithTokenizer` 交给驱动。下面这个在大写字母处把标识符切开，搜 `detector` 就能找到 `NewDetectorConfig`：
+
+```go
+type camelCase struct{}
+
+func (camelCase) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) error {
+	start, last := -1, ' ' // 正在读的词从哪里开始，和前一个字符
+	for i, r := range text {
+		in := unicode.IsLetter(r) || unicode.IsDigit(r)
+		// 字母断了，词就结束。小写字母后面来了大写字母，词也结束。
+		if start >= 0 && (!in || unicode.IsUpper(r) && !unicode.IsUpper(last)) {
+			if err := add(strings.ToLower(text[start:i]), start, i, false); err != nil {
+				return err
+			}
+			start = -1
+		}
+		if in && start < 0 {
+			start = i
+		}
+		last = r
+	}
+	if start >= 0 {
+		return add(strings.ToLower(text[start:]), start, len(text), false)
+	}
+	return nil
+}
+
+func init() {
+	sqlite.Register(sqlite.WithTokenizer("camelcase",
+		func(args []string) (sqlite.Tokenizer, error) { return camelCase{}, nil }))
+}
+```
+
+建表时像写别的分词器一样写它的名字，`snippet()` 和 `highlight()` 标的是原来的正文：
+
+```go
+func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
+	if _, err := db.ExecContext(ctx,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS code USING fts5(body, tokenize='camelcase')`); err != nil {
+		return nil, err
+	}
+	// 放进双引号里，不管词里有什么，都只当文字。
+	return db.QueryContext(ctx,
+		`SELECT highlight(code, 0, '[', ']') FROM code WHERE code MATCH ?`,
+		`"`+strings.ReplaceAll(word, `"`, `""`)+`"`)
+}
+```
+
+搜 `detector` 得到 `New[Detector]Config`。`tokenize='camelcase a b'` 里名字后面的部分，会作为 `args` 交给那个函数。`tokenize='porter camelcase'` 会给它切出的词再做词干还原。`search.Find` 和 `search.Expr` 按 `multilingual1` 的规则切词，所以这种表要自己写 SQL 来搜。
+
+一个词在正文里的位置是 `text[start:end]`。有三种词驱动不收：位置超出正文的，开头或结尾比前一个词还靠前的，第一个词就标了 `colocated` 的。标了 `colocated` 的词和前一个词占同一个位置，想让一个词多一种写法就用它：先给 `new`，再给标了 `colocated` 的 `newdetectorconfig`，搜 `new` 和搜 `newdetectorconfig` 都能找到这一行。
+
+**分词器是你的代码，跑在 SQLite 里面。它把索引弄成什么样，驱动不做任何保证。** 它返回错误或者 panic 时，这条语句失败，语句写的东西一点不留。其余的要你自己守住：
+
+- **同一段正文，每次切出的词都一样。** FTS5 删一行时会把它的正文再切一遍，搜索也只找得到当初切出来的词。规则改了、读的词典变了、结果跟时间有关，都会留下搜不到又删不干净的行。规则变了就换个名字，把表重建一遍。
+- **以前切过的正文，以后不要对它报错。** 一报错，这一行就删不掉也改不了，直到分词器重新肯切它。切不了的正文就不给词，不要返回错误。
+- **不要等待，也不要用数据库。** 写的时候分词器在写锁里面跑，它跑多久，这个文件的所有写就等多久，取消 context 也停不下它。在分词器里对这个数据库跑语句，它可能要等正在跑分词器的那次写，结果两边都结束不了。
+- **它不在调用方的 goroutine 里跑**。那个函数每次返回同一个分词器时，它还会在几个 goroutine 里同时跑。`add` 只能在 `Tokenize` 里调，而且只能在调 `Tokenize` 的那个 goroutine 里调。分词器自己开的 goroutine 里 panic，整个进程会退出。
+- **每条连接都要有它。** 打开数据库时没带它，搜这张表和写这张表都报 `no such tokenizer`。写失败以后事务还是提交了，可能留下一行没有索引的正文。在 `init` 函数里用 `sqlite.Register` 注册，程序打开的每个数据库就都有了。
+- **[`sqlite` 命令](shell.zh-CN.md)里没有它。** 程序可以用 `shell.Run` 给自己做一个带分词器的命令行。
+
 
 ## 有多快 {#how-fast-is-it}
 

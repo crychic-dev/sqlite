@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/search"
@@ -96,6 +97,93 @@ func ownSQL(ctx context.Context, db *sql.DB, text string) (*sql.Rows, error) {
 	rows, err := db.QueryContext(ctx,
 		`SELECT rowid FROM posts_fts WHERE posts_fts MATCH ? ORDER BY rank LIMIT 20`, search.Expr(text))
 	return rows, err
+}
+
+type camelCase struct{}
+
+func (camelCase) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) error {
+	start, last := -1, ' ' // where the word being read begins, and the character before
+	for i, r := range text {
+		in := unicode.IsLetter(r) || unicode.IsDigit(r)
+		// A word ends where the letters end, and before a capital that follows a small letter.
+		if start >= 0 && (!in || unicode.IsUpper(r) && !unicode.IsUpper(last)) {
+			if err := add(strings.ToLower(text[start:i]), start, i, false); err != nil {
+				return err
+			}
+			start = -1
+		}
+		if in && start < 0 {
+			start = i
+		}
+		last = r
+	}
+	if start >= 0 {
+		return add(strings.ToLower(text[start:]), start, len(text), false)
+	}
+	return nil
+}
+
+func init() {
+	sqlite.Register(sqlite.WithTokenizer("camelcase",
+		func(args []string) (sqlite.Tokenizer, error) { return camelCase{}, nil }))
+}
+
+func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
+	if _, err := db.ExecContext(ctx,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS code USING fts5(body, tokenize='camelcase')`); err != nil {
+		return nil, err
+	}
+	// In double quotes the word is text, whatever it holds.
+	return db.QueryContext(ctx,
+		`SELECT highlight(code, 0, '[', ']') FROM code WHERE code MATCH ?`,
+		`"`+strings.ReplaceAll(word, `"`, `""`)+`"`)
+}
+
+func TestDocTokenizer(t *testing.T) {
+	ctx := t.Context()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if rows, err := searchCode(ctx, db, "x"); err != nil {
+		t.Fatal(err)
+	} else {
+		rows.Close()
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO code VALUES ('func NewDetectorConfig() *v2Config'), ('parseHTTPRequest, café'), ('nothing')`); err != nil {
+		t.Fatal(err)
+	}
+	for word, want := range map[string]string{
+		"detector":    "func New[Detector]Config() *v2Config",
+		"config":      "func NewDetector[Config]() *v2[Config]",
+		"V2":          "func NewDetectorConfig() *[v2]Config",
+		"httprequest": "parse[HTTPRequest], café",
+		"CAFÉ":        "parseHTTPRequest, [café]",
+	} {
+		rows, err := searchCode(ctx, db, word)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, s)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		if len(got) != 1 || got[0] != want {
+			t.Errorf("%s finds %q, want %q", word, got, want)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO code(code, rank) VALUES ('integrity-check', 1)`); err != nil {
+		t.Error(err)
+	}
 }
 
 func TestDoc(t *testing.T) {

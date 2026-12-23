@@ -1,5 +1,5 @@
 ---
-summary: 'How to add full-text search to a SQLite app in any language, Chinese, Japanese, Korean and Thai included: the FTS5 table with the built-in tokenizer multilingual1, search.Find for what a person typed, highlights, filters, how fast it is, and its limits'
+summary: 'How to add full-text search to a SQLite app in any language, Chinese, Japanese, Korean and Thai included: the FTS5 table with the built-in tokenizer multilingual1, search.Find for what a person typed, highlights, filters, a tokenizer of your own written in Go, how fast it is, and its limits'
 description: 'Add full-text search to your Go app on SQLite: Chinese, Japanese, Korean, Thai and languages with spaces in one table, with no extension to install.'
 audience: app
 order: 8
@@ -9,6 +9,7 @@ read_when:
   - Asked how to run a Chinese tokenizer such as jieba, simple or IK with SQLite
   - A person's search text gives "fts5 syntax error"
   - Another tool says "no such tokenizer" with the name multilingual1
+  - Writing a custom FTS5 tokenizer in Go, or moving one from another driver
   - Changing search/ or internal/multilingual
 ---
 
@@ -124,6 +125,70 @@ If you write the expression yourself, know that a single character of Chinese, J
 - **Written another way:** upper and lower case, accents (`resume` and `résumé`), Traditional and Simplified Chinese (臺灣 and 台湾), full and half width, and the forms of Arabic letters are the same.
 
 It looks for the words, not for what they mean: "when did the war start" finds texts with those words.
+
+## Write your own FTS5 tokenizer in Go
+
+When a text needs rules of its own, write the tokenizer in Go and give it to the driver with `sqlite.WithTokenizer`. This one cuts identifiers at their capital letters, so that `detector` finds `NewDetectorConfig`:
+
+```go
+type camelCase struct{}
+
+func (camelCase) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) error {
+	start, last := -1, ' ' // where the word being read begins, and the character before
+	for i, r := range text {
+		in := unicode.IsLetter(r) || unicode.IsDigit(r)
+		// A word ends where the letters end, and before a capital that follows a small letter.
+		if start >= 0 && (!in || unicode.IsUpper(r) && !unicode.IsUpper(last)) {
+			if err := add(strings.ToLower(text[start:i]), start, i, false); err != nil {
+				return err
+			}
+			start = -1
+		}
+		if in && start < 0 {
+			start = i
+		}
+		last = r
+	}
+	if start >= 0 {
+		return add(strings.ToLower(text[start:]), start, len(text), false)
+	}
+	return nil
+}
+
+func init() {
+	sqlite.Register(sqlite.WithTokenizer("camelcase",
+		func(args []string) (sqlite.Tokenizer, error) { return camelCase{}, nil }))
+}
+```
+
+A table names it as it names any tokenizer, and `snippet()` and `highlight()` mark the text as it was written:
+
+```go
+func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
+	if _, err := db.ExecContext(ctx,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS code USING fts5(body, tokenize='camelcase')`); err != nil {
+		return nil, err
+	}
+	// In double quotes the word is text, whatever it holds.
+	return db.QueryContext(ctx,
+		`SELECT highlight(code, 0, '[', ']') FROM code WHERE code MATCH ?`,
+		`"`+strings.ReplaceAll(word, `"`, `""`)+`"`)
+}
+```
+
+Searching `detector` gives `New[Detector]Config`. What follows the name in `tokenize='camelcase a b'` comes to the function as `args`. `tokenize='porter camelcase'` stems what the tokenizer gives. `search.Find` and `search.Expr` cut words as `multilingual1` does, so search such a table with SQL of your own.
+
+A token stands at `text[start:end]`. The driver refuses a token outside the text, one that begins or ends before the token ahead of it, and a first token that is `colocated`. A colocated token shares the place of the one before, which is how to give a word a second form: add `new`, then `newdetectorconfig` colocated with it, and both `new` and `newdetectorconfig` find the row.
+
+**The tokenizer is your code inside SQLite, and the driver promises nothing about what it does to the index.** When it returns an error or panics, the statement fails and nothing it wrote stays. The rest is yours to keep:
+
+- **The same text gives the same tokens, always.** FTS5 cuts the text of a row again to delete it, and a search only finds the tokens the rows gave. A tokenizer that changes its rules, reads a dictionary that changes, or depends on the time leaves rows that are not found and cannot be deleted cleanly. Give changed rules a new name and build the table again.
+- **Never return an error for a text you gave tokens for before.** The row can then be neither deleted nor changed until the tokenizer takes its text again. Give no tokens for a text you cannot cut.
+- **Do not wait, and do not use the database.** A write runs the tokenizer while it holds the write lock, so every write to the file waits as long as it takes, and a cancelled context does not stop it. A statement on the database from inside it can wait for the very write that runs it, and then neither ends.
+- **It runs on goroutines that are not the caller's**, and on several at once when the function returns the same tokenizer each time. Call `add` only inside `Tokenize`, on the goroutine that called it. A panic on a goroutine the tokenizer started ends the process.
+- **Every connection needs it.** A database opened without it fails a search of the table and a write to it with `no such tokenizer`. A transaction that commits after such a failed write may leave a row without its index. `sqlite.Register` in an `init` function gives it to every database the program opens.
+- **The [`sqlite` command](shell.md) does not have it.** A program can give itself a shell that does with `shell.Run`.
+
 
 ## How fast is it?
 
