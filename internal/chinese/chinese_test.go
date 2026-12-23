@@ -216,7 +216,7 @@ func TestItems(t *testing.T) {
 		"，":          "",
 	} {
 		var got []string
-		for _, i := range chinese1.Items(text) {
+		for _, i := range chinese1.Items(text, 0) {
 			s := kinds[i.Kind] + i.Text
 			if len(i.Inside) > 0 {
 				s += "(" + strings.Join(i.Inside, " ") + ")"
@@ -227,10 +227,38 @@ func TestItems(t *testing.T) {
 			t.Errorf("%q gives %s, want %s", text, s, want)
 		}
 	}
-	items := chinese1.Items("用 微\uFE00信，臺灣")
+	items := chinese1.Items("用 微\uFE00信，臺灣", 0)
 	for i, want := range [][2]int{{0, 3}, {4, 13}, {16, 22}} {
 		if got := [2]int{items[i].Start, items[i].End}; got != want {
 			t.Errorf("item %d is at %d, want %d", i, got, want)
+		}
+	}
+}
+
+// Items with a limit counts as the index does: a run of letters is one, a
+// letter with its marks is one, and a word that does not fit is left out.
+func TestItemsLimit(t *testing.T) {
+	text := func(items []Item) string {
+		var s []string
+		for _, it := range items {
+			s = append(s, it.Text)
+		}
+		return strings.Join(s, "|")
+	}
+	for _, c := range []struct {
+		typed string
+		most  int
+		want  string
+	}{
+		{"iphone 15 北京大学", 0, "iphone|15|北京大学"},
+		{"iphone 15 北京大学", 2, "iphone|15"},
+		{"iphone 15 北京大学", 5, "iphone|15"},
+		{"iphone 15 北京大学", 6, "iphone|15|北京大学"},
+		{"ทั้งวัน", 2, "ทั้ง"},
+		{"x ทั้งวัน", 2, "x|ทั้"},
+	} {
+		if got := text(chinese1.Items(c.typed, c.most)); got != c.want {
+			t.Errorf("Items(%q, %d) = %q, want %q", c.typed, c.most, got, c.want)
 		}
 	}
 }

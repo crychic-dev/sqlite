@@ -181,7 +181,7 @@ func check(t *testing.T, tok *Tokenizer, text string) {
 	if len(query) > 0 && !matches(chinese1, text, text) {
 		t.Fatalf("%q does not find itself", text)
 	}
-	items := chinese1.Items(text)
+	items := chinese1.Items(text, 0)
 	from, end := 0, 0
 	for _, i := range items {
 		// A symbol such as ㋀, 1月, is in two items.

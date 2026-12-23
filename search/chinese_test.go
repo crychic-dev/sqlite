@@ -136,7 +136,7 @@ func TestChineseWordsAreWords(t *testing.T) {
 		"中华人民共和国中央人民政府今天成立了研究生命的起源",
 		"南京市长江大桥结婚的和尚未结婚的工信处女干事",
 	} {
-		for _, it := range d.Items(text) {
+		for _, it := range d.Items(text, 0) {
 			if it.Kind != ichinese.Word {
 				continue
 			}
@@ -308,5 +308,34 @@ func TestChineseCommonWord(t *testing.T) {
 	// 是 alone, with a word no row has: it finds its rows.
 	if got := find(t, db, Query{Text: "是 广州", Limit: 2}); got != "3:some 6:some" {
 		t.Errorf("a word of a third of the rows and one of none: %q", got)
+	}
+}
+
+// What was typed counts up to its 64th character, and a character of a
+// script that writes marks on its letters is the letter with its marks, as
+// the table has it: a long run is cut between characters, and what stands
+// after other words is not dropped.
+func TestChineseLongRun(t *testing.T) {
+	const thai = "นี่มีน้ำดื่มสะอาดให้ผู้เข้าร่วมทุกคนได้ดื่มกันอย่างเพียงพอตลอดทั้งวันนี้และพรุ่งนี้ด้วย"
+	db := zhTexts(t, thai, "iPhone 15", "iPhone 15 "+thai)
+	ctx := t.Context()
+	// Every stretch of the row finds the row, wherever the 64th character falls.
+	runes := []rune(thai)
+	for from := range 20 {
+		text := string(runes[from:])
+		res, err := Find(ctx, db, Query{Table: "ft", Text: text})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res) == 0 {
+			t.Errorf("from %d: %q finds nothing", from, text)
+		}
+	}
+	res, err := Find(ctx, db, Query{Table: "ft", Text: "iPhone 15 " + thai})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res) == 0 || res[0].RowID != 3 {
+		t.Errorf("the row that has all of it is not first: %+v", res)
 	}
 }

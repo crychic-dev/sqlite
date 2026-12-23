@@ -40,7 +40,13 @@ const (
 // Items gives the parts of what a person typed, in order. The text is cut as it
 // is for the index. All of it is one word for a query, too, exactly when Items
 // gives one item and that is a Word.
-func (d *Dict) Items(text string) []Item {
+//
+// With most above 0, Items stops at most characters and words, where a run
+// of letters and digits counts as one and every other character as one, as
+// the index has them (a letter with its marks is one). A Word that would go
+// past it is left out with all after it, and characters in no word end
+// where it ends.
+func (d *Dict) Items(text string, most int) []Item {
 	var items []Item
 	var chars []byte // the text of the last item while it is Chars and goes on
 	closed := func() {
@@ -49,12 +55,19 @@ func (d *Dict) Items(text string) []Item {
 		}
 	}
 	skip := 0 // characters to come that are in the last item, a Word
+	n := 0    // characters and words so far
+	full := func(more int) bool { return most > 0 && n+more > most }
 	t := d.Tokenizer()
+read:
 	for t.Reset([]byte(text), false); t.Next(); {
 		token, start, end := t.Token()
 		switch t.kind {
 		case letters:
 			closed()
+			if full(1) {
+				break read
+			}
+			n++
 			items = append(items, Item{Text: string(token), Kind: Letters, Start: start, End: end})
 		case separator:
 			closed()
@@ -69,11 +82,19 @@ func (d *Dict) Items(text string) []Item {
 				skip--
 			case t.size > 1:
 				closed()
+				if full(t.size) {
+					break read
+				}
+				n += t.size
 				skip = t.size - 1
 				t.give(t.at-1, t.piece, character)
 				token, start, end = t.Token()
 				items = append(items, Item{Text: string(token), Kind: Word, Start: start, End: end})
 			default:
+				if full(1) {
+					break read
+				}
+				n++
 				if len(chars) == 0 {
 					items = append(items, Item{Kind: Chars, Start: start})
 				}

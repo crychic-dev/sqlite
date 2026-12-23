@@ -28,7 +28,8 @@ import (
 // maxTyped is how many bytes of what was typed are read.
 const maxTyped = 8192
 
-// items cuts what was typed. Its first maxTerms characters and words count.
+// items cuts what was typed. Its first maxTerms characters and words count,
+// a character being what the table has as one.
 func items(d *chinese.Dict, text string) []chinese.Item {
 	if len(text) > maxTyped {
 		end := maxTyped
@@ -37,31 +38,7 @@ func items(d *chinese.Dict, text string) []chinese.Item {
 		}
 		text = text[:end]
 	}
-	all := d.Items(text)
-	total := 0
-	for i, it := range all {
-		n := 1
-		if it.Kind != chinese.Letters {
-			n = utf8.RuneCountInString(it.Text)
-		}
-		if total += n; total <= maxTerms {
-			continue
-		}
-		if i > 0 {
-			return all[:i]
-		}
-		if it.Kind == chinese.Chars {
-			// A run with no end, such as a sentence of Thai.
-			end := 0
-			for range maxTerms {
-				_, w := utf8.DecodeRuneInString(it.Text[end:])
-				end += w
-			}
-			all[0].Text = it.Text[:end]
-		}
-		return all[:1]
-	}
-	return all
+	return d.Items(text, maxTerms)
 }
 
 // asWord asks for an item as the index has it: a word as a word.

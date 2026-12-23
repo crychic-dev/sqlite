@@ -39,7 +39,7 @@ func TestWords(t *testing.T) {
 	if got := show(cut(chinese1, "微信", true)); got != "微 信" {
 		t.Errorf("Words changed the Dict it was called on: %s", got)
 	}
-	if got := d.Items("微信")[0].Kind; got != Word {
+	if got := d.Items("微信", 0)[0].Kind; got != Word {
 		t.Errorf("微信 is of kind %d", got)
 	}
 }
