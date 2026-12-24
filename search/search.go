@@ -102,8 +102,9 @@ type Hit struct {
 	RowID int64
 	Match Match
 	// Score is how well the row fits what was looked for, the more the
-	// better: -bm25() of the row, with Query.Weights, for the expression
-	// that found it. Of the rows with some of the words of multilingual1,
+	// better: -bm25() of the row with Query.Weights, or without them minus
+	// the rank of the table (bm25() unless the table sets another), for
+	// the expression that found it. Of the rows with some of the words of multilingual1,
 	// it is that and the score of their Chinese, Japanese and Korean
 	// characters. Scores of rows of different Match say nothing of one
 	// another. Within one Match, Find may still put first the rows that
