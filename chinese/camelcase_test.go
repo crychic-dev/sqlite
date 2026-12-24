@@ -66,3 +66,20 @@ func TestCamelCase(t *testing.T) {
 		t.Errorf("multilingual1 alone finds detector in %q", got)
 	}
 }
+
+// Rebuild reads camelcase as the driver does: in any case, it is the same
+// tokenizer, and a table made so is left as it is.
+func TestRebuildCamelCaseSpelling(t *testing.T) {
+	db := open(t)
+	// A table that keeps no text cannot be made again: Rebuild must see
+	// there is nothing to do.
+	exec(t, db, "CREATE VIRTUAL TABLE t USING fts5(body, content='', tokenize='Chinese1 CamelCase')")
+	for _, args := range []string{"camelcase", "CAMELCASE"} {
+		if err := Rebuild(t.Context(), db, "t", args); err != nil {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	if err := Rebuild(t.Context(), db, "t", ""); err == nil {
+		t.Error("a table with camelcase made again without it: no error for a table that keeps no text")
+	}
+}

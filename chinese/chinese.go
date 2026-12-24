@@ -35,6 +35,7 @@ import (
 	ichinese "github.com/liustack/sqlite/internal/chinese"
 	"github.com/liustack/sqlite/internal/chinese/jieba"
 	"github.com/liustack/sqlite/internal/ftstable"
+	"github.com/liustack/sqlite/internal/multilingual"
 )
 
 func init() {
@@ -139,7 +140,14 @@ func read(ctx context.Context, db querier, table string) (*ftstable.Table, error
 // made says the table is made with the tokenizer want. A porter before it
 // is kept.
 func made(t *ftstable.Table, want []string) bool {
-	return slices.Equal(inner(t.Tokenize), want)
+	have := inner(t.Tokenize)
+	if len(have) == 0 || !strings.EqualFold(have[0], want[0]) {
+		return false
+	}
+	// camelcase in any case, as the driver reads it.
+	h, hc := multilingual.TakeCamelCase(have[1:])
+	w, wc := multilingual.TakeCamelCase(want[1:])
+	return hc == wc && slices.Equal(h, w)
 }
 
 func inner(tokenize []string) []string {
