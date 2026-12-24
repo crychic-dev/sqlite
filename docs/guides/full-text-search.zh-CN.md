@@ -11,7 +11,7 @@ read_when:
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: a8d0e6e73dc3
+translatedFrom: c2a6c0f3c997
 
 ---
 
@@ -46,7 +46,7 @@ _, err := db.ExecContext(ctx, `
 
 正文以中文为主时，把 `multilingual1` 换成 `chinese1`，见[中文分词：用词典切词](#chinese-word-segmentation-with-a-dictionary)。
 
-`id` 必须是这张表的 `INTEGER PRIMARY KEY`。作为一次数据库迁移运行一遍就行。`rebuild` 运行期间一直占着写锁，50 万段中文大约一分钟。
+`id` 必须是这张表的 `INTEGER PRIMARY KEY`。作为一次数据库迁移运行一遍就行。`rebuild` 运行期间一直占着写锁，50 万段中文大约半分钟。
 
 写一条可能已经存在的帖子，用 `INSERT ... ON CONFLICT(id) DO UPDATE`。`INSERT OR REPLACE` 不会触发删除触发器，旧的正文会留在索引里。
 
@@ -175,7 +175,7 @@ func openChinese(ctx context.Context, path string) (db *sql.DB, tokenize string,
 }
 ```
 
-`chinese.Words` 用这批词的指纹给它们起名，比如 `app_8c1f2a3b9d0e`，`chinese.Rebuild` 用 `tokenize='chinese1 app_8c1f2a3b9d0e'` 建表。表就是靠这个名字记住自己用的是哪批词。词改了，名字就变，下次启动时 `Rebuild` 会把表重新索引一遍，这期间一直占着写锁。把 `multilingual1` 的表换成 `chinese1` 也用 `Rebuild`：没有自己的词时，词集那个参数传 `""`。
+`chinese.Words` 用这批词的指纹给它们起名，比如 `app_8c1f2a3b9d0e`，`chinese.Rebuild` 用 `tokenize='chinese1 app_8c1f2a3b9d0e'` 建表。表就是靠这个名字记住自己用的是哪批词。词改了，名字就变，下次启动时 `Rebuild` 会把表重新索引一遍，这期间一直占着写锁，50 万段大约半分钟。重建完成之前，程序搜不了这张表，也写不了它，别的写入等 5 秒后报 database is locked。所以像例子里那样，在程序开始接请求之前调用它，和其他拆不开的迁移一样（[migrations.md](migrations.md#rebuilds-and-big-index-builds)）。把 `multilingual1` 的表换成 `chinese1` 也用 `Rebuild`：没有自己的词时，词集那个参数传 `""`。
 
 词表照原样给就行，产品名也一样。每一项只算其中的汉字，连着两个字以上的才是词：「问界M9」加进去的是「问界」，M9 本来就是一个词，每一串连着的字母和数字都是。「T恤」和「iPhone」不加任何词，搜的时候照写法就能找到。
 
