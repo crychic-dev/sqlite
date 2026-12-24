@@ -44,7 +44,7 @@ _, err := db.ExecContext(ctx, `
 
 For text that is mostly Chinese, name `chinese1` in place of `multilingual1`: see [Chinese word segmentation with a dictionary](#chinese-word-segmentation-with-a-dictionary).
 
-`id` must be the `INTEGER PRIMARY KEY` of the table. Run it once, as a migration. `rebuild` holds the write lock while it runs, about a minute for 500,000 paragraphs of Chinese.
+`id` must be the `INTEGER PRIMARY KEY` of the table. Run it once, as a migration. `rebuild` holds the write lock while it runs, about half a minute for 500,000 paragraphs of Chinese.
 
 To write a post that may be there already, use `INSERT ... ON CONFLICT(id) DO UPDATE`. `INSERT OR REPLACE` runs no delete trigger, so the old text stays in the index.
 
@@ -173,7 +173,7 @@ func openChinese(ctx context.Context, path string) (db *sql.DB, tokenize string,
 }
 ```
 
-`chinese.Words` names the set of words by a fingerprint of them, such as `app_8c1f2a3b9d0e`, and `chinese.Rebuild` makes the table with `tokenize='chinese1 app_8c1f2a3b9d0e'`. The name is how a table knows its words. When the list changes, the name changes, and `Rebuild` at the next start indexes the table again, which holds the write lock as long as it takes. `Rebuild` is also how a table of `multilingual1` becomes one of `chinese1`: with no words of your own, give it `""` for the set.
+`chinese.Words` names the set of words by a fingerprint of them, such as `app_8c1f2a3b9d0e`, and `chinese.Rebuild` makes the table with `tokenize='chinese1 app_8c1f2a3b9d0e'`. The name is how a table knows its words. When the list changes, the name changes, and `Rebuild` at the next start indexes the table again, which holds the write lock as long as it takes, about half a minute for 500,000 paragraphs. Until it is done the program can neither search the table nor write to it, and its other writes wait 5 seconds and then fail with database is locked. So call it where the example does, before the program serves requests, as any migration that cannot be split ([migrations.md](migrations.md#rebuilds-and-big-index-builds)). `Rebuild` is also how a table of `multilingual1` becomes one of `chinese1`: with no words of your own, give it `""` for the set.
 
 Give the list as it is, product names and all. Of each entry only the Chinese counts, every two characters and more that stand side by side: 问界M9 adds the word 问界, and M9 is a word already, as every run of letters and digits is. T恤 and iPhone add nothing, and a search finds them as they are written.
 

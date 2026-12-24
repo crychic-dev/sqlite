@@ -80,9 +80,11 @@ func Words(name string, words []string) (set string, err error) {
 // multilingual1, becomes one of chinese1.
 //
 // The table is made again in one transaction, which holds the write lock
-// of the database as long as it takes: about a minute for 500,000
-// paragraphs. A table that reads its text from another (content='posts')
-// is indexed again from it, every row of it. A table that keeps its own
+// of the database as long as it takes: about half a minute for 500,000
+// paragraphs. Other writes wait for it, 5 seconds, and then fail with
+// database is locked, so call it before the program serves requests. A
+// table that reads its text from another (content='posts') is indexed
+// again from it, every row of it. A table that keeps its own
 // text is copied aside in the database and filled again, so the file grows
 // by about that text. A table that keeps no text (an empty content option)
 // cannot be made again from itself, and is an error. What the program set
