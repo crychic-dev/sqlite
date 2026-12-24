@@ -11,7 +11,7 @@ read_when:
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: 401f8bf25c4b
+translatedFrom: a8d0e6e73dc3
 
 ---
 
@@ -271,7 +271,7 @@ func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error)
 | 中文短词 | 498,438 | 1 毫秒 | 40 毫秒 |
 | 中文问句 | 498,438 | 23 毫秒 | 87 毫秒 |
 | 中文短词，用 `chinese1` | 498,438 | 3 毫秒 | 72 毫秒 |
-| 中文问句，用 `chinese1` | 498,438 | 41 毫秒 | 150 毫秒 |
+| 中文问句，用 `chinese1` | 498,438 | 34 毫秒 | 141 毫秒 |
 | 英文问句 | 208,217 | 72 毫秒 | 152 毫秒 |
 | 日文问句 | 207,431 | 80 毫秒 | 253 毫秒 |
 | 韩文问句 | 202,528 | 29 毫秒 | 282 毫秒 |

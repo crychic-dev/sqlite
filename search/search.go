@@ -237,7 +237,17 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 		asked[expr] = ids
 		return ids, err
 	}
-	for _, l := range f.plan.levels {
+	levels := f.plan.levels
+	if f.plan.loosest != "" {
+		ids, err := ask(f.plan.loosest)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			levels = nil
+		}
+	}
+	for _, l := range levels {
 		if len(hits) >= want {
 			break
 		}

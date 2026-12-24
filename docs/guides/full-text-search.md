@@ -269,7 +269,7 @@ On a 4-core cloud server (AMD EPYC 7B13), 10 results, the texts in the cache of 
 | Chinese, short searches | 498,438 | 1 ms | 40 ms |
 | Chinese, questions | 498,438 | 23 ms | 87 ms |
 | Chinese with `chinese1`, short searches | 498,438 | 3 ms | 72 ms |
-| Chinese with `chinese1`, questions | 498,438 | 41 ms | 150 ms |
+| Chinese with `chinese1`, questions | 498,438 | 34 ms | 141 ms |
 | English, questions | 208,217 | 72 ms | 152 ms |
 | Japanese, questions | 207,431 | 80 ms | 253 ms |
 | Korean, questions | 202,528 | 29 ms | 282 ms |

@@ -4,6 +4,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 
 ## Unreleased
 
+- **A question in Chinese on a table of `chinese1` is answered sooner, with the same rows.** In 500,000 passages half of the questions now take 34 ms and 99 in 100 take 141 ms, down from 40 ms and 152 ms. `search.Find` first asks whether any row has the characters of every word side by side, and when none has, as for most questions, it no longer asks for the text as it was typed and for all the words.
 - **Open a table made with your own Chinese words from the command line: `sqlite -words app=words.txt app.db`.** The `sqlite` command has the dictionary of `chinese1` and not the words of your program, so it failed every search of such a table and every write to it. With `-words` it reads them from a file, one a line, under the name the program gives `chinese.Words`.
 - **`chinese.Words` takes a list of names as it is: 问界M9, T恤 and iPhone no longer stop the program.** Of each entry the Chinese counts, every two characters and more that stand side by side, so 问界M9 adds the word 问界. Before, an entry with a letter, a digit or a single character made `Words` return an error. A list of Chinese words gives the same set as before, so no table is built again.
 
