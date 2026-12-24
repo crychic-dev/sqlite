@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## Unreleased
+## v0.16.0 (2026-12-24)
 
 - **A question in Chinese on a table of `chinese1` is answered sooner, with the same rows.** In 500,000 passages half of the questions now take 34 ms and 99 in 100 take 141 ms, down from 40 ms and 152 ms. `search.Find` first asks whether any row has the characters of every word side by side, and when none has, as for most questions, it no longer asks for the text as it was typed and for all the words.
 - **Open a table made with your own Chinese words from the command line: `sqlite -words app=words.txt app.db`.** The `sqlite` command has the dictionary of `chinese1` and not the words of your program, so it failed every search of such a table and every write to it. With `-words` it reads them from a file, one a line, under the name the program gives `chinese.Words`.
