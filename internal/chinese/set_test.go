@@ -66,11 +66,32 @@ func TestFingerprint(t *testing.T) {
 	}
 }
 
+// Of what a program gives as a word, the Chinese counts: each run of two Han
+// characters and more is a word, and the rest is words already or found
+// without one. So a list of product names is taken as it is.
+func TestWordsTakeTheChinese(t *testing.T) {
+	_, want := mustWords(t, "shop", "微信", "问界", "打印机", "北京", "大学", "抖音")
+	d, got := mustWords(t, "shop", "微信", "问界M9", "T恤", "iPhone 15", "3D打印机", "北京 大学", "抖音，微信", "wechat",
+		"", " ", "茶", "茶\uFE00", "问 界", "问界 ", " 问界", "问，界", "カナダ", "食べ物", "微信\x00", "\xFF微信", "℃度", "北\u0E35京", "，")
+	if got != want {
+		t.Errorf("the set is %s, and %s for the Chinese words alone", got, want)
+	}
+	if got := show(cut(d, "问界M9和3D打印机", false)); got != "问+问界 界 m9 和 3d 打+打印+打印机 印+印机 机" {
+		t.Errorf("got %s", got)
+	}
+	if _, none := mustWords(t, "shop", "T恤", "wechat", "茶"); none != mustSet(t, "shop") {
+		t.Errorf("words with nothing to add give %s, not the set of no words", none)
+	}
+}
+
+func mustSet(t *testing.T, name string, list ...string) string {
+	t.Helper()
+	_, set := mustWords(t, name, list...)
+	return set
+}
+
 func TestWordsRefuses(t *testing.T) {
-	for _, w := range []string{
-		"", " ", "问界M9", "T恤", "茶", "茶\uFE00", "问 界", "问界 ", " 问界", "问，界", "カナダ", "食べ物", "微信\x00", "\xFF微信", "℃度",
-		"北\u0E35京", "，", strings.Repeat("长", words.MaxWord+1),
-	} {
+	for _, w := range []string{strings.Repeat("长", words.MaxWord+1), "M9" + strings.Repeat("长", words.MaxWord+1)} {
 		if _, _, err := chinese1.Words("shop", []string{"微信", w}); err == nil {
 			t.Errorf("Words took %q", w)
 		}

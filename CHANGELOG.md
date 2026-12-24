@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## Unreleased
+
+- **`chinese.Words` takes a list of names as it is: 问界M9, T恤 and iPhone no longer stop the program.** Of each entry the Chinese counts, every two characters and more that stand side by side, so 问界M9 adds the word 问界. Before, an entry with a letter, a digit or a single character made `Words` return an error. A list of Chinese words gives the same set as before, so no table is built again.
+
 ## v0.15.0 (2026-12-24)
 
 - **Chinese full-text search that finds by word, like jieba: `tokenize='chinese1'` and package `chinese`.** With `multilingual1` a search for 布什 also finds 他宣布什么时候出发. The new tokenizer `chinese1` cuts Chinese into words with the dictionary of jieba, as jieba cuts them, so the rows about 布什 come first, and the rows that only have the two characters come last with their own `Match`, `search.Characters`. Import `github.com/liustack/sqlite/chinese` for the dictionary (2.9 MB in the program), add the words it does not have with `chinese.Words`, and make a table again with `chinese.Rebuild`, which is also how a table of `multilingual1` becomes one of `chinese1`. The dictionary is Chinese only, and from 2014. The `sqlite` command has it. See [docs/guides/full-text-search.md](docs/guides/full-text-search.md#chinese-word-segmentation-with-a-dictionary).
