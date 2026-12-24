@@ -60,6 +60,10 @@ type plan struct {
 	// levels are the expressions of the rows that fit, from the closest
 	// match.
 	levels []level
+	// loosest is an expression that the rows of every level fit, or "".
+	// It is asked before the levels, and when it finds nothing no level
+	// is asked (chinese.go).
+	loosest string
 	// all finds the rows with every part of the text, for Expr.
 	all string
 	// some are strings of a query: a row with any of them fits in part.

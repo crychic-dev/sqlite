@@ -57,6 +57,11 @@ func asItIs(it chinese.Item) string {
 	return strings.Join(s, " + ")
 }
 
+// loosestFrom is from how many items a plan has a loosest expression. A
+// shorter text often fills the page at a closer level, and the loosest
+// would be asked for nothing. It is a variable for the tests.
+var loosestFrom = 4
+
 func chinesePlan(d *chinese.Dict, text string) plan {
 	its := items(d, text)
 	if len(its) == 0 {
@@ -94,7 +99,15 @@ func chinesePlan(d *chinese.Dict, text string) plan {
 		typed := quote(text[its[0].Start:its[len(its)-1].End], false)
 		p.levels = []level{{expr: strings.Join(append([]string{typed}, words...), " AND "), match: Phrase, within: typed}, {expr: typed, match: Phrase}}
 	}
-	p.levels = append(p.levels, level{expr: p.all, match: All}, level{expr: strings.Join(eachAsItIs, " AND "), match: Characters})
+	characters := strings.Join(eachAsItIs, " AND ")
+	p.levels = append(p.levels, level{expr: p.all, match: All}, level{expr: characters, match: Characters})
+	if len(its) >= loosestFrom {
+		// A row with the text as it was typed, or with all its words, has
+		// the characters of each side by side. Of 1,705 questions asked
+		// of 500,000 passages, 98 in 100 had no such row, and the text as
+		// it was typed costs as much to ask for as the characters.
+		p.loosest = characters
+	}
 	if len(some) > 1 {
 		p.some = some
 	}

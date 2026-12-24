@@ -11,7 +11,7 @@ read_when:
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: 6db444a2e024
+translatedFrom: a8d0e6e73dc3
 
 ---
 
@@ -177,7 +177,9 @@ func openChinese(ctx context.Context, path string) (db *sql.DB, tokenize string,
 
 `chinese.Words` 用这批词的指纹给它们起名，比如 `app_8c1f2a3b9d0e`，`chinese.Rebuild` 用 `tokenize='chinese1 app_8c1f2a3b9d0e'` 建表。表就是靠这个名字记住自己用的是哪批词。词改了，名字就变，下次启动时 `Rebuild` 会把表重新索引一遍，这期间一直占着写锁。把 `multilingual1` 的表换成 `chinese1` 也用 `Rebuild`：没有自己的词时，词集那个参数传 `""`。
 
-一个词至少两个汉字，而且只能有汉字。想加「问界M9」就加「问界」：M9 本来就是一个词，每一串连着的字母和数字都是。
+词表照原样给就行，产品名也一样。每一项只算其中的汉字，连着两个字以上的才是词：「问界M9」加进去的是「问界」，M9 本来就是一个词，每一串连着的字母和数字都是。「T恤」和「iPhone」不加任何词，搜的时候照写法就能找到。
+
+如果还要用 [`sqlite` 命令](shell.zh-CN.md)打开这个库，就把词放在一个文件里，一行一个：`sqlite -words app=words.txt app.db` 让命令行拿到同一批词。程序读同一个文件，用 `//go:embed words.txt` 加 `strings.Split`。
 
 ### 搜索会找到什么 {#what-a-search-finds}
 
@@ -269,7 +271,7 @@ func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error)
 | 中文短词 | 498,438 | 1 毫秒 | 40 毫秒 |
 | 中文问句 | 498,438 | 23 毫秒 | 87 毫秒 |
 | 中文短词，用 `chinese1` | 498,438 | 3 毫秒 | 72 毫秒 |
-| 中文问句，用 `chinese1` | 498,438 | 41 毫秒 | 150 毫秒 |
+| 中文问句，用 `chinese1` | 498,438 | 34 毫秒 | 141 毫秒 |
 | 英文问句 | 208,217 | 72 毫秒 | 152 毫秒 |
 | 日文问句 | 207,431 | 80 毫秒 | 253 毫秒 |
 | 韩文问句 | 202,528 | 29 毫秒 | 282 毫秒 |
@@ -281,9 +283,9 @@ func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error)
 ## 限制 {#limits}
 
 - **`multilingual1` 把中文、日文和韩文每两个字切一次，不用词典。** Elasticsearch 自带的 `cjk` 也是这种切法。只要这几个字在正文里连着出现就算找到，跨了词的边界也算：搜「京都」会找到「東京都」，搜「布什」会找到「宣布什么」。中文可以用 `chinese1`，它按词找。
-- **`chinese1` 只有中文词典，而且是旧的。** 词典是 2014 年的，之后出现的词和你自己的词要[自己加](#add-your-own-words)。日文里的汉字它也拿中文词典去切，所以以日文或韩文为主的表请继续用 `multilingual1`。词典让程序大 2.9 MB。自己加的词里不能有字母和数字。
+- **`chinese1` 只有中文词典，而且是旧的。** 词典是 2014 年的，之后出现的词和你自己的词要[自己加](#add-your-own-words)。日文里的汉字它也拿中文词典去切，所以以日文或韩文为主的表请继续用 `multilingual1`。词典让程序大 2.9 MB。自己加的词只能是汉字：「问界M9」里的词是「问界」。
 - **在 `chinese1` 的表上，FTS5 自带的 `highlight()` 和 `snippet()` 只标出第一个字**，如果这个词是按词找到的。`search.Snippet` 会把整个词标出来。
-- **用了自己的词的表，只有给出同一批词的程序能用。** 别的程序搜它、写它都会失败，错误里会写明缺的是哪个词集。本驱动的 [`sqlite` 命令](shell.zh-CN.md)也是这样，它带着词典，但没有你的词。恢复副本时会检查这张表，也是这样：先用同一批词调一次 `chinese.Words`。
+- **用了自己的词的表，只有给出同一批词的程序能用。** 别的程序搜它、写它都会失败，错误里会写明缺的是哪个词集。本驱动的 [`sqlite` 命令](shell.zh-CN.md)带着词典，但没有你的词：用 `-words app=words.txt` 给它。恢复副本时会检查这张表：先用同一批词调一次 `chinese.Words`。
 - **这张表只有本驱动能用。** 用别的驱动或者 `sqlite3` 命令行，搜索会报 `no such tokenizer: multilingual1`（或者 `chinese1`），写这张表也会报，所以经过触发器写 `posts` 也会失败。对整个库跑 `PRAGMA integrity_check` 在那里也会报错。读 `posts` 和 `VACUUM` 没问题。命令行请用本驱动的 [`sqlite` 命令](shell.zh-CN.md)。
 - **开了复制的数据库**，恢复和检查时搜索表都正常，因为复制就是驱动的一部分。
 - **`detail=column` 和 `detail=none`** 不能用：那样 FTS5 就没有短语了，而这两个分词器都离不开短语。

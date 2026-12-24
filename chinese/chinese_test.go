@@ -136,6 +136,9 @@ func TestWords(t *testing.T) {
 	if other, err := Words("shop", []string{"问界", "微信"}); err != nil || other == set {
 		t.Errorf("other words give %s again, %v", other, err)
 	}
+	if mixed, err := Words("shop", []string{"问界M9", "鸿蒙智行", "微信", "T恤", "iPhone 15"}); err != nil || mixed != set {
+		t.Errorf("the words with letters around them give %s and not %s, %v", mixed, set, err)
+	}
 	if !strings.HasPrefix(set, "shop_") || len(set) != len("shop_")+12 {
 		t.Errorf("the set is named %q", set)
 	}
@@ -143,7 +146,7 @@ func TestWords(t *testing.T) {
 		name  string
 		words []string
 	}{
-		{"Shop", nil}, {"", nil}, {"a b", nil}, {"s", []string{"问界M9"}}, {"s", []string{"界"}}, {"s", []string{""}}, {"s", []string{"wechat"}},
+		{"Shop", nil}, {"", nil}, {"a b", nil}, {"s", []string{strings.Repeat("长", 129)}},
 	} {
 		if set, err := Words(c.name, c.words); err == nil || !strings.HasPrefix(err.Error(), "chinese: ") {
 			t.Errorf("Words(%q, %q) gives %q, %v", c.name, c.words, set, err)

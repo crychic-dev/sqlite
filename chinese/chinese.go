@@ -43,8 +43,10 @@ func init() {
 
 // Words gives the tokenizer words of the program beside those of its
 // dictionary: names of products, of people, words newer than the
-// dictionary. A word has two Chinese characters or more and nothing else:
-// for 问界M9 give 问界, as M9 is a word already.
+// dictionary. Of each entry its Chinese counts, every two characters and
+// more that stand side by side: 问界M9 adds the word 问界, as M9 is a word
+// already, and T恤 or iPhone add nothing and are found as they are. So a
+// list of names can be given as it is.
 //
 // It returns the name of this set of words, name and a fingerprint of the
 // words, such as shop_8c1f2a3b9d0e. A table is made with the set by its
