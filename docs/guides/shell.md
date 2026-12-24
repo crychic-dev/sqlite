@@ -74,7 +74,7 @@ sqlite> SELECT id, email FROM users WHERE id = 7;
 
 Output modes: `qbox` (the default when the output goes to a terminal), `list` (the default otherwise), `box`, `column`, `table`, `markdown`, `csv`, `tabs`, `json`, `line`, `quote`, `insert`, `count`, `off`.
 
-Options: `-readonly`, `-cmd COMMAND`, `-bail`, `-batch`, `-interactive`, `-echo`, `-header`, `-noheader`, `-separator SEP`, `-nullvalue TEXT`, `-box`, `-column`, `-csv`, `-json`, `-line`, `-list`, `-markdown`, `-quote`, `-table`, `-tabs`, `-version`, `-help`.
+Options: `-readonly`, `-cmd COMMAND`, `-bail`, `-batch`, `-interactive`, `-echo`, `-header`, `-noheader`, `-separator SEP`, `-nullvalue TEXT`, `-box`, `-column`, `-csv`, `-json`, `-line`, `-list`, `-markdown`, `-quote`, `-table`, `-tabs`, `-version`, `-help`, and `-words NAME=FILE` (the words of your program for `chinese1`).
 
 `EXPLAIN QUERY PLAN` is shown as a tree and `EXPLAIN` as the program in columns, as `sqlite3` shows them.
 
@@ -86,7 +86,7 @@ The shell is one more process of this driver, so its writes take their turn as t
 - **Keep transactions short.** A `BEGIN` you type runs as `BEGIN IMMEDIATE`, as the driver begins its own transactions: it takes the write lock at once, so a transaction that reads and then writes does not fail with `database is locked` because the server wrote in between. It holds the lock to its `COMMIT`, and every write of the server waits for it. A write that waits past its busy timeout fails with `database is locked`, in the server too. `-readonly` and plain `SELECT`s take no write lock.
 - **The shell says what became of a transaction.** When an error ends the transaction (Ctrl-C during a write in it, a constraint with `ON CONFLICT ROLLBACK`), the shell says it was rolled back. A `COMMIT` that fails, on a deferred foreign key for one, leaves it open, and the shell says so. A session that ends with a transaction open rolls it back and says so.
 - **Replication goes on.** When the server replicates the database (package `replica`), the writes of the shell are staged and uploaded as the server's are, with no full copy of the database. A statement that would get in the way of the replicator is refused with the driver's error, such as `PRAGMA wal_checkpoint`.
-- **The functions are there.** A view or an index that uses `regexp_like`, `uuid`, `unicode_lower` or another function of `ext/` reads and writes as in the program. A function your program registers itself is there only in a shell your program runs (see below). So are the tokenizers of [full-text search](full-text-search.md), `multilingual1` and `chinese1` with its dictionary, but not the words or the tokenizers of your program.
+- **The functions are there.** A view or an index that uses `regexp_like`, `uuid`, `unicode_lower` or another function of `ext/` reads and writes as in the program. A function your program registers itself is there only in a shell your program runs (see below). So are the tokenizers of [full-text search](full-text-search.md), `multilingual1` and `chinese1` with its dictionary, but not the tokenizers of your program. The words your program gives `chinese1` come from a file, one a line: `sqlite -words app=words.txt app.db`, with the name the program gives `chinese.Words`.
 
 ## What differs from sqlite3
 

@@ -39,7 +39,7 @@ import (
 	"strings"
 
 	"github.com/liustack/sqlite"
-	_ "github.com/liustack/sqlite/chinese" // the dictionary of the tokenizer chinese1
+	"github.com/liustack/sqlite/chinese" // the dictionary of the tokenizer chinese1
 	"github.com/liustack/sqlite/ext/csv"
 	"github.com/liustack/sqlite/ext/hash"
 	"github.com/liustack/sqlite/ext/regexp"
@@ -56,6 +56,8 @@ import (
 const usage = `Usage: sqlite [OPTIONS] [FILENAME [SQL...]]
 FILENAME is the name of an SQLite database. A new database is created
 if the file does not previously exist. Defaults to :memory:.
+With -words NAME=FILE the tokenizer chinese1 has the words of FILE, one a
+line, as the set NAME: what a table made with words of a program needs.
 `
 
 func main() {
@@ -103,9 +105,15 @@ func main() {
 // run runs the command with args and gives its exit status. tty says stdin
 // is a terminal.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) int {
-	file, rest, readonly, help := parse(args)
+	file, rest, readonly, help, words := parse(args)
 	if help {
 		io.WriteString(stdout, usage)
+	}
+	for _, spec := range words {
+		if err := addWords(spec); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
 	}
 	showVersion := slices.Contains(rest, "-version") || slices.Contains(rest, "--version")
 	if showVersion {
@@ -181,8 +189,9 @@ var valueOptions = map[string]int{
 // parse finds the file name in args, the first argument that is not an
 // option or the value of one, and gives the other arguments in their order
 // for the shell. It reads -readonly and -help, which the command needs
-// before it opens the file, and leaves them for the shell too.
-func parse(args []string) (file string, rest []string, readonly, help bool) {
+// before it opens the file, and leaves them for the shell too. -words is
+// the command's own: its values are words, and the shell does not get it.
+func parse(args []string) (file string, rest []string, readonly, help bool, words []string) {
 	file = ":memory:"
 	found, options := false, true
 	for i := 0; i < len(args); i++ {
@@ -200,8 +209,18 @@ func parse(args []string) (file string, rest []string, readonly, help bool) {
 			}
 			continue
 		}
-		rest = append(rest, a)
 		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+		if name == "words" {
+			// Without a value it is an empty one, which addWords refuses.
+			spec := ""
+			if i+1 < len(args) {
+				i++
+				spec = args[i]
+			}
+			words = append(words, spec)
+			continue
+		}
+		rest = append(rest, a)
 		for n := valueOptions[name]; n > 0 && i+1 < len(args); n-- {
 			i++
 			rest = append(rest, args[i])
@@ -213,7 +232,26 @@ func parse(args []string) (file string, rest []string, readonly, help bool) {
 			help = true
 		}
 	}
-	return file, rest, readonly, help
+	return file, rest, readonly, help, words
+}
+
+// addWords gives the tokenizer chinese1 the words of a file, one a line, as
+// the set of a name: spec is NAME=FILE. The set is named by its words, as
+// chinese.Words names it in the program, so the file must hold the words
+// the table was made with.
+func addWords(spec string) error {
+	name, file, ok := strings.Cut(spec, "=")
+	if !ok || name == "" || file == "" {
+		return errors.New("-words wants NAME=FILE: the name of a set of words of the tokenizer chinese1 and the file of its words, one a line")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return fmt.Errorf("-words: %v", err)
+	}
+	if _, err := chinese.Words(name, slices.Collect(strings.Lines(string(b)))); err != nil {
+		return fmt.Errorf("-words %s: %v", spec, err)
+	}
+	return nil
 }
 
 // dsn is the name the driver opens file with. A database that holds

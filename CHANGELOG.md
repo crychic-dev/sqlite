@@ -4,6 +4,7 @@ What changed in each release, for the people who use the driver. Upgrade with `g
 
 ## Unreleased
 
+- **Open a table made with your own Chinese words from the command line: `sqlite -words app=words.txt app.db`.** The `sqlite` command has the dictionary of `chinese1` and not the words of your program, so it failed every search of such a table and every write to it. With `-words` it reads them from a file, one a line, under the name the program gives `chinese.Words`.
 - **`chinese.Words` takes a list of names as it is: 问界M9, T恤 and iPhone no longer stop the program.** Of each entry the Chinese counts, every two characters and more that stand side by side, so 问界M9 adds the word 问界. Before, an entry with a letter, a digit or a single character made `Words` return an error. A list of Chinese words gives the same set as before, so no table is built again.
 
 ## v0.15.0 (2026-12-24)

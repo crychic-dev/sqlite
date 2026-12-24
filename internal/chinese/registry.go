@@ -69,7 +69,7 @@ func Lookup(args []string) (*Dict, error) {
 	d := registry.sets[args[0]]
 	registry.RUnlock()
 	if d == nil {
-		return nil, fmt.Errorf("the tokenizer %s does not have the set of words %s: the table was made with other words than the program gives chinese.Words now. Give it the words the table was made with, or make the table again with chinese.Rebuild", Name, args[0])
+		return nil, fmt.Errorf("the tokenizer %s does not have the set of words %s: the table was made with other words than the program gives chinese.Words now. Give it the words the table was made with (the sqlite command reads them from a file, -words NAME=FILE), or make the table again with chinese.Rebuild", Name, args[0])
 	}
 	return d, nil
 }

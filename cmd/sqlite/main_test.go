@@ -90,6 +90,71 @@ SELECT group_concat(rowid) FROM any WHERE any MATCH '布什';
 	}
 }
 
+// -words gives the command the words of a program from a file, so that it
+// reads and writes a table made with them. The words of the file are the
+// set: other words name another set, and the table says which it wants.
+func TestWordsOption(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "test.db")
+	// The set of these words, as TestWords of internal/chinese has it.
+	const set = "shop_08efa7103058"
+	words := filepath.Join(dir, "words.txt")
+	// As an editor on Windows leaves it: a byte order mark, CRLF, an empty
+	// line, and spaces around a word.
+	if err := os.WriteFile(words, []byte("\uFEFF鸿蒙智行\r\n问界M9\r\n\r\n  微信 \r\n臺中"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in := `CREATE VIRTUAL TABLE zh USING fts5(b, tokenize='chinese1 ` + set + `');
+INSERT INTO zh VALUES ('用微信发消息'), ('他稍微信任了一点');
+SELECT rowid FROM zh WHERE zh MATCH '微信';
+`
+	if out, errOut, code := runCmd(t, in, file); code == 0 || out != "" || !strings.Contains(errOut, "does not have the set of words "+set) {
+		t.Fatalf("without the words: exit %d, output %q, stderr %q", code, out, errOut)
+	}
+	// Other words are another set. (Before the right ones: a set stays with
+	// the process, which in a test is one for every run.)
+	other := filepath.Join(dir, "other.txt")
+	if err := os.WriteFile(other, []byte("微信\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, errOut, code := runCmd(t, in, "-words", "shop="+other, file); code == 0 || out != "" || !strings.Contains(errOut, "does not have the set of words "+set) {
+		t.Fatalf("with other words: exit %d, output %q, stderr %q", code, out, errOut)
+	}
+	if out, errOut, code := runCmd(t, in, "-words", "shop="+words, file); code != 0 || errOut != "" || out != "1\n" {
+		t.Fatalf("exit %d, output %q, stderr %q", code, out, errOut)
+	}
+	// The option stands anywhere among the arguments, also after the file.
+	if out, errOut, code := runCmd(t, "", file, "--words", "shop="+words, "SELECT count(*) FROM zh WHERE zh MATCH '信'"); code != 0 || errOut != "" || out != "2\n" {
+		t.Fatalf("exit %d, output %q, stderr %q", code, out, errOut)
+	}
+
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-words", words, file, "SELECT 1"}, "-words wants NAME=FILE"},
+		{[]string{"-words", "=" + words, file, "SELECT 1"}, "-words wants NAME=FILE"},
+		{[]string{"-words", "Shop=" + words, file, "SELECT 1"}, "only lower case letters"},
+		{[]string{"-words", "shop=" + filepath.Join(dir, "none.txt"), file, "SELECT 1"}, "none.txt"},
+		{[]string{file, "SELECT 1", "-words"}, "-words wants NAME=FILE"},
+	} {
+		if out, errOut, code := runCmd(t, "", c.args...); code != 1 || out != "" || !strings.Contains(errOut, c.want) {
+			t.Errorf("%q: exit %d, output %q, stderr %q", c.args, code, out, errOut)
+		}
+	}
+	// The value of the option is not the file name: nothing is made.
+	t.Chdir(t.TempDir())
+	if _, errOut, code := runCmd(t, "", "-words", "shop="+filepath.Join(dir, "none.txt"), "new.db", "SELECT 1"); code != 1 || errOut == "" {
+		t.Errorf("exit %d, stderr %q", code, errOut)
+	}
+	if names, _ := os.ReadDir("."); len(names) > 0 {
+		t.Errorf("made %s", names[0].Name())
+	}
+	if out, _, _ := runCmd(t, "", "-help"); !strings.Contains(out, "-words NAME=FILE") {
+		t.Errorf("-help does not tell of -words:\n%s", out)
+	}
+}
+
 // -readonly opens the file read-only: reads go, writes fail with SQLite's
 // error.
 func TestReadOnly(t *testing.T) {
@@ -118,7 +183,7 @@ func TestParse(t *testing.T) {
 		{[]string{"x.db", "-cmd", "y.db", "-mmap", "1", "SELECT 1"}, "x.db", []string{"-cmd", "y.db", "-mmap", "1", "SELECT 1"}},
 		{[]string{"x.db", "--", "-json"}, "x.db", []string{"--", "-json"}},
 	} {
-		file, rest, _, _ := parse(c.args)
+		file, rest, _, _, _ := parse(c.args)
 		if file != c.file || !slices.Equal(rest, c.rest) {
 			t.Errorf("parse(%q) = %q %q, want %q %q", c.args, file, rest, c.file, c.rest)
 		}
@@ -146,7 +211,7 @@ func TestOptionsCheckedFirst(t *testing.T) {
 			t.Errorf("%q made %s", args, names[0].Name())
 		}
 	}
-	if file, _, _, _ := parse([]string{"-pagecache", "1", "2", "x.db"}); file != "x.db" {
+	if file, _, _, _, _ := parse([]string{"-pagecache", "1", "2", "x.db"}); file != "x.db" {
 		t.Errorf("-pagecache 1 2 x.db: file %q", file)
 	}
 }

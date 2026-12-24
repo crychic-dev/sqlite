@@ -177,6 +177,8 @@ func openChinese(ctx context.Context, path string) (db *sql.DB, tokenize string,
 
 Give the list as it is, product names and all. Of each entry only the Chinese counts, every two characters and more that stand side by side: 问界M9 adds the word 问界, and M9 is a word already, as every run of letters and digits is. T恤 and iPhone add nothing, and a search finds them as they are written.
 
+Keep the words in a file, one a line, when you also open the database with the [`sqlite` command](shell.md): `sqlite -words app=words.txt app.db` gives it the same words. The program reads the same file, with `//go:embed words.txt` and `strings.Split`.
+
 ### What a search finds
 
 `search.Find` cuts what was typed as the rows are cut, and gives the rows in this order:
@@ -281,7 +283,7 @@ The index of a Chinese text is about as large as the text, half of what `trigram
 - **`multilingual1` cuts Chinese, Japanese and Korean every two characters, with no dictionary.** The `cjk` analyzer of Elasticsearch cuts the same way. A search finds every row that holds its characters side by side, also across the end of a word: 京都 finds 東京都, and 布什 finds 宣布什么. For Chinese, `chinese1` finds by word.
 - **`chinese1` has a dictionary of Chinese only, and an old one.** It is from 2014, so [add the words](#add-your-own-words) made since and your own. It cuts the kanji of Japanese by the Chinese dictionary too, so keep a table that is mostly Japanese or Korean on `multilingual1`. The dictionary adds 2.9 MB to the program. A word of your own is Chinese only: of 问界M9 the word is 问界.
 - **On a table of `chinese1`, `highlight()` and `snippet()` of FTS5 mark only the first character** of a word that was found as a word. `search.Snippet` marks all of it.
-- **A table made with words of your own can be used only by a program that gives the same words.** Any other fails a search of it and a write to it, and says which set of words is missing. That goes for the [`sqlite` command](shell.md), which has the dictionary and not your words, and for restoring a replica, which checks the table: call `chinese.Words` with the same words first.
+- **A table made with words of your own can be used only by a program that gives the same words.** Any other fails a search of it and a write to it, and says which set of words is missing. The [`sqlite` command](shell.md) has the dictionary and not your words: give it them with `-words app=words.txt`. Restoring a replica checks the table: call `chinese.Words` with the same words first.
 - **Only this driver can use the table.** With another driver or the `sqlite3` shell, a search, a write to the table, and so a write to `posts` through the triggers, fail with `no such tokenizer: multilingual1` (or `chinese1`). `PRAGMA integrity_check` of the whole database fails there too. Reading `posts` and `VACUUM` work. Use the [`sqlite` command](shell.md) of this driver.
 - **A replicated database** is restored and checked with its search tables, as the replicator is part of the driver.
 - **`detail=column` and `detail=none`** do not work: FTS5 then has no phrases, which both tokenizers need.
