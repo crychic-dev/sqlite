@@ -9,6 +9,7 @@ read_when:
   - Asked how to run a Chinese tokenizer such as jieba, simple or IK with SQLite
   - A person's search text gives "fts5 syntax error"
   - Another tool says "no such tokenizer" with the name multilingual1
+  - Searching code, where detector should find NewDetectorConfig (camelCase)
   - Writing a custom FTS5 tokenizer in Go, or moving one from another driver
   - Changing search/, chinese/, internal/multilingual or internal/chinese
 ---
@@ -85,6 +86,7 @@ return results, nil
 ```
 
 - **Order.** First the rows with the text as it was typed (case and accents aside, and in languages with spaces, punctuation too), then those with all of its words, then the best of those with some. `Hit.Match` says which (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out.
+- **Score.** `Hit.Score` says how well a row fits, the more the better: the `bm25()` of FTS5 with your weights. To mix in a signal of your own, such as how new a post is, ask for more rows with `Limit` and sort them again in Go. Compare scores only within one `Match`.
 - **Any text is safe.** Quotes, `*`, `AND`, emoji and an empty box are text, not the query language of FTS5. There is no syntax error to handle.
 - **Pages.** Set `Offset` for the next page. The pages end after at most 100 rows with only some of the words.
 - **A time limit.** A question on a table of millions of rows can take seconds. Give a search anyone can run a `ctx` with a timeout: the search stops when it ends.
@@ -134,6 +136,25 @@ If you write the expression yourself for a table of `multilingual1`, know that a
 - **Written another way:** upper and lower case, accents (`resume` and `résumé`), Traditional and Simplified Chinese (臺灣 and 台湾), full and half width, and the forms of Arabic letters are the same.
 
 It looks for the words, not for what they mean: "when did the war start" finds texts with those words.
+
+## Search code: names in camelCase
+
+In code, `NewDetectorConfig` is one word to every tokenizer, so `detector` does not find it. Add the argument `camelcase` to the tokenizer, and a name in camelCase is also cut into its parts:
+
+```sql
+CREATE VIRTUAL TABLE snippets_fts USING fts5(title, code,
+	content='snippets', content_rowid='id', tokenize='multilingual1 camelcase');
+```
+
+`detector`, `config`, `DetectorConfig`, `NewDetectorConfig` and `newdetectorconfig` then find `NewDetectorConfig`, and `search.Snippet` marks `New[Detector]Config`. Give `search.Find` the table as before, and `search.Snippet` and `search.Expr` the tokenizer as the table names it, `"multilingual1 camelcase"`. For `chinese1`, write `tokenize='chinese1 camelcase'`, or `'chinese1 app_8c1f2a3b9d0e camelcase'` with words of your own.
+
+- **Where a name is cut:** before a capital that follows a small letter or a digit, and before the last of several capitals when a small letter follows. `parseHTTPRequest` gives parse, http and request. A single `s` stays with the capitals before it: `getIDsByName` gives get, ids, by and name.
+- **Digits stay with the letters before them:** `utf8Decode` gives utf8 and decode, and `sqlite3` stays whole.
+- **Only names of the letters a to z and digits are cut.** `snake_case` and `kebab-case` are cut at `_` and `-` by every table, with or without the argument.
+- **A name is cut by its capitals, not by its words.** `utf` does not find `utf8Decode`. `useOAuthToken` is use, o, auth and token, so `oauth` does not find it and `OAuth` does. A part of a name typed in small letters as one word, such as `detectorconfig`, finds nothing: type `DetectorConfig` or `detector config`.
+- **In SQL of your own, use `search.Expr`.** It asks for the parts or the whole name, so `IPv4` also finds a row that writes `IPV4`. A plain `MATCH '"IPv4"'` asks for the parts only.
+- **`highlight()` and `snippet()` of FTS5 mark only the first part** of a name found by the whole of it, `[New]DetectorConfig`. `search.Snippet` marks all of it.
+- **A table that exists is made again to add it.** For `chinese1`, `chinese.Rebuild(ctx, db, "posts_fts", set+" camelcase")` does it. For `multilingual1`, in one transaction, drop the table, create it with the argument, and run its `rebuild`. A table without the argument cuts as it always did.
 
 ## Chinese word segmentation with a dictionary
 
@@ -198,57 +219,66 @@ Keep the words in a file, one a line, when you also open the database with the [
 
 ## Write your own FTS5 tokenizer in Go
 
-When a text needs rules of its own, write the tokenizer in Go and give it to the driver with `sqlite.WithTokenizer`. This one cuts identifiers at their capital letters, so that `detector` finds `NewDetectorConfig`:
+When a text needs rules of its own, write the tokenizer in Go and give it to the driver with `sqlite.WithTokenizer`. This one keeps `#go` and `@ann` as words of their own, so that `#go` finds the posts tagged go and not every post with the word:
 
 ```go
-type camelCase struct{}
+type hashtags struct{}
 
-func (camelCase) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) error {
-	start, last := -1, ' ' // where the word being read begins, and the character before
-	for i, r := range text {
+func (hashtags) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) (err error) {
+	start, tag := -1, false // where the word being read begins, and whether # or @ is before it
+	for i, r := range text + " " {
 		in := unicode.IsLetter(r) || unicode.IsDigit(r)
-		// A word ends where the letters end, and before a capital that follows a small letter.
-		if start >= 0 && (!in || unicode.IsUpper(r) && !unicode.IsUpper(last)) {
-			if err := add(strings.ToLower(text[start:i]), start, i, false); err != nil {
-				return err
-			}
-			start = -1
-		}
 		if in && start < 0 {
-			start = i
+			start, tag = i, i > 0 && (text[i-1] == '#' || text[i-1] == '@')
 		}
-		last = r
-	}
-	if start >= 0 {
-		return add(strings.ToLower(text[start:]), start, len(text), false)
+		if in || start < 0 {
+			continue
+		}
+		word := strings.ToLower(text[start:i])
+		switch {
+		case !tag:
+			err = add(word, start, i, false)
+		case why&sqlite.TokenizeQuery != 0:
+			// #go typed finds only the tag.
+			err = add(text[start-1:start]+word, start-1, i, false)
+		default:
+			// In a row, #go and then go at the same place.
+			if err = add(text[start-1:start]+word, start-1, i, false); err == nil {
+				err = add(word, start, i, true)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		start = -1
 	}
 	return nil
 }
 
 func init() {
-	sqlite.Register(sqlite.WithTokenizer("camelcase",
-		func(args []string) (sqlite.Tokenizer, error) { return camelCase{}, nil }))
+	sqlite.Register(sqlite.WithTokenizer("hashtags",
+		func(args []string) (sqlite.Tokenizer, error) { return hashtags{}, nil }))
 }
 ```
 
 A table names it as it names any tokenizer, and `snippet()` and `highlight()` mark the text as it was written:
 
 ```go
-func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
+func searchNotes(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
 	if _, err := db.ExecContext(ctx,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS code USING fts5(body, tokenize='camelcase')`); err != nil {
+		`CREATE VIRTUAL TABLE IF NOT EXISTS notes USING fts5(body, tokenize='hashtags')`); err != nil {
 		return nil, err
 	}
 	// In double quotes the word is text, whatever it holds.
 	return db.QueryContext(ctx,
-		`SELECT highlight(code, 0, '[', ']') FROM code WHERE code MATCH ?`,
+		`SELECT highlight(notes, 0, '[', ']') FROM notes WHERE notes MATCH ? ORDER BY rowid`,
 		`"`+strings.ReplaceAll(word, `"`, `""`)+`"`)
 }
 ```
 
-Searching `detector` gives `New[Detector]Config`. What follows the name in `tokenize='camelcase a b'` comes to the function as `args`. `tokenize='porter camelcase'` stems what the tokenizer gives. `search.Find` and `search.Expr` cut words as `multilingual1` does, so search such a table with SQL of your own.
+Searching `#go` gives `[#Go] is fun`, and `go` finds it too. What follows the name in `tokenize='hashtags a b'` comes to the function as `args`. `tokenize='porter hashtags'` stems what the tokenizer gives. `search.Find` and `search.Expr` cut words as `multilingual1` does, so search such a table with SQL of your own.
 
-A token stands at `text[start:end]`. The driver refuses a token outside the text, one that begins or ends before the token ahead of it, and a first token that is `colocated`. A colocated token shares the place of the one before, which is how to give a word a second form: add `new`, then `newdetectorconfig` colocated with it, and both `new` and `newdetectorconfig` find the row.
+A token stands at `text[start:end]`. The driver refuses a token outside the text, one that begins or ends before the token ahead of it, and a first token that is `colocated`. A colocated token shares the place of the one before, which is how to give a word a second form: in a row the example adds `#go`, then `go` colocated with it, so both find the row. In a query (`TokenizeQuery`) it adds only `#go`, as two tokens at one place there ask for either.
 
 **The tokenizer is your code inside SQLite, and the driver promises nothing about what it does to the index.** When it returns an error or panics, the statement fails and nothing it wrote stays. The rest is yours to keep:
 

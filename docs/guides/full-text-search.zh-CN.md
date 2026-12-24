@@ -9,9 +9,10 @@ read_when:
   - 有人问 SQLite 怎么用 jieba、simple、IK 这类中文分词
   - 用户打的搜索词报 fts5 syntax error
   - 别的工具报 no such tokenizer，名字是 multilingual1
+  - 搜代码，想让 detector 找到 NewDetectorConfig（驼峰命名）
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: e386194cd34a
+translatedFrom: 33cf37c202f2
 
 ---
 
@@ -87,6 +88,7 @@ return results, nil
 ```
 
 - **顺序。** 先是原样含有这段文字的行（大小写和重音不计，用空格的语言标点也不计），再是每个词都有的行，最后是只有一部分词的行里最好的那些。`Hit.Match` 说明是哪一种（`Phrase`、`All`、`Some`），页面可以在它们之间画一条线，也可以不要最后一种。
+- **分数。** `Hit.Score` 说明一行有多贴合，越大越好，是 FTS5 的 `bm25()`，带上你给的权重。想把自己的信号合进来，比如帖子有多新，就用 `Limit` 多要一些行，在 Go 里重新排。分数只在同一种 `Match` 里比。
 - **打什么都不会出错。** 引号、`*`、`AND`、表情、空的搜索框，都当普通文字，不当 FTS5 的查询语法。没有语法错误要处理。
 - **翻页。** 用 `Offset` 取下一页。只有一部分词的行最多给最好的 100 条，之后就没有下一页了。
 - **时限。** 几百万行的表上，一个问句可能要几秒。谁都能用的搜索，请给它一个带超时的 `ctx`，时间一到搜索就停。
@@ -136,6 +138,25 @@ rows, err := db.QueryContext(ctx,
 - **写法不同**：大小写、音标（`resume` 和 `résumé`）、繁体和简体（臺灣和台湾）、全角和半角、阿拉伯字母的几种写法，都算一样。
 
 它找的是词，不懂意思：搜「二战是什么时候开始的」，找到的是有这些字的正文。
+
+## 搜代码：驼峰命名的名字 {#search-code-names-in-camelcase}
+
+代码里的 `NewDetectorConfig` 对哪个分词器都是一个词，所以搜 `detector` 找不到它。给分词器加上参数 `camelcase`，驼峰命名的名字还会被切成几段：
+
+```sql
+CREATE VIRTUAL TABLE snippets_fts USING fts5(title, code,
+	content='snippets', content_rowid='id', tokenize='multilingual1 camelcase');
+```
+
+这样搜 `detector`、`config`、`DetectorConfig`、`NewDetectorConfig`、`newdetectorconfig` 都能找到 `NewDetectorConfig`，`search.Snippet` 标出的是 `New[Detector]Config`。`search.Find` 照旧给表名，`search.Snippet` 和 `search.Expr` 给表里写的分词器，`"multilingual1 camelcase"`。`chinese1` 写成 `tokenize='chinese1 camelcase'`，有自己的词时写 `'chinese1 app_8c1f2a3b9d0e camelcase'`。
+
+- **在哪里切：** 小写字母或数字后面的大写字母前切一刀，几个大写字母连着、后面跟小写字母时，在最后一个大写字母前切一刀。`parseHTTPRequest` 切成 parse、http、request。大写字母后面只跟一个 `s` 时，`s` 留在前一段：`getIDsByName` 切成 get、ids、by、name。
+- **数字跟着前面的字母：** `utf8Decode` 切成 utf8 和 decode，`sqlite3` 不切。
+- **只切由 a 到 z 的字母和数字组成的名字。** `snake_case` 和 `kebab-case` 不管加不加参数，每张表都会在 `_` 和 `-` 处切开。
+- **按大写字母切，不按单词切。** 搜 `utf` 找不到 `utf8Decode`。`useOAuthToken` 切成 use、o、auth、token，所以搜 `oauth` 找不到它，搜 `OAuth` 找得到。把名字里的一段用小写连成一个词来搜，比如 `detectorconfig`，什么也找不到，要打 `DetectorConfig` 或者 `detector config`。
+- **自己写 SQL 时用 `search.Expr`。** 它要的是几段或者整个名字，所以搜 `IPv4` 也能找到写成 `IPV4` 的行。直接写 `MATCH '"IPv4"'` 只要那几段。
+- **FTS5 自己的 `highlight()` 和 `snippet()` 只标第一段**，在按整个名字找到时是 `[New]DetectorConfig`。`search.Snippet` 会标出整个名字。
+- **已有的表要重建才能加上它。** `chinese1` 用 `chinese.Rebuild(ctx, db, "posts_fts", set+" camelcase")`。`multilingual1` 在一个事务里删掉表，带上参数重新建，再跑一次 `rebuild`。不带参数的表还是原来的切法。
 
 ## 中文分词：用词典切词 {#chinese-word-segmentation-with-a-dictionary}
 
@@ -200,57 +221,66 @@ func openChinese(ctx context.Context, path string) (db *sql.DB, tokenize string,
 
 ## 用 Go 写自己的 FTS5 分词器 {#write-your-own-fts5-tokenizer-in-go}
 
-正文需要自己的切法时，用 Go 写一个分词器，用 `sqlite.WithTokenizer` 交给驱动。下面这个在大写字母处把标识符切开，搜 `detector` 就能找到 `NewDetectorConfig`：
+正文需要自己的切法时，用 Go 写一个分词器，用 `sqlite.WithTokenizer` 交给驱动。下面这个把 `#go` 和 `@ann` 当成单独的词，搜 `#go` 只找打了 go 标签的帖子，不会把所有带 go 这个词的帖子都找出来：
 
 ```go
-type camelCase struct{}
+type hashtags struct{}
 
-func (camelCase) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) error {
-	start, last := -1, ' ' // 正在读的词从哪里开始，和前一个字符
-	for i, r := range text {
+func (hashtags) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) (err error) {
+	start, tag := -1, false // 正在读的词从哪里开始，它前面是不是 # 或 @
+	for i, r := range text + " " {
 		in := unicode.IsLetter(r) || unicode.IsDigit(r)
-		// 字母断了，词就结束。小写字母后面来了大写字母，词也结束。
-		if start >= 0 && (!in || unicode.IsUpper(r) && !unicode.IsUpper(last)) {
-			if err := add(strings.ToLower(text[start:i]), start, i, false); err != nil {
-				return err
-			}
-			start = -1
-		}
 		if in && start < 0 {
-			start = i
+			start, tag = i, i > 0 && (text[i-1] == '#' || text[i-1] == '@')
 		}
-		last = r
-	}
-	if start >= 0 {
-		return add(strings.ToLower(text[start:]), start, len(text), false)
+		if in || start < 0 {
+			continue
+		}
+		word := strings.ToLower(text[start:i])
+		switch {
+		case !tag:
+			err = add(word, start, i, false)
+		case why&sqlite.TokenizeQuery != 0:
+			// 搜 #go 只找这个标签。
+			err = add(text[start-1:start]+word, start-1, i, false)
+		default:
+			// 在行里先给 #go，再在同一个位置给 go。
+			if err = add(text[start-1:start]+word, start-1, i, false); err == nil {
+				err = add(word, start, i, true)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		start = -1
 	}
 	return nil
 }
 
 func init() {
-	sqlite.Register(sqlite.WithTokenizer("camelcase",
-		func(args []string) (sqlite.Tokenizer, error) { return camelCase{}, nil }))
+	sqlite.Register(sqlite.WithTokenizer("hashtags",
+		func(args []string) (sqlite.Tokenizer, error) { return hashtags{}, nil }))
 }
 ```
 
 建表时像写别的分词器一样写它的名字，`snippet()` 和 `highlight()` 标的是原来的正文：
 
 ```go
-func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
+func searchNotes(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
 	if _, err := db.ExecContext(ctx,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS code USING fts5(body, tokenize='camelcase')`); err != nil {
+		`CREATE VIRTUAL TABLE IF NOT EXISTS notes USING fts5(body, tokenize='hashtags')`); err != nil {
 		return nil, err
 	}
 	// 放进双引号里，不管词里有什么，都只当文字。
 	return db.QueryContext(ctx,
-		`SELECT highlight(code, 0, '[', ']') FROM code WHERE code MATCH ?`,
+		`SELECT highlight(notes, 0, '[', ']') FROM notes WHERE notes MATCH ? ORDER BY rowid`,
 		`"`+strings.ReplaceAll(word, `"`, `""`)+`"`)
 }
 ```
 
-搜 `detector` 得到 `New[Detector]Config`。`tokenize='camelcase a b'` 里名字后面的部分，会作为 `args` 交给那个函数。`tokenize='porter camelcase'` 会给它切出的词再做词干还原。`search.Find` 和 `search.Expr` 按 `multilingual1` 的规则切词，所以这种表要自己写 SQL 来搜。
+搜 `#go` 得到 `[#Go] is fun`，搜 `go` 也能找到它。`tokenize='hashtags a b'` 里名字后面的部分，会作为 `args` 交给那个函数。`tokenize='porter hashtags'` 会给它切出的词再做词干还原。`search.Find` 和 `search.Expr` 按 `multilingual1` 的规则切词，所以这种表要自己写 SQL 来搜。
 
-一个词在正文里的位置是 `text[start:end]`。有三种词驱动不收：位置超出正文的，开头或结尾比前一个词还靠前的，第一个词就标了 `colocated` 的。标了 `colocated` 的词和前一个词占同一个位置，想让一个词多一种写法就用它：先给 `new`，再给标了 `colocated` 的 `newdetectorconfig`，搜 `new` 和搜 `newdetectorconfig` 都能找到这一行。
+一个词在正文里的位置是 `text[start:end]`。有三种词驱动不收：位置超出正文的，开头或结尾比前一个词还靠前的，第一个词就标了 `colocated` 的。标了 `colocated` 的词和前一个词占同一个位置，想让一个词多一种写法就用它：例子在行里先给 `#go`，再给标了 `colocated` 的 `go`，两个都能找到这一行。在查询里（`TokenizeQuery`）它只给 `#go`，因为查询里同一个位置的两个词是二者有一个就行。
 
 **分词器是你的代码，跑在 SQLite 里面。它把索引弄成什么样，驱动不做任何保证。** 它返回错误或者 panic 时，这条语句失败，语句写的东西一点不留。其余的要你自己守住：
 
