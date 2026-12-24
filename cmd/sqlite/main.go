@@ -37,6 +37,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/liustack/sqlite"
 	"github.com/liustack/sqlite/chinese" // the dictionary of the tokenizer chinese1
@@ -248,8 +249,17 @@ func addWords(spec string) error {
 	if err != nil {
 		return fmt.Errorf("-words: %v", err)
 	}
-	if _, err := chinese.Words(name, slices.Collect(strings.Lines(string(b)))); err != nil {
+	// A file with no word in it is one in another encoding, or the wrong
+	// file: its set would be the empty one, and say nothing.
+	if !utf8.Valid(b) {
+		return fmt.Errorf("-words: %s is not UTF-8: save the file as UTF-8", file)
+	}
+	set, err := chinese.Words(name, slices.Collect(strings.Lines(string(b))))
+	if err != nil {
 		return fmt.Errorf("-words %s: %v", spec, err)
+	}
+	if none, _ := chinese.Words(name, nil); set == none {
+		return fmt.Errorf("-words: %s has no Chinese word of two characters or more", file)
 	}
 	return nil
 }

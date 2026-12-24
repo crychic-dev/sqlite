@@ -128,6 +128,13 @@ SELECT rowid FROM zh WHERE zh MATCH '微信';
 		t.Fatalf("exit %d, output %q, stderr %q", code, out, errOut)
 	}
 
+	utf16File, noWords := filepath.Join(dir, "utf16.txt"), filepath.Join(dir, "none-in-it.txt")
+	if err := os.WriteFile(utf16File, []byte("\xFF\xFE\xAE\x5F\xE1\x4F\x0A\x00"), 0o644); err != nil { // 微信
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noWords, []byte("iPhone\nT恤\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, c := range []struct {
 		args []string
 		want string
@@ -137,6 +144,9 @@ SELECT rowid FROM zh WHERE zh MATCH '微信';
 		{[]string{"-words", "Shop=" + words, file, "SELECT 1"}, "only lower case letters"},
 		{[]string{"-words", "shop=" + filepath.Join(dir, "none.txt"), file, "SELECT 1"}, "none.txt"},
 		{[]string{file, "SELECT 1", "-words"}, "-words wants NAME=FILE"},
+		// A file in UTF-16, as some editors save it, has no word to read.
+		{[]string{"-words", "shop=" + utf16File, file, "SELECT 1"}, "is not UTF-8"},
+		{[]string{"-words", "shop=" + noWords, file, "SELECT 1"}, "has no Chinese word"},
 	} {
 		if out, errOut, code := runCmd(t, "", c.args...); code != 1 || out != "" || !strings.Contains(errOut, c.want) {
 			t.Errorf("%q: exit %d, output %q, stderr %q", c.args, code, out, errOut)
