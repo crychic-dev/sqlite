@@ -20,6 +20,9 @@ type tokenizer struct {
 	// dict is the dictionary and the words of a table of chinese1, and
 	// nil for one of multilingual1.
 	dict *chinese.Dict
+	// camelCase says the table cuts words written in camelCase into their
+	// parts (the argument camelcase).
+	camelCase bool
 }
 
 // tokenizerOf gives the tokenizer of the words of an option tokenize. A
@@ -29,11 +32,15 @@ func tokenizerOf(words []string) (tokenizer, error) {
 		words = words[1:]
 	}
 	switch {
-	case len(words) == 1 && strings.EqualFold(words[0], multilingual.Name):
-		return tokenizer{}, nil
+	case len(words) > 0 && strings.EqualFold(words[0], multilingual.Name):
+		args, camelCase := multilingual.TakeCamelCase(words[1:])
+		if len(args) > 0 {
+			return tokenizer{}, fmt.Errorf("this version of package search does not know the argument %q of the tokenizer %s", args[0], multilingual.Name)
+		}
+		return tokenizer{camelCase: camelCase}, nil
 	case len(words) > 0 && strings.EqualFold(words[0], chinese.Name):
-		d, err := chinese.Lookup(words[1:])
-		return tokenizer{dict: d}, err
+		d, camelCase, err := chinese.Lookup(words[1:])
+		return tokenizer{dict: d, camelCase: camelCase}, err
 	}
 	// Another tokenizer cuts other words, which would not be found: an
 	// empty result would say no row has them.
@@ -42,7 +49,8 @@ func tokenizerOf(words []string) (tokenizer, error) {
 
 // named gives the tokenizer of the value of an option tokenize, as a
 // program writes it for Expr and Snippet: "multilingual1", "chinese1", or
-// "chinese1" with the name of a set of words.
+// "chinese1" with the name of a set of words, each perhaps followed by
+// camelcase.
 func named(tokenize string) (tokenizer, error) {
 	words, err := ftstable.Words(tokenize)
 	if err != nil {
@@ -86,9 +94,9 @@ type level struct {
 
 func (t tokenizer) plan(text string) plan {
 	if t.dict != nil {
-		return chinesePlan(t.dict, text)
+		return chinesePlan(t.dict, text, t.camelCase)
 	}
-	c := cut(text)
+	c := cut(text, t.camelCase)
 	if len(c.terms) == 0 {
 		return plan{}
 	}
@@ -103,7 +111,7 @@ func (t tokenizer) plan(text string) plan {
 		for _, t := range c.terms {
 			// Not what was typed: one character can be several words
 			// (½), and each would be cut into all of them again.
-			p.some = append(p.some, quote(t.token, t.prefix))
+			p.some = append(p.some, t.expr())
 		}
 	}
 	return p
@@ -112,7 +120,7 @@ func (t tokenizer) plan(text string) plan {
 // marks gives the stretches of text that were looked for with query.
 func (t tokenizer) marks(text, query string) []mark {
 	if t.dict != nil {
-		return chineseMarks(t.dict, text, query)
+		return chineseMarks(t.dict, text, query, t.camelCase)
 	}
-	return findMarks(text, cut(query))
+	return findMarks(text, cut(query, t.camelCase), t.camelCase)
 }

@@ -137,7 +137,8 @@ func Find(ctx context.Context, db Querier, q Query) ([]Hit, error) {
 // Expr gives a MATCH expression of FTS5 for what a person typed, for a
 // program that writes its own SQL. tokenize is the tokenizer of the table,
 // as its option tokenize names it: "multilingual1", "chinese1", or
-// "chinese1" and the name of a set of words. The expression finds the rows
+// "chinese1" and the name of a set of words, each perhaps followed by
+// camelcase. The expression finds the rows
 // with every word of the text, is never a syntax error, and finds nothing
 // for a text without a letter or a digit.
 func Expr(tokenize, text string) (string, error) {

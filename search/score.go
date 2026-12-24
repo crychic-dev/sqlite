@@ -108,6 +108,11 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 	}
 	count := make([]float64, len(ones))
 	var t multilingual.Tokenizer
+	if f.tokenizer.camelCase {
+		// The size is in places, as FTS5 counts it: a whole word is at
+		// the place of its first part.
+		t.Split = multilingual.SplitIndex
+	}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
@@ -116,6 +121,9 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 		size := 0
 		for i, text := range texts {
 			for t.Reset(text, false); t.Next(); {
+				if t.Colocated() {
+					continue
+				}
 				size++
 				// Each character starts one word of the index: a pair, or
 				// itself at the end of a run.

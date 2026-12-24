@@ -27,12 +27,27 @@ type term struct {
 	// alone. The index has one alone only at the end of a run, and in a
 	// pair anywhere else.
 	prefix bool
+	// parts are those of a word written in camelCase, for a table that cuts
+	// them: token is then the whole word in lower case, and a row has the
+	// word when it has the parts side by side or the whole word.
+	parts []string
+}
+
+// expr asks for the term.
+func (t term) expr() string {
+	if len(t.parts) == 0 {
+		return quote(t.token, t.prefix)
+	}
+	return "(" + quote(strings.Join(t.parts, " "), false) + " OR " + quote(t.token, false) + ")"
 }
 
 // A piece is what stands between spaces and punctuation in what was typed.
 type piece struct {
 	text   string
 	prefix bool // of its last word
+	// word is set when the piece is one word in camelCase: as typed, its
+	// parts side by side or the whole word.
+	word *term
 }
 
 // cutText is what was typed, whole and cut into pieces and words. No word is
@@ -41,10 +56,12 @@ type cutText struct {
 	whole  piece
 	pieces []piece
 	terms  []term
+	// camelCase says words written in camelCase are cut into their parts.
+	camelCase bool
 }
 
-func cut(text string) cutText {
-	var c cutText
+func cut(text string, camelCase bool) cutText {
+	c := cutText{camelCase: camelCase}
 	left := maxTerms
 	b := []byte(text)
 	from, to := -1, 0 // the piece so far
@@ -56,7 +73,7 @@ func cut(text string) cutText {
 				first = from
 			}
 			last = from + used
-			c.whole = piece{text[first:last], c.pieces[len(c.pieces)-1].prefix}
+			c.whole = piece{text: text[first:last], prefix: c.pieces[len(c.pieces)-1].prefix}
 		}
 		from = -1
 	}
@@ -83,9 +100,36 @@ func (c *cutText) piece(b []byte, left int) (more, used int) {
 	var p piece
 	pair := false // the word before is a pair of the same run
 	var t multilingual.Tokenizer
+	if c.camelCase {
+		t.Split = multilingual.SplitQuery
+	}
+	var group *term // the word in camelCase whose parts are read
+	words := 0      // how many words and words in camelCase the piece has
 	for t.Reset(b, true); left > 0 && t.Next(); {
 		token, _, end := t.Token()
 		n, first := t.Chars()
+		if i, of := t.Part(); of > 0 {
+			// The parts of a word count as the words they are in the
+			// index, and the word is one term.
+			if i == 1 {
+				if left < of {
+					break
+				}
+				whole, _, _ := t.Whole()
+				group = &term{token: string(whole)}
+			}
+			group.parts = append(group.parts, string(token))
+			left--
+			used = max(used, end)
+			pair = false
+			if i == of {
+				words++
+				if p.prefix = false; !c.has(*group) {
+					c.terms = append(c.terms, *group)
+				}
+			}
+			continue
+		}
 		used = max(used, end)
 		if n == 1 && pair {
 			// The end of a run that goes on with a word, 北 of 台北101:
@@ -95,6 +139,7 @@ func (c *cutText) piece(b []byte, left int) (more, used int) {
 		}
 		pair = n == 2
 		left--
+		words++
 		tm := term{token: string(token), chars: n > 0, first: string(first), prefix: n == 1}
 		p.prefix = tm.prefix
 		if !c.has(tm) {
@@ -102,6 +147,9 @@ func (c *cutText) piece(b []byte, left int) (more, used int) {
 		}
 	}
 	if used > 0 {
+		if words == 1 && group != nil && len(group.parts) > 0 {
+			p.word = group
+		}
 		p.text = string(b[:used])
 		c.pieces = append(c.pieces, p)
 	}
@@ -119,13 +167,26 @@ func (c *cutText) has(t term) bool {
 
 // phrase asks for the whole text as it was typed: the same words in the same
 // order, with nothing but spaces and punctuation between.
-func (c *cutText) phrase() string { return quote(c.whole.text, c.whole.prefix) }
+func (c *cutText) phrase() string {
+	if len(c.pieces) == 1 {
+		return c.pieces[0].expr()
+	}
+	return quote(c.whole.text, c.whole.prefix)
+}
+
+// expr asks for the piece as it was typed.
+func (p piece) expr() string {
+	if p.word != nil {
+		return p.word.expr()
+	}
+	return quote(p.text, p.prefix)
+}
 
 // each asks for each piece as it was typed.
 func (c *cutText) each() string {
 	s := make([]string, len(c.pieces))
 	for i, p := range c.pieces {
-		s[i] = quote(p.text, p.prefix)
+		s[i] = p.expr()
 	}
 	return strings.Join(s, " AND ")
 }
@@ -136,7 +197,7 @@ func (c *cutText) all() string {
 	for i, t := range c.terms {
 		// Not what was typed: one character can be several words (½), and
 		// each would be cut into all of them again.
-		s[i] = quote(t.token, t.prefix)
+		s[i] = t.expr()
 	}
 	return strings.Join(s, " AND ")
 }

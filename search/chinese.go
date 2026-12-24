@@ -30,7 +30,7 @@ const maxTyped = 8192
 
 // items cuts what was typed. Its first maxTerms characters and words count,
 // a character being what the table has as one.
-func items(d *chinese.Dict, text string) []chinese.Item {
+func items(d *chinese.Dict, text string, camelCase bool) []chinese.Item {
 	if len(text) > maxTyped {
 		end := maxTyped
 		for end > 0 && !utf8.RuneStart(text[end]) {
@@ -38,17 +38,26 @@ func items(d *chinese.Dict, text string) []chinese.Item {
 		}
 		text = text[:end]
 	}
+	if camelCase {
+		return d.ItemsCamelCase(text, maxTerms)
+	}
 	return d.Items(text, maxTerms)
 }
 
 // asWord asks for an item as the index has it: a word as a word.
-func asWord(it chinese.Item) string { return quote(it.Text, false) }
+func asWord(it chinese.Item) string {
+	if len(it.Parts) > 0 {
+		// A word in camelCase: its parts side by side, or the whole word.
+		return "(" + quote(strings.Join(it.Parts, " "), false) + " OR " + quote(it.Text, false) + ")"
+	}
+	return quote(it.Text, false)
+}
 
 // asItIs asks for the characters of an item side by side. Those of a word
 // are strings of their own: in one string they would be the word again.
 func asItIs(it chinese.Item) string {
 	if it.Kind != chinese.Word {
-		return quote(it.Text, false)
+		return asWord(it)
 	}
 	var s []string
 	for _, r := range it.Text {
@@ -62,8 +71,8 @@ func asItIs(it chinese.Item) string {
 // would be asked for nothing. It is a variable for the tests.
 var loosestFrom = 4
 
-func chinesePlan(d *chinese.Dict, text string) plan {
-	its := items(d, text)
+func chinesePlan(d *chinese.Dict, text string, camelCase bool) plan {
+	its := items(d, text, camelCase)
 	if len(its) == 0 {
 		return plan{}
 	}
@@ -117,12 +126,13 @@ func chinesePlan(d *chinese.Dict, text string) plan {
 // chineseMarks gives the stretches of text with the characters of an item of
 // query side by side, or those of a word inside one, in order. Those that
 // touch are one.
-func chineseMarks(d *chinese.Dict, text, query string) []mark {
+func chineseMarks(d *chinese.Dict, text, query string, camelCase bool) []mark {
 	// What is looked for, each as the tokens a row has at its places.
 	ids := map[string]int32{}
 	var needles [][]int32
 	starts := map[int32][]int{} // the needles by their first token
 	t := d.Tokenizer()
+	t.CamelCase = camelCase
 	needle := func(s string) {
 		var n []int32
 		for t.Reset([]byte(s), false); t.Next(); {
@@ -143,8 +153,11 @@ func chineseMarks(d *chinese.Dict, text, query string) []mark {
 		starts[n[0]] = append(starts[n[0]], len(needles))
 		needles = append(needles, n)
 	}
-	for _, it := range items(d, query) {
+	for _, it := range items(d, query, camelCase) {
 		needle(it.Text)
+		if len(it.Parts) > 0 {
+			needle(strings.Join(it.Parts, " "))
+		}
 		for _, w := range it.Inside {
 			needle(w)
 		}
@@ -157,19 +170,43 @@ func chineseMarks(d *chinese.Dict, text, query string) []mark {
 		start, end int
 	}
 	var tokens []token
+	wholes := map[int]token{} // a word in camelCase, at the place of its first part
+	first := false            // whether the token before is the first part of a word
 	for t.Reset([]byte(text), false); t.Next(); {
-		if t.Colocated() {
-			continue
-		}
 		b, start, end := t.Token()
 		id, ok := ids[string(b)]
 		if !ok {
 			id = -1
 		}
+		if t.Colocated() {
+			if first {
+				wholes[len(tokens)-1] = token{id, start, end}
+			}
+			first = false
+			continue
+		}
+		i, _ := t.Part()
+		first = i == 1
 		tokens = append(tokens, token{id, start, end})
 	}
 	var marks []mark
+	add := func(start, end, n int) {
+		term := uint64(1) << min(n, maxTerms-1)
+		if k := len(marks); k > 0 && start <= marks[k-1].end {
+			marks[k-1].end = max(marks[k-1].end, end)
+			marks[k-1].terms |= term
+		} else {
+			marks = append(marks, mark{start, end, term})
+		}
+	}
 	for i, tok := range tokens {
+		if w, ok := wholes[i]; ok {
+			for _, n := range starts[w.id] {
+				if len(needles[n]) == 1 {
+					add(w.start, w.end, n)
+				}
+			}
+		}
 		for _, n := range starts[tok.id] {
 			need := needles[n]
 			if i+len(need) > len(tokens) {
@@ -185,13 +222,7 @@ func chineseMarks(d *chinese.Dict, text, query string) []mark {
 			if !found {
 				continue
 			}
-			start, end, term := tok.start, tokens[i+len(need)-1].end, uint64(1)<<min(n, maxTerms-1)
-			if k := len(marks); k > 0 && start <= marks[k-1].end {
-				marks[k-1].end = max(marks[k-1].end, end)
-				marks[k-1].terms |= term
-			} else {
-				marks = append(marks, mark{start, end, term})
-			}
+			add(tok.start, tokens[i+len(need)-1].end, n)
 		}
 	}
 	return marks
