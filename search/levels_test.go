@@ -52,19 +52,46 @@ func TestLoosestLevelSameRows(t *testing.T) {
 	zh := zhTexts(t,
 		"美国总统布什访问北京", "他宣布什么时候出发", "奥地利经济学派的著作", "奥地利的经济，和学派无关", "文化上的交流",
 		"两国的文化交流很多", "北京大学的图书馆", "北京大学图书馆在海淀", "海淀的图书馆和北京的大学", "the iPhone case")
-	defer func(from int) { loosestFrom = from }(loosestFrom)
-	for _, text := range []string{
+	// Rows of characters that are several in the index, with marks, of
+	// other scripts, and with punctuation: each is asked for as it is
+	// written, with spaces for its punctuation, and in part.
+	mixed := []string{
+		"㋀の予定は½だけ、㍿に連絡", "黄海、东海、南海，都在中国", "iPhone 15 Pro 在北京发布，售价 7999 元",
+		"นี่มีน้ำดื่มสะอาดให้ผู้เข้าร่วม", "café 的 résumé 和 ｆｕｌｌｗｉｄｔｈ 文字", "臺灣的鴻蒙智行與問界M9",
+	}
+	texts := []string{
 		"北京大学图书馆在海淀", "北京大学 图书馆 海淀", "海淀 图书馆 大学 北京", "奥地利经济学派的著作", "奥地利 经济 学派 无关", "布什 访问 上海",
 		"美国 总统 布什 访问 北京", "iPhone case 北京", "上海明天的天气怎么样", "布什", "北京大学 图书馆",
-	} {
+	}
+	for _, row := range mixed {
+		exec(t, zh, `INSERT INTO ft VALUES (?)`, row)
+		r := []rune(row)
+		spaced := strings.Map(func(c rune) rune {
+			if strings.ContainsRune("、，", c) {
+				return ' '
+			}
+			return c
+		}, row)
+		texts = append(texts, row, spaced, string(r[:len(r)*2/3]), string(r[len(r)/3:]), spaced+" 上海")
+	}
+	defer func(from int) { loosestFrom = from }(loosestFrom)
+	found := 0
+	for _, text := range texts {
 		loosestFrom = 1 << 30
 		want := find(t, zh, Query{Text: text})
+		if strings.Contains(want, ":phrase") || strings.Contains(want, ":all") {
+			found++
+		}
 		for _, from := range []int{0, 4} {
 			loosestFrom = from
 			if got := find(t, zh, Query{Text: text}); got != want {
 				t.Errorf("%q with the loosest level first from %d items: %q, want %q", text, from, got, want)
 			}
 		}
+	}
+	// The levels that the loosest one stands before find rows for most.
+	if found < len(texts)*2/3 {
+		t.Errorf("%d of %d texts find a row as typed or by all words", found, len(texts))
 	}
 }
 
