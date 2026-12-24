@@ -183,8 +183,11 @@ func (f *finder) telling(ctx context.Context, rowCount uint64) (string, error) {
 		return all, nil
 	}
 	var telling []string
+	// Counting stops one row past the bound: FTS5 reads every row it
+	// counts, and a word in most of the rows is the one that is left out.
+	most := rowCount / f.plan.common
 	for _, s := range f.plan.some {
-		rows, err := f.db.QueryContext(ctx, "SELECT count(*) FROM "+name(f.q.Table)+" WHERE "+name(f.q.Table)+" MATCH ?", s)
+		rows, err := f.db.QueryContext(ctx, "SELECT count(*) FROM (SELECT 1 FROM "+name(f.q.Table)+" WHERE "+name(f.q.Table)+" MATCH ? LIMIT ?)", s, most+1)
 		if err != nil {
 			return "", err
 		}
@@ -201,7 +204,7 @@ func (f *finder) telling(ctx context.Context, rowCount uint64) (string, error) {
 		if err := rows.Err(); err != nil {
 			return "", err
 		}
-		if n <= rowCount/f.plan.common {
+		if n <= most {
 			telling = append(telling, s)
 		}
 	}
