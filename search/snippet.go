@@ -98,12 +98,15 @@ func findMarks(text string, c cutText, camelCase bool) []mark {
 	}
 	var marks []mark
 	add := func(start, end, term int) {
-		if n := len(marks); n > 0 && start <= marks[n-1].end {
-			marks[n-1].end = max(marks[n-1].end, end)
-			marks[n-1].terms |= 1 << term
-			return
+		// A word in camelCase is marked once its last part is read, and
+		// may start before the marks of its parts: it takes them in.
+		m := mark{start, end, 1 << term}
+		for n := len(marks); n > 0 && m.start <= marks[n-1].end; n = len(marks) {
+			last := marks[n-1]
+			m = mark{min(m.start, last.start), max(m.end, last.end), m.terms | last.terms}
+			marks = marks[:n-1]
 		}
-		marks = append(marks, mark{start, end, 1 << term})
+		marks = append(marks, m)
 	}
 	// A character looked for alone is the first of a pair, and ends where
 	// the next word starts: it is marked once that is known.

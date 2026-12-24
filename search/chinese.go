@@ -66,6 +66,25 @@ func asItIs(it chinese.Item) string {
 	return strings.Join(s, " + ")
 }
 
+// wholes gives the text of the items with each word in camelCase as its
+// whole, or "" when there is none.
+func wholes(text string, its []chinese.Item) string {
+	var b strings.Builder
+	at, any := its[0].Start, false
+	for _, it := range its {
+		if len(it.Parts) > 0 {
+			b.WriteString(text[at:it.Start])
+			b.WriteString(it.Text)
+			at, any = it.End, true
+		}
+	}
+	if !any {
+		return ""
+	}
+	b.WriteString(text[at:its[len(its)-1].End])
+	return b.String()
+}
+
 // loosestFrom is from how many items a plan has a loosest expression. A
 // shorter text often fills the page at a closer level, and the loosest
 // would be asked for nothing. It is a variable for the tests.
@@ -106,6 +125,10 @@ func chinesePlan(d *chinese.Dict, text string, camelCase bool) plan {
 		// The text as it was typed, in one string: the punctuation in it
 		// stands between the characters, as it does in a row.
 		typed := quote(text[its[0].Start:its[len(its)-1].End], false)
+		if whole := wholes(text, its); whole != "" {
+			// A row may write iPhone as iphone.
+			typed = "(" + typed + " OR " + quote(whole, false) + ")"
+		}
 		p.levels = []level{{expr: strings.Join(append([]string{typed}, words...), " AND "), match: Phrase, within: typed}, {expr: typed, match: Phrase}}
 	}
 	characters := strings.Join(eachAsItIs, " AND ")

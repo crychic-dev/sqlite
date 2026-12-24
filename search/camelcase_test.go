@@ -84,3 +84,36 @@ func TestUnknownArgument(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// What codex found in the review of camelcase.
+func TestCamelCaseReview(t *testing.T) {
+	for _, tokenize := range []string{"multilingual1 camelcase", "chinese1 camelcase"} {
+		t.Run(tokenize, func(t *testing.T) {
+			db := openDB(t, `CREATE VIRTUAL TABLE ft USING fts5(x, tokenize='`+tokenize+`')`)
+			for _, s := range []string{"iphone case", "case for iPhone", "iPhone case"} {
+				exec(t, db, `INSERT INTO ft VALUES (?)`, s)
+			}
+			// A row that writes the name in small letters has the text as typed.
+			if got := find(t, db, Query{Text: "iPhone case"}); !sameSet(got, "1:phrase 3:phrase 2:all") {
+				t.Errorf("iPhone case: %q", got)
+			}
+			// A name typed with its part, inside a longer name, is marked whole.
+			p, err := Snippet(tokenize, "MyNewDetectorConfig", "NewDetectorConfig detector", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := parts(p); got != "My[NewDetectorConfig]" {
+				t.Errorf("Snippet gives %q", got)
+			}
+		})
+	}
+	// A name that no longer fits ends what is looked for: no word after it
+	// takes its place.
+	expr, err := Expr("multilingual1 camelcase", strings.Repeat("w ", maxTerms-1)+"fooBar tail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(expr, "tail") || strings.Contains(expr, "foo") {
+		t.Errorf("Expr gives %s", expr)
+	}
+}

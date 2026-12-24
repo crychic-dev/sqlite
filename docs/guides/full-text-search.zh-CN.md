@@ -12,7 +12,7 @@ read_when:
   - 搜代码，想让 detector 找到 NewDetectorConfig（驼峰命名）
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: 33cf37c202f2
+translatedFrom: a9b546c1a0d2
 
 ---
 
@@ -153,7 +153,7 @@ CREATE VIRTUAL TABLE snippets_fts USING fts5(title, code,
 - **在哪里切：** 小写字母或数字后面的大写字母前切一刀，几个大写字母连着、后面跟小写字母时，在最后一个大写字母前切一刀。`parseHTTPRequest` 切成 parse、http、request。大写字母后面只跟一个 `s` 时，`s` 留在前一段：`getIDsByName` 切成 get、ids、by、name。
 - **数字跟着前面的字母：** `utf8Decode` 切成 utf8 和 decode，`sqlite3` 不切。
 - **只切由 a 到 z 的字母和数字组成的名字。** `snake_case` 和 `kebab-case` 不管加不加参数，每张表都会在 `_` 和 `-` 处切开。
-- **按大写字母切，不按单词切。** 搜 `utf` 找不到 `utf8Decode`。`useOAuthToken` 切成 use、o、auth、token，所以搜 `oauth` 找不到它，搜 `OAuth` 找得到。把名字里的一段用小写连成一个词来搜，比如 `detectorconfig`，什么也找不到，要打 `DetectorConfig` 或者 `detector config`。
+- **按大写字母切，不按单词切。** 搜 `utf` 找不到 `utf8Decode`。`useOAuthToken` 切成 use、o、auth、token，所以搜 `oauth` 找不到它，搜 `OAuth` 找得到。把名字里的一段用小写连成一个词来搜，比如 `detectorconfig`，什么也找不到，要打 `DetectorConfig` 或者 `detector config`。用小写打一个名字、后面再跟一个词，比如 `iphone case`，找到的 `iPhone case` 算每个词都有的行，不算照原样，所以排在写成 `iphone case` 的行后面。
 - **自己写 SQL 时用 `search.Expr`。** 它要的是几段或者整个名字，所以搜 `IPv4` 也能找到写成 `IPV4` 的行。直接写 `MATCH '"IPv4"'` 只要那几段。
 - **FTS5 自己的 `highlight()` 和 `snippet()` 只标第一段**，在按整个名字找到时是 `[New]DetectorConfig`。`search.Snippet` 会标出整个名字。
 - **已有的表要重建才能加上它。** `chinese1` 用 `chinese.Rebuild(ctx, db, "posts_fts", set+" camelcase")`。`multilingual1` 在一个事务里删掉表，带上参数重新建，再跑一次 `rebuild`。不带参数的表还是原来的切法。

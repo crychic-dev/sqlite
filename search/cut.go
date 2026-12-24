@@ -113,6 +113,8 @@ func (c *cutText) piece(b []byte, left int) (more, used int) {
 			// index, and the word is one term.
 			if i == 1 {
 				if left < of {
+					// No word after it takes its place.
+					left = 0
 					break
 				}
 				whole, _, _ := t.Whole()
@@ -171,7 +173,20 @@ func (c *cutText) phrase() string {
 	if len(c.pieces) == 1 {
 		return c.pieces[0].expr()
 	}
-	return quote(c.whole.text, c.whole.prefix)
+	typed := quote(c.whole.text, c.whole.prefix)
+	// With the words in camelCase whole too: a row may write iPhone as
+	// iphone. A row with one of them each way is not asked for.
+	words, whole := make([]string, len(c.pieces)), false
+	for i, p := range c.pieces {
+		words[i] = p.text
+		if p.word != nil {
+			words[i], whole = p.word.token, true
+		}
+	}
+	if !whole {
+		return typed
+	}
+	return "(" + typed + " OR " + quote(strings.Join(words, " "), c.whole.prefix) + ")"
 }
 
 // expr asks for the piece as it was typed.
