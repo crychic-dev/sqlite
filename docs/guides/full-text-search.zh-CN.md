@@ -11,7 +11,7 @@ read_when:
   - 别的工具报 no such tokenizer，名字是 multilingual1
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: c2a6c0f3c997
+translatedFrom: e386194cd34a
 
 ---
 
@@ -282,7 +282,7 @@ func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error)
 
 ## 限制 {#limits}
 
-- **`multilingual1` 把中文、日文和韩文每两个字切一次，不用词典。** Elasticsearch 自带的 `cjk` 也是这种切法。只要这几个字在正文里连着出现就算找到，跨了词的边界也算：搜「京都」会找到「東京都」，搜「布什」会找到「宣布什么」。中文可以用 `chinese1`，它按词找。
+- **`multilingual1` 把中文、日文和韩文每两个字切一次，不用词典。** Elasticsearch 自带的 `cjk` 也是这种切法。只要这几个字在正文里连着出现就算找到，跨了词的边界也算：搜「京都」会找到「東京都」，搜「布什」会找到「宣布什么」。中文可以用 `chinese1`，它按词找。日文和韩文没有内置词典。要按词找，用 `sqlite.WithTokenizer` 接一个 Go 写的分析器（[自己写分词器](#write-your-own-fts5-tokenizer-in-go)），这样的表用自己写的 SQL 搜。
 - **`chinese1` 只有中文词典，而且是旧的。** 词典是 2014 年的，之后出现的词和你自己的词要[自己加](#add-your-own-words)。日文里的汉字它也拿中文词典去切，所以以日文或韩文为主的表请继续用 `multilingual1`。词典让程序大 2.9 MB。自己加的词只能是汉字：「问界M9」里的词是「问界」。
 - **在 `chinese1` 的表上，FTS5 自带的 `highlight()` 和 `snippet()` 只标出第一个字**，如果这个词是按词找到的。`search.Snippet` 会把整个词标出来。
 - **用了自己的词的表，只有给出同一批词的程序能用。** 别的程序搜它、写它都会失败，错误里会写明缺的是哪个词集。本驱动的 [`sqlite` 命令](shell.zh-CN.md)带着词典，但没有你的词：用 `-words app=words.txt` 给它。恢复副本时会检查这张表：先用同一批词调一次 `chinese.Words`。
