@@ -76,7 +76,7 @@ type mark struct {
 
 // findMarks gives the stretches of text with a word of c, in order. Those that
 // touch are one.
-func findMarks(text string, c cutText, camelCase bool) []mark {
+func findMarks(text string, c cutText, camelCase bool, key func(string) string) []mark {
 	if len(c.terms) == 0 {
 		return nil
 	}
@@ -86,14 +86,14 @@ func findMarks(text string, c cutText, camelCase bool) []mark {
 	parts := map[string][]int{}
 	for i, t := range c.terms {
 		if len(t.parts) > 0 {
-			words[t.token] = i
-			parts[t.parts[0]] = append(parts[t.parts[0]], i)
+			words[key(t.token)] = i
+			parts[key(t.parts[0])] = append(parts[key(t.parts[0])], i)
 			continue
 		}
 		if t.prefix {
-			alone[t.token] = i
+			alone[key(t.token)] = i
 		} else {
-			words[t.token] = i
+			words[key(t.token)] = i
 		}
 	}
 	var marks []mark
@@ -120,11 +120,12 @@ func findMarks(text string, c cutText, camelCase bool) []mark {
 	}
 	for t.Reset([]byte(text), false); t.Next(); {
 		token, start, end := t.Token()
+		tok := key(string(token))
 		if len(parts) > 0 && !t.Colocated() {
 			kept := going[:0]
 			for _, o := range going {
 				switch tm := c.terms[o.term]; {
-				case tm.parts[o.next] != string(token):
+				case key(tm.parts[o.next]) != tok:
 				case o.next+1 == len(tm.parts):
 					add(o.start, end, o.term)
 				default:
@@ -132,7 +133,7 @@ func findMarks(text string, c cutText, camelCase bool) []mark {
 				}
 			}
 			going = kept
-			for _, i := range parts[string(token)] {
+			for _, i := range parts[tok] {
 				going = append(going, open{i, 1, start})
 			}
 		}
@@ -143,11 +144,11 @@ func findMarks(text string, c cutText, camelCase bool) []mark {
 			add(waitStart, waitEnd, wait)
 			wait = -1
 		}
-		if i, ok := words[string(token)]; ok {
+		if i, ok := words[tok]; ok {
 			add(start, end, i)
 		}
 		if n, first := t.Chars(); n > 0 {
-			if i, ok := alone[string(first)]; ok {
+			if i, ok := alone[key(string(first))]; ok {
 				wait, waitStart, waitEnd = i, start, end
 			}
 		}

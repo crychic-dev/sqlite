@@ -134,7 +134,7 @@ If you write the expression yourself for a table of `multilingual1`, know that a
 ## What counts as the same word
 
 - **Scripts without spaces** (Chinese, Japanese, Korean, Thai, Lao, Khmer, Burmese): any run of characters finds the texts that hold it. With `multilingual1`, 京都 also finds 東京都, as no dictionary says where a word ends. With `chinese1`, Chinese is found by word first.
-- **Languages with spaces:** whole words, or their beginning with `*` in SQL of your own. Search for `book` does not find `books`. For English, `tokenize='porter multilingual1'` does that. `search.Snippet` then marks only the words that are the same as typed, not `books` for `book`.
+- **Languages with spaces:** whole words, or their beginning with `*` in SQL of your own. Search for `book` does not find `books`. For English, `tokenize='porter multilingual1'` or `'porter chinese1'` does that: `book` then finds `books`, `decide` finds `decided`, and `search.Snippet` marks them. It also takes `iOS` for `io` and `settings` for `setting`, as stemming does.
 - **Written another way:** upper and lower case, accents (`resume` and `résumé`), Traditional and Simplified Chinese (臺灣 and 台湾), full and half width, and the forms of Arabic letters are the same.
 
 It looks for the words, not for what they mean: "when did the war start" finds texts with those words.

@@ -12,7 +12,7 @@ read_when:
   - 搜代码，想让 detector 找到 NewDetectorConfig（驼峰命名）
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: 8ce7153f1c45
+translatedFrom: 2cee6a573dc3
 
 ---
 
@@ -136,7 +136,7 @@ rows, err := db.QueryContext(ctx,
 ## 哪些算同一个词 {#what-counts-as-the-same-word}
 
 - **没有空格的文字**（中文、日文、韩文、泰文、老挝文、高棉文、缅甸文）：任意一串连着的字，能找到所有含有它的正文。用 `multilingual1` 时，搜「京都」也会找到「東京都」，因为没有词典告诉它词在哪里断开。用 `chinese1` 时，中文先按词找。
-- **用空格的语言**：按整个词找，自己写 SQL 时可以用 `*` 找词的开头。搜 `book` 找不到 `books`。英文可以用 `tokenize='porter multilingual1'` 解决。这时 `search.Snippet` 只标出和输入相同的词，搜 `book` 不会标 `books`。
+- **用空格的语言**：按整个词找，自己写 SQL 时可以用 `*` 找词的开头。搜 `book` 找不到 `books`。英文可以用 `tokenize='porter multilingual1'` 或 `'porter chinese1'` 解决：`book` 能找到 `books`，`decide` 能找到 `decided`，`search.Snippet` 也会把它们标出来。它也会把 `iOS` 当成 `io`、`settings` 当成 `setting`，词干还原都是这样。
 - **写法不同**：大小写、音标（`resume` 和 `résumé`）、繁体和简体（臺灣和台湾）、全角和半角、阿拉伯字母的几种写法，都算一样。
 
 它找的是词，不懂意思：搜「二战是什么时候开始的」，找到的是有这些字的正文。

@@ -24,14 +24,24 @@ type tokenizer struct {
 	// camelCase says the table cuts words written in camelCase into their
 	// parts (the argument camelcase).
 	camelCase bool
+	// porter says the table stems the words with the porter tokenizer of
+	// FTS5 (tokenize='porter ...'), which Snippet does too.
+	porter bool
 }
 
 // tokenizerOf gives the tokenizer of the words of an option tokenize. A
-// porter before it changes nothing here.
+// porter before it stems what the tokenizer gives, as FTS5 does.
 func tokenizerOf(words []string) (tokenizer, error) {
-	if len(words) > 0 && strings.EqualFold(words[0], "porter") {
+	porter := len(words) > 0 && strings.EqualFold(words[0], "porter")
+	if porter {
 		words = words[1:]
 	}
+	t, err := innerOf(words)
+	t.porter = porter
+	return t, err
+}
+
+func innerOf(words []string) (tokenizer, error) {
 	switch {
 	case len(words) > 0 && strings.EqualFold(words[0], multilingual.Name):
 		args, camelCase := multilingual.TakeCamelCase(words[1:])
@@ -129,7 +139,16 @@ func (t tokenizer) plan(text string) plan {
 // marks gives the stretches of text that were looked for with query.
 func (t tokenizer) marks(text, query string) []mark {
 	if t.dict != nil {
-		return chineseMarks(t.dict, text, query, t.camelCase)
+		return chineseMarks(t.dict, text, query, t.camelCase, t.key)
 	}
-	return findMarks(text, cut(query, t.camelCase), t.camelCase)
+	return findMarks(text, cut(query, t.camelCase), t.camelCase, t.key)
+}
+
+// key is what a token of the tokenizer is in the index: its stem, with
+// porter.
+func (t tokenizer) key(token string) string {
+	if t.porter {
+		return stem(token)
+	}
+	return token
 }

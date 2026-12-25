@@ -149,7 +149,7 @@ func chinesePlan(d *chinese.Dict, text string, camelCase bool) plan {
 // chineseMarks gives the stretches of text with the characters of an item of
 // query side by side, or those of a word inside one, in order. Those that
 // touch are one.
-func chineseMarks(d *chinese.Dict, text, query string, camelCase bool) []mark {
+func chineseMarks(d *chinese.Dict, text, query string, camelCase bool, key func(string) string) []mark {
 	// What is looked for, each as the tokens a row has at its places.
 	ids := map[string]int32{}
 	var needles [][]int32
@@ -163,10 +163,11 @@ func chineseMarks(d *chinese.Dict, text, query string, camelCase bool) []mark {
 				continue
 			}
 			token, _, _ := t.Token()
-			id, ok := ids[string(token)]
+			k := key(string(token))
+			id, ok := ids[k]
 			if !ok {
 				id = int32(len(ids))
-				ids[string(token)] = id
+				ids[k] = id
 			}
 			n = append(n, id)
 		}
@@ -197,7 +198,7 @@ func chineseMarks(d *chinese.Dict, text, query string, camelCase bool) []mark {
 	first := false            // whether the token before is the first part of a word
 	for t.Reset([]byte(text), false); t.Next(); {
 		b, start, end := t.Token()
-		id, ok := ids[string(b)]
+		id, ok := ids[key(string(b))]
 		if !ok {
 			id = -1
 		}
