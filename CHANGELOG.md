@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## v0.19.0 (unreleased)
+
+- **Of rows that score the same, the newer comes first.** `search.Find` put the older first. When a person changed their mind, as from 12% off to 15% off, the later row now comes first.
+
 ## v0.18.0 (2026-12-25)
 
 - **Search messages newest first: `Order: search.Newest`.** Within each `Match` the rows with the larger rowid come first, and no row is scored, so a word that every row has no longer takes as long as scoring them all: under a millisecond in 50,000 rows, where it took about 50 ms. `Hit.Score` is then 0.

@@ -215,7 +215,7 @@ func TestIn(t *testing.T) {
 		"values":    {In: `VALUES (1), (4)`},
 		"with null": {In: `SELECT NULL UNION ALL SELECT 1 UNION ALL SELECT 4`},
 	} {
-		for text, want := range map[string]string{"red apple": "1:phrase 4:some", "red 苹果": "1:some 4:some"} {
+		for text, want := range map[string]string{"red apple": "1:phrase 4:some", "red 苹果": "4:some 1:some"} {
 			q.Text = text
 			if got := find(t, db, q); got != want {
 				t.Errorf("%s, %s: %q, want %q", name, text, got, want)
@@ -419,14 +419,14 @@ func TestCommonWord(t *testing.T) {
 	db := openDB(t, table+`; CREATE TABLE posts(id INTEGER PRIMARY KEY, tenant INT)`)
 	exec(t, db, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO posts SELECT i, i % 2 FROM n`)
 	exec(t, db, `INSERT INTO ft(rowid, x) SELECT id, CASE WHEN tenant THEN 'golang 教程' ELSE 'golang 泛型' END FROM posts`)
-	if got := find(t, db, Query{Text: "golang 手机壳", Limit: 2}); got != "1:some 2:some" {
+	if got := find(t, db, Query{Text: "golang 手机壳", Limit: 2}); got != "2000:some 1999:some" {
 		t.Errorf("a word of every row and one of none: %q", got)
 	}
-	if got := find(t, db, Query{Text: "golang rust", Limit: 2}); got != "1:some 2:some" {
+	if got := find(t, db, Query{Text: "golang rust", Limit: 2}); got != "2000:some 1999:some" {
 		t.Errorf("a word of every row and one of none, between spaces: %q", got)
 	}
 	q := Query{Text: "golang 泛型", Limit: 2, In: "SELECT id FROM posts WHERE tenant = ?", Args: []any{1}}
-	if got := find(t, db, q); got != "1:some 3:some" {
+	if got := find(t, db, q); got != "1999:some 1997:some" {
 		t.Errorf("a word that In leaves no row of: %q", got)
 	}
 }

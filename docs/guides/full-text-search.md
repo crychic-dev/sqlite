@@ -85,7 +85,7 @@ for _, h := range hits {
 return results, nil
 ```
 
-- **Order.** First the rows with the text as it was typed (case and accents aside, and in languages with spaces, punctuation too), then those with all of its words, then the best of those with some. `Hit.Match` says which (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out.
+- **Order.** First the rows with the text as it was typed (case and accents aside, and in languages with spaces, punctuation too), then those with all of its words, then the best of those with some. `Hit.Match` says which (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out. Of rows that score the same, the newer comes first.
 - **Score.** `Hit.Score` says how well a row fits, the more the better: the `bm25()` of FTS5 with your weights. To mix in a signal of your own, ask for more rows with `Limit` and sort them again in Go. Compare scores only within one `Match`.
 - **Newest first.** For messages or a chat, set `Order: search.Newest`: within each `Match` the rows with the larger rowid come first, and no row is scored, so a word that every row has is as quick as a rare one (under a millisecond in 50,000 rows, where scoring them takes about 50 ms). `Score` is then 0. It is newest first when the rowids grow with time, as an `INTEGER PRIMARY KEY` does.
 - **Any text is safe.** Quotes, `*`, `AND`, emoji and an empty box are text, not the query language of FTS5. There is no syntax error to handle.

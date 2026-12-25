@@ -69,7 +69,8 @@ type Query struct {
 type Order int
 
 const (
-	// Best: the rows that fit best first, by their Score.
+	// Best: the rows that fit best first, by their Score, and of the same
+	// Score the one with the larger rowid.
 	Best Order = iota
 	// Newest: the rows with the larger rowid first, as in a table of
 	// messages, whose rowids grow with time. FTS5 reads its index in that
@@ -361,7 +362,7 @@ func (f *finder) matching(newest bool) string {
 	if newest {
 		return s + t + ` MATCH ? ORDER BY rowid DESC`
 	}
-	return s + t + ` MATCH ? ORDER BY ` + f.rank() + `, rowid`
+	return s + t + ` MATCH ? ORDER BY ` + f.rank() + `, rowid DESC`
 }
 
 // rank is the score of a row in SQL: the lower, the better.

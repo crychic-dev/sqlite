@@ -144,7 +144,7 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 		return nil, err
 	}
 	slices.SortFunc(found, func(a, b row) int {
-		if a.score > b.score || a.score == b.score && a.id < b.id {
+		if a.score > b.score || a.score == b.score && a.id > b.id {
 			return -1
 		}
 		return 1
