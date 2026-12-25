@@ -7,6 +7,7 @@ package search
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/liustack/sqlite/internal/chinese"
@@ -74,6 +75,9 @@ type plan struct {
 	loosest string
 	// all finds the rows with every part of the text, for Expr.
 	all string
+	// words are the expressions of the words of the text, each once, for
+	// Query.CountWords (words.go).
+	words []string
 	// some are strings of a query: a row with any of them fits in part.
 	some []string
 	// common says which of some are left out when the table is large:
@@ -106,6 +110,11 @@ func (t tokenizer) plan(text string) plan {
 		ones:   c.ones(),
 		// FTS5 gives a word in more than half of the rows no score.
 		common: 2,
+	}
+	for _, t := range c.terms {
+		if e := t.expr(); !slices.Contains(p.words, e) {
+			p.words = append(p.words, e)
+		}
 	}
 	if len(c.terms) > 1 {
 		for _, t := range c.terms {

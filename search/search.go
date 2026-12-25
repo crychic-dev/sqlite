@@ -57,6 +57,10 @@ type Query struct {
 	Weights []float64
 	// Order is the order of the rows of each Match: Best, or Newest.
 	Order Order
+	// CountWords has Find count, for each row it gives, the words of the text
+	// the row has (Hit.Words and Hit.Matched). It asks FTS5 for each word
+	// once more, about as long as a search for that word alone.
+	CountWords bool
 	// Limit is the most rows given, 20 for 0.
 	Limit int
 	// Offset skips the first rows, for the next page. The pages end after
@@ -132,6 +136,14 @@ type Hit struct {
 	// of the text as it was typed.
 	// With Order Newest it is 0.
 	Score float64
+	// Words is how many words of the text were looked for, and Matched how
+	// many of them the row has, as the table cuts them, with
+	// Query.CountWords, else 0. multilingual1 counts each word between
+	// spaces, each two characters side by side of Chinese, Japanese and
+	// Korean, and a name in camelCase as one. chinese1 counts the words
+	// Chinese is cut into, and a row has one when it has it as a word: a
+	// row of Characters may have none. A word typed twice counts once.
+	Words, Matched int
 }
 
 // A row is the rowid of a row found and its Score.
@@ -171,7 +183,13 @@ func Find(ctx context.Context, db Querier, q Query) ([]Hit, error) {
 	if err != nil || q.Offset >= len(hits) {
 		return nil, err
 	}
-	return hits[q.Offset:min(want, len(hits))], nil
+	hits = hits[q.Offset:min(want, len(hits))]
+	if q.CountWords {
+		if err := f.count(ctx, hits); err != nil {
+			return nil, err
+		}
+	}
+	return hits, nil
 }
 
 // Expr gives a MATCH expression of FTS5 for what a person typed, for a
@@ -260,7 +278,7 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 		for _, r := range rows {
 			if !seen[r.id] {
 				seen[r.id] = true
-				hits = append(hits, Hit{r.id, m, r.score})
+				hits = append(hits, Hit{RowID: r.id, Match: m, Score: r.score})
 			}
 		}
 	}

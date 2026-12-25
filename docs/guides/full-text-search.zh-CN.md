@@ -12,7 +12,7 @@ read_when:
   - 搜代码，想让 detector 找到 NewDetectorConfig（驼峰命名）
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: 5a85a6e65e11
+translatedFrom: 8ce7153f1c45
 
 ---
 
@@ -89,6 +89,7 @@ return results, nil
 
 - **顺序。** 先是原样含有这段文字的行（大小写和重音不计，用空格的语言标点也不计），再是每个词都有的行，最后是只有一部分词的行里最好的那些。`Hit.Match` 说明是哪一种（`Phrase`、`All`、`Some`），页面可以在它们之间画一条线，也可以不要最后一种。分数一样的行，新的在前。
 - **分数。** `Hit.Score` 说明一行有多贴合，越大越好，是 FTS5 的 `bm25()`，带上你给的权重。想把自己的信号合进来，就用 `Limit` 多要一些行，在 Go 里重新排。分数只在同一种 `Match` 里比。
+- **一行有几个词。** 设 `CountWords: true`，每条结果会说明这一行有这段文字的几个词（`Hit.Matched`），一共几个（`Hit.Words`），按表的切法算。有了它，页面可以把 `Some` 里只和这段文字共有「的」这类词的行去掉。每个词要多问一次 FTS5。
 - **新的在前。** 消息或聊天记录，设 `Order: search.Newest`：同一种 `Match` 里 rowid 大的在前，而且不给任何一行打分，所以每行都有的词和少见的词一样快（5 万行里不到 1 毫秒，打分要 50 毫秒左右）。这时 `Score` 是 0。rowid 随时间变大时才是新的在前，`INTEGER PRIMARY KEY` 就是这样。
 - **打什么都不会出错。** 引号、`*`、`AND`、表情、空的搜索框，都当普通文字，不当 FTS5 的查询语法。没有语法错误要处理。
 - **翻页。** 用 `Offset` 取下一页。只有一部分词的行最多给最好的 100 条，之后就没有下一页了。

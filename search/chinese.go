@@ -118,7 +118,7 @@ func chinesePlan(d *chinese.Dict, text string, camelCase bool) plan {
 	// to no score, and FTS5 would score every row that has it: with them a
 	// question takes five times as long in 500,000 rows, for 19 of 20 of
 	// the same first rows.
-	p := plan{all: strings.Join(each, " AND "), common: 4}
+	p := plan{all: strings.Join(each, " AND "), words: each, common: 4}
 	if len(its) == 1 {
 		p.levels = []level{{expr: asWord(its[0]), match: Phrase}}
 	} else {
