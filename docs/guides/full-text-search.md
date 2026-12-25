@@ -86,7 +86,8 @@ return results, nil
 ```
 
 - **Order.** First the rows with the text as it was typed (case and accents aside, and in languages with spaces, punctuation too), then those with all of its words, then the best of those with some. `Hit.Match` says which (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out.
-- **Score.** `Hit.Score` says how well a row fits, the more the better: the `bm25()` of FTS5 with your weights. To mix in a signal of your own, such as how new a post is, ask for more rows with `Limit` and sort them again in Go. Compare scores only within one `Match`.
+- **Score.** `Hit.Score` says how well a row fits, the more the better: the `bm25()` of FTS5 with your weights. To mix in a signal of your own, ask for more rows with `Limit` and sort them again in Go. Compare scores only within one `Match`.
+- **Newest first.** For messages or a chat, set `Order: search.Newest`: within each `Match` the rows with the larger rowid come first, and no row is scored, so a word that every row has is as quick as a rare one (under a millisecond in 50,000 rows, where scoring them takes about 50 ms). `Score` is then 0. It is newest first when the rowids grow with time, as an `INTEGER PRIMARY KEY` does.
 - **Any text is safe.** Quotes, `*`, `AND`, emoji and an empty box are text, not the query language of FTS5. There is no syntax error to handle.
 - **Pages.** Set `Offset` for the next page. The pages end after at most 100 rows with only some of the words.
 - **A time limit.** A question on a table of millions of rows can take seconds. Give a search anyone can run a `ctx` with a timeout: the search stops when it ends.
@@ -112,7 +113,7 @@ hits, err := search.Find(ctx, db, search.Query{
 })
 ```
 
-Use it and do not filter the hits afterwards, or a page can come back half empty. In SQL of your own, write `+rowid IN (...)` with the plus sign. Without it FTS5 runs the whole search again for each row the filter allows: with 50,000 rows allowed of 100,000, 17 seconds and not 18 milliseconds.
+Use it and do not filter the hits afterwards, or a page can come back half empty. Find runs it once in each statement it runs, one for each kind of match it looks at, so keep it fast: an index on the columns it filters by. In SQL of your own, write `+rowid IN (...)` with the plus sign. Without it FTS5 runs the whole search again for each row the filter allows: with 50,000 rows allowed of 100,000, 17 seconds and not 18 milliseconds.
 
 ## Write your own SQL
 

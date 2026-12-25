@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## v0.18.0 (unreleased)
+
+- **Search messages newest first: `Order: search.Newest`.** Within each `Match` the rows with the larger rowid come first, and no row is scored, so a word that every row has no longer takes as long as scoring them all: under a millisecond in 50,000 rows, where it took about 50 ms. `Hit.Score` is then 0.
+
 ## v0.17.0 (2026-12-25)
 
 - **Search code by the parts of its names: `detector` finds `NewDetectorConfig`, with `tokenize='multilingual1 camelcase'`.** The argument `camelcase` cuts a name in camelCase into its parts and keeps the whole name too, so the parts, the name and the name in small letters all find it, and `search.Find` and `search.Snippet` cut what was typed the same way. `parseHTTPRequest` gives parse, http and request, and `getIDsByName` gives get, ids, by and name. `chinese1` takes it too, and `chinese.Rebuild` now takes everything that follows `chinese1`, such as `set+" camelcase"`. A table without the argument cuts as before. See [docs/guides/full-text-search.md](docs/guides/full-text-search.md#search-code-names-in-camelcase).
