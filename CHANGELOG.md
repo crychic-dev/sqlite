@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## v0.17.0 (unreleased)
+## v0.17.0 (2026-12-25)
 
 - **Search code by the parts of its names: `detector` finds `NewDetectorConfig`, with `tokenize='multilingual1 camelcase'`.** The argument `camelcase` cuts a name in camelCase into its parts and keeps the whole name too, so the parts, the name and the name in small letters all find it, and `search.Find` and `search.Snippet` cut what was typed the same way. `parseHTTPRequest` gives parse, http and request, and `getIDsByName` gives get, ids, by and name. `chinese1` takes it too, and `chinese.Rebuild` now takes everything that follows `chinese1`, such as `set+" camelcase"`. A table without the argument cuts as before. See [docs/guides/full-text-search.md](docs/guides/full-text-search.md#search-code-names-in-camelcase).
 - **Sort the hits with signals of your own, such as how new a post is: `search.Hit.Score`.** It is the `bm25()` of FTS5 for the row, with the weights of the query, the more the better. Ask for more rows with `Limit` and sort them again in Go. Scores compare only within one `Match`.
