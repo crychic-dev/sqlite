@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## v0.20.0 (unreleased)
+## v0.20.0 (2026-12-26)
 
 - **Tell the rows found by a stem only: `Hit.Stem`.** On a table with `stem`, `iOS` finds `io.Reader` in the same `Match` as `build for iOS`, after it. A program that sorts a `Match` again by `Score` can now keep the words as typed first.
 
