@@ -2,7 +2,7 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
-## v0.19.0 (unreleased)
+## v0.19.0 (2026-12-26)
 
 - **Of rows that score the same, the newer comes first.** `search.Find` put the older first. When a person changed their mind, as from 12% off to 15% off, the later row now comes first.
 - **See how many of the words each hit has: `CountWords: true`, `Hit.Matched` and `Hit.Words`.** A row of `Some` that shares only a word like "the" with the text can now be told from one that has most of them. It asks FTS5 once more for each word.
