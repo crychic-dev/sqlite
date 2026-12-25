@@ -6,6 +6,7 @@
 package search
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/liustack/sqlite/internal/multilingual"
@@ -161,7 +162,7 @@ func (c *cutText) piece(b []byte, left int) (more, used int) {
 
 func (c *cutText) has(t term) bool {
 	for _, h := range c.terms {
-		if h.token == t.token && h.prefix == t.prefix {
+		if h.token == t.token && h.prefix == t.prefix && slices.Equal(h.parts, t.parts) {
 			return true
 		}
 	}

@@ -210,3 +210,22 @@ func TestStemOneCharacterSeveralWords(t *testing.T) {
 		}
 	}
 }
+
+// A name in camelCase and the same letters in small letters are two words:
+// the order they are typed in changes nothing.
+func TestCamelCaseAndSmallLettersAreTwoWords(t *testing.T) {
+	ctx := context.Background()
+	for _, tokenize := range []string{"multilingual1 camelcase", "multilingual1 camelcase stem"} {
+		db := openDB(t, `CREATE VIRTUAL TABLE ft USING fts5(x, tokenize='`+tokenize+`')`)
+		exec(t, db, `INSERT INTO ft VALUES ('book flight')`)
+		for _, text := range []string{"bookFlight bookflight", "bookflight bookFlight"} {
+			hits, err := Find(ctx, db, Query{Table: "ft", Text: text})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(hits) != 1 || hits[0].Match != Some {
+				t.Errorf("%s %q: %v", tokenize, text, hits)
+			}
+		}
+	}
+}
