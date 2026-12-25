@@ -134,8 +134,15 @@ type Hit struct {
 	// another. Within one Match, Find may still put first the rows that
 	// fit closer in a way the score does not count, such as each piece
 	// of the text as it was typed.
-	// With Order Newest it is 0.
+	// With Order Newest it is 0. Sorting a Match again by Score mixes the
+	// rows of Stem with the others: sort within Match and Stem.
 	Score float64
+	// Stem says the row was found at its Match by the stems of the words
+	// and not by the words as typed, on a table with the argument stem:
+	// iOS finds io.Reader so, after build for iOS. It is told for Phrase
+	// and All. Some and Characters ask for the stems only, and there it is
+	// false.
+	Stem bool
 	// Words is how many words of the text were looked for, and Matched how
 	// many of them the row has, as the table cuts them, with
 	// Query.CountWords, else 0. multilingual1 counts each word between
@@ -275,11 +282,11 @@ func (f *finder) table(ctx context.Context) error {
 func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 	var hits []Hit
 	seen := map[int64]bool{}
-	add := func(rows []row, m Match) {
+	add := func(rows []row, m Match, stem bool) {
 		for _, r := range rows {
 			if !seen[r.id] {
 				seen[r.id] = true
-				hits = append(hits, Hit{RowID: r.id, Match: m, Score: r.score})
+				hits = append(hits, Hit{RowID: r.id, Match: m, Score: r.score, Stem: stem})
 			}
 		}
 	}
@@ -323,7 +330,7 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 		if err != nil {
 			return nil, err
 		}
-		add(ids, l.match)
+		add(ids, l.match, l.stem)
 	}
 	if len(hits) < want && len(f.plan.some) > 1 {
 		ids, err := f.some(ctx)
@@ -336,7 +343,7 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 			}
 			slices.SortFunc(ids, func(a, b row) int { return cmp.Compare(b.id, a.id) })
 		}
-		add(ids, Some)
+		add(ids, Some, false)
 	}
 	return hits, nil
 }

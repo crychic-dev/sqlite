@@ -229,3 +229,38 @@ func TestCamelCaseAndSmallLettersAreTwoWords(t *testing.T) {
 		}
 	}
 }
+
+// Hit.Stem tells the rows found by the stems from those with the words as
+// typed, in Phrase and All.
+func TestHitStem(t *testing.T) {
+	ctx := context.Background()
+	for _, tokenize := range []string{"multilingual1 stem", "chinese1 stem", "chinese1 camelcase stem", "multilingual1"} {
+		db := openDB(t, `CREATE VIRTUAL TABLE ft USING fts5(x, tokenize='`+tokenize+`')`)
+		exec(t, db, `INSERT INTO ft VALUES ('build for iOS'), ('io.Reader'), ('setting 声音'), ('settings.json 声音'), ('声音 settings')`)
+		on := strings.Contains(tokenize, "stem")
+		for _, c := range []struct{ text, want string }{
+			{"iOS", "1:phrase 2:phrase+stem"},
+			{"setting 声音", "3:phrase 5:all+stem 4:all+stem"},
+		} {
+			hits, err := Find(ctx, db, Query{Table: "ft", Text: c.text, Limit: 10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, h := range hits {
+				s := fmt.Sprintf("%d:%v", h.RowID, h.Match)
+				if h.Stem {
+					s += "+stem"
+				}
+				got = append(got, s)
+			}
+			want := c.want
+			if !on {
+				want = map[string]string{"iOS": "1:phrase", "setting 声音": "3:phrase"}[c.text]
+			}
+			if g := strings.Join(got, " "); !strings.HasPrefix(g, want) {
+				t.Errorf("%s %q: %s, want %s", tokenize, c.text, g, want)
+			}
+		}
+	}
+}

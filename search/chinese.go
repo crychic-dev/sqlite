@@ -93,7 +93,7 @@ var loosestFrom = 4
 // chinesePlan is the plan of a table of chinese1. s is the quoter of its
 // loosest form of a word: with stem, by the stems of English words, asked
 // after the words as typed in each Match.
-func chinesePlan(d *chinese.Dict, text string, camelCase bool, s quoter) plan {
+func chinesePlan(d *chinese.Dict, text string, camelCase bool, s quoter, stemmed bool) plan {
 	its := items(d, text, camelCase)
 	if len(its) == 0 {
 		return plan{}
@@ -124,22 +124,22 @@ func chinesePlan(d *chinese.Dict, text string, camelCase bool, s quoter) plan {
 	// the same first rows.
 	p := plan{all: strings.Join(eachStems, " AND "), words: eachStems, common: 4}
 	if len(its) == 1 {
-		p.levels = []level{{expr: asWord(its[0], quote), match: Phrase}, {expr: asWord(its[0], s), match: Phrase}}
+		p.levels = []level{{expr: asWord(its[0], quote), match: Phrase}, {expr: asWord(its[0], s), match: Phrase, stem: stemmed}}
 	} else {
 		// The text as it was typed, in one string: the punctuation in it
 		// stands between the characters, as it does in a row.
-		for _, q := range []quoter{quote, s} {
+		for i, q := range []quoter{quote, s} {
 			typed := q(text[its[0].Start:its[len(its)-1].End], false)
 			if whole := wholes(text, its); whole != "" {
 				// A row may write iPhone as iphone.
 				typed = "(" + typed + " OR " + q(whole, false) + ")"
 			}
-			p.levels = append(p.levels, level{expr: strings.Join(append([]string{typed}, words...), " AND "), match: Phrase, within: typed}, level{expr: typed, match: Phrase})
+			p.levels = append(p.levels, level{expr: strings.Join(append([]string{typed}, words...), " AND "), match: Phrase, within: typed, stem: stemmed && i == 1}, level{expr: typed, match: Phrase, stem: stemmed && i == 1})
 		}
 	}
 	// Of the characters, the stems: it is the loosest of the levels.
 	characters := strings.Join(eachAsItIs, " AND ")
-	p.levels = append(p.levels, level{expr: strings.Join(each, " AND "), match: All}, level{expr: p.all, match: All}, level{expr: characters, match: Characters})
+	p.levels = append(p.levels, level{expr: strings.Join(each, " AND "), match: All}, level{expr: p.all, match: All, stem: stemmed}, level{expr: characters, match: Characters})
 	if len(its) >= loosestFrom {
 		// A row with the text as it was typed, or with all its words, has
 		// the characters of each side by side. Of 1,705 questions asked
