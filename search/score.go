@@ -57,7 +57,7 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 	if len(ones) == 0 {
 		// Words between spaces, or a table of chinese1, which has each
 		// character as a word: the score of FTS5 is all there is.
-		return f.ids(ctx, expr, candidates)
+		return f.ids(ctx, expr, candidates, false)
 	}
 	// The columns the index has words of, their weights, and the mean size
 	// of a row in words. A column that is UNINDEXED has none.
@@ -79,10 +79,10 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 	if mean == 0 {
 		// The table is empty, or what is in it was written in this
 		// transaction: FTS5 writes the sizes as it commits.
-		return f.ids(ctx, expr, candidates)
+		return f.ids(ctx, expr, candidates, false)
 	}
 	args := append(slices.Clone(f.q.Args), expr, candidates)
-	rows, err := f.db.QueryContext(ctx, `WITH _liustack_search(id, score) AS MATERIALIZED (SELECT rowid, `+f.rank()+f.matching()+` LIMIT ?)
+	rows, err := f.db.QueryContext(ctx, `WITH _liustack_search(id, score) AS MATERIALIZED (SELECT rowid, `+f.rank()+f.matching(false)+` LIMIT ?)
 		SELECT s.id, s.score`+read+` FROM _liustack_search AS s JOIN `+name(f.q.Table)+` AS d ON d.rowid = s.id`, args...)
 	if err != nil {
 		return nil, err

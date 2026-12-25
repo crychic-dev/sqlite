@@ -19,6 +19,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -54,12 +55,30 @@ type Query struct {
 	// their order, as bm25() of FTS5 takes them. A column with none has
 	// weight 1.
 	Weights []float64
+	// Order is the order of the rows of each Match: Best, or Newest.
+	Order Order
 	// Limit is the most rows given, 20 for 0.
 	Limit int
 	// Offset skips the first rows, for the next page. The pages end after
 	// the rows with all of the words and at most 100 with some.
 	Offset int
 }
+
+// Order is the order of the rows within one Match. The rows of a closer
+// Match always come first.
+type Order int
+
+const (
+	// Best: the rows that fit best first, by their Score.
+	Best Order = iota
+	// Newest: the rows with the larger rowid first, as in a table of
+	// messages, whose rowids grow with time. FTS5 reads its index in that
+	// order and stops at the page, and scores no row: a text that most
+	// rows have takes no longer than a rare one. Score is 0 and Weights
+	// are not used. Of the rows with some of the words, the same best 100
+	// come, newest first.
+	Newest
+)
 
 // Match says how closely a row fits the text. A closer match comes first.
 type Match int
@@ -110,6 +129,7 @@ type Hit struct {
 	// another. Within one Match, Find may still put first the rows that
 	// fit closer in a way the score does not count, such as each piece
 	// of the text as it was typed.
+	// With Order Newest it is 0.
 	Score float64
 }
 
@@ -127,6 +147,9 @@ const defaultLimit = 20
 func Find(ctx context.Context, db Querier, q Query) ([]Hit, error) {
 	if q.Limit < 0 || q.Offset < 0 {
 		return nil, fmt.Errorf("search: Limit %d and Offset %d: want 0 or more", q.Limit, q.Offset)
+	}
+	if q.Order != Best && q.Order != Newest {
+		return nil, fmt.Errorf("search: Order %d: want Best or Newest", q.Order)
 	}
 	limit := q.Limit
 	if limit == 0 {
@@ -250,7 +273,7 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 		if ok {
 			return ids, nil
 		}
-		ids, err := f.ids(ctx, expr, want)
+		ids, err := f.ids(ctx, expr, want, f.q.Order == Newest)
 		asked[expr] = ids
 		return ids, err
 	}
@@ -287,14 +310,25 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 		if err != nil {
 			return nil, err
 		}
+		if f.q.Order == Newest {
+			for i := range ids {
+				ids[i].score = 0
+			}
+			slices.SortFunc(ids, func(a, b row) int { return cmp.Compare(b.id, a.id) })
+		}
 		add(ids, Some)
 	}
 	return hits, nil
 }
 
-// ids gives the best n rows that match expr, best first.
-func (f *finder) ids(ctx context.Context, expr string, n int) ([]row, error) {
-	rows, err := f.db.QueryContext(ctx, `SELECT rowid, `+f.rank()+f.matching()+` LIMIT ?`, append(slices.Clone(f.q.Args), expr, n)...)
+// ids gives the first n rows that match expr: the best first, or the newest
+// first with no score.
+func (f *finder) ids(ctx context.Context, expr string, n int, newest bool) ([]row, error) {
+	score := f.rank()
+	if newest {
+		score = "0"
+	}
+	rows, err := f.db.QueryContext(ctx, `SELECT rowid, `+score+f.matching(newest)+` LIMIT ?`, append(slices.Clone(f.q.Args), expr, n)...)
 	if err != nil {
 		return nil, err
 	}
@@ -312,17 +346,20 @@ func (f *finder) ids(ctx context.Context, expr string, n int) ([]row, error) {
 }
 
 // matching is the FROM, WHERE and ORDER BY of the rows that match, best
-// first. Its arguments are those of In, then the expression.
+// first, or newest first. Its arguments are those of In, then the expression.
 //
 // rowid has a + so that FTS5 does not see the condition: it would take it as
 // rowid = ?, and run the whole search again for each rowid In gives. In
 // comes before MATCH ? so that its parameters have the numbers it gives
 // them, and a new line ends it, and with it a comment at its end.
-func (f *finder) matching() string {
+func (f *finder) matching(newest bool) string {
 	t := name(f.q.Table)
 	s := ` FROM ` + t + ` WHERE `
 	if strings.TrimSpace(f.q.In) != "" {
 		s += `+rowid IN (` + f.q.In + "\n) AND "
+	}
+	if newest {
+		return s + t + ` MATCH ? ORDER BY rowid DESC`
 	}
 	return s + t + ` MATCH ? ORDER BY ` + f.rank() + `, rowid`
 }
