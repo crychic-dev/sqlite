@@ -70,8 +70,10 @@ func Words(name string, words []string) (set string, err error) {
 
 // Rebuild makes the FTS5 table again with the tokenizer chinese1 and args,
 // what comes after chinese1 in tokenize: the set of words Words gave, or
-// nothing for the dictionary alone, and camelcase last to cut words written
-// in camelCase into their parts ("shop_8c1f2a3b9d0e camelcase").
+// nothing for the dictionary alone, then camelcase to cut words written in
+// camelCase into their parts and stem to find English words by their stem,
+// in any order ("shop_8c1f2a3b9d0e camelcase stem"). stem on a table with
+// porter before its tokenizer is an error.
 // A table that is made so already is left as it is, at the cost of one
 // read, so a program calls Rebuild each time it starts:
 //
@@ -95,18 +97,27 @@ func Words(name string, words []string) (set string, err error) {
 // on the table (its rank, automerge and the like) is kept.
 func Rebuild(ctx context.Context, db *sql.DB, table, args string) error {
 	want := append([]string{ichinese.Name}, strings.Fields(args)...)
-	if _, _, err := ichinese.Lookup(want[1:]); err != nil {
+	_, f, err := ichinese.Lookup(want[1:])
+	if err != nil {
 		return fmt.Errorf("chinese: %w", err)
 	}
-	if t, err := read(ctx, db, table); err != nil || made(t, want) {
+	t, err := read(ctx, db, table)
+	if err != nil {
 		return err
+	}
+	if f.Stem && len(inner(t.Tokenize)) != len(t.Tokenize) {
+		// porter would stem the marked stems too.
+		return fmt.Errorf("chinese: table %s has porter before its tokenizer, which stem would stem again: make it without porter", table)
+	}
+	if made(t, want) {
+		return nil
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	t, err := read(ctx, tx, table)
+	t, err = read(ctx, tx, table)
 	if err != nil || made(t, want) {
 		return err
 	}
@@ -144,10 +155,10 @@ func made(t *ftstable.Table, want []string) bool {
 	if len(have) == 0 || !strings.EqualFold(have[0], want[0]) {
 		return false
 	}
-	// camelcase in any case, as the driver reads it.
-	h, hc := multilingual.TakeCamelCase(have[1:])
-	w, wc := multilingual.TakeCamelCase(want[1:])
-	return hc == wc && slices.Equal(h, w)
+	// The flags in any order and case, as the driver reads them.
+	h, hf, herr := multilingual.TakeFlags(have[1:])
+	w, wf, werr := multilingual.TakeFlags(want[1:])
+	return herr == nil && werr == nil && hf == wf && slices.Equal(h, w)
 }
 
 func inner(tokenize []string) []string {

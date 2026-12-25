@@ -9,10 +9,11 @@ read_when:
   - 有人问 SQLite 怎么用 jieba、simple、IK 这类中文分词
   - 用户打的搜索词报 fts5 syntax error
   - 别的工具报 no such tokenizer，名字是 multilingual1
+  - 想让搜 book 也找到 books（词干还原、porter）
   - 搜代码，想让 detector 找到 NewDetectorConfig（驼峰命名）
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: 07a1afae7106
+translatedFrom: fe612934a2f1
 
 ---
 
@@ -87,8 +88,9 @@ for _, h := range hits {
 return results, nil
 ```
 
-- **顺序。** 先是原样含有这段文字的行（大小写和重音不计，用空格的语言标点也不计），再是每个词都有的行，最后是只有一部分词的行里最好的那些。`Hit.Match` 说明是哪一种（`Phrase`、`All`、`Some`），页面可以在它们之间画一条线，也可以不要最后一种。
+- **顺序。** 先是原样含有这段文字的行（大小写和重音不计，用空格的语言标点也不计），再是每个词都有的行，最后是只有一部分词的行里最好的那些。`Hit.Match` 说明是哪一种（`Phrase`、`All`、`Some`），页面可以在它们之间画一条线，也可以不要最后一种。分数一样的行，新的在前。
 - **分数。** `Hit.Score` 说明一行有多贴合，越大越好，是 FTS5 的 `bm25()`，带上你给的权重。想把自己的信号合进来，就用 `Limit` 多要一些行，在 Go 里重新排。分数只在同一种 `Match` 里比。
+- **一行有几个词。** 设 `CountWords: true`，每条结果会说明这一行有这段文字的几个词（`Hit.Matched`），一共几个（`Hit.Words`），按表的切法算。有了它，页面可以把 `Some` 里只和这段文字共有「的」这类词的行去掉。每个词要多问一次 FTS5。
 - **新的在前。** 消息或聊天记录，设 `Order: search.Newest`：同一种 `Match` 里 rowid 大的在前，而且不给任何一行打分，所以每行都有的词和少见的词一样快（5 万行里不到 1 毫秒，打分要 50 毫秒左右）。这时 `Score` 是 0。rowid 随时间变大时才是新的在前，`INTEGER PRIMARY KEY` 就是这样。
 - **打什么都不会出错。** 引号、`*`、`AND`、表情、空的搜索框，都当普通文字，不当 FTS5 的查询语法。没有语法错误要处理。
 - **翻页。** 用 `Offset` 取下一页。只有一部分词的行最多给最好的 100 条，之后就没有下一页了。
@@ -135,10 +137,27 @@ rows, err := db.QueryContext(ctx,
 ## 哪些算同一个词 {#what-counts-as-the-same-word}
 
 - **没有空格的文字**（中文、日文、韩文、泰文、老挝文、高棉文、缅甸文）：任意一串连着的字，能找到所有含有它的正文。用 `multilingual1` 时，搜「京都」也会找到「東京都」，因为没有词典告诉它词在哪里断开。用 `chinese1` 时，中文先按词找。
-- **用空格的语言**：按整个词找，自己写 SQL 时可以用 `*` 找词的开头。搜 `book` 找不到 `books`。英文可以用 `tokenize='porter multilingual1'` 解决。这时 `search.Snippet` 只标出和输入相同的词，搜 `book` 不会标 `books`。
+- **用空格的语言**：按整个词找，自己写 SQL 时可以用 `*` 找词的开头。搜 `book` 找不到 `books`。英文用参数 `stem` 解决（[词干还原](#find-other-forms-of-an-english-word-stemming)）：`book` 能找到 `books`，照原样含有这个词的行排在前面。`tokenize='porter multilingual1'` 也能找到，但它把 `iOS` 当成 `io`、`settings` 当成 `setting`，分不出哪个是打的。
 - **写法不同**：大小写、音标（`resume` 和 `résumé`）、繁体和简体（臺灣和台湾）、全角和半角、阿拉伯字母的几种写法，都算一样。
 
 它找的是词，不懂意思：搜「二战是什么时候开始的」，找到的是有这些字的正文。
+
+## 找到英文单词的其他形式（词干还原） {#find-other-forms-of-an-english-word-stemming}
+
+普通的表里，搜 `book` 找不到 `books`。加上参数 `stem`，每个英文单词还会按词干存一份，词干是按 Porter 的规则切出来的形式：
+
+```sql
+CREATE VIRTUAL TABLE posts_fts USING fts5(title, body,
+	content='posts', content_rowid='id', tokenize='multilingual1 stem');
+```
+
+这样搜 `book` 能找到 `books`、`booked`、`booking`，`search.Find` 会把照原样含有这个词的行排在前面：搜 `books` 时 `two books` 排在 `the book` 前面，搜 `iOS` 时 `build for iOS` 排在 `io.Reader` 前面。`search.Find` 照旧给表名，`search.Snippet` 和 `search.Expr` 给表里写的分词器，`"multilingual1 stem"`。`chinese1` 写成 `tokenize='chinese1 stem'`。它可以和 `camelcase`、自己的词一起用，放在它们后面，先后不限：`'chinese1 app_8c1f2a3b9d0e camelcase stem'`。
+
+- **只管英文：** 由 a 到 z 的字母和数字组成、3 到 64 个字符的词，大小写和音标先折叠。别的语言的词照旧找。
+- **照原样打的词还算数。** `tokenize='porter multilingual1'` 只存词干，对它来说 `iOS` 和 `io` 是一个词，`settings` 和 `setting` 也是，没法把打的那个排在前面。`stem` 两样都存，所以索引更大：拿这个驱动的英文文档（640 KB）来建，带 `stem` 是 376 KB，不带是 289 KB，用 `porter` 是 271 KB。
+- **自己写 SQL 时按原样找。** `MATCH 'books'` 只找到 `two books`。`search.Expr("multilingual1 stem", "books")` 给出的 MATCH 表达式会连词干一起找。
+- **不能和 `porter` 一起用**，那样会给词干再做一次词干还原。两个都有的表，`search` 和 `chinese.Rebuild` 都会报错。
+- **已有的表要重建才能加上它**，和 `camelcase` 一样：`chinese1` 用 `chinese.Rebuild(ctx, db, "posts_fts", set+" stem")`，`multilingual1` 在一个事务里删掉表，带上参数重新建，再跑一次 `rebuild`。
 
 ## 搜代码：驼峰命名的名字 {#search-code-names-in-camelcase}
 

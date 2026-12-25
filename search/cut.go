@@ -6,9 +6,11 @@
 package search
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/liustack/sqlite/internal/multilingual"
+	"github.com/liustack/sqlite/internal/stem"
 )
 
 // maxTerms is how many words of what was typed count. FTS5 takes memory for
@@ -34,11 +36,11 @@ type term struct {
 }
 
 // expr asks for the term.
-func (t term) expr() string {
+func (t term) expr(q quoter) string {
 	if len(t.parts) == 0 {
-		return quote(t.token, t.prefix)
+		return q(t.token, t.prefix)
 	}
-	return "(" + quote(strings.Join(t.parts, " "), false) + " OR " + quote(t.token, false) + ")"
+	return "(" + q(strings.Join(t.parts, " "), false) + " OR " + q(t.token, false) + ")"
 }
 
 // A piece is what stands between spaces and punctuation in what was typed.
@@ -160,7 +162,7 @@ func (c *cutText) piece(b []byte, left int) (more, used int) {
 
 func (c *cutText) has(t term) bool {
 	for _, h := range c.terms {
-		if h.token == t.token && h.prefix == t.prefix {
+		if h.token == t.token && h.prefix == t.prefix && slices.Equal(h.parts, t.parts) {
 			return true
 		}
 	}
@@ -169,11 +171,11 @@ func (c *cutText) has(t term) bool {
 
 // phrase asks for the whole text as it was typed: the same words in the same
 // order, with nothing but spaces and punctuation between.
-func (c *cutText) phrase() string {
+func (c *cutText) phrase(q quoter) string {
 	if len(c.pieces) == 1 {
-		return c.pieces[0].expr()
+		return c.pieces[0].expr(q)
 	}
-	typed := quote(c.whole.text, c.whole.prefix)
+	typed := q(c.whole.text, c.whole.prefix)
 	// With the words in camelCase whole too: a row may write iPhone as
 	// iphone. A row with one of them each way is not asked for.
 	words, whole := make([]string, len(c.pieces)), false
@@ -186,35 +188,94 @@ func (c *cutText) phrase() string {
 	if !whole {
 		return typed
 	}
-	return "(" + typed + " OR " + quote(strings.Join(words, " "), c.whole.prefix) + ")"
+	return "(" + typed + " OR " + q(strings.Join(words, " "), c.whole.prefix) + ")"
 }
 
 // expr asks for the piece as it was typed.
-func (p piece) expr() string {
+func (p piece) expr(q quoter) string {
 	if p.word != nil {
-		return p.word.expr()
+		return p.word.expr(q)
 	}
-	return quote(p.text, p.prefix)
+	return q(p.text, p.prefix)
 }
 
 // each asks for each piece as it was typed.
-func (c *cutText) each() string {
+func (c *cutText) each(q quoter) string {
 	s := make([]string, len(c.pieces))
 	for i, p := range c.pieces {
-		s[i] = p.expr()
+		s[i] = p.expr(q)
 	}
 	return strings.Join(s, " AND ")
 }
 
 // all asks for every word.
-func (c *cutText) all() string {
+func (c *cutText) all(q quoter) string {
 	s := make([]string, len(c.terms))
 	for i, t := range c.terms {
 		// Not what was typed: one character can be several words (½), and
 		// each would be cut into all of them again.
-		s[i] = t.expr()
+		s[i] = t.expr(q)
 	}
 	return strings.Join(s, " AND ")
+}
+
+// A quoter makes text a string of the query language of FTS5: quote, or for
+// a table with the argument stem, stems.
+type quoter func(text string, prefix bool) string
+
+// stems is the quoter that asks for the words of English letters and digits
+// by their stem.
+func stems(camelCase bool) quoter {
+	return func(text string, prefix bool) string { return quote(stemText(text, camelCase), prefix) }
+}
+
+// stemText gives text with each word of English letters and digits, as the
+// tokenizer cuts it in a query, written as the stem a table with the
+// argument stem asks for: the marker and its stem (package stem). Only a
+// span of the text that gives one word is written again: one character can
+// give several (½ gives 1 and 2, ㋀ gives 1 and 月), and those stay as typed.
+func stemText(text string, camelCase bool) string {
+	type span struct {
+		start, end int
+		token      []byte
+	}
+	var spans []span
+	var t multilingual.Tokenizer
+	if camelCase {
+		t.Split = multilingual.SplitQuery
+	}
+	for t.Reset([]byte(text), true); t.Next(); {
+		if t.Colocated() {
+			continue
+		}
+		token, start, end := t.Token()
+		if n := len(spans); n > 0 && start < spans[n-1].end {
+			// Of the same span as the word before: neither is written again.
+			spans[n-1].token = nil
+			continue
+		}
+		spans = append(spans, span{start, end, append([]byte(nil), token...)})
+	}
+	var b strings.Builder
+	at := 0
+	for _, s := range spans {
+		if !stem.Plain(s.token) {
+			continue
+		}
+		st, ok := stem.Stems(s.token)
+		if !ok {
+			st = string(s.token)
+		}
+		b.WriteString(text[at:s.start])
+		b.WriteByte(stem.Marker)
+		b.WriteString(st)
+		at = s.end
+	}
+	if at == 0 {
+		return text
+	}
+	b.WriteString(text[at:])
+	return b.String()
 }
 
 // quote makes text a string of the query language of FTS5.

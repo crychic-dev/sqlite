@@ -57,6 +57,10 @@ type Query struct {
 	Weights []float64
 	// Order is the order of the rows of each Match: Best, or Newest.
 	Order Order
+	// CountWords has Find count, for each row it gives, the words of the text
+	// the row has (Hit.Words and Hit.Matched). It asks FTS5 for each word
+	// once more, about as long as a search for that word alone.
+	CountWords bool
 	// Limit is the most rows given, 20 for 0.
 	Limit int
 	// Offset skips the first rows, for the next page. The pages end after
@@ -69,7 +73,8 @@ type Query struct {
 type Order int
 
 const (
-	// Best: the rows that fit best first, by their Score.
+	// Best: the rows that fit best first, by their Score, and of the same
+	// Score the one with the larger rowid.
 	Best Order = iota
 	// Newest: the rows with the larger rowid first, as in a table of
 	// messages, whose rowids grow with time. FTS5 reads its index in that
@@ -131,6 +136,15 @@ type Hit struct {
 	// of the text as it was typed.
 	// With Order Newest it is 0.
 	Score float64
+	// Words is how many words of the text were looked for, and Matched how
+	// many of them the row has, as the table cuts them, with
+	// Query.CountWords, else 0. multilingual1 counts each word between
+	// spaces, each two characters side by side of Chinese, Japanese and
+	// Korean, and a name in camelCase as one. chinese1 counts the words
+	// Chinese is cut into, and a row has one when it has it as a word: a
+	// row of Characters may have none. A word typed twice counts once, and on
+	// a table with the argument stem so do two of one stem (book and books).
+	Words, Matched int
 }
 
 // A row is the rowid of a row found and its Score.
@@ -170,16 +184,22 @@ func Find(ctx context.Context, db Querier, q Query) ([]Hit, error) {
 	if err != nil || q.Offset >= len(hits) {
 		return nil, err
 	}
-	return hits[q.Offset:min(want, len(hits))], nil
+	hits = hits[q.Offset:min(want, len(hits))]
+	if q.CountWords {
+		if err := f.count(ctx, hits); err != nil {
+			return nil, err
+		}
+	}
+	return hits, nil
 }
 
 // Expr gives a MATCH expression of FTS5 for what a person typed, for a
 // program that writes its own SQL. tokenize is the tokenizer of the table,
 // as its option tokenize names it: "multilingual1", "chinese1", or
 // "chinese1" and the name of a set of words, each perhaps followed by
-// camelcase. The expression finds the rows
-// with every word of the text, is never a syntax error, and finds nothing
-// for a text without a letter or a digit.
+// camelcase or stem, or both. The expression finds the rows with every word
+// of the text, or with stem its stem, is never a syntax error, and finds
+// nothing for a text without a letter or a digit.
 func Expr(tokenize, text string) (string, error) {
 	t, err := named(tokenize)
 	if err != nil {
@@ -259,7 +279,7 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 		for _, r := range rows {
 			if !seen[r.id] {
 				seen[r.id] = true
-				hits = append(hits, Hit{r.id, m, r.score})
+				hits = append(hits, Hit{RowID: r.id, Match: m, Score: r.score})
 			}
 		}
 	}
@@ -361,7 +381,7 @@ func (f *finder) matching(newest bool) string {
 	if newest {
 		return s + t + ` MATCH ? ORDER BY rowid DESC`
 	}
-	return s + t + ` MATCH ? ORDER BY ` + f.rank() + `, rowid`
+	return s + t + ` MATCH ? ORDER BY ` + f.rank() + `, rowid DESC`
 }
 
 // rank is the score of a row in SQL: the lower, the better.

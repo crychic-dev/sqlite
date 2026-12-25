@@ -2,6 +2,14 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## v0.19.0 (unreleased)
+
+- **Of rows that score the same, the newer comes first.** `search.Find` put the older first. When a person changed their mind, as from 12% off to 15% off, the later row now comes first.
+- **See how many of the words each hit has: `CountWords: true`, `Hit.Matched` and `Hit.Words`.** A row of `Some` that shares only a word like "the" with the text can now be told from one that has most of them. It asks FTS5 once more for each word.
+- **`search.Snippet` marks the words a table of `porter` finds by their stem:** `booked` for `book`, on `tokenize='porter multilingual1'` and `'porter chinese1'`. It marked only the words as typed.
+- **Find `books` when a person types `book`, with the word as typed first: `tokenize='multilingual1 stem'`** (or `'chinese1 stem'`). Each English word is also kept by its Porter stem, and `search.Find` puts the rows that have the word as typed before those with its stem only, so `iOS` is no longer taken for `io`. The index is about 30% larger on English text. A table made before needs `chinese.Rebuild` or a rebuild to get it.
+- **Fixed: on a table with `camelcase`, `bookflight` typed after `bookFlight` lost the hits of `book flight`.** The two were taken for one word, so the order they were typed in changed what was found.
+
 ## v0.18.0 (2026-12-25)
 
 - **Search messages newest first: `Order: search.Newest`.** Within each `Match` the rows with the larger rowid come first, and no row is scored, so a word that every row has no longer takes as long as scoring them all: under a millisecond in 50,000 rows, where it took about 50 ms. `Hit.Score` is then 0.

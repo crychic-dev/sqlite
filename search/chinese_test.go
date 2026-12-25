@@ -306,7 +306,7 @@ func TestChineseCommonWord(t *testing.T) {
 		}
 	}
 	// 是 alone, with a word no row has: it finds its rows.
-	if got := find(t, db, Query{Text: "是 广州", Limit: 2}); got != "3:some 6:some" {
+	if got := find(t, db, Query{Text: "是 广州", Limit: 2}); got != "1998:some 1995:some" {
 		t.Errorf("a word of a third of the rows and one of none: %q", got)
 	}
 }

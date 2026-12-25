@@ -83,3 +83,30 @@ func TestNewest(t *testing.T) {
 		}
 	}
 }
+
+// Of rows with the same score, the newest comes first, at every Match: a
+// person who changed their mind wrote the later row last.
+func TestBestTiesNewestFirst(t *testing.T) {
+	ctx := context.Background()
+	for _, tokenize := range []string{"multilingual1", "chinese1"} {
+		db := openDB(t, `CREATE VIRTUAL TABLE ft USING fts5(x, tokenize='`+tokenize+`')`)
+		for range 3 {
+			for _, s := range []string{"先按八八折结算 sqlite server", "无关的内容"} {
+				exec(t, db, `INSERT INTO ft VALUES (?)`, s)
+			}
+		}
+		for _, text := range []string{"sqlite", "sqlite server", "八八折", "sqlite notes", "八八折 图书馆"} {
+			hits, err := Find(ctx, db, Query{Table: "ft", Text: text})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []int64
+			for _, h := range hits {
+				ids = append(ids, h.RowID)
+			}
+			if !slices.Equal(ids, []int64{5, 3, 1}) {
+				t.Errorf("%s %q: %v, want 5 3 1", tokenize, text, hits)
+			}
+		}
+	}
+}

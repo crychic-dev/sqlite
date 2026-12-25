@@ -48,7 +48,7 @@ func TestMergeNewerSearchTable(t *testing.T) {
 		if err := c.c.Exec(`CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='multilingual1'); CREATE TABLE beside(x);
 			INSERT INTO ft VALUES ('seed');
 			PRAGMA writable_schema = ON;
-			UPDATE sqlite_schema SET sql = replace(sql, 'multilingual1', 'multilingual1 stem') WHERE name = 'ft';
+			UPDATE sqlite_schema SET sql = replace(sql, 'multilingual1', 'multilingual1 lemma') WHERE name = 'ft';
 			PRAGMA writable_schema = RESET`); err != nil {
 			t.Fatal(err)
 		}
@@ -56,7 +56,7 @@ func TestMergeNewerSearchTable(t *testing.T) {
 		if back := c.runBatch([]*request{pre, r, post}); len(back) != 0 {
 			t.Errorf("%s: %d requests back to the queue, want none", stmt, len(back))
 		}
-		if r.err == nil || !strings.Contains(r.err.Error(), `does not know the argument "stem"`) {
+		if r.err == nil || !strings.Contains(r.err.Error(), `does not know the argument "lemma"`) {
 			t.Errorf("%s: %v", stmt, r.err)
 		}
 		if pre.err != nil || post.err != nil {
@@ -75,7 +75,7 @@ func TestMergeNewerSearchTable(t *testing.T) {
 			t.Errorf("%s: %d rows in the search table, want 1", stmt, n)
 		}
 		if err := c.c.Exec(`PRAGMA writable_schema = ON;
-			UPDATE sqlite_schema SET sql = replace(sql, ' stem', '') WHERE name = 'ft';
+			UPDATE sqlite_schema SET sql = replace(sql, ' lemma', '') WHERE name = 'ft';
 			PRAGMA writable_schema = RESET`); err != nil {
 			t.Fatal(err)
 		}

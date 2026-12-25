@@ -45,19 +45,19 @@ func items(d *chinese.Dict, text string, camelCase bool) []chinese.Item {
 }
 
 // asWord asks for an item as the index has it: a word as a word.
-func asWord(it chinese.Item) string {
+func asWord(it chinese.Item, q quoter) string {
 	if len(it.Parts) > 0 {
 		// A word in camelCase: its parts side by side, or the whole word.
-		return "(" + quote(strings.Join(it.Parts, " "), false) + " OR " + quote(it.Text, false) + ")"
+		return "(" + q(strings.Join(it.Parts, " "), false) + " OR " + q(it.Text, false) + ")"
 	}
-	return quote(it.Text, false)
+	return q(it.Text, false)
 }
 
 // asItIs asks for the characters of an item side by side. Those of a word
 // are strings of their own: in one string they would be the word again.
-func asItIs(it chinese.Item) string {
+func asItIs(it chinese.Item, q quoter) string {
 	if it.Kind != chinese.Word {
-		return asWord(it)
+		return asWord(it, q)
 	}
 	var s []string
 	for _, r := range it.Text {
@@ -90,12 +90,15 @@ func wholes(text string, its []chinese.Item) string {
 // would be asked for nothing. It is a variable for the tests.
 var loosestFrom = 4
 
-func chinesePlan(d *chinese.Dict, text string, camelCase bool) plan {
+// chinesePlan is the plan of a table of chinese1. s is the quoter of its
+// loosest form of a word: with stem, by the stems of English words, asked
+// after the words as typed in each Match.
+func chinesePlan(d *chinese.Dict, text string, camelCase bool, s quoter) plan {
 	its := items(d, text, camelCase)
 	if len(its) == 0 {
 		return plan{}
 	}
-	var words, each, eachAsItIs, some []string
+	var words, each, eachStems, eachAsItIs, some []string
 	add := func(list *[]string, s string) {
 		if !slices.Contains(*list, s) {
 			*list = append(*list, s)
@@ -103,11 +106,12 @@ func chinesePlan(d *chinese.Dict, text string, camelCase bool) plan {
 	}
 	for _, it := range its {
 		if it.Kind == chinese.Word {
-			add(&words, asWord(it))
+			add(&words, asWord(it, quote))
 		}
-		add(&each, asWord(it))
-		add(&eachAsItIs, asItIs(it))
-		add(&some, asWord(it))
+		add(&each, asWord(it, quote))
+		add(&eachStems, asWord(it, s))
+		add(&eachAsItIs, asItIs(it, s))
+		add(&some, asWord(it, s))
 	}
 	for _, it := range its {
 		for _, w := range it.Inside {
@@ -118,21 +122,24 @@ func chinesePlan(d *chinese.Dict, text string, camelCase bool) plan {
 	// to no score, and FTS5 would score every row that has it: with them a
 	// question takes five times as long in 500,000 rows, for 19 of 20 of
 	// the same first rows.
-	p := plan{all: strings.Join(each, " AND "), common: 4}
+	p := plan{all: strings.Join(eachStems, " AND "), words: eachStems, common: 4}
 	if len(its) == 1 {
-		p.levels = []level{{expr: asWord(its[0]), match: Phrase}}
+		p.levels = []level{{expr: asWord(its[0], quote), match: Phrase}, {expr: asWord(its[0], s), match: Phrase}}
 	} else {
 		// The text as it was typed, in one string: the punctuation in it
 		// stands between the characters, as it does in a row.
-		typed := quote(text[its[0].Start:its[len(its)-1].End], false)
-		if whole := wholes(text, its); whole != "" {
-			// A row may write iPhone as iphone.
-			typed = "(" + typed + " OR " + quote(whole, false) + ")"
+		for _, q := range []quoter{quote, s} {
+			typed := q(text[its[0].Start:its[len(its)-1].End], false)
+			if whole := wholes(text, its); whole != "" {
+				// A row may write iPhone as iphone.
+				typed = "(" + typed + " OR " + q(whole, false) + ")"
+			}
+			p.levels = append(p.levels, level{expr: strings.Join(append([]string{typed}, words...), " AND "), match: Phrase, within: typed}, level{expr: typed, match: Phrase})
 		}
-		p.levels = []level{{expr: strings.Join(append([]string{typed}, words...), " AND "), match: Phrase, within: typed}, {expr: typed, match: Phrase}}
 	}
+	// Of the characters, the stems: it is the loosest of the levels.
 	characters := strings.Join(eachAsItIs, " AND ")
-	p.levels = append(p.levels, level{expr: p.all, match: All}, level{expr: characters, match: Characters})
+	p.levels = append(p.levels, level{expr: strings.Join(each, " AND "), match: All}, level{expr: p.all, match: All}, level{expr: characters, match: Characters})
 	if len(its) >= loosestFrom {
 		// A row with the text as it was typed, or with all its words, has
 		// the characters of each side by side. Of 1,705 questions asked
@@ -149,7 +156,7 @@ func chinesePlan(d *chinese.Dict, text string, camelCase bool) plan {
 // chineseMarks gives the stretches of text with the characters of an item of
 // query side by side, or those of a word inside one, in order. Those that
 // touch are one.
-func chineseMarks(d *chinese.Dict, text, query string, camelCase bool) []mark {
+func chineseMarks(d *chinese.Dict, text, query string, camelCase bool, key func(string) string) []mark {
 	// What is looked for, each as the tokens a row has at its places.
 	ids := map[string]int32{}
 	var needles [][]int32
@@ -163,10 +170,11 @@ func chineseMarks(d *chinese.Dict, text, query string, camelCase bool) []mark {
 				continue
 			}
 			token, _, _ := t.Token()
-			id, ok := ids[string(token)]
+			k := key(string(token))
+			id, ok := ids[k]
 			if !ok {
 				id = int32(len(ids))
-				ids[string(token)] = id
+				ids[k] = id
 			}
 			n = append(n, id)
 		}
@@ -197,7 +205,7 @@ func chineseMarks(d *chinese.Dict, text, query string, camelCase bool) []mark {
 	first := false            // whether the token before is the first part of a word
 	for t.Reset([]byte(text), false); t.Next(); {
 		b, start, end := t.Token()
-		id, ok := ids[string(b)]
+		id, ok := ids[key(string(b))]
 		if !ok {
 			id = -1
 		}

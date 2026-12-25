@@ -55,14 +55,17 @@ func AddSet(set string, d *Dict) {
 const ImportPath = "github.com/liustack/sqlite/chinese"
 
 // Lookup gives the Dict of a table made with tokenize='chinese1 args...', and
-// whether the table cuts words in camelCase (the argument camelcase last).
+// the flags at the end of args (camelcase, stem).
 // Its error says what the program must do: a table whose words are not the
 // ones the program has can be neither searched nor written, since other
 // words would be cut from its rows than the index holds.
-func Lookup(args []string) (d *Dict, camelCase bool, err error) {
-	args, camelCase = multilingual.TakeCamelCase(args)
+func Lookup(args []string) (d *Dict, f multilingual.Flags, err error) {
+	args, f, err = multilingual.TakeFlags(args)
+	if err != nil {
+		return nil, f, fmt.Errorf("the tokenizer %s: %w", Name, err)
+	}
 	d, err = lookup(args)
-	return d, camelCase, err
+	return d, f, err
 }
 
 func lookup(args []string) (*Dict, error) {

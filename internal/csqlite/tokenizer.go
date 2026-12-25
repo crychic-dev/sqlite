@@ -12,6 +12,7 @@ import (
 
 	"github.com/liustack/sqlite/internal/chinese"
 	"github.com/liustack/sqlite/internal/multilingual"
+	"github.com/liustack/sqlite/internal/stem"
 )
 
 // A Tokenizer cuts the text of the tables of FTS5 made with its name. FTS5
@@ -244,18 +245,22 @@ func host_tok_tokenize(sp, tok, a uintptr) (ret uintptr) {
 type multilingualTokenizer struct {
 	t         multilingual.Tokenizer
 	camelCase bool
+	s         stems
 }
 
 // makeMultilingual makes the tokenizer of a table made with
-// tokenize='multilingual1', or with camelcase after it. An argument it does
-// not know is of a newer version of the driver, which cuts the text in
-// another way.
+// tokenize='multilingual1', with camelcase or stem after it, or both. An
+// argument it does not know is of a newer version of the driver, which cuts
+// the text in another way.
 func makeMultilingual(args []string) (Tokenizer, error) {
-	args, camelCase := multilingual.TakeCamelCase(args)
+	args, f, err := multilingual.TakeFlags(args)
+	if err != nil {
+		return nil, fmt.Errorf("the tokenizer %s: %w", multilingual.Name, err)
+	}
 	if len(args) != 0 {
 		return nil, fmt.Errorf("this version of the driver does not know the argument %q of the tokenizer %s", args[0], multilingual.Name)
 	}
-	return &multilingualTokenizer{camelCase: camelCase}, nil
+	return &multilingualTokenizer{camelCase: f.CamelCase, s: stems{on: f.Stem}}, nil
 }
 
 func (m *multilingualTokenizer) Tokenize(text []byte, flags int, out *Tokens) error {
@@ -270,7 +275,7 @@ func (m *multilingualTokenizer) Tokenize(text []byte, flags int, out *Tokens) er
 	m.t.Reset(text, query)
 	for m.t.Next() {
 		token, start, end := m.t.Token()
-		if !out.Add(token, start, end, m.t.Colocated()) {
+		if !m.s.add(out, text, token, start, end, m.t.Colocated(), query) {
 			break
 		}
 	}
@@ -278,34 +283,69 @@ func (m *multilingualTokenizer) Tokenize(text []byte, flags int, out *Tokens) er
 }
 
 // chineseTokenizer is chinese1 for FTS5.
-type chineseTokenizer struct{ t *chinese.Tokenizer }
+type chineseTokenizer struct {
+	t *chinese.Tokenizer
+	s stems
+}
 
 // makeChinese makes the tokenizer of a table made with tokenize='chinese1',
 // or with the name of a set of words of the program after it, and with
-// camelcase last. Every
+// camelcase or stem after that, or both. Every
 // connection has the name, and the dictionary only in a program that
 // imports it: without it, or without the words the table was made with,
 // the table fails as one with an argument this version does not know, since
 // its rows would be cut into other words than its index holds.
 func makeChinese(args []string) (Tokenizer, error) {
-	d, camelCase, err := chinese.Lookup(args)
+	d, f, err := chinese.Lookup(args)
 	if err != nil {
 		return nil, err
 	}
 	t := d.Tokenizer()
-	t.CamelCase = camelCase
-	return &chineseTokenizer{t}, nil
+	t.CamelCase = f.CamelCase
+	return &chineseTokenizer{t: t, s: stems{on: f.Stem}}, nil
 }
 
 func (c *chineseTokenizer) Tokenize(text []byte, flags int, out *Tokens) error {
-	c.t.Reset(text, flags&TokenizeQuery != 0)
+	query := flags&TokenizeQuery != 0
+	c.t.Reset(text, query)
 	for c.t.Next() {
 		token, start, end := c.t.Token()
-		if !out.Add(token, start, end, c.t.Colocated()) {
+		if !c.s.add(out, text, token, start, end, c.t.Colocated(), query) {
 			break
 		}
 	}
 	return nil
+}
+
+// stems gives FTS5 the tokens of a table with the argument stem (package
+// stem): in a row, after a word that Porter changes, its stem, marked, at
+// the same place. In a query, a word after the marker is the stem asked for:
+// the marked token, and the word itself beside it when Porter leaves it as
+// it is. Without the argument it gives the tokens as they are.
+type stems struct {
+	on  bool
+	buf []byte
+}
+
+func (s *stems) add(out *Tokens, text, token []byte, start, end int, colocated, query bool) bool {
+	if !s.on {
+		return out.Add(token, start, end, colocated)
+	}
+	if query {
+		if !stem.Asked(text, token, start) {
+			return out.Add(token, start, end, colocated)
+		}
+		s.buf = append(append(s.buf[:0], stem.Marker), token...)
+		return out.Add(s.buf, start, end, colocated) && (!stem.Bare(token) || out.Add(token, start, end, true))
+	}
+	if !out.Add(token, start, end, colocated) {
+		return false
+	}
+	if st, ok := stem.Stems(token); ok {
+		s.buf = append(append(s.buf[:0], stem.Marker), st...)
+		return out.Add(s.buf, start, end, true)
+	}
+	return true
 }
 
 // tokenizerFailed keeps why the tokenizer failed for the error of the call
