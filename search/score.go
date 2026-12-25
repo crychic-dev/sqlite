@@ -34,7 +34,7 @@ const (
 )
 
 // some gives the best rows with any of the words, best first.
-func (f *finder) some(ctx context.Context) ([]int64, error) {
+func (f *finder) some(ctx context.Context) ([]row, error) {
 	rowCount, sizes, err := f.sizes(ctx)
 	if err != nil {
 		return nil, err
@@ -52,7 +52,7 @@ func (f *finder) some(ctx context.Context) ([]int64, error) {
 }
 
 // score gives the best rows that match expr, best first.
-func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes []uint64) ([]int64, error) {
+func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes []uint64) ([]row, error) {
 	ones := f.plan.ones
 	if len(ones) == 0 {
 		// Words between spaces, or a table of chinese1, which has each
@@ -94,11 +94,7 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 		n := max(1, share(o)*float64(rowCount))
 		idf[i] = max(1e-6, math.Log((float64(rowCount)-n+0.5)/(n+0.5)))
 	}
-	type scored struct {
-		id    int64
-		score float64
-	}
-	var found []scored
+	var found []row
 	var id int64
 	var rank sql.NullFloat64
 	texts := make([]sql.RawBytes, len(weights))
@@ -108,6 +104,11 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 	}
 	count := make([]float64, len(ones))
 	var t multilingual.Tokenizer
+	if f.tokenizer.camelCase {
+		// The size is in places, as FTS5 counts it: a whole word is at
+		// the place of its first part.
+		t.Split = multilingual.SplitIndex
+	}
 	for rows.Next() {
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
@@ -116,6 +117,9 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 		size := 0
 		for i, text := range texts {
 			for t.Reset(text, false); t.Next(); {
+				if t.Colocated() {
+					continue
+				}
 				size++
 				// Each character starts one word of the index: a pair, or
 				// itself at the end of a run.
@@ -134,22 +138,18 @@ func (f *finder) score(ctx context.Context, expr string, rowCount uint64, sizes 
 				score += idf[j] * c * (k1 + 1) / (c + k1*(1-b+b*float64(size)/mean))
 			}
 		}
-		found = append(found, scored{id, score})
+		found = append(found, row{id, score})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	slices.SortFunc(found, func(a, b scored) int {
+	slices.SortFunc(found, func(a, b row) int {
 		if a.score > b.score || a.score == b.score && a.id < b.id {
 			return -1
 		}
 		return 1
 	})
-	ids := make([]int64, len(found))
-	for i, s := range found {
-		ids[i] = s.id
-	}
-	return ids, nil
+	return found, nil
 }
 
 // share is in how many of the texts of its language the character is, from 0

@@ -76,12 +76,20 @@ type mark struct {
 
 // findMarks gives the stretches of text with a word of c, in order. Those that
 // touch are one.
-func findMarks(text string, c cutText) []mark {
+func findMarks(text string, c cutText, camelCase bool) []mark {
 	if len(c.terms) == 0 {
 		return nil
 	}
 	words, alone := map[string]int{}, map[string]int{}
+	// A word in camelCase is found as its whole word, and as its parts side
+	// by side: the first of them, and the term of the others.
+	parts := map[string][]int{}
 	for i, t := range c.terms {
+		if len(t.parts) > 0 {
+			words[t.token] = i
+			parts[t.parts[0]] = append(parts[t.parts[0]], i)
+			continue
+		}
 		if t.prefix {
 			alone[t.token] = i
 		} else {
@@ -90,19 +98,44 @@ func findMarks(text string, c cutText) []mark {
 	}
 	var marks []mark
 	add := func(start, end, term int) {
-		if n := len(marks); n > 0 && start <= marks[n-1].end {
-			marks[n-1].end = max(marks[n-1].end, end)
-			marks[n-1].terms |= 1 << term
-			return
+		// A word in camelCase is marked once its last part is read, and
+		// may start before the marks of its parts: it takes them in.
+		m := mark{start, end, 1 << term}
+		for n := len(marks); n > 0 && m.start <= marks[n-1].end; n = len(marks) {
+			last := marks[n-1]
+			m = mark{min(m.start, last.start), max(m.end, last.end), m.terms | last.terms}
+			marks = marks[:n-1]
 		}
-		marks = append(marks, mark{start, end, 1 << term})
+		marks = append(marks, m)
 	}
 	// A character looked for alone is the first of a pair, and ends where
 	// the next word starts: it is marked once that is known.
 	wait, waitStart, waitEnd := -1, 0, 0
+	// The parts of the text not yet matched, as far as they go side by side.
+	type open struct{ term, next, start int }
+	var going []open
 	var t multilingual.Tokenizer
+	if camelCase {
+		t.Split = multilingual.SplitIndex
+	}
 	for t.Reset([]byte(text), false); t.Next(); {
 		token, start, end := t.Token()
+		if len(parts) > 0 && !t.Colocated() {
+			kept := going[:0]
+			for _, o := range going {
+				switch tm := c.terms[o.term]; {
+				case tm.parts[o.next] != string(token):
+				case o.next+1 == len(tm.parts):
+					add(o.start, end, o.term)
+				default:
+					kept = append(kept, open{o.term, o.next + 1, o.start})
+				}
+			}
+			going = kept
+			for _, i := range parts[string(token)] {
+				going = append(going, open{i, 1, start})
+			}
+		}
 		if wait >= 0 {
 			if start > waitStart {
 				waitEnd = min(waitEnd, start)

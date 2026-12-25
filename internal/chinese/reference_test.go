@@ -351,11 +351,14 @@ func TestLinear(t *testing.T) {
 
 func TestNoAllocations(t *testing.T) {
 	tok := chinese1.Tokenizer()
-	text := []byte(sampleChinese)
+	text := []byte(sampleChinese + camelCode)
 	run := func() {
-		for tok.Reset(text, false); tok.Next(); {
-		}
-		for tok.Reset(text[:12], true); tok.Next(); {
+		for _, camelCase := range []bool{false, true} {
+			tok.CamelCase = camelCase
+			for tok.Reset(text, false); tok.Next(); {
+			}
+			for tok.Reset(text[:12], true); tok.Next(); {
+			}
 		}
 	}
 	run()

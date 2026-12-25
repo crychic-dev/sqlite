@@ -113,3 +113,31 @@ func TestNothingThatChanges(t *testing.T) {
 		}
 	}
 }
+
+// camelCode is a text of identifiers for TestFrozenCamelCase.
+const camelCode = "func NewDetectorConfig(parseURL string) *HTTPServer { getIDsByName(userID, APIsTest) } " +
+	"用HTTPServer处理请求，北京NewCity的iPhone手机壳，utf8Decode和IPv4Addr，get_userName、ABCdef、CaféBar。"
+
+// TestFrozenCamelCase holds still what chinese1 camelcase gives, as
+// TestFrozen does for chinese1.
+func TestFrozenCamelCase(t *testing.T) {
+	h := sha256.New()
+	tok := chinese1.Tokenizer()
+	tok.CamelCase = true
+	texts := []string{camelCode}
+	for _, s := range samples {
+		texts = append(texts, s.text)
+	}
+	for _, text := range texts {
+		for _, query := range []bool{false, true} {
+			for _, w := range cutWith(tok, text, query) {
+				fmt.Fprintf(h, "%x %d %d %t\n", w.text, w.start, w.end, w.colocated)
+			}
+			fmt.Fprintln(h)
+		}
+	}
+	const sum = "a22adcab26adf944"
+	if got := hex.EncodeToString(h.Sum(nil)[:8]); got != sum {
+		t.Errorf("the sum of the words is %s, want %s", got, sum)
+	}
+}

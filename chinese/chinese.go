@@ -35,6 +35,7 @@ import (
 	ichinese "github.com/liustack/sqlite/internal/chinese"
 	"github.com/liustack/sqlite/internal/chinese/jieba"
 	"github.com/liustack/sqlite/internal/ftstable"
+	"github.com/liustack/sqlite/internal/multilingual"
 )
 
 func init() {
@@ -67,8 +68,10 @@ func Words(name string, words []string) (set string, err error) {
 	return set, nil
 }
 
-// Rebuild makes the FTS5 table again with the tokenizer chinese1 and the
-// set of words Words gave, or with the dictionary alone for an empty set.
+// Rebuild makes the FTS5 table again with the tokenizer chinese1 and args,
+// what comes after chinese1 in tokenize: the set of words Words gave, or
+// nothing for the dictionary alone, and camelcase last to cut words written
+// in camelCase into their parts ("shop_8c1f2a3b9d0e camelcase").
 // A table that is made so already is left as it is, at the cost of one
 // read, so a program calls Rebuild each time it starts:
 //
@@ -77,7 +80,8 @@ func Words(name string, words []string) (set string, err error) {
 //	err = chinese.Rebuild(ctx, db, "posts_fts", set)
 //
 // It is also how a table made with another tokenizer, such as
-// multilingual1, becomes one of chinese1.
+// multilingual1, becomes one of chinese1, and how a table of chinese1 starts
+// or stops cutting camelCase.
 //
 // The table is made again in one transaction, which holds the write lock
 // of the database as long as it takes: about half a minute for 500,000
@@ -89,12 +93,9 @@ func Words(name string, words []string) (set string, err error) {
 // by about that text. A table that keeps no text (an empty content option)
 // cannot be made again from itself, and is an error. What the program set
 // on the table (its rank, automerge and the like) is kept.
-func Rebuild(ctx context.Context, db *sql.DB, table, set string) error {
-	want := []string{ichinese.Name}
-	if set != "" {
-		want = append(want, set)
-	}
-	if _, err := ichinese.Lookup(want[1:]); err != nil {
+func Rebuild(ctx context.Context, db *sql.DB, table, args string) error {
+	want := append([]string{ichinese.Name}, strings.Fields(args)...)
+	if _, _, err := ichinese.Lookup(want[1:]); err != nil {
 		return fmt.Errorf("chinese: %w", err)
 	}
 	if t, err := read(ctx, db, table); err != nil || made(t, want) {
@@ -139,7 +140,14 @@ func read(ctx context.Context, db querier, table string) (*ftstable.Table, error
 // made says the table is made with the tokenizer want. A porter before it
 // is kept.
 func made(t *ftstable.Table, want []string) bool {
-	return slices.Equal(inner(t.Tokenize), want)
+	have := inner(t.Tokenize)
+	if len(have) == 0 || !strings.EqualFold(have[0], want[0]) {
+		return false
+	}
+	// camelcase in any case, as the driver reads it.
+	h, hc := multilingual.TakeCamelCase(have[1:])
+	w, wc := multilingual.TakeCamelCase(want[1:])
+	return hc == wc && slices.Equal(h, w)
 }
 
 func inner(tokenize []string) []string {

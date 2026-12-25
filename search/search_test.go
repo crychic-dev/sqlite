@@ -187,7 +187,7 @@ func FuzzFind(f *testing.F) {
 func TestLongText(t *testing.T) {
 	db := texts(t, strings.Repeat("北京大学", 100))
 	for _, text := range []string{strings.Repeat("北京大学", 100_000), strings.Repeat("a b ", 100_000), strings.Repeat("x", 1_000_000)} {
-		c := cut(text)
+		c := cut(text, false)
 		if len(c.terms) > maxTerms || len(c.pieces) > maxTerms || len(c.phrase()) > 2_000_000 {
 			t.Errorf("%d words, %d pieces", len(c.terms), len(c.pieces))
 		}

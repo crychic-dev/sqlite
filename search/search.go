@@ -101,6 +101,22 @@ func (m Match) String() string {
 type Hit struct {
 	RowID int64
 	Match Match
+	// Score is how well the row fits what was looked for, the more the
+	// better: -bm25() of the row with Query.Weights, or without them minus
+	// the rank of the table (bm25() unless the table sets another), for
+	// the expression that found it. Of the rows with some of the words of multilingual1,
+	// it is that and the score of their Chinese, Japanese and Korean
+	// characters. Scores of rows of different Match say nothing of one
+	// another. Within one Match, Find may still put first the rows that
+	// fit closer in a way the score does not count, such as each piece
+	// of the text as it was typed.
+	Score float64
+}
+
+// A row is the rowid of a row found and its Score.
+type row struct {
+	id    int64
+	score float64
 }
 
 const defaultLimit = 20
@@ -137,7 +153,8 @@ func Find(ctx context.Context, db Querier, q Query) ([]Hit, error) {
 // Expr gives a MATCH expression of FTS5 for what a person typed, for a
 // program that writes its own SQL. tokenize is the tokenizer of the table,
 // as its option tokenize names it: "multilingual1", "chinese1", or
-// "chinese1" and the name of a set of words. The expression finds the rows
+// "chinese1" and the name of a set of words, each perhaps followed by
+// camelcase. The expression finds the rows
 // with every word of the text, is never a syntax error, and finds nothing
 // for a text without a letter or a digit.
 func Expr(tokenize, text string) (string, error) {
@@ -215,11 +232,11 @@ func (f *finder) table(ctx context.Context) error {
 func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 	var hits []Hit
 	seen := map[int64]bool{}
-	add := func(ids []int64, m Match) {
-		for _, id := range ids {
-			if !seen[id] {
-				seen[id] = true
-				hits = append(hits, Hit{id, m})
+	add := func(rows []row, m Match) {
+		for _, r := range rows {
+			if !seen[r.id] {
+				seen[r.id] = true
+				hits = append(hits, Hit{r.id, m, r.score})
 			}
 		}
 	}
@@ -227,8 +244,8 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 	// more than the rows found so far are in the way. For multilingual1,
 	// of the rows with all the words, those with each piece as it was
 	// typed come first.
-	asked := map[string][]int64{}
-	ask := func(expr string) ([]int64, error) {
+	asked := map[string][]row{}
+	ask := func(expr string) ([]row, error) {
 		ids, ok := asked[expr]
 		if ok {
 			return ids, nil
@@ -275,22 +292,23 @@ func (f *finder) find(ctx context.Context, want int) ([]Hit, error) {
 	return hits, nil
 }
 
-// ids gives the rowids of the best n rows that match expr.
-func (f *finder) ids(ctx context.Context, expr string, n int) ([]int64, error) {
-	rows, err := f.db.QueryContext(ctx, `SELECT rowid`+f.matching()+` LIMIT ?`, append(slices.Clone(f.q.Args), expr, n)...)
+// ids gives the best n rows that match expr, best first.
+func (f *finder) ids(ctx context.Context, expr string, n int) ([]row, error) {
+	rows, err := f.db.QueryContext(ctx, `SELECT rowid, `+f.rank()+f.matching()+` LIMIT ?`, append(slices.Clone(f.q.Args), expr, n)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []int64
+	var found []row
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var r row
+		if err := rows.Scan(&r.id, &r.score); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		r.score = -r.score
+		found = append(found, r)
 	}
-	return ids, rows.Err()
+	return found, rows.Err()
 }
 
 // matching is the FROM, WHERE and ORDER BY of the rows that match, best

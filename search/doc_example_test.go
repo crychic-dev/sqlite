@@ -108,43 +108,52 @@ func ownSQL(ctx context.Context, db *sql.DB, text string) (*sql.Rows, error) {
 	return rows, err
 }
 
-type camelCase struct{}
+type hashtags struct{}
 
-func (camelCase) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) error {
-	start, last := -1, ' ' // where the word being read begins, and the character before
-	for i, r := range text {
+func (hashtags) Tokenize(text string, why sqlite.TokenizeFlag, add func(token string, start, end int, colocated bool) error) (err error) {
+	start, tag := -1, false // where the word being read begins, and whether # or @ is before it
+	for i, r := range text + " " {
 		in := unicode.IsLetter(r) || unicode.IsDigit(r)
-		// A word ends where the letters end, and before a capital that follows a small letter.
-		if start >= 0 && (!in || unicode.IsUpper(r) && !unicode.IsUpper(last)) {
-			if err := add(strings.ToLower(text[start:i]), start, i, false); err != nil {
-				return err
-			}
-			start = -1
-		}
 		if in && start < 0 {
-			start = i
+			start, tag = i, i > 0 && (text[i-1] == '#' || text[i-1] == '@')
 		}
-		last = r
-	}
-	if start >= 0 {
-		return add(strings.ToLower(text[start:]), start, len(text), false)
+		if in || start < 0 {
+			continue
+		}
+		word := strings.ToLower(text[start:i])
+		switch {
+		case !tag:
+			err = add(word, start, i, false)
+		case why&sqlite.TokenizeQuery != 0:
+			// #go typed finds only the tag.
+			err = add(text[start-1:start]+word, start-1, i, false)
+		default:
+			// In a row, #go and then go at the same place.
+			if err = add(text[start-1:start]+word, start-1, i, false); err == nil {
+				err = add(word, start, i, true)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		start = -1
 	}
 	return nil
 }
 
 func init() {
-	sqlite.Register(sqlite.WithTokenizer("camelcase",
-		func(args []string) (sqlite.Tokenizer, error) { return camelCase{}, nil }))
+	sqlite.Register(sqlite.WithTokenizer("hashtags",
+		func(args []string) (sqlite.Tokenizer, error) { return hashtags{}, nil }))
 }
 
-func searchCode(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
+func searchNotes(ctx context.Context, db *sql.DB, word string) (*sql.Rows, error) {
 	if _, err := db.ExecContext(ctx,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS code USING fts5(body, tokenize='camelcase')`); err != nil {
+		`CREATE VIRTUAL TABLE IF NOT EXISTS notes USING fts5(body, tokenize='hashtags')`); err != nil {
 		return nil, err
 	}
 	// In double quotes the word is text, whatever it holds.
 	return db.QueryContext(ctx,
-		`SELECT highlight(code, 0, '[', ']') FROM code WHERE code MATCH ?`,
+		`SELECT highlight(notes, 0, '[', ']') FROM notes WHERE notes MATCH ? ORDER BY rowid`,
 		`"`+strings.ReplaceAll(word, `"`, `""`)+`"`)
 }
 
@@ -155,22 +164,23 @@ func TestDocTokenizer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if rows, err := searchCode(ctx, db, "x"); err != nil {
+	if rows, err := searchNotes(ctx, db, "x"); err != nil {
 		t.Fatal(err)
 	} else {
 		rows.Close()
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO code VALUES ('func NewDetectorConfig() *v2Config'), ('parseHTTPRequest, café'), ('nothing')`); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO notes VALUES ('#Go is fun'), ('go home'), ('ask @ann about Go'), ('nothing')`); err != nil {
 		t.Fatal(err)
 	}
 	for word, want := range map[string]string{
-		"detector":    "func New[Detector]Config() *v2Config",
-		"config":      "func NewDetector[Config]() *v2[Config]",
-		"V2":          "func NewDetectorConfig() *[v2]Config",
-		"httprequest": "parse[HTTPRequest], café",
-		"CAFÉ":        "parseHTTPRequest, [café]",
+		"#go":  "[#Go] is fun",
+		"GO":   "[#Go] is fun|[go] home|ask @ann about [Go]",
+		"@ann": "ask [@ann] about Go",
+		"ann":  "ask [@ann] about Go",
+		"#ann": "",
+		"fun":  "#Go is [fun]",
 	} {
-		rows, err := searchCode(ctx, db, word)
+		rows, err := searchNotes(ctx, db, word)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,11 +196,14 @@ func TestDocTokenizer(t *testing.T) {
 			t.Fatal(err)
 		}
 		rows.Close()
-		if len(got) != 1 || got[0] != want {
+		if strings.Join(got, "|") != want {
 			t.Errorf("%s finds %q, want %q", word, got, want)
 		}
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO code(code, rank) VALUES ('integrity-check', 1)`); err != nil {
+	if _, err := db.ExecContext(ctx, `DELETE FROM notes WHERE rowid = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO notes(notes, rank) VALUES ('integrity-check', 1)`); err != nil {
 		t.Error(err)
 	}
 }
