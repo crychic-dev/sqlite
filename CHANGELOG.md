@@ -2,6 +2,10 @@
 
 What changed in each release, for the people who use the driver. Upgrade with `go get github.com/liustack/sqlite@latest`.
 
+## v0.20.0 (unreleased)
+
+- **Tell the rows found by a stem only: `Hit.Stem`.** On a table with `stem`, `iOS` finds `io.Reader` in the same `Match` as `build for iOS`, after it. A program that sorts a `Match` again by `Score` can now keep the words as typed first.
+
 ## v0.19.0 (2026-12-26)
 
 - **Of rows that score the same, the newer comes first.** `search.Find` put the older first. When a person changed their mind, as from 12% off to 15% off, the later row now comes first.

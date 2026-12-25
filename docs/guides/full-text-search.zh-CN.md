@@ -13,7 +13,7 @@ read_when:
   - 搜代码，想让 detector 找到 NewDetectorConfig（驼峰命名）
   - 想用 Go 写自定义的 FTS5 分词器，或者把别的驱动上的分词器搬过来
   - 改 search/、chinese/、internal/multilingual 或 internal/chinese
-translatedFrom: fe612934a2f1
+translatedFrom: 11b7480c5f28
 
 ---
 
@@ -89,7 +89,7 @@ return results, nil
 ```
 
 - **顺序。** 先是原样含有这段文字的行（大小写和重音不计，用空格的语言标点也不计），再是每个词都有的行，最后是只有一部分词的行里最好的那些。`Hit.Match` 说明是哪一种（`Phrase`、`All`、`Some`），页面可以在它们之间画一条线，也可以不要最后一种。分数一样的行，新的在前。
-- **分数。** `Hit.Score` 说明一行有多贴合，越大越好，是 FTS5 的 `bm25()`，带上你给的权重。想把自己的信号合进来，就用 `Limit` 多要一些行，在 Go 里重新排。分数只在同一种 `Match` 里比。
+- **分数。** `Hit.Score` 说明一行有多贴合，越大越好，是 FTS5 的 `bm25()`，带上你给的权重。想把自己的信号合进来，就用 `Limit` 多要一些行，在 Go 里重新排。分数只在同一种 `Match` 里比，带 [`stem`](#find-other-forms-of-an-english-word-stemming) 的表还要在同一种 `Hit.Stem` 里比。
 - **一行有几个词。** 设 `CountWords: true`，每条结果会说明这一行有这段文字的几个词（`Hit.Matched`），一共几个（`Hit.Words`），按表的切法算。有了它，页面可以把 `Some` 里只和这段文字共有「的」这类词的行去掉。每个词要多问一次 FTS5。
 - **新的在前。** 消息或聊天记录，设 `Order: search.Newest`：同一种 `Match` 里 rowid 大的在前，而且不给任何一行打分，所以每行都有的词和少见的词一样快（5 万行里不到 1 毫秒，打分要 50 毫秒左右）。这时 `Score` 是 0。rowid 随时间变大时才是新的在前，`INTEGER PRIMARY KEY` 就是这样。
 - **打什么都不会出错。** 引号、`*`、`AND`、表情、空的搜索框，都当普通文字，不当 FTS5 的查询语法。没有语法错误要处理。
@@ -155,6 +155,7 @@ CREATE VIRTUAL TABLE posts_fts USING fts5(title, body,
 
 - **只管英文：** 由 a 到 z 的字母和数字组成、3 到 64 个字符的词，大小写和音标先折叠。别的语言的词照旧找。
 - **照原样打的词还算数。** `tokenize='porter multilingual1'` 只存词干，对它来说 `iOS` 和 `io` 是一个词，`settings` 和 `setting` 也是，没法把打的那个排在前面。`stem` 两样都存，所以索引更大：拿这个驱动的英文文档（640 KB）来建，带 `stem` 是 376 KB，不带是 289 KB，用 `porter` 是 271 KB。
+- **`Hit.Stem` 标出只靠词干找到的行**，在 `Phrase` 和 `All` 里：搜 `iOS` 时的 `io.Reader`。要在一种 `Match` 里重排，就按它分开排，不然词干找到的会排到照原样的前面。`Some` 只按词干找，里面的行按分数排，不会把照原样的排在前面。
 - **自己写 SQL 时按原样找。** `MATCH 'books'` 只找到 `two books`。`search.Expr("multilingual1 stem", "books")` 给出的 MATCH 表达式会连词干一起找。
 - **不能和 `porter` 一起用**，那样会给词干再做一次词干还原。两个都有的表，`search` 和 `chinese.Rebuild` 都会报错。
 - **已有的表要重建才能加上它**，和 `camelcase` 一样：`chinese1` 用 `chinese.Rebuild(ctx, db, "posts_fts", set+" stem")`，`multilingual1` 在一个事务里删掉表，带上参数重新建，再跑一次 `rebuild`。

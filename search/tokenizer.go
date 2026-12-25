@@ -115,12 +115,15 @@ type level struct {
 	// within is an expression that every row of the level fits, and that
 	// costs no more to ask: when it finds nothing, the level is not asked.
 	within string
+	// stem says the level asks for the stems of the words of a table with
+	// the argument stem, after the same level asked with the words as typed.
+	stem bool
 }
 
 func (t tokenizer) plan(text string) plan {
 	text = unmarked(text)
 	if t.dict != nil {
-		return chinesePlan(t.dict, text, t.camelCase, t.quoter())
+		return chinesePlan(t.dict, text, t.camelCase, t.quoter(), t.stem)
 	}
 	c := cut(text, t.camelCase)
 	if len(c.terms) == 0 {
@@ -132,7 +135,7 @@ func (t tokenizer) plan(text string) plan {
 	// level asked again gives nothing new and costs nothing (finder.ask).
 	s := t.quoter()
 	p := plan{
-		levels: []level{{expr: c.phrase(quote), match: Phrase}, {expr: c.phrase(s), match: Phrase}, {expr: c.each(quote), match: All}, {expr: c.all(quote), match: All}, {expr: c.all(s), match: All}},
+		levels: []level{{expr: c.phrase(quote), match: Phrase}, {expr: c.phrase(s), match: Phrase, stem: t.stem}, {expr: c.each(quote), match: All}, {expr: c.all(quote), match: All}, {expr: c.all(s), match: All, stem: t.stem}},
 		all:    c.all(s),
 		ones:   c.ones(),
 		// FTS5 gives a word in more than half of the rows no score.

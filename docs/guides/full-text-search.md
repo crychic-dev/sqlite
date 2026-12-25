@@ -87,7 +87,7 @@ return results, nil
 ```
 
 - **Order.** First the rows with the text as it was typed (case and accents aside, and in languages with spaces, punctuation too), then those with all of its words, then the best of those with some. `Hit.Match` says which (`Phrase`, `All`, `Some`), so a page can put a line between them, or leave the last ones out. Of rows that score the same, the newer comes first.
-- **Score.** `Hit.Score` says how well a row fits, the more the better: the `bm25()` of FTS5 with your weights. To mix in a signal of your own, ask for more rows with `Limit` and sort them again in Go. Compare scores only within one `Match`.
+- **Score.** `Hit.Score` says how well a row fits, the more the better: the `bm25()` of FTS5 with your weights. To mix in a signal of your own, ask for more rows with `Limit` and sort them again in Go. Compare scores only within one `Match`, and on a table with [`stem`](#find-other-forms-of-an-english-word-stemming) within one `Hit.Stem` too.
 - **How many of the words a row has.** Set `CountWords: true` and each hit says how many words of the text it has, `Hit.Matched`, of how many, `Hit.Words`, as the table cuts them. With it a page can leave out the rows of `Some` that share only a word like "the" with the text. It asks FTS5 once more for each word.
 - **Newest first.** For messages or a chat, set `Order: search.Newest`: within each `Match` the rows with the larger rowid come first, and no row is scored, so a word that every row has is as quick as a rare one (under a millisecond in 50,000 rows, where scoring them takes about 50 ms). `Score` is then 0. It is newest first when the rowids grow with time, as an `INTEGER PRIMARY KEY` does.
 - **Any text is safe.** Quotes, `*`, `AND`, emoji and an empty box are text, not the query language of FTS5. There is no syntax error to handle.
@@ -153,6 +153,7 @@ CREATE VIRTUAL TABLE posts_fts USING fts5(title, body,
 
 - **English only:** words of 3 to 64 letters a to z and digits, after case and accents are folded. Words of other languages are found as before.
 - **The word as typed still counts.** `tokenize='porter multilingual1'` keeps only the stems, so to it `iOS` and `io` are one word and `settings` and `setting` are too, and nothing puts the one typed first. With `stem` the index holds both, so it is larger: on the English docs of this driver (640 KB), 376 KB with `stem`, 289 KB without, 271 KB with `porter`.
+- **`Hit.Stem` tells the rows found by a stem only** in `Phrase` and `All`: `io.Reader` for `iOS`. Sort a `Match` again within each value of it, or the stems come before the words as typed. `Some` asks for the stems only, and its rows are ordered by score with no word as typed first.
 - **SQL of your own finds the word as typed.** `MATCH 'books'` gives `two books` only. `search.Expr("multilingual1 stem", "books")` gives a MATCH expression that finds the stems too.
 - **Not with `porter`,** which would stem the stems again. `search` and `chinese.Rebuild` fail on a table that has both.
 - **A table that exists is made again to add it,** as for `camelcase`: `chinese.Rebuild(ctx, db, "posts_fts", set+" stem")` for `chinese1`, and for `multilingual1` drop the table, create it with the argument and run its `rebuild`, in one transaction.
