@@ -142,7 +142,8 @@ type Hit struct {
 	// spaces, each two characters side by side of Chinese, Japanese and
 	// Korean, and a name in camelCase as one. chinese1 counts the words
 	// Chinese is cut into, and a row has one when it has it as a word: a
-	// row of Characters may have none. A word typed twice counts once.
+	// row of Characters may have none. A word typed twice counts once, and on
+	// a table with the argument stem so do two of one stem (book and books).
 	Words, Matched int
 }
 

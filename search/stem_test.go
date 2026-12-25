@@ -181,3 +181,32 @@ func TestFrozenStem(t *testing.T) {
 		t.Errorf("the tokens of stem changed: %s", got)
 	}
 }
+
+// One character can give several words (½ gives 1 and 2, ㋀ gives 1 and
+// 月): each of them is asked for, and none is dropped.
+func TestStemOneCharacterSeveralWords(t *testing.T) {
+	ctx := context.Background()
+	for _, tokenize := range []string{"multilingual1 stem", "chinese1 stem"} {
+		db := openDB(t, `CREATE VIRTUAL TABLE ft USING fts5(x, tokenize='`+tokenize+`')`)
+		exec(t, db, `INSERT INTO ft VALUES ('1 books'), ('1月 books'), ('1 2')`)
+		for _, c := range []struct{ text, want string }{
+			{"½", "3:phrase 1:some 2:some"},
+			{"㋀ book", "2:phrase 1:some 3:some"},
+		} {
+			hits, err := Find(ctx, db, Query{Table: "ft", Text: c.text, Limit: 10})
+			if err != nil {
+				t.Fatalf("%s %q: %v", tokenize, c.text, err)
+			}
+			var got []string
+			for _, h := range hits {
+				got = append(got, fmt.Sprintf("%d:%v", h.RowID, h.Match))
+			}
+			if g := strings.Join(got, " "); g != c.want {
+				t.Errorf("%s %q: %s, want %s", tokenize, c.text, g, c.want)
+			}
+		}
+		if _, err := Expr(tokenize, "½ books"); err != nil {
+			t.Errorf("%s: %v", tokenize, err)
+		}
+	}
+}

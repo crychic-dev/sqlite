@@ -230,27 +230,45 @@ func stems(camelCase bool) quoter {
 
 // stemText gives text with each word of English letters and digits, as the
 // tokenizer cuts it in a query, written as the stem a table with the
-// argument stem asks for: the marker and its stem (package stem).
+// argument stem asks for: the marker and its stem (package stem). Only a
+// span of the text that gives one word is written again: one character can
+// give several (½ gives 1 and 2, ㋀ gives 1 and 月), and those stay as typed.
 func stemText(text string, camelCase bool) string {
-	var b strings.Builder
+	type span struct {
+		start, end int
+		token      []byte
+	}
+	var spans []span
 	var t multilingual.Tokenizer
 	if camelCase {
 		t.Split = multilingual.SplitQuery
 	}
-	at := 0
 	for t.Reset([]byte(text), true); t.Next(); {
-		token, start, end := t.Token()
-		if t.Colocated() || !stem.Plain(token) {
+		if t.Colocated() {
 			continue
 		}
-		s, ok := stem.Stems(token)
-		if !ok {
-			s = string(token)
+		token, start, end := t.Token()
+		if n := len(spans); n > 0 && start < spans[n-1].end {
+			// Of the same span as the word before: neither is written again.
+			spans[n-1].token = nil
+			continue
 		}
-		b.WriteString(text[at:start])
+		spans = append(spans, span{start, end, append([]byte(nil), token...)})
+	}
+	var b strings.Builder
+	at := 0
+	for _, s := range spans {
+		if !stem.Plain(s.token) {
+			continue
+		}
+		st, ok := stem.Stems(s.token)
+		if !ok {
+			st = string(s.token)
+		}
+		b.WriteString(text[at:s.start])
 		b.WriteByte(stem.Marker)
-		b.WriteString(s)
-		at = end
+		b.WriteString(st)
+		at = s.end
 	}
 	if at == 0 {
 		return text
