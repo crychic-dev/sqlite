@@ -208,17 +208,17 @@ func newerTable(t *testing.T) *Conn {
 		INSERT INTO ft VALUES ('seed');
 		CREATE TABLE beside(x);
 		PRAGMA writable_schema = ON;
-		UPDATE sqlite_schema SET sql = replace(sql, 'multilingual1', 'multilingual1 stem russian') WHERE name = 'ft'`)
+		UPDATE sqlite_schema SET sql = replace(sql, 'multilingual1', 'multilingual1 lemma russian') WHERE name = 'ft'`)
 	return open(t, path)
 }
 
-const unknownArgument = `this version of the driver does not know the argument "stem" of the tokenizer multilingual1`
+const unknownArgument = `this version of the driver does not know the argument "lemma" of the tokenizer multilingual1`
 
 // An argument the tokenizer does not know fails CREATE VIRTUAL TABLE with an
 // error that says so.
 func TestTokenizerUnknownArgument(t *testing.T) {
 	c := open(t, ":memory:")
-	err := c.Exec(`CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='multilingual1 stem russian')`)
+	err := c.Exec(`CREATE VIRTUAL TABLE ft USING fts5(b, tokenize='multilingual1 lemma russian')`)
 	if err == nil || !strings.Contains(err.Error(), unknownArgument) {
 		t.Fatalf("got %v", err)
 	}
@@ -226,7 +226,7 @@ func TestTokenizerUnknownArgument(t *testing.T) {
 		t.Errorf("%s objects left", v)
 	}
 	// The error is of that call only.
-	if err := c.Exec(`SELECT nothing`); err == nil || strings.Contains(err.Error(), "stem") {
+	if err := c.Exec(`SELECT nothing`); err == nil || strings.Contains(err.Error(), "lemma") {
 		t.Errorf("a later error is %v", err)
 	}
 }
@@ -256,7 +256,7 @@ func TestTokenizerUnknownArgumentAsItWrites(t *testing.T) {
 				t.Errorf("%s%s leaves %q in the table", begin, stmt, v)
 			}
 			mustExec(t, c, `PRAGMA writable_schema = ON;
-				UPDATE sqlite_schema SET sql = replace(sql, ' stem russian', '') WHERE name = 'ft'`)
+				UPDATE sqlite_schema SET sql = replace(sql, ' lemma russian', '') WHERE name = 'ft'`)
 			checkIndex(t, open(t, mustOne(t, c, `SELECT file FROM pragma_database_list`)))
 		}
 	}

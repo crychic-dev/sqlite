@@ -3,13 +3,13 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package search
+package stem
 
 // stem gives what the porter tokenizer of FTS5 makes of token, for a table
 // made with tokenize='porter ...': Snippet compares the words of a row with
 // those looked for as FTS5 does. It is fts5PorterCb of engine/sqlite3.c, a
 // byte for each byte: TestPorterIsFTS5s holds it to that.
-func stem(token string) string {
+func Porter(token string) string {
 	if len(token) > 64 || len(token) < 3 {
 		return token
 	}

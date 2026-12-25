@@ -5,6 +5,12 @@
 
 package multilingual
 
+import (
+	"fmt"
+
+	"github.com/liustack/sqlite/internal/stem"
+)
+
 // CamelCase is the argument of a tokenizer that cuts identifiers written in
 // camelCase into their parts: tokenize='multilingual1 camelcase'.
 const CamelCase = "camelcase"
@@ -134,13 +140,30 @@ func (t *Tokenizer) Whole() (word []byte, start, end int) {
 	return t.whole, t.wholeStart, t.wholeStart + len(t.whole)
 }
 
-// TakeCamelCase reads the arguments a table gives multilingual1 or chinese1
-// after the name: whether the last is camelcase, and the others.
-func TakeCamelCase(args []string) (rest []string, camelCase bool) {
-	if n := len(args); n > 0 && equalFold(args[n-1], CamelCase) {
-		return args[:n-1], true
+// Flags are the arguments that may end those a table gives multilingual1
+// or chinese1 after the name, in any order, each once: camelcase, and stem
+// (package stem).
+type Flags struct{ CamelCase, Stem bool }
+
+// TakeFlags reads the flags at the end of args and gives the arguments before
+// them. A flag given twice is an error.
+func TakeFlags(args []string) (rest []string, f Flags, err error) {
+	for n := len(args); n > 0; n-- {
+		var flag *bool
+		switch a := args[n-1]; {
+		case equalFold(a, CamelCase):
+			flag = &f.CamelCase
+		case equalFold(a, stem.Name):
+			flag = &f.Stem
+		default:
+			return args[:n], f, nil
+		}
+		if *flag {
+			return nil, Flags{}, fmt.Errorf("the argument %q is given twice", args[n-1])
+		}
+		*flag = true
 	}
-	return args, false
+	return nil, f, nil
 }
 
 // equalFold compares ASCII without case, as SQLite compares the names of

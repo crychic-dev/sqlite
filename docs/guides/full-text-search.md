@@ -9,6 +9,7 @@ read_when:
   - Asked how to run a Chinese tokenizer such as jieba, simple or IK with SQLite
   - A person's search text gives "fts5 syntax error"
   - Another tool says "no such tokenizer" with the name multilingual1
+  - A search for book should find books (stemming, porter)
   - Searching code, where detector should find NewDetectorConfig (camelCase)
   - Writing a custom FTS5 tokenizer in Go, or moving one from another driver
   - Changing search/, chinese/, internal/multilingual or internal/chinese
@@ -134,10 +135,27 @@ If you write the expression yourself for a table of `multilingual1`, know that a
 ## What counts as the same word
 
 - **Scripts without spaces** (Chinese, Japanese, Korean, Thai, Lao, Khmer, Burmese): any run of characters finds the texts that hold it. With `multilingual1`, 京都 also finds 東京都, as no dictionary says where a word ends. With `chinese1`, Chinese is found by word first.
-- **Languages with spaces:** whole words, or their beginning with `*` in SQL of your own. Search for `book` does not find `books`. For English, `tokenize='porter multilingual1'` or `'porter chinese1'` does that: `book` then finds `books`, `decide` finds `decided`, and `search.Snippet` marks them. It also takes `iOS` for `io` and `settings` for `setting`, as stemming does.
+- **Languages with spaces:** whole words, or their beginning with `*` in SQL of your own. Search for `book` does not find `books`. For English, the argument `stem` does that ([stemming](#find-other-forms-of-an-english-word-stemming)): `book` then finds `books`, and the rows with the word as typed come first. `tokenize='porter multilingual1'` finds them too, but takes `iOS` for `io` and `settings` for `setting` with nothing to tell them apart.
 - **Written another way:** upper and lower case, accents (`resume` and `résumé`), Traditional and Simplified Chinese (臺灣 and 台湾), full and half width, and the forms of Arabic letters are the same.
 
 It looks for the words, not for what they mean: "when did the war start" finds texts with those words.
+
+## Find other forms of an English word (stemming)
+
+On a plain table, a search for `book` does not find `books`. Add the argument `stem`, and each English word is also kept by its stem, the form Porter's rules cut it to:
+
+```sql
+CREATE VIRTUAL TABLE posts_fts USING fts5(title, body,
+	content='posts', content_rowid='id', tokenize='multilingual1 stem');
+```
+
+`book` then finds `books`, `booked` and `booking`, and `search.Find` puts the rows that have the word as typed first: `books` gives `two books` before `the book`, and `iOS` gives `build for iOS` before `io.Reader`. Give `search.Find` the table as before, and `search.Snippet` and `search.Expr` the tokenizer as the table names it, `"multilingual1 stem"`. For `chinese1`, write `tokenize='chinese1 stem'`. It goes with `camelcase` and with words of your own in any order after them: `'chinese1 app_8c1f2a3b9d0e camelcase stem'`.
+
+- **English only:** words of 3 to 64 letters a to z and digits, after case and accents are folded. Words of other languages are found as before.
+- **The word as typed still counts.** `tokenize='porter multilingual1'` keeps only the stems, so to it `iOS` and `io` are one word and `settings` and `setting` are too, and nothing puts the one typed first. With `stem` the index holds both, so it is larger: on the English docs of this driver (640 KB), 376 KB with `stem`, 289 KB without, 271 KB with `porter`.
+- **SQL of your own finds the word as typed.** `MATCH 'books'` gives `two books` only. `search.Expr("multilingual1 stem", "books")` gives a MATCH expression that finds the stems too.
+- **Not with `porter`,** which would stem the stems again. `search` and `chinese.Rebuild` fail on a table that has both.
+- **A table that exists is made again to add it,** as for `camelcase`: `chinese.Rebuild(ctx, db, "posts_fts", set+" stem")` for `chinese1`, and for `multilingual1` drop the table, create it with the argument and run its `rebuild`, in one transaction.
 
 ## Search code: names in camelCase
 

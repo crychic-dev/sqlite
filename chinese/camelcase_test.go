@@ -5,7 +5,10 @@
 
 package chinese
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // What FTS5 finds in a table that cuts words in camelCase, with either
 // tokenizer, and that a delete leaves no word behind.
@@ -81,5 +84,34 @@ func TestRebuildCamelCaseSpelling(t *testing.T) {
 	}
 	if err := Rebuild(t.Context(), db, "t", ""); err == nil {
 		t.Error("a table with camelcase made again without it: no error for a table that keeps no text")
+	}
+}
+
+// Rebuild reads the flags in any order, makes a table with stem, and refuses
+// stem on a table with porter before its tokenizer.
+func TestRebuildStem(t *testing.T) {
+	db := open(t)
+	exec(t, db, "CREATE VIRTUAL TABLE e USING fts5(body, content='', tokenize='chinese1 stem camelcase')")
+	for _, args := range []string{"camelcase stem", "STEM camelcase", "stem camelcase"} {
+		if err := Rebuild(t.Context(), db, "e", args); err != nil {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	exec(t, db, "CREATE VIRTUAL TABLE t USING fts5(body, tokenize='chinese1 camelcase')")
+	exec(t, db, "INSERT INTO t VALUES ('two books'), ('the book')")
+	if err := Rebuild(t.Context(), db, "t", "camelcase stem"); err != nil {
+		t.Fatal(err)
+	}
+	var sql string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_schema WHERE name = 't'`).Scan(&sql); err != nil || !strings.Contains(sql, "chinese1 camelcase stem") {
+		t.Errorf("%q, %v", sql, err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM t WHERE t MATCH ?", "\"\x02book\"").Scan(&n); err != nil || n != 2 {
+		t.Errorf("the stem of book: %d rows, %v", n, err)
+	}
+	exec(t, db, "CREATE VIRTUAL TABLE p USING fts5(body, tokenize='porter chinese1')")
+	if err := Rebuild(t.Context(), db, "p", "stem"); err == nil {
+		t.Error("stem on a table with porter: no error")
 	}
 }
