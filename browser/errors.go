@@ -14,6 +14,9 @@ import (
 // holds the pool.
 var ErrBusy = errors.New("sqlite: another tab or worker holds the pool")
 
+// errMultiple is a prepared statement of more than one.
+var errMultiple = errors.New("sqlite: a statement with arguments, or one that gives rows, holds one statement")
+
 // An Error is a failure SQLite reported.
 type Error struct {
 	code int // the extended result code

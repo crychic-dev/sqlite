@@ -13,7 +13,6 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -28,9 +27,6 @@ const (
 	openReadWrite = 0x2
 	openCreate    = 0x4
 )
-
-// errMultiple is a prepared statement of more than one.
-var errMultiple = errors.New("sqlite: a statement with arguments, or one that gives rows, holds one statement")
 
 // connector opens the connections of one database of a pool.
 type connector struct {
@@ -145,14 +141,6 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, fmt.Errorf("sqlite: open %s: %w", c.name, err)
 	}
 	return cn, nil
-}
-
-// drv is the driver of the pool's connectors. database/sql asks for one; a
-// DSN alone names no pool, so it opens nothing.
-type drv struct{}
-
-func (drv) Open(string) (driver.Conn, error) {
-	return nil, errors.New("sqlite: open a database with Pool.Open")
 }
 
 // conn is a connection to a database of the pool. db is its sqlite3 pointer.
@@ -355,11 +343,6 @@ type tx struct{ c *conn }
 func (t tx) Commit() error   { return t.c.exec("COMMIT") }
 func (t tx) Rollback() error { return t.c.exec("ROLLBACK") }
 
-type result struct{ id, changes int64 }
-
-func (r result) LastInsertId() (int64, error) { return r.id, nil }
-func (r result) RowsAffected() (int64, error) { return r.changes, nil }
-
 // stmt is a prepared statement. ptr is its sqlite3_stmt pointer, 0 for SQL
 // of only spaces and comments.
 type stmt struct {
@@ -416,14 +399,6 @@ func (s *stmt) Exec(args []driver.Value) (driver.Result, error) {
 
 func (s *stmt) Query(args []driver.Value) (driver.Rows, error) {
 	return s.QueryContext(context.Background(), named(args))
-}
-
-func named(args []driver.Value) []driver.NamedValue {
-	out := make([]driver.NamedValue, len(args))
-	for i, v := range args {
-		out[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
-	}
-	return out
 }
 
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
@@ -516,6 +491,24 @@ func (r *rows) Next(dest []driver.Value) error {
 		return io.EOF
 	}
 	return decodeRow(r.buf, dest, r.s.isTime)
+}
+
+// nextRaw gives the next row in the layout of codec.go, as Serve sends it.
+// The bytes are the rows' until the next call.
+func (r *rows) nextRaw() ([]byte, error) {
+	if r.s.ptr == 0 {
+		return nil, io.EOF
+	}
+	if !r.fetched && !r.done {
+		if err := r.fetch(); err != nil {
+			return nil, err
+		}
+	}
+	r.fetched = false
+	if r.done {
+		return nil, io.EOF
+	}
+	return r.buf, nil
 }
 
 // fetch steps to the next row and copies it into buf at once: the engine's

@@ -13,8 +13,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall/js"
 	"testing"
@@ -36,9 +38,61 @@ func install(t *testing.T) (*Pool, string) {
 	return p, name
 }
 
-func open(t *testing.T, p *Pool, dsn string) *sql.DB {
+// An opener opens databases as a Pool does in the worker, or as a Remote does
+// from a page.
+type opener interface {
+	Open(dsn string) (*sql.DB, error)
+	OpenEncrypted(dsn string, key []byte) (*sql.DB, error)
+}
+
+// eachOpener runs f on a pool of its own, opening the databases with the
+// pool, then with a Remote that Serve answers over a pipe.
+func eachOpener(t *testing.T, f func(t *testing.T, o opener, p *Pool)) {
+	t.Run("pool", func(t *testing.T) {
+		p, _ := install(t)
+		f(t, p, p)
+	})
+	t.Run("remote", func(t *testing.T) {
+		p, _ := install(t)
+		f(t, serve(t, p), p)
+	})
+}
+
+// serve serves p over a pipe and dials it. The pipe closes as the test ends,
+// after the test's databases have.
+func serve(t *testing.T, p *Pool) *Remote {
 	t.Helper()
-	db, err := p.Open(dsn)
+	page, worker := pipe()
+	done := make(chan error, 1)
+	go func() { done <- Serve(context.Background(), p, worker) }()
+	t.Cleanup(func() {
+		close(page.out)
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+		close(worker.out)
+	})
+	return Dial(page)
+}
+
+// pipeEnd is one end of a pipe: it posts to out and reads from in.
+type pipeEnd struct{ in, out chan []byte }
+
+func pipe() (a, b pipeEnd) {
+	ab, ba := make(chan []byte, 16), make(chan []byte, 16)
+	return pipeEnd{in: ba, out: ab}, pipeEnd{in: ab, out: ba}
+}
+
+func (e pipeEnd) Post(msg []byte) error {
+	e.out <- append([]byte{}, msg...)
+	return nil
+}
+
+func (e pipeEnd) Messages() <-chan []byte { return e.in }
+
+func open(t *testing.T, o opener, dsn string) *sql.DB {
+	t.Helper()
+	db, err := o.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,9 +100,10 @@ func open(t *testing.T, p *Pool, dsn string) *sql.DB {
 	return db
 }
 
-func TestValuesRoundTrip(t *testing.T) {
-	p, _ := install(t)
-	db := open(t, p, "file:/v.db")
+func TestValuesRoundTrip(t *testing.T) { eachOpener(t, testValuesRoundTrip) }
+
+func testValuesRoundTrip(t *testing.T, o opener, p *Pool) {
+	db := open(t, o, "file:/v.db")
 	if _, err := db.Exec("CREATE TABLE v (i INTEGER, j INTEGER, f REAL, s TEXT, b BLOB, n TEXT, at DATETIME, ok INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
@@ -75,9 +130,10 @@ func TestValuesRoundTrip(t *testing.T) {
 	}
 }
 
-func TestResultAndNamedParameters(t *testing.T) {
-	p, _ := install(t)
-	db := open(t, p, "/r.db")
+func TestResultAndNamedParameters(t *testing.T) { eachOpener(t, testResultAndNamedParameters) }
+
+func testResultAndNamedParameters(t *testing.T, o opener, p *Pool) {
+	db := open(t, o, "/r.db")
 	if _, err := db.Exec("CREATE TABLE r (id INTEGER PRIMARY KEY, x)"); err != nil {
 		t.Fatal(err)
 	}
@@ -102,9 +158,10 @@ func TestResultAndNamedParameters(t *testing.T) {
 	}
 }
 
-func TestTransactions(t *testing.T) {
-	p, _ := install(t)
-	db := open(t, p, "/t.db")
+func TestTransactions(t *testing.T) { eachOpener(t, testTransactions) }
+
+func testTransactions(t *testing.T, o opener, p *Pool) {
+	db := open(t, o, "/t.db")
 	if _, err := db.Exec("CREATE TABLE t (x)"); err != nil {
 		t.Fatal(err)
 	}
@@ -134,9 +191,10 @@ func TestTransactions(t *testing.T) {
 	}
 }
 
-func TestStatements(t *testing.T) {
-	p, _ := install(t)
-	db := open(t, p, "/s.db")
+func TestStatements(t *testing.T) { eachOpener(t, testStatements) }
+
+func testStatements(t *testing.T, o opener, p *Pool) {
+	db := open(t, o, "/s.db")
 	if _, err := db.Exec("CREATE TABLE a (x); CREATE TABLE b (y); INSERT INTO a VALUES (1); -- done"); err != nil {
 		t.Fatal(err)
 	}
@@ -176,9 +234,10 @@ func TestStatements(t *testing.T) {
 	}
 }
 
-func TestWALPersists(t *testing.T) {
-	p, _ := install(t)
-	db, err := p.Open("/w.db?_pragma=foreign_keys(1)")
+func TestWALPersists(t *testing.T) { eachOpener(t, testWALPersists) }
+
+func testWALPersists(t *testing.T, o opener, p *Pool) {
+	db, err := o.Open("/w.db?_pragma=foreign_keys(1)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +249,7 @@ func TestWALPersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	db = open(t, p, "file:/w.db?mode=ro")
+	db = open(t, o, "file:/w.db?mode=ro")
 	var x int
 	if err := db.QueryRow("SELECT x FROM w").Scan(&x); err != nil || x != 7 {
 		t.Fatalf("x = %d, %v after reopening", x, err)
@@ -203,10 +262,11 @@ func TestWALPersists(t *testing.T) {
 	}
 }
 
-func TestEncrypted(t *testing.T) {
-	p, _ := install(t)
+func TestEncrypted(t *testing.T) { eachOpener(t, testEncrypted) }
+
+func testEncrypted(t *testing.T, o opener, p *Pool) {
 	key := bytes.Repeat([]byte{7}, 32)
-	db, err := p.OpenEncrypted("/e.db", key)
+	db, err := o.OpenEncrypted("/e.db", key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,15 +280,15 @@ func TestEncrypted(t *testing.T) {
 	if bytes.HasPrefix(file, []byte("SQLite format 3\x00")) || bytes.Contains(file, []byte("hidden words")) {
 		t.Fatal("the file on disk is plain SQLite")
 	}
-	if db, err := p.Open("/e.db"); err == nil {
+	if db, err := o.Open("/e.db"); err == nil {
 		db.Close()
 		t.Fatal("opened the encrypted database without its key")
 	}
-	if db, err := p.OpenEncrypted("/e.db", bytes.Repeat([]byte{8}, 32)); err == nil {
+	if db, err := o.OpenEncrypted("/e.db", bytes.Repeat([]byte{8}, 32)); err == nil {
 		db.Close()
 		t.Fatal("opened the encrypted database with another key")
 	}
-	db, err = p.OpenEncrypted("/e.db", key)
+	db, err = o.OpenEncrypted("/e.db", key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,9 +400,10 @@ func TestBusyWhileAnotherWorkerHoldsThePool(t *testing.T) {
 	}
 }
 
-func TestTokenizers(t *testing.T) {
-	p, _ := install(t)
-	db := open(t, p, "/fts.db")
+func TestTokenizers(t *testing.T) { eachOpener(t, testTokenizers) }
+
+func testTokenizers(t *testing.T, o opener, p *Pool) {
+	db := open(t, o, "/fts.db")
 	if _, err := db.Exec("CREATE VIRTUAL TABLE zh USING fts5(body, tokenize='porter chinese1'); CREATE VIRTUAL TABLE ml USING fts5(body, tokenize='multilingual1')"); err != nil {
 		t.Fatal(err)
 	}
@@ -374,4 +435,122 @@ func TestTokenizers(t *testing.T) {
 	if _, err := db.Exec("INSERT INTO zh(zh) VALUES ('integrity-check')"); err != nil {
 		t.Errorf("integrity-check: %v", err)
 	}
+}
+
+func TestRemoteBatches(t *testing.T) {
+	p, _ := install(t)
+	db := open(t, serve(t, p), "/batch.db")
+	if _, err := db.Exec("CREATE TABLE n (i INTEGER PRIMARY KEY, s TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	const count = 3*batchRows + 7
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range count {
+		if _, err := tx.Exec("INSERT INTO n VALUES (?, ?)", i, strings.Repeat("x", i%300)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	// Two queries of the same SQL at once: the second cannot take the first's
+	// statement from the cache.
+	outer, err := db.Query("SELECT i, s FROM n ORDER BY i")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for outer.Next() {
+		var i int
+		var s string
+		if err := outer.Scan(&i, &s); err != nil {
+			t.Fatal(err)
+		}
+		if i != seen || len(s) != i%300 {
+			t.Fatalf("row %d = %d, %d bytes", seen, i, len(s))
+		}
+		seen++
+		if seen == batchRows+1 {
+			break
+		}
+	}
+	outer.Close()
+	for range 3 {
+		var last int
+		if err := db.QueryRow("SELECT i FROM n ORDER BY i DESC").Scan(&last); err != nil || last != count-1 {
+			t.Fatalf("last = %d, %v", last, err)
+		}
+	}
+	rows, err := db.Query("SELECT i FROM n ORDER BY i")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	if err := rows.Err(); err != nil || n != count {
+		t.Fatalf("read %d rows, %v, want %d", n, err, count)
+	}
+	// A prepared statement, queried and run more than once.
+	st, err := db.Prepare("SELECT s FROM n WHERE i = ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range []int{5, 299, 301} {
+		var s string
+		if err := st.QueryRow(i).Scan(&s); err != nil || len(s) != i%300 {
+			t.Fatalf("row %d: %d bytes, %v", i, len(s), err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoteFiles(t *testing.T) {
+	p, _ := install(t)
+	r := serve(t, p)
+	ctx := context.Background()
+	db := open(t, r, "/f.db?_pragma=journal_mode(delete)")
+	if _, err := db.Exec("CREATE TABLE f (x)"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := r.Reserve(ctx, 12); err != nil {
+		t.Fatal(err)
+	}
+	names, err := r.Files(ctx)
+	if err != nil || !slices.Contains(names, "/f.db") {
+		t.Fatalf("Files() = %q, %v", names, err)
+	}
+	if err := r.Remove(ctx, "f.db"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Remove(ctx, "f.db"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Remove of a file that is gone: %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestRemoteWorkerGone(t *testing.T) {
+	p, _ := install(t)
+	page, worker := pipe()
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, p, worker) }()
+	r := Dial(page)
+	db, err := r.Open("/gone.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	<-done
+	close(worker.out)
+	if _, err := db.Exec("CREATE TABLE g (x)"); !errors.Is(err, ErrWorkerGone) {
+		t.Fatalf("Exec after the worker went: %v, want ErrWorkerGone", err)
+	}
+	db.Close()
 }
