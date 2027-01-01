@@ -48,7 +48,18 @@ var (
 )
 
 func parseDSN(dsn string) (*connector, error) {
-	name, query, _ := strings.Cut(strings.TrimPrefix(dsn, "file:"), "?")
+	rest, uri := strings.CutPrefix(dsn, "file:")
+	if uri {
+		// A file: URI ends at its fragment, as SQLite reads it.
+		rest, _, _ = strings.Cut(rest, "#")
+	}
+	name, query, _ := strings.Cut(rest, "?")
+	if uri {
+		var err error
+		if name, err = url.PathUnescape(name); err != nil {
+			return nil, fmt.Errorf("sqlite: %q: %w", dsn, err)
+		}
+	}
 	if name == "" || name == ":memory:" {
 		return nil, fmt.Errorf("sqlite: %q names no file of the pool", dsn)
 	}

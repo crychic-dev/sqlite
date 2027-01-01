@@ -310,8 +310,10 @@ func TestFilesAtTheirPaths(t *testing.T) {
 		}
 		db.Close()
 	}
-	if names := opfsNames(t, dir); !slices.Equal(names, []string{"rollback.db", "wal.db"}) {
-		t.Fatalf("the directory holds %q, want the two databases alone", names)
+	// A file: URI's path is percent-encoded.
+	open(t, p, "file:/a%25b%3f.db?_pragma=journal_mode(delete)#fragment").Close()
+	if names := opfsNames(t, dir); !slices.Equal(names, []string{"a%b?.db", "rollback.db", "wal.db"}) {
+		t.Fatalf("the directory holds %q, want the three databases alone", names)
 	}
 	if _, err := p.Open("/missing/dir.db"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("Open in a directory that is not there: %v, want fs.ErrNotExist", err)
