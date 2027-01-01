@@ -57,7 +57,7 @@ test-gen: pass
 # (CHROME names it, see browser/internal/wasmtest).
 test-browser:
 	go build -o .build/wasmtest ./browser/internal/wasmtest
-	GOOS=js GOARCH=wasm go test -count=1 -exec $(CURDIR)/.build/wasmtest ./browser
+	GOOS=js GOARCH=wasm go test -count=1 -exec $(CURDIR)/.build/wasmtest ./browser $(ARGS)
 
 # The driver benchmarks (bench/README.md), for example
 # make bench ARGS="-count 2 -drivers liustack,mattn".

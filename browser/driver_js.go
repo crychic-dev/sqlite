@@ -451,27 +451,38 @@ func (s *stmt) query(ctx context.Context, args []driver.NamedValue) (*rows, erro
 	if rc := s.c.b.Call("bind", s.ptr, s.c.argsJS, n).Int(); rc != 0 {
 		return nil, s.c.lastError(rc)
 	}
-	// The first step runs now: it fails the query rather than its first Next,
-	// and SQLite prepares the statement again then when the schema changed,
-	// so Columns gives its columns of now.
+	// The first batch is read now: a failure fails the query rather than its
+	// first Next, and SQLite prepares the statement again then when the
+	// schema changed, so Columns gives its columns of now.
 	r := &rows{s: s}
 	if err := r.fetch(); err != nil {
 		s.c.b.Call("reset", s.ptr)
 		return nil, err
 	}
-	r.fetched = true
+	if r.n == 0 && r.err != nil {
+		s.c.b.Call("reset", s.ptr)
+		return nil, r.err
+	}
 	s.columns()
 	return r, nil
 }
+
+// The rows of a query come from the engine in batches: the first of
+// firstBatch rows, as a QueryRow reads one, and each after of twice as many
+// as the one before, up to wire.BatchRows.
+const firstBatch = 16
 
 // rows reads the rows of a statement. A statement of its own, one that
 // conn.QueryContext prepared, is finalized with them.
 type rows struct {
 	s         *stmt
 	closeStmt bool
-	buf       []byte // the row fetched last
-	fetched   bool   // buf holds a row, or done is set, that Next has not given
-	done      bool
+	buf       []byte // the batch read last, in stepBatch's layout
+	batch     []byte // the rows of buf not given yet
+	n         int    // how many
+	size      int    // how many rows the next batch asks for
+	done      bool   // the statement gave its last row
+	err       error  // the failure after the rows of batch
 }
 
 var _ driver.Rows = (*rows)(nil)
@@ -479,6 +490,7 @@ var _ driver.Rows = (*rows)(nil)
 func (r *rows) Columns() []string { return r.s.cols }
 
 func (r *rows) Close() error {
+	r.n, r.batch = 0, nil
 	if r.closeStmt {
 		return r.s.Close()
 	}
@@ -502,34 +514,46 @@ func (r *rows) nextRaw() ([]byte, error) {
 	if r.s.ptr == 0 {
 		return nil, io.EOF
 	}
-	if !r.fetched && !r.done {
+	for r.n == 0 {
+		if r.err != nil {
+			return nil, r.err
+		}
+		if r.done {
+			return nil, io.EOF
+		}
 		if err := r.fetch(); err != nil {
 			return nil, err
 		}
 	}
-	r.fetched = false
-	if r.done {
-		return nil, io.EOF
-	}
-	return r.buf, nil
+	size := binary.LittleEndian.Uint32(r.batch)
+	row := r.batch[4 : 4+size]
+	r.batch = r.batch[4+size:]
+	r.n--
+	return row, nil
 }
 
-// fetch steps to the next row and copies it into buf at once: the engine's
-// buffer holds it only until another statement steps.
+// fetch reads the next batch of rows into buf at once: the engine's buffer
+// holds it only until another statement steps.
 func (r *rows) fetch() error {
-	v := r.s.c.b.Call("step", r.s.ptr)
-	switch v.Type() {
-	case js.TypeNull:
-		r.done = true
-		return nil
-	case js.TypeNumber:
-		return r.s.c.lastError(v.Int())
+	if r.size == 0 {
+		r.size = firstBatch
 	}
+	v := r.s.c.b.Call("stepBatch", r.s.ptr, r.size, wire.BatchBytes)
+	r.size = min(2*r.size, wire.BatchRows)
 	n := v.Get("length").Int()
 	if cap(r.buf) < n {
 		r.buf = make([]byte, n, 2*n)
 	}
 	r.buf = r.buf[:n]
 	js.CopyBytesToGo(r.buf, v)
+	r.n = int(binary.LittleEndian.Uint32(r.buf))
+	r.batch = r.buf[9:]
+	switch r.buf[4] {
+	case 1:
+		r.done = true
+	case 2:
+		r.done = true
+		r.err = r.s.c.lastError(int(int32(binary.LittleEndian.Uint32(r.buf[5:]))))
+	}
 	return nil
 }

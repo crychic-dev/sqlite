@@ -117,6 +117,37 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
       return rc;
     });
   };
+  // writeRow writes the row stmt stands on into out at p, in the layout of
+  // internal/wire/codec.go, and gives where it ends.
+  const writeRow = (stmt, p) => {
+    for (let i = 0, n = x.sqlite3_data_count(stmt); i < n; i++) {
+      const type = x.sqlite3_column_type(stmt, i);
+      if (type === capi.SQLITE_NULL) {
+        room(p + 1);
+        out[p++] = TAG_NULL;
+      } else if (type === capi.SQLITE_INTEGER) {
+        room(p + 9);
+        out[p++] = TAG_INT;
+        view.setBigInt64(p, BigInt(x.sqlite3_column_int64(stmt, i)), true);
+        p += 8;
+      } else if (type === capi.SQLITE_FLOAT) {
+        room(p + 9);
+        out[p++] = TAG_FLOAT;
+        view.setFloat64(p, x.sqlite3_column_double(stmt, i), true);
+        p += 8;
+      } else {
+        // The bytes first, then their length, as SQLite asks.
+        const ptr = x.sqlite3_column_blob(stmt, i), n = x.sqlite3_column_bytes(stmt, i);
+        room(p + 5 + n);
+        out[p++] = type === capi.SQLITE_TEXT ? TAG_TEXT : TAG_BLOB;
+        view.setUint32(p, n, true);
+        p += 4;
+        if (n) out.set(wasm.heap8u().subarray(ptr, ptr + n), p);
+        p += n;
+      }
+    }
+    return p;
+  };
   const bind = (stmt, buf, len) => {
     const v = new DataView(buf.buffer, buf.byteOffset, len);
     let rc = x.sqlite3_clear_bindings(stmt);
@@ -256,39 +287,31 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
     },
     // reprepares counts how often SQLite prepared stmt again, after a schema change.
     reprepares: (stmt) => x.sqlite3_stmt_status(stmt, capi.SQLITE_STMTSTATUS_REPREPARE, 0),
-    // step gives the next row, null after the last, or the result code of a
-    // failure.
-    step(stmt) {
-      const rc = x.sqlite3_step(stmt);
-      if (rc === DONE) return null;
-      if (rc !== ROW) return rc;
-      let p = 0;
-      for (let i = 0, n = x.sqlite3_data_count(stmt); i < n; i++) {
-        const type = x.sqlite3_column_type(stmt, i);
-        if (type === capi.SQLITE_NULL) {
-          room(p + 1);
-          out[p++] = TAG_NULL;
-        } else if (type === capi.SQLITE_INTEGER) {
-          room(p + 9);
-          out[p++] = TAG_INT;
-          view.setBigInt64(p, BigInt(x.sqlite3_column_int64(stmt, i)), true);
-          p += 8;
-        } else if (type === capi.SQLITE_FLOAT) {
-          room(p + 9);
-          out[p++] = TAG_FLOAT;
-          view.setFloat64(p, x.sqlite3_column_double(stmt, i), true);
-          p += 8;
-        } else {
-          // The bytes first, then their length, as SQLite asks.
-          const ptr = x.sqlite3_column_blob(stmt, i), n = x.sqlite3_column_bytes(stmt, i);
-          room(p + 5 + n);
-          out[p++] = type === capi.SQLITE_TEXT ? TAG_TEXT : TAG_BLOB;
-          view.setUint32(p, n, true);
-          p += 4;
-          if (n) out.set(wasm.heap8u().subarray(ptr, ptr + n), p);
-          p += n;
+    // stepBatch steps stmt up to maxRows times, or until its rows pass
+    // maxBytes, and gives what it read: the count of rows, 4 bytes, whether
+    // the statement has more (0), is done (1) or failed (2), the result code
+    // of the failure, 4 bytes, then each row's length, 4 bytes, and the row.
+    stepBatch(stmt, maxRows, maxBytes) {
+      let p = 9, count = 0, state = 0, rc = 0;
+      while (count < maxRows && p < maxBytes) {
+        rc = x.sqlite3_step(stmt);
+        if (rc === DONE) {
+          state = 1;
+          break;
         }
+        if (rc !== ROW) {
+          state = 2;
+          break;
+        }
+        room(p + 4);
+        const at = p;
+        p = writeRow(stmt, p + 4);
+        view.setUint32(at, p - at - 4, true);
+        count++;
       }
+      view.setUint32(0, count, true);
+      out[4] = state;
+      view.setUint32(5, state === 2 ? rc : 0, true);
       return out.subarray(0, p);
     },
     error: (db) => [x.sqlite3_extended_errcode(db), capi.sqlite3_errmsg(db)],
