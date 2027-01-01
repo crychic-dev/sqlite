@@ -19,6 +19,8 @@ import (
 	"syscall/js"
 	"testing"
 	"time"
+
+	_ "github.com/liustack/sqlite/chinese"
 )
 
 var pools atomic.Int64
@@ -335,5 +337,41 @@ func TestBusyWhileAnotherWorkerHoldsThePool(t *testing.T) {
 	var x int
 	if err := db.QueryRow("SELECT x FROM k").Scan(&x); err != nil || x != 42 {
 		t.Fatalf("x = %d, %v, want 42", x, err)
+	}
+}
+
+func TestTokenizers(t *testing.T) {
+	p, _ := install(t)
+	db := open(t, p, "/fts.db")
+	if _, err := db.Exec("CREATE VIRTUAL TABLE zh USING fts5(body, tokenize='porter chinese1'); CREATE VIRTUAL TABLE ml USING fts5(body, tokenize='multilingual1')"); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"我们明天在北京开会", "the servers were running", "今天天气很好"} {
+		if _, err := db.Exec("INSERT INTO zh VALUES (?)", body); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO ml VALUES (?)", body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ table, query, want string }{
+		{"zh", "北京", "我们明天在北京开会"},
+		{"zh", "天气", "今天天气很好"},
+		{"zh", "server", "the servers were running"},
+		{"ml", "running", "the servers were running"},
+	} {
+		var got string
+		if err := db.QueryRow("SELECT body FROM "+c.table+" WHERE "+c.table+" MATCH ?", c.query).Scan(&got); err != nil || got != c.want {
+			t.Errorf("%s MATCH %q = %q, %v, want %q", c.table, c.query, got, err, c.want)
+		}
+	}
+	// The offsets FTS5 marks are the tokenizer's, as package sqlite gives them
+	// for the same text.
+	var snippet string
+	if err := db.QueryRow("SELECT highlight(zh, 0, '[', ']') FROM zh WHERE zh MATCH '北京'").Scan(&snippet); err != nil || snippet != "我们明天在[北]京开会" {
+		t.Errorf("highlight = %q, %v", snippet, err)
+	}
+	if _, err := db.Exec("INSERT INTO zh(zh) VALUES ('integrity-check')"); err != nil {
+		t.Errorf("integrity-check: %v", err)
 	}
 }

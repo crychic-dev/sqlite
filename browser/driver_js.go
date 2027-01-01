@@ -177,10 +177,10 @@ var (
 	_ driver.SessionResetter    = (*conn)(nil)
 )
 
-// setup keys the connection, then sets it up as the DSN asks. Without shared
-// memory, WAL mode needs the exclusive locking mode before the file is first
-// read. The last statement reads the file, so that a wrong key or a file that
-// is no database fails the open.
+// setup keys the connection, sets it up as the DSN asks and gives it the
+// tokenizers. Without shared memory, WAL mode needs the exclusive locking mode
+// before the file is first read. The last statement reads the file, so that a
+// wrong key or a file that is no database fails the open.
 func (c *conn) setup(cr *connector) error {
 	if cr.key != nil {
 		lit := make([]byte, 67)
@@ -201,13 +201,17 @@ func (c *conn) setup(cr *connector) error {
 	for _, p := range cr.pragmas {
 		stmts = append(stmts, "PRAGMA "+p)
 	}
-	stmts = append(stmts, "SELECT count(*) FROM sqlite_schema")
 	for _, s := range stmts {
 		if err := c.exec(s); err != nil {
 			return err
 		}
 	}
-	return nil
+	// Registering the tokenizers prepares a statement, which reads the file:
+	// only once the key and the locking mode are set.
+	if rc := c.b.Call("tokenizers", c.db).Int(); rc != 0 {
+		return c.lastError(rc)
+	}
+	return c.exec("SELECT count(*) FROM sqlite_schema")
 }
 
 // lastError is the connection's error after a call that gave rc.

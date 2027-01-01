@@ -50,8 +50,64 @@ var engine = sync.OnceValues(func() (js.Value, error) {
 	if err != nil {
 		return js.Value{}, fmt.Errorf("sqlite: start the engine: %w", err)
 	}
-	return g.Call("liustackSQLiteBridge", module), nil
+	b := g.Call("liustackSQLiteBridge", module)
+	names := make([]any, len(tokenizerNames))
+	for i, n := range tokenizerNames {
+		names[i] = n
+	}
+	b.Call("setTokenizers", names, tokenizerFuncs.make, tokenizerFuncs.free, tokenizerFuncs.tokenize)
+	return b, nil
 })
+
+// tokenizerFuncs are what bridge.js calls to make, free and run a Go
+// tokenizer, whose handle is the Fts5Tokenizer pointer FTS5 keeps. They are
+// the engine's for as long as the worker runs.
+var tokenizerFuncs = struct{ make, free, tokenize js.Func }{
+	make: js.FuncOf(func(_ js.Value, args []js.Value) any {
+		list := make([]string, args[1].Length())
+		for i := range list {
+			list[i] = args[1].Index(i).String()
+		}
+		t, err := makeTokenizer(args[0].String(), list)
+		if err != nil {
+			return err.Error()
+		}
+		liveTokenizers.mu.Lock()
+		defer liveTokenizers.mu.Unlock()
+		liveTokenizers.next++
+		liveTokenizers.m[liveTokenizers.next] = t
+		return liveTokenizers.next
+	}),
+	free: js.FuncOf(func(_ js.Value, args []js.Value) any {
+		liveTokenizers.mu.Lock()
+		defer liveTokenizers.mu.Unlock()
+		delete(liveTokenizers.m, args[0].Int())
+		return nil
+	}),
+	tokenize: js.FuncOf(func(_ js.Value, args []js.Value) any {
+		liveTokenizers.mu.Lock()
+		t := liveTokenizers.m[args[0].Int()]
+		liveTokenizers.mu.Unlock()
+		if t == nil {
+			return "no such tokenizer"
+		}
+		text := make([]byte, args[1].Length())
+		js.CopyBytesToGo(text, args[1])
+		var out tokens
+		t.tokenize(text, args[2].Int(), &out)
+		arr := js.Global().Get("Uint8Array").New(len(out.b))
+		js.CopyBytesToJS(arr, out.b)
+		return arr
+	}),
+}
+
+// liveTokenizers are the tokenizers FTS5 made, by handle, counted from 1 as
+// FTS5 takes 0 for none.
+var liveTokenizers = struct {
+	mu   sync.Mutex
+	next int
+	m    map[int]tokenizer
+}{m: map[int]tokenizer{}}
 
 func blobURL(b []byte, mime string) string {
 	g := js.Global()

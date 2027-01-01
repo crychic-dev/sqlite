@@ -38,6 +38,76 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
       wasm.pstack.restore(top);
     }
   };
+  // The Go tokenizers (tokenizer.go). setTokenizers gives the functions that
+  // make, free and run them; ftsTokenizer is the fts5_tokenizer struct whose
+  // members call those, made once, as the function table keeps its entries.
+  let goTok = null, ftsNames = [], ftsTokenizer = 0, zApiType = 0;
+  let scratch = 0, scratchN = 0;
+  const makeFtsTokenizer = () => {
+    const P = wasm.ptr.size;
+    const xCreate = wasm.installFunction("i(ppip)", (pUser, azArg, nArg, ppOut) => {
+      const args = [];
+      for (let i = 0; i < nArg; i++) args.push(wasm.cstrToJs(wasm.peekPtr(azArg + i * P)));
+      const id = goTok.make(ftsNames[pUser - 1], args);
+      if (typeof id !== "number") return capi.SQLITE_ERROR;
+      wasm.pokePtr(ppOut, id);
+      return 0;
+    });
+    const xDelete = wasm.installFunction("v(p)", (p) => {
+      goTok.free(p);
+    });
+    const xTokenize = wasm.installFunction("i(ppipip)", (p, pCtx, flags, pText, nText, xToken) => {
+      const packed = goTok.tokenize(p, wasm.heap8u().slice(pText, pText + nText), flags);
+      if (typeof packed === "string") return capi.SQLITE_ERROR;
+      const give = wasm.functionEntry(xToken);
+      const v = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+      for (let q = 0; q < packed.length; ) {
+        const start = v.getUint32(q, true), end = v.getUint32(q + 4, true);
+        const tflags = packed[q + 8], n = v.getUint32(q + 9, true);
+        q += 13;
+        if (n > scratchN) {
+          if (scratch) wasm.dealloc(scratch);
+          scratchN = Math.max(2 * n, 256);
+          scratch = wasm.alloc(scratchN);
+        }
+        wasm.heap8u().set(packed.subarray(q, q + n), scratch);
+        q += n;
+        const rc = give(pCtx, tflags, scratch, n, start, end);
+        if (rc) return rc;
+      }
+      return 0;
+    });
+    ftsTokenizer = wasm.alloc(3 * P);
+    wasm.pokePtr(ftsTokenizer, xCreate);
+    wasm.pokePtr(ftsTokenizer + P, xDelete);
+    wasm.pokePtr(ftsTokenizer + 2 * P, xTokenize);
+    zApiType = wasm.allocCString("fts5_api_ptr");
+  };
+  // createTokenizers gives FTS5 on db the Go tokenizers, through the fts5_api
+  // that SELECT fts5(?1) hands out (https://sqlite.org/fts5.html#extending_fts5).
+  const createTokenizers = (db) => {
+    if (!goTok) return 0;
+    return stacked(2, (ppStmt, ppApi) => {
+      wasm.pokePtr(ppApi, 0);
+      const zSql = wasm.allocCString("SELECT fts5(?1)");
+      let rc = x.sqlite3_prepare_v2(db, zSql, -1, ppStmt, 0);
+      wasm.dealloc(zSql);
+      if (rc) return rc;
+      const stmt = wasm.peekPtr(ppStmt);
+      rc = x.sqlite3_bind_pointer(stmt, 1, ppApi, zApiType, 0);
+      if (!rc) x.sqlite3_step(stmt);
+      x.sqlite3_finalize(stmt);
+      const api = wasm.peekPtr(ppApi);
+      if (rc || !api) return rc || capi.SQLITE_ERROR;
+      const xCreateTokenizer = wasm.functionEntry(wasm.peekPtr(api + wasm.ptr.size));
+      for (let i = 0; i < ftsNames.length && !rc; i++) {
+        const zName = wasm.allocCString(ftsNames[i]);
+        rc = xCreateTokenizer(api, zName, i + 1, ftsTokenizer, 0);
+        wasm.dealloc(zName);
+      }
+      return rc;
+    });
+  };
   const bind = (stmt, buf, len) => {
     const v = new DataView(buf.buffer, buf.byteOffset, len);
     let rc = x.sqlite3_clear_bindings(stmt);
@@ -69,6 +139,11 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
     return rc;
   };
   return {
+    setTokenizers(names, make, free, tokenize) {
+      ftsNames = names;
+      goTok = { make, free, tokenize };
+      makeFtsTokenizer();
+    },
     // install keeps the files of a pool that fails to start, and starts it
     // again when asked again after a failure, such as another worker's hold.
     install: (name, capacity) =>
@@ -82,7 +157,7 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
       stacked(1, (pp) => {
         const zName = wasm.allocCString(name), zVfs = wasm.allocCString(vfs);
         try {
-          const rc = x.sqlite3_open_v2(zName, pp, flags, zVfs);
+          let rc = x.sqlite3_open_v2(zName, pp, flags, zVfs);
           const db = wasm.peekPtr(pp);
           if (db) x.sqlite3_extended_result_codes(db, 1);
           return [rc, db];
@@ -92,6 +167,7 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
         }
       }),
     close: (db) => x.sqlite3_close_v2(db),
+    tokenizers: createTokenizers,
     // key gives the codec bytes, SQLCipher's key literal, and wipes every copy.
     key(db, bytes) {
       const n = bytes.length, mem = wasm.alloc(n);

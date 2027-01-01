@@ -24,8 +24,9 @@
 //   - A database has one connection, as WAL mode without shared memory needs
 //     locking_mode=EXCLUSIVE. A call made while rows of the same database are
 //     open, or outside a transaction that is open, waits for them forever.
-//   - No group commit, replication, queue, Go functions, or the tokenizers
-//     multilingual1 and chinese1.
+//   - No group commit, replication, queue or Go functions. The FTS5
+//     tokenizers of package sqlite are there, chinese1 with its dictionary
+//     in a program that imports github.com/liustack/sqlite/chinese.
 //   - A context is checked only between calls into the engine: a statement
 //     that runs cannot be stopped.
 //   - The engine loads from Blob URLs, which a Content-Security-Policy must
