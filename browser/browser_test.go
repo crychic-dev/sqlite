@@ -321,6 +321,36 @@ func TestFilesAtTheirPaths(t *testing.T) {
 	}
 }
 
+// A directory that another context removes and makes again holds the
+// databases made in it after: the VFS keeps directory handles, which name
+// paths.
+func TestDirectoryMadeAgain(t *testing.T) {
+	p, dir := install(t)
+	ctx := context.Background()
+	d := opfsDir(t, dir)
+	if _, err := await(ctx, d.Call("getDirectoryHandle", "acct", map[string]any{"create": true})); err != nil {
+		t.Fatal(err)
+	}
+	db := open(t, p, "/acct/a.db")
+	if _, err := db.Exec("CREATE TABLE a (x)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := await(ctx, d.Call("removeEntry", "acct", map[string]any{"recursive": true})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := await(ctx, d.Call("getDirectoryHandle", "acct", map[string]any{"create": true})); err != nil {
+		t.Fatal(err)
+	}
+	db = open(t, p, "/acct/a.db")
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d tables, %v in the database made again, want 0", n, err)
+	}
+}
+
 // A connection holds its database in the exclusive locking mode, as a
 // connection of a process does, and lets it go as it closes.
 func TestConnectionsShareTheFile(t *testing.T) {

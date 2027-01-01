@@ -197,6 +197,9 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
     return rc;
   };
   const names = (path) => path.split("/").filter((n) => n !== "" && n !== ".");
+  // dirOf finds the directory of parts, through the handles it found before:
+  // a handle names a path, and stays good for the directory that another
+  // context, such as nsgo's os, removes and makes again there.
   const dirOf = async (v, parts) => {
     let d = v.root;
     for (let i = 0; i < parts.length; i++) {
@@ -233,10 +236,11 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
     if (lockType === capi.SQLITE_LOCK_NONE && --lk.nShared === 0) f.v.locks.delete(f.path);
     f.lockType = lockType;
   };
-  // release lets go of a hold on path: its handle closes with the last.
+  // release lets go of a hold on path: its handle closes with the last. It
+  // gives the removal of the file that this starts, if it starts one.
   const release = (v, path) => {
     const e = v.files.get(path);
-    if (!e || --e.refs > 0) return;
+    if (!e || --e.refs > 0) return null;
     v.files.delete(path);
     let empty = false;
     try {
@@ -245,7 +249,7 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
     } finally {
       e.sah.close();
     }
-    if (!e.deleted && !(e.companion && empty)) return;
+    if (!e.deleted && !(e.companion && empty)) return null;
     const parts = names(path);
     const gone = dirOf(v, parts.slice(0, -1))
       .then((d) => d.removeEntry(parts[parts.length - 1]))
@@ -254,6 +258,7 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
         if (v.removing.get(path) === gone) v.removing.delete(path);
       });
     v.removing.set(path, gone);
+    return gone;
   };
   const ioMethods = {
     xCheckReservedLock(pFile, pOut) {

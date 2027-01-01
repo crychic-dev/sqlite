@@ -267,7 +267,14 @@ func (p *Pool) prepare(ctx context.Context, path string, create, companion bool)
 	return fmt.Errorf("sqlite: open %s: %w", path, err)
 }
 
-func (p *Pool) release(path string) { p.bridge.Call("releaseFile", p.vfs, path) }
+// release gives back a hold of prepare, and waits for the removal of a
+// journal or WAL that it ends, so that the file is gone once Close returns.
+func (p *Pool) release(path string) {
+	if gone := p.bridge.Call("releaseFile", p.vfs, path); gone.Type() == js.TypeObject {
+		// The removal's failure leaves an empty file, which SQLite takes for none.
+		await(context.Background(), gone)
+	}
+}
 
 // companions are the files of a database that SQLite opens beside it: its
 // WAL and its rollback journal. Temporary files are in memory.
