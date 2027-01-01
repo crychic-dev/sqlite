@@ -13,12 +13,15 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"strconv"
 	"strings"
 	"syscall/js"
+
+	"github.com/liustack/sqlite/browser/internal/wire"
 )
 
 // sqlite3_open_v2 flags.
@@ -110,6 +113,14 @@ func pragmaValue(v string) string {
 }
 
 func (c *connector) Driver() driver.Driver { return drv{} }
+
+// drv is the driver of the pool's connectors. database/sql asks for one; a
+// DSN alone names no pool, so it opens nothing.
+type drv struct{}
+
+func (drv) Open(string) (driver.Conn, error) {
+	return nil, errors.New("sqlite: open a database with Pool.Open")
+}
 
 // Close clears the key once the database closes.
 func (c *connector) Close() error {
@@ -205,14 +216,14 @@ func (c *conn) setup(cr *connector) error {
 // lastError is the connection's error after a call that gave rc.
 func (c *conn) lastError(rc int) error {
 	if c.db == 0 {
-		return &Error{code: rc, msg: "cannot open"}
+		return wire.NewError(rc, "cannot open")
 	}
 	r := c.b.Call("error", c.db)
 	code := r.Index(0).Int()
 	if code == 0 {
 		code = rc
 	}
-	return &Error{code: code, msg: r.Index(1).String()}
+	return wire.NewError(code, r.Index(1).String())
 }
 
 func (c *conn) exec(sql string) error {
@@ -225,7 +236,7 @@ func (c *conn) exec(sql string) error {
 // encode puts args in the connection's argument buffer and gives its length.
 func (c *conn) encode(s *stmt, args []driver.NamedValue) (int, error) {
 	var err error
-	if c.args, err = appendArgs(c.args[:0], args, s.index); err != nil {
+	if c.args, err = wire.AppendArgs(c.args[:0], args, s.index); err != nil {
 		return 0, err
 	}
 	if len(c.args) > c.argsN {
@@ -248,7 +259,7 @@ func (c *conn) PrepareContext(ctx context.Context, query string) (driver.Stmt, e
 	switch rc := r.Index(0).Int(); rc {
 	case 0:
 	case -1:
-		return nil, errMultiple
+		return nil, wire.ErrMultiple
 	default:
 		return nil, c.lastError(rc)
 	}
@@ -269,7 +280,7 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 			return nil, err
 		}
 		id, _ := strconv.ParseInt(c.b.Call("rowid", c.db).String(), 10, 64)
-		return result{id: id, changes: int64(c.b.Call("changes", c.db).Int())}, nil
+		return wire.Result{ID: id, Changes: int64(c.b.Call("changes", c.db).Int())}, nil
 	}
 	ds, err := c.PrepareContext(ctx, query)
 	if err != nil {
@@ -324,7 +335,7 @@ func (c *conn) Close() error {
 	}
 	c.closed = true
 	if rc := c.b.Call("close", c.db).Int(); rc != 0 {
-		return &Error{code: rc, msg: "cannot close"}
+		return wire.NewError(rc, "cannot close")
 	}
 	return nil
 }
@@ -373,7 +384,7 @@ func (s *stmt) columns() {
 	s.isTime = make([]bool, len(s.cols))
 	for i := range s.cols {
 		s.cols[i] = cols.Index(2 * i).String()
-		s.isTime[i] = isTimeType(cols.Index(2*i + 1).String())
+		s.isTime[i] = wire.IsTimeType(cols.Index(2*i + 1).String())
 	}
 }
 
@@ -394,11 +405,11 @@ func (s *stmt) Close() error {
 func (s *stmt) NumInput() int { return s.params }
 
 func (s *stmt) Exec(args []driver.Value) (driver.Result, error) {
-	return s.ExecContext(context.Background(), named(args))
+	return s.ExecContext(context.Background(), wire.Named(args))
 }
 
 func (s *stmt) Query(args []driver.Value) (driver.Rows, error) {
-	return s.QueryContext(context.Background(), named(args))
+	return s.QueryContext(context.Background(), wire.Named(args))
 }
 
 func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
@@ -406,7 +417,7 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 		return nil, err
 	}
 	if s.ptr == 0 {
-		return result{}, nil
+		return wire.Result{}, nil
 	}
 	n, err := s.c.encode(s, args)
 	if err != nil {
@@ -416,9 +427,9 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 		return nil, s.c.lastError(rc)
 	}
 	js.CopyBytesToGo(s.c.meta[:], s.c.b.Get("meta"))
-	return result{
-		id:      int64(binary.LittleEndian.Uint64(s.c.meta[:8])),
-		changes: int64(binary.LittleEndian.Uint64(s.c.meta[8:])),
+	return wire.Result{
+		ID:      int64(binary.LittleEndian.Uint64(s.c.meta[:8])),
+		Changes: int64(binary.LittleEndian.Uint64(s.c.meta[8:])),
 	}, nil
 }
 
@@ -478,23 +489,15 @@ func (r *rows) Close() error {
 }
 
 func (r *rows) Next(dest []driver.Value) error {
-	if r.s.ptr == 0 {
-		return io.EOF
+	row, err := r.nextRaw()
+	if err != nil {
+		return err
 	}
-	if !r.fetched && !r.done {
-		if err := r.fetch(); err != nil {
-			return err
-		}
-	}
-	r.fetched = false
-	if r.done {
-		return io.EOF
-	}
-	return decodeRow(r.buf, dest, r.s.isTime)
+	return wire.DecodeRow(row, dest, r.s.isTime)
 }
 
-// nextRaw gives the next row in the layout of codec.go, as Serve sends it.
-// The bytes are the rows' until the next call.
+// nextRaw gives the next row in the layout of internal/wire/codec.go, as
+// Serve sends it. The bytes are the rows' until the next call.
 func (r *rows) nextRaw() ([]byte, error) {
 	if r.s.ptr == 0 {
 		return nil, io.EOF

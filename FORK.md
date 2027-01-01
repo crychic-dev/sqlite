@@ -18,7 +18,7 @@ Hand-written additions stay isolated from upstream driver code:
 - `engine/sqlcipher_cfg.h`, `engine/crypto_host.c`, `engine/sqlcipher.patch`, `engine/libc/sys/time.h`: SQLCipher compile configuration and host shim.
 - `flake.nix`, `flake.lock`, `sqlcipher.nix`, `scripts/sync-sqlcipher.sh`: reproducible amalgamation and assembly generation via `nixpkgs`.
 - `sqlcipher_test.go`, `defaults_test.go`: encrypted pool, WAL, and `SQLCIPHER` CLI interop tests.
-- `browser/`, `engine/wasm.c`, `browser.nix`, `scripts/sync-browser.sh`, the `browser` output of `flake.nix` and `make test-browser`: the `database/sql` driver for `GOOS=js GOARCH=wasm` in a dedicated worker, over SQLite's `opfs-sahpool` VFS, with `engine/sqlite3.c` built by SQLite's ext/wasm and libtomcrypt. `browser/sqlite3.js` and `browser/sqlite3.wasm` are generated and checked in.
+- `browser/`, `engine/wasm.c`, `browser.nix`, `scripts/sync-browser.sh`, the `browser` output of `flake.nix` and `make test-browser`: the `database/sql` driver for `GOOS=js GOARCH=wasm` in a dedicated worker, over SQLite's `opfs-sahpool` VFS, and `browser/remote` for a page that opens the worker's databases over a port, with `engine/sqlite3.c` built by SQLite's ext/wasm and libtomcrypt. `browser/sqlite3.js` and `browser/sqlite3.wasm` are generated and checked in.
 
 ## Regenerating the Engine
 

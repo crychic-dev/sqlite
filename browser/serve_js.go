@@ -15,14 +15,16 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+
+	"github.com/liustack/sqlite/browser/internal/wire"
 )
 
 // cachedStatements is how many prepared statements Serve keeps for the SQL
 // of each connection's calls, the least used going first.
 const cachedStatements = 256
 
-// Serve answers the requests of the Remote at the other end of port with the
-// databases of p, one at a time, until port closes or ctx ends. It runs in
+// Serve answers the requests of the remote.Pool at the other end of port
+// with the databases of p, one at a time, until port closes or ctx ends. It runs in
 // the worker that installed p.
 func Serve(ctx context.Context, p *Pool, port Port) error {
 	s := &server{
@@ -44,7 +46,7 @@ func Serve(ctx context.Context, p *Pool, port Port) error {
 			if len(msg) < 5 {
 				continue
 			}
-			ans := s.handle(ctx, msg[4], &reader{b: msg[5:]}, msg[:4])
+			ans := s.handle(ctx, msg[4], wire.NewReader(msg[5:]), msg[:4])
 			clear(msg)
 			if err := port.Post(ans); err != nil {
 				return err
@@ -89,11 +91,11 @@ func (s *server) id() uint32 {
 }
 
 // handle runs a request and gives its answer.
-func (s *server) handle(ctx context.Context, op byte, rd *reader, id []byte) []byte {
-	ans := append(append(make([]byte, 0, 256), id...), statusOK)
+func (s *server) handle(ctx context.Context, op byte, rd *wire.Reader, id []byte) []byte {
+	ans := append(append(make([]byte, 0, 256), id...), wire.StatusOK)
 	ans, err := s.run(ctx, op, rd, ans)
-	if err == nil && rd.err != nil {
-		err = rd.err
+	if err == nil && rd.Err() != nil {
+		err = rd.Err()
 	}
 	if err == nil {
 		return ans
@@ -102,64 +104,64 @@ func (s *server) handle(ctx context.Context, op byte, rd *reader, id []byte) []b
 	var se *Error
 	switch {
 	case errors.As(err, &se):
-		ans[4] = statusSQLite
-		ans = appendString(binary.LittleEndian.AppendUint32(ans, uint32(int32(se.code))), se.msg)
-	case errors.Is(err, errMultiple):
-		ans[4] = statusMultiple
+		ans[4] = wire.StatusSQLite
+		ans = wire.AppendError(ans, se)
+	case errors.Is(err, wire.ErrMultiple):
+		ans[4] = wire.StatusMultiple
 	case errors.Is(err, fs.ErrNotExist):
-		ans[4] = statusNotExist
-		ans = appendString(ans, err.Error())
+		ans[4] = wire.StatusNotExist
+		ans = wire.AppendString(ans, err.Error())
 	default:
-		ans[4] = statusError
-		ans = appendString(ans, err.Error())
+		ans[4] = wire.StatusError
+		ans = wire.AppendString(ans, err.Error())
 	}
 	return ans
 }
 
-func (s *server) run(ctx context.Context, op byte, rd *reader, ans []byte) ([]byte, error) {
+func (s *server) run(ctx context.Context, op byte, rd *wire.Reader, ans []byte) ([]byte, error) {
 	switch op {
-	case opOpen:
+	case wire.OpOpen:
 		return s.open(ctx, rd, ans)
-	case opFiles:
+	case wire.OpFiles:
 		names := s.pool.Files()
 		ans = binary.LittleEndian.AppendUint32(ans, uint32(len(names)))
 		for _, n := range names {
-			ans = appendString(ans, n)
+			ans = wire.AppendString(ans, n)
 		}
 		return ans, nil
-	case opRemove:
-		return ans, s.pool.Remove(rd.str())
-	case opReserve:
-		return ans, s.pool.Reserve(ctx, int(rd.u32()))
-	case opPrepare, opClose, opExec, opQuery, opBegin:
-		sc := s.conns[rd.u32()]
-		if rd.err != nil {
+	case wire.OpRemove:
+		return ans, s.pool.Remove(rd.String())
+	case wire.OpReserve:
+		return ans, s.pool.Reserve(ctx, int(rd.U32()))
+	case wire.OpPrepare, wire.OpClose, wire.OpExec, wire.OpQuery, wire.OpBegin:
+		sc := s.conns[rd.U32()]
+		if rd.Err() != nil {
 			return ans, nil
 		}
 		if sc == nil {
 			return nil, driver.ErrBadConn
 		}
 		return s.onConn(ctx, op, sc, rd, ans)
-	case opStmtExec, opStmtQuery, opStmtClose:
-		id := rd.u32()
+	case wire.OpStmtExec, wire.OpStmtQuery, wire.OpStmtClose:
+		id := rd.U32()
 		st := s.stmts[id]
-		if rd.err != nil {
+		if rd.Err() != nil {
 			return ans, nil
 		}
 		if st == nil {
 			return nil, errors.New("sqlite: no such statement")
 		}
 		switch op {
-		case opStmtExec:
-			args := rd.namedArgs()
-			if rd.err != nil {
+		case wire.OpStmtExec:
+			args := rd.NamedArgs()
+			if rd.Err() != nil {
 				return ans, nil
 			}
 			res, err := st.ExecContext(ctx, args)
 			return appendResult(ans, res), err
-		case opStmtQuery:
-			args := rd.namedArgs()
-			if rd.err != nil {
+		case wire.OpStmtQuery:
+			args := rd.NamedArgs()
+			if rd.Err() != nil {
 				return ans, nil
 			}
 			r, err := st.query(ctx, args)
@@ -178,16 +180,16 @@ func (s *server) run(ctx context.Context, op byte, rd *reader, ans []byte) ([]by
 			}
 			return ans, st.Close()
 		}
-	case opNext, opCursorClose:
-		id := rd.u32()
+	case wire.OpNext, wire.OpCursorClose:
+		id := rd.U32()
 		c := s.cursors[id]
-		if rd.err != nil {
+		if rd.Err() != nil {
 			return ans, nil
 		}
 		if c == nil {
 			return nil, errors.New("sqlite: no such cursor")
 		}
-		if op == opCursorClose {
+		if op == wire.OpCursorClose {
 			delete(s.cursors, id)
 			return ans, s.release(c)
 		}
@@ -196,16 +198,16 @@ func (s *server) run(ctx context.Context, op byte, rd *reader, ans []byte) ([]by
 	return nil, errors.New("sqlite: the page asked for what this worker does not know")
 }
 
-func (s *server) open(ctx context.Context, rd *reader, ans []byte) ([]byte, error) {
-	dsn := rd.str()
+func (s *server) open(ctx context.Context, rd *wire.Reader, ans []byte) ([]byte, error) {
+	dsn := rd.String()
 	var key *[32]byte
-	if n := rd.u8(); n == 32 {
+	if n := rd.U8(); n == 32 {
 		key = new([32]byte)
-		copy(key[:], rd.take(32))
+		copy(key[:], rd.Take(32))
 	} else if n != 0 {
 		return nil, errors.New("sqlite: expected a 32-byte database key")
 	}
-	if rd.err != nil {
+	if rd.Err() != nil {
 		return ans, nil
 	}
 	cr, err := parseDSN(dsn)
@@ -223,17 +225,17 @@ func (s *server) open(ctx context.Context, rd *reader, ans []byte) ([]byte, erro
 	return binary.LittleEndian.AppendUint32(ans, id), nil
 }
 
-func (s *server) onConn(ctx context.Context, op byte, sc *serveConn, rd *reader, ans []byte) ([]byte, error) {
+func (s *server) onConn(ctx context.Context, op byte, sc *serveConn, rd *wire.Reader, ans []byte) ([]byte, error) {
 	switch op {
-	case opClose:
+	case wire.OpClose:
 		delete(s.conns, s.findConn(sc))
 		s.closeConn(sc)
 		return ans, nil
-	case opBegin:
-		_, err := sc.c.BeginTx(ctx, driver.TxOptions{ReadOnly: rd.u8() == 1})
+	case wire.OpBegin:
+		_, err := sc.c.BeginTx(ctx, driver.TxOptions{ReadOnly: rd.U8() == 1})
 		return ans, err
-	case opPrepare:
-		ds, err := sc.c.PrepareContext(ctx, rd.str())
+	case wire.OpPrepare:
+		ds, err := sc.c.PrepareContext(ctx, rd.String())
 		if err != nil {
 			return nil, err
 		}
@@ -243,12 +245,12 @@ func (s *server) onConn(ctx context.Context, op byte, sc *serveConn, rd *reader,
 		ans = binary.LittleEndian.AppendUint32(ans, id)
 		return binary.LittleEndian.AppendUint32(ans, uint32(st.params)), nil
 	}
-	query := rd.str()
-	args := rd.namedArgs()
-	if rd.err != nil {
+	query := rd.String()
+	args := rd.NamedArgs()
+	if rd.Err() != nil {
 		return ans, nil
 	}
-	if op == opExec && len(args) == 0 {
+	if op == wire.OpExec && len(args) == 0 {
 		// It may be more than one statement, which sqlite3_exec runs.
 		res, err := sc.c.ExecContext(ctx, query, nil)
 		return appendResult(ans, res), err
@@ -257,7 +259,7 @@ func (s *server) onConn(ctx context.Context, op byte, sc *serveConn, rd *reader,
 	if err != nil {
 		return nil, err
 	}
-	if op == opExec {
+	if op == wire.OpExec {
 		res, err := st.ExecContext(ctx, args)
 		sc.give(query, st)
 		return appendResult(ans, res), err
@@ -285,7 +287,7 @@ func (s *server) firstBatch(ans []byte, c *cursor) ([]byte, error) {
 	st := c.rows.s
 	ans = binary.LittleEndian.AppendUint32(ans, uint32(len(st.cols)))
 	for i, col := range st.cols {
-		ans = appendString(ans, col)
+		ans = wire.AppendString(ans, col)
 		var t byte
 		if st.isTime[i] {
 			t = 1
@@ -303,7 +305,7 @@ func (s *server) batch(ans []byte, id uint32, c *cursor) ([]byte, error) {
 	ans = binary.LittleEndian.AppendUint32(ans, 0)
 	n, size := 0, 0
 	more := true
-	for n < batchRows && size < batchBytes {
+	for n < wire.BatchRows && size < wire.BatchBytes {
 		row, err := c.rows.nextRaw()
 		if err == io.EOF {
 			more = false

@@ -5,7 +5,8 @@
 
 // The calls package browser makes into the engine (sqlite3.js). Each gives or
 // takes a whole row, or a statement's whole set of arguments, as one buffer in
-// the layout of codec.go, so that Go crosses into JavaScript once for it. They
+// the layout of internal/wire/codec.go, so that Go crosses into JavaScript
+// once for it. They
 // call the engine's C exports, not the wrappers of sqlite3.capi, which convert
 // every argument.
 globalThis.liustackSQLiteBridge = (sqlite3) => {
@@ -43,6 +44,8 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
   // members call those, made once, as the function table keeps its entries.
   let goTok = null, ftsNames = [], ftsTokenizer = 0, zApiType = 0;
   let scratch = 0, scratchN = 0;
+  // tokOut takes the packed tokens of a text from Go, grown as a text needs.
+  let tokOut = new Uint8Array(1 << 16), tokView = new DataView(tokOut.buffer);
   const makeFtsTokenizer = () => {
     const P = wasm.ptr.size;
     const xCreate = wasm.installFunction("i(ppip)", (pUser, azArg, nArg, ppOut) => {
@@ -57,10 +60,16 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
       goTok.free(p);
     });
     const xTokenize = wasm.installFunction("i(ppipip)", (p, pCtx, flags, pText, nText, xToken) => {
-      const packed = goTok.tokenize(p, wasm.heap8u().slice(pText, pText + nText), flags);
-      if (typeof packed === "string") return capi.SQLITE_ERROR;
+      const text = wasm.heap8u().subarray(pText, pText + nText);
+      let n = goTok.tokenize(p, text, flags, tokOut);
+      if (typeof n === "string") return capi.SQLITE_ERROR;
+      if (n < 0) {
+        tokOut = new Uint8Array(-2 * n);
+        n = goTok.tokenize(p, text, flags, tokOut);
+      }
+      const packed = tokOut.subarray(0, n);
       const give = wasm.functionEntry(xToken);
-      const v = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+      const v = tokView.buffer === tokOut.buffer ? tokView : (tokView = new DataView(tokOut.buffer));
       for (let q = 0; q < packed.length; ) {
         const start = v.getUint32(q, true), end = v.getUint32(q + 4, true);
         const tflags = packed[q + 8], n = v.getUint32(q + 9, true);

@@ -55,15 +55,17 @@ var engine = sync.OnceValues(func() (js.Value, error) {
 	for i, n := range tokenizerNames {
 		names[i] = n
 	}
-	b.Call("setTokenizers", names, tokenizerFuncs.make, tokenizerFuncs.free, tokenizerFuncs.tokenize)
+	makeTok, freeTok, tokenize := tokenizerFuncs()
+	b.Call("setTokenizers", names, makeTok, freeTok, tokenize)
 	return b, nil
 })
 
-// tokenizerFuncs are what bridge.js calls to make, free and run a Go
+// tokenizerFuncs makes what bridge.js calls to make, free and run a Go
 // tokenizer, whose handle is the Fts5Tokenizer pointer FTS5 keeps. They are
-// the engine's for as long as the worker runs.
-var tokenizerFuncs = struct{ make, free, tokenize js.Func }{
-	make: js.FuncOf(func(_ js.Value, args []js.Value) any {
+// the engine's for as long as the worker runs, so a program that only dials
+// a worker (package remote) makes none.
+func tokenizerFuncs() (makeTok, freeTok, tokenize js.Func) {
+	makeTok = js.FuncOf(func(_ js.Value, args []js.Value) any {
 		list := make([]string, args[1].Length())
 		for i := range list {
 			list[i] = args[1].Index(i).String()
@@ -77,28 +79,40 @@ var tokenizerFuncs = struct{ make, free, tokenize js.Func }{
 		liveTokenizers.next++
 		liveTokenizers.m[liveTokenizers.next] = t
 		return liveTokenizers.next
-	}),
-	free: js.FuncOf(func(_ js.Value, args []js.Value) any {
+	})
+	freeTok = js.FuncOf(func(_ js.Value, args []js.Value) any {
 		liveTokenizers.mu.Lock()
 		defer liveTokenizers.mu.Unlock()
 		delete(liveTokenizers.m, args[0].Int())
 		return nil
-	}),
-	tokenize: js.FuncOf(func(_ js.Value, args []js.Value) any {
-		liveTokenizers.mu.Lock()
-		t := liveTokenizers.m[args[0].Int()]
-		liveTokenizers.mu.Unlock()
+	})
+	// tokenize cuts the text of args[1], a view of the engine's memory, into
+	// args[3] and gives the length of the packed tokens, or minus that length
+	// when args[3] is too short for them. The buffers are kept between calls,
+	// as indexing a table cuts one text after another.
+	tokenize = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		l := &liveTokenizers
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		t := l.m[args[0].Int()]
 		if t == nil {
 			return "no such tokenizer"
 		}
-		text := make([]byte, args[1].Length())
-		js.CopyBytesToGo(text, args[1])
-		var out tokens
-		t.tokenize(text, args[2].Int(), &out)
-		arr := js.Global().Get("Uint8Array").New(len(out.b))
-		js.CopyBytesToJS(arr, out.b)
-		return arr
-	}),
+		n := args[1].Length()
+		if cap(l.text) < n {
+			l.text = make([]byte, n, 2*n)
+		}
+		l.text = l.text[:n]
+		js.CopyBytesToGo(l.text, args[1])
+		l.out.b = l.out.b[:0]
+		t.tokenize(l.text, args[2].Int(), &l.out)
+		if len(l.out.b) > args[3].Length() {
+			return -len(l.out.b)
+		}
+		js.CopyBytesToJS(args[3], l.out.b)
+		return len(l.out.b)
+	})
+	return makeTok, freeTok, tokenize
 }
 
 // liveTokenizers are the tokenizers FTS5 made, by handle, counted from 1 as
@@ -107,6 +121,8 @@ var liveTokenizers = struct {
 	mu   sync.Mutex
 	next int
 	m    map[int]tokenizer
+	text []byte // the text being cut
+	out  tokens
 }{m: map[int]tokenizer{}}
 
 func blobURL(b []byte, mime string) string {

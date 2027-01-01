@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/liustack/sqlite/browser/internal/wire"
+	"github.com/liustack/sqlite/browser/remote"
 	_ "github.com/liustack/sqlite/chinese"
 )
 
@@ -38,15 +40,15 @@ func install(t *testing.T) (*Pool, string) {
 	return p, name
 }
 
-// An opener opens databases as a Pool does in the worker, or as a Remote does
-// from a page.
+// An opener opens databases as a Pool does in the worker, or as a remote.Pool
+// does from a page.
 type opener interface {
 	Open(dsn string) (*sql.DB, error)
 	OpenEncrypted(dsn string, key []byte) (*sql.DB, error)
 }
 
 // eachOpener runs f on a pool of its own, opening the databases with the
-// pool, then with a Remote that Serve answers over a pipe.
+// pool, then with a remote.Pool that Serve answers over a pipe.
 func eachOpener(t *testing.T, f func(t *testing.T, o opener, p *Pool)) {
 	t.Run("pool", func(t *testing.T) {
 		p, _ := install(t)
@@ -60,7 +62,7 @@ func eachOpener(t *testing.T, f func(t *testing.T, o opener, p *Pool)) {
 
 // serve serves p over a pipe and dials it. The pipe closes as the test ends,
 // after the test's databases have.
-func serve(t *testing.T, p *Pool) *Remote {
+func serve(t testing.TB, p *Pool) *remote.Pool {
 	t.Helper()
 	page, worker := pipe()
 	done := make(chan error, 1)
@@ -72,7 +74,7 @@ func serve(t *testing.T, p *Pool) *Remote {
 		}
 		close(worker.out)
 	})
-	return Dial(page)
+	return remote.Dial(page)
 }
 
 // pipeEnd is one end of a pipe: it posts to out and reads from in.
@@ -198,10 +200,10 @@ func testStatements(t *testing.T, o opener, p *Pool) {
 	if _, err := db.Exec("CREATE TABLE a (x); CREATE TABLE b (y); INSERT INTO a VALUES (1); -- done"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Query("SELECT 1; SELECT 2"); !errors.Is(err, errMultiple) {
+	if _, err := db.Query("SELECT 1; SELECT 2"); !errors.Is(err, wire.ErrMultiple) {
 		t.Fatalf("a query of two statements: %v", err)
 	}
-	if _, err := db.Exec("INSERT INTO a VALUES (?); INSERT INTO b VALUES (?)", 1, 2); !errors.Is(err, errMultiple) {
+	if _, err := db.Exec("INSERT INTO a VALUES (?); INSERT INTO b VALUES (?)", 1, 2); !errors.Is(err, wire.ErrMultiple) {
 		t.Fatalf("two statements with arguments: %v", err)
 	}
 	var e *Error
@@ -443,7 +445,7 @@ func TestRemoteBatches(t *testing.T) {
 	if _, err := db.Exec("CREATE TABLE n (i INTEGER PRIMARY KEY, s TEXT)"); err != nil {
 		t.Fatal(err)
 	}
-	const count = 3*batchRows + 7
+	const count = 3*wire.BatchRows + 7
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -473,7 +475,7 @@ func TestRemoteBatches(t *testing.T) {
 			t.Fatalf("row %d = %d, %d bytes", seen, i, len(s))
 		}
 		seen++
-		if seen == batchRows+1 {
+		if seen == wire.BatchRows+1 {
 			break
 		}
 	}
@@ -541,7 +543,7 @@ func TestRemoteWorkerGone(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- Serve(ctx, p, worker) }()
-	r := Dial(page)
+	r := remote.Dial(page)
 	db, err := r.Open("/gone.db")
 	if err != nil {
 		t.Fatal(err)
@@ -549,8 +551,8 @@ func TestRemoteWorkerGone(t *testing.T) {
 	stop()
 	<-done
 	close(worker.out)
-	if _, err := db.Exec("CREATE TABLE g (x)"); !errors.Is(err, ErrWorkerGone) {
-		t.Fatalf("Exec after the worker went: %v, want ErrWorkerGone", err)
+	if _, err := db.Exec("CREATE TABLE g (x)"); !errors.Is(err, remote.ErrWorkerGone) {
+		t.Fatalf("Exec after the worker went: %v, want remote.ErrWorkerGone", err)
 	}
 	db.Close()
 }

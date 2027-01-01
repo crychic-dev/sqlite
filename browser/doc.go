@@ -12,10 +12,9 @@
 // opfs-sahpool VFS.
 //
 // A page cannot use those files itself: their sync access handles are of
-// workers only. Serve answers, in the worker, the requests of the Remote
-// that Dial makes on the page, over a Port between the two such as nsgo's
-// web.Port. A Remote opens the pool's databases as a Pool does, each
-// statement a message and its answer, and a query's rows a batch at a time.
+// workers only. Serve answers, in the worker, the requests of the
+// remote.Pool that package remote dials on the page, over a Port between the
+// two such as nsgo's web.Port. Package remote links nothing of the engine.
 //
 // A Pool holds the files of one such VFS, and only one worker of an origin
 // at a time can: Install fails with ErrBusy while another tab or worker holds

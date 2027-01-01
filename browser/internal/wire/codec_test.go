@@ -3,7 +3,7 @@
 // Use of this source code is governed by the MIT license in LICENSE at the
 // root of this repository.
 
-package browser
+package wire
 
 import (
 	"bytes"
@@ -28,7 +28,7 @@ func TestAppendArgs(t *testing.T) {
 		{Ordinal: 8, Value: at},
 		{Name: "n", Value: int64(1)},
 	}
-	got, err := appendArgs(nil, args, func(name string) int {
+	got, err := AppendArgs(nil, args, func(name string) int {
 		if name == "n" {
 			return 9
 		}
@@ -39,46 +39,46 @@ func TestAppendArgs(t *testing.T) {
 	}
 	le := binary.LittleEndian
 	want := le.AppendUint16(nil, 9)
-	want = append(le.AppendUint16(want, 1), tagNull)
-	want = le.AppendUint64(append(le.AppendUint16(want, 2), tagInt), 1<<63)
-	want = le.AppendUint64(append(le.AppendUint16(want, 3), tagInt), 1)
-	want = le.AppendUint64(append(le.AppendUint16(want, 4), tagFloat), math.Float64bits(2.5))
-	want = append(le.AppendUint32(append(le.AppendUint16(want, 5), tagText), 2), "é"...)
-	want = append(le.AppendUint32(append(le.AppendUint16(want, 6), tagBlob), 2), 0, 255)
-	want = append(le.AppendUint16(want, 7), tagNull)
+	want = append(le.AppendUint16(want, 1), TagNull)
+	want = le.AppendUint64(append(le.AppendUint16(want, 2), TagInt), 1<<63)
+	want = le.AppendUint64(append(le.AppendUint16(want, 3), TagInt), 1)
+	want = le.AppendUint64(append(le.AppendUint16(want, 4), TagFloat), math.Float64bits(2.5))
+	want = append(le.AppendUint32(append(le.AppendUint16(want, 5), TagText), 2), "é"...)
+	want = append(le.AppendUint32(append(le.AppendUint16(want, 6), TagBlob), 2), 0, 255)
+	want = append(le.AppendUint16(want, 7), TagNull)
 	when := "2026-12-31 23:59:58.000000005+08:00"
-	want = append(le.AppendUint32(append(le.AppendUint16(want, 8), tagText), uint32(len(when))), when...)
-	want = le.AppendUint64(append(le.AppendUint16(want, 9), tagInt), 1)
+	want = append(le.AppendUint32(append(le.AppendUint16(want, 8), TagText), uint32(len(when))), when...)
+	want = le.AppendUint64(append(le.AppendUint16(want, 9), TagInt), 1)
 	if !bytes.Equal(got, want) {
-		t.Fatalf("appendArgs =\n%x\nwant\n%x", got, want)
+		t.Fatalf("AppendArgs =\n%x\nwant\n%x", got, want)
 	}
 }
 
 func TestAppendArgsRefusesUnknownNames(t *testing.T) {
-	_, err := appendArgs(nil, []driver.NamedValue{{Name: "x", Value: int64(1)}}, func(string) int { return 0 })
+	_, err := AppendArgs(nil, []driver.NamedValue{{Name: "x", Value: int64(1)}}, func(string) int { return 0 })
 	if err == nil {
-		t.Fatal("appendArgs took a name no parameter has")
+		t.Fatal("AppendArgs took a name no parameter has")
 	}
 }
 
 func TestDecodeRow(t *testing.T) {
 	le := binary.LittleEndian
-	row := []byte{tagNull}
-	row = le.AppendUint64(append(row, tagInt), uint64(1<<63-1))
-	row = le.AppendUint64(append(row, tagFloat), math.Float64bits(-0.5))
-	row = append(le.AppendUint32(append(row, tagText), 3), "abc"...)
-	row = append(le.AppendUint32(append(row, tagBlob), 2), 1, 2)
+	row := []byte{TagNull}
+	row = le.AppendUint64(append(row, TagInt), uint64(1<<63-1))
+	row = le.AppendUint64(append(row, TagFloat), math.Float64bits(-0.5))
+	row = append(le.AppendUint32(append(row, TagText), 3), "abc"...)
+	row = append(le.AppendUint32(append(row, TagBlob), 2), 1, 2)
 	when := "2026-01-02 03:04:05+00:00"
-	row = append(le.AppendUint32(append(row, tagText), uint32(len(when))), when...)
-	row = append(le.AppendUint32(append(row, tagText), uint32(len(when))), when...)
+	row = append(le.AppendUint32(append(row, TagText), uint32(len(when))), when...)
+	row = append(le.AppendUint32(append(row, TagText), uint32(len(when))), when...)
 	dest := make([]driver.Value, 7)
-	if err := decodeRow(row, dest, []bool{false, false, false, false, false, true, false}); err != nil {
+	if err := DecodeRow(row, dest, []bool{false, false, false, false, false, true, false}); err != nil {
 		t.Fatal(err)
 	}
 	wantTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	if dest[0] != nil || dest[1] != int64(1<<63-1) || dest[2] != -0.5 || dest[3] != "abc" ||
 		!bytes.Equal(dest[4].([]byte), []byte{1, 2}) || !dest[5].(time.Time).Equal(wantTime) || dest[6] != when {
-		t.Fatalf("decodeRow = %#v", dest)
+		t.Fatalf("DecodeRow = %#v", dest)
 	}
 	// A blob is the row's own, not a view of the buffer the next row reuses.
 	row[len(row)-len(when)-4-len(when)-4-1] = 9
@@ -91,11 +91,11 @@ func TestDecodeRowRefusesShortRows(t *testing.T) {
 	le := binary.LittleEndian
 	for _, row := range [][]byte{
 		nil,
-		{tagInt, 1, 2},
-		le.AppendUint32([]byte{tagText}, 5),
+		{TagInt, 1, 2},
+		le.AppendUint32([]byte{TagText}, 5),
 	} {
-		if err := decodeRow(row, make([]driver.Value, 1), []bool{false}); !errors.Is(err, errShortRow) {
-			t.Errorf("decodeRow(%x) = %v, want errShortRow", row, err)
+		if err := DecodeRow(row, make([]driver.Value, 1), []bool{false}); !errors.Is(err, ErrShortRow) {
+			t.Errorf("DecodeRow(%x) = %v, want ErrShortRow", row, err)
 		}
 	}
 }
