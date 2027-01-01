@@ -122,17 +122,6 @@ func (s *server) run(ctx context.Context, op byte, rd *wire.Reader, ans []byte) 
 	switch op {
 	case wire.OpOpen:
 		return s.open(ctx, rd, ans)
-	case wire.OpFiles:
-		names := s.pool.Files()
-		ans = binary.LittleEndian.AppendUint32(ans, uint32(len(names)))
-		for _, n := range names {
-			ans = wire.AppendString(ans, n)
-		}
-		return ans, nil
-	case wire.OpRemove:
-		return ans, s.pool.Remove(rd.String())
-	case wire.OpReserve:
-		return ans, s.pool.Reserve(ctx, int(rd.U32()))
 	case wire.OpPrepare, wire.OpClose, wire.OpExec, wire.OpQuery, wire.OpBegin:
 		sc := s.conns[rd.U32()]
 		if rd.Err() != nil {

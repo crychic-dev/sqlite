@@ -178,21 +178,297 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
     }
     return rc;
   };
+  // The VFS of a Pool: the files at their paths under a directory of the
+  // origin private file system, through sync access handles. xOpen cannot
+  // wait, so prepare opens a file's handle before SQLite asks for it, and
+  // xOpen of a file not prepared fails, naming it for the driver to prepare
+  // (missed). One handle serves every sqlite3_file of its path, and the locks
+  // between this worker's connections are kept per path, as os_unix.c keeps
+  // them per inode and sahpool per name. Removing an entry cannot be done at
+  // once either: xDelete empties the file and marks it deleted, and release
+  // removes it once nothing holds it, as it removes a journal or WAL that
+  // prepare made and that stayed empty.
+  const vfses = new Map(); // a directory's name → its VFS
+  const byVfs = new Map(); // sqlite3_vfs* → its VFS
+  const byFile = new Map(); // sqlite3_file* → {v, path, entry, lockType, flags}
+  let lastError = null;
+  const failed = (e, rc) => {
+    lastError = e;
+    return rc;
+  };
+  const names = (path) => path.split("/").filter((n) => n !== "" && n !== ".");
+  const dirOf = async (v, parts) => {
+    let d = v.root;
+    for (let i = 0; i < parts.length; i++) {
+      const key = parts.slice(0, i + 1).join("/");
+      const known = v.dirs.get(key);
+      d = known ?? (await d.getDirectoryHandle(parts[i]));
+      if (!known) v.dirs.set(key, d);
+    }
+    return d;
+  };
+  const lockFile = (f, lockType) => {
+    if (f.lockType >= lockType) return 0;
+    let lk = f.v.locks.get(f.path);
+    if (!lk) f.v.locks.set(f.path, (lk = { nShared: 0, lockType: capi.SQLITE_LOCK_NONE }));
+    if (f.lockType !== lk.lockType && (lk.lockType >= capi.SQLITE_LOCK_PENDING || lockType > capi.SQLITE_LOCK_SHARED)) {
+      return capi.SQLITE_BUSY;
+    }
+    if (lockType === capi.SQLITE_LOCK_SHARED) {
+      ++lk.nShared;
+      if (lk.lockType === capi.SQLITE_LOCK_NONE) lk.lockType = lockType;
+    } else if (lockType === capi.SQLITE_LOCK_EXCLUSIVE && lk.nShared > 1) {
+      if (f.lockType === capi.SQLITE_LOCK_RESERVED) f.lockType = lk.lockType = capi.SQLITE_LOCK_PENDING;
+      return capi.SQLITE_BUSY;
+    } else {
+      lk.lockType = lockType;
+    }
+    f.lockType = lockType;
+    return 0;
+  };
+  const unlockFile = (f, lockType) => {
+    if (f.lockType <= lockType) return;
+    const lk = f.v.locks.get(f.path);
+    if (f.lockType > capi.SQLITE_LOCK_SHARED) lk.lockType = capi.SQLITE_LOCK_SHARED;
+    if (lockType === capi.SQLITE_LOCK_NONE && --lk.nShared === 0) f.v.locks.delete(f.path);
+    f.lockType = lockType;
+  };
+  // release lets go of a hold on path: its handle closes with the last.
+  const release = (v, path) => {
+    const e = v.files.get(path);
+    if (!e || --e.refs > 0) return;
+    v.files.delete(path);
+    let empty = false;
+    try {
+      e.sah.flush();
+      empty = e.sah.getSize() === 0;
+    } finally {
+      e.sah.close();
+    }
+    if (!e.deleted && !(e.companion && empty)) return;
+    const parts = names(path);
+    const gone = dirOf(v, parts.slice(0, -1))
+      .then((d) => d.removeEntry(parts[parts.length - 1]))
+      .catch(() => {})
+      .finally(() => {
+        if (v.removing.get(path) === gone) v.removing.delete(path);
+      });
+    v.removing.set(path, gone);
+  };
+  const ioMethods = {
+    xCheckReservedLock(pFile, pOut) {
+      const f = byFile.get(pFile);
+      const lk = f.v.locks.get(f.path);
+      wasm.poke32(pOut, lk && lk.lockType > capi.SQLITE_LOCK_SHARED ? 1 : 0);
+      return 0;
+    },
+    xClose(pFile) {
+      const f = byFile.get(pFile);
+      if (!f) return 0;
+      byFile.delete(pFile);
+      try {
+        unlockFile(f, capi.SQLITE_LOCK_NONE);
+        if (f.flags & capi.SQLITE_OPEN_DELETEONCLOSE) {
+          f.entry.sah.truncate(0);
+          f.entry.deleted = true;
+        }
+        release(f.v, f.path);
+        return 0;
+      } catch (e) {
+        return failed(e, capi.SQLITE_IOERR_CLOSE);
+      }
+    },
+    xDeviceCharacteristics: () => capi.SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN,
+    xFileControl: () => capi.SQLITE_NOTFOUND,
+    xFileSize(pFile, pSz64) {
+      wasm.poke64(pSz64, BigInt(byFile.get(pFile).entry.sah.getSize()));
+      return 0;
+    },
+    xLock: (pFile, lockType) => lockFile(byFile.get(pFile), lockType),
+    xRead(pFile, pDest, n, offset64) {
+      try {
+        const at = Number(pDest);
+        const got = byFile.get(pFile).entry.sah.read(wasm.heap8u().subarray(at, at + n), { at: Number(offset64) });
+        if (got < n) {
+          wasm.heap8u().fill(0, at + got, at + n);
+          return capi.SQLITE_IOERR_SHORT_READ;
+        }
+        return 0;
+      } catch (e) {
+        return failed(e, capi.SQLITE_IOERR_READ);
+      }
+    },
+    xSectorSize: () => 4096,
+    xSync(pFile) {
+      try {
+        byFile.get(pFile).entry.sah.flush();
+        return 0;
+      } catch (e) {
+        return failed(e, capi.SQLITE_IOERR_FSYNC);
+      }
+    },
+    xTruncate(pFile, sz64) {
+      try {
+        byFile.get(pFile).entry.sah.truncate(Number(sz64));
+        return 0;
+      } catch (e) {
+        return failed(e, capi.SQLITE_IOERR_TRUNCATE);
+      }
+    },
+    xUnlock(pFile, lockType) {
+      unlockFile(byFile.get(pFile), lockType);
+      return 0;
+    },
+    xWrite(pFile, pSrc, n, offset64) {
+      try {
+        const at = Number(pSrc);
+        const wrote = byFile.get(pFile).entry.sah.write(wasm.heap8u().subarray(at, at + n), { at: Number(offset64) });
+        return wrote === n ? 0 : capi.SQLITE_IOERR_WRITE;
+      } catch (e) {
+        return failed(e, capi.SQLITE_IOERR_WRITE);
+      }
+    },
+  };
+  let ioStruct = null;
+  const vfsMethods = {
+    xAccess(pVfs, zName, flags, pOut) {
+      const e = byVfs.get(pVfs).files.get(wasm.cstrToJs(zName));
+      wasm.poke32(pOut, e && !e.deleted && (!e.companion || e.sah.getSize() > 0) ? 1 : 0);
+      return 0;
+    },
+    xCurrentTime(pVfs, pOut) {
+      wasm.poke(pOut, 2440587.5 + Date.now() / 86400000, "double");
+      return 0;
+    },
+    xCurrentTimeInt64(pVfs, pOut) {
+      wasm.poke(pOut, 2440587.5 * 86400000 + Date.now(), "i64");
+      return 0;
+    },
+    xDelete(pVfs, zName) {
+      const e = byVfs.get(pVfs).files.get(wasm.cstrToJs(zName));
+      if (!e) return 0;
+      try {
+        e.sah.truncate(0);
+        e.sah.flush();
+        e.deleted = true;
+        return 0;
+      } catch (err) {
+        return failed(err, capi.SQLITE_IOERR_DELETE);
+      }
+    },
+    xFullPathname(pVfs, zName, nOut, pOut) {
+      return wasm.cstrncpy(pOut, zName, nOut) < nOut ? 0 : capi.SQLITE_CANTOPEN;
+    },
+    xGetLastError(pVfs, nOut, pOut) {
+      const e = lastError;
+      lastError = null;
+      if (e && nOut > 0) {
+        const msg = new TextEncoder().encode(String(e?.message ?? e)).subarray(0, nOut - 1);
+        wasm.heap8u().set(msg, Number(pOut));
+        wasm.poke8(Number(pOut) + msg.length, 0);
+      }
+      return e ? capi.SQLITE_IOERR : 0;
+    },
+    xOpen(pVfs, zName, pFile, flags, pOutFlags) {
+      const v = byVfs.get(pVfs);
+      const path = zName ? wasm.cstrToJs(zName) : "";
+      const entry = path && v.files.get(path);
+      if (!entry) {
+        // Temporary files are in memory (SQLITE_TEMP_STORE), so a file that
+        // is not there is one the driver did not prepare.
+        v.missed = path;
+        return failed(new Error("sqlite: " + (path || "a temporary file") + " was not prepared"), capi.SQLITE_CANTOPEN);
+      }
+      const gone = entry.deleted || (entry.companion && entry.sah.getSize() === 0);
+      if (gone && !(flags & capi.SQLITE_OPEN_CREATE)) return capi.SQLITE_CANTOPEN;
+      if (!gone && flags & capi.SQLITE_OPEN_CREATE && flags & capi.SQLITE_OPEN_EXCLUSIVE) return capi.SQLITE_CANTOPEN;
+      entry.deleted = false;
+      entry.refs++;
+      byFile.set(pFile, { v, path, entry, lockType: capi.SQLITE_LOCK_NONE, flags });
+      const f = new capi.sqlite3_file(pFile);
+      f.$pMethods = ioStruct.pointer;
+      f.dispose();
+      wasm.poke32(pOutFlags, flags);
+      return 0;
+    },
+    xSleep: () => 0,
+  };
+  const installVfs = async (dir) => {
+    const known = vfses.get(dir);
+    if (known) return known.name;
+    const root = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir, { create: true });
+    if (vfses.has(dir)) return vfses.get(dir).name;
+    if (!ioStruct) {
+      ioStruct = new capi.sqlite3_io_methods();
+      ioStruct.$iVersion = 1;
+      sqlite3.vfs.installVfs({ io: { struct: ioStruct, methods: ioMethods } });
+    }
+    const v = { name: "liustack-opfs:" + dir, root, dirs: new Map(), files: new Map(), locks: new Map(), removing: new Map(), missed: "" };
+    const s = new capi.sqlite3_vfs();
+    s.$iVersion = 2;
+    s.$szOsFile = capi.sqlite3_file.structInfo.sizeof;
+    s.$mxPathname = 1024;
+    s.$zName = wasm.allocCString(v.name);
+    const methods = { ...vfsMethods };
+    const pDefault = capi.sqlite3_vfs_find(null);
+    if (pDefault) {
+      const d = new capi.sqlite3_vfs(pDefault);
+      s.$xRandomness = d.$xRandomness;
+      d.dispose();
+    }
+    if (!s.$xRandomness) {
+      methods.xRandomness = (pVfs, nOut, pOut) => {
+        crypto.getRandomValues(wasm.heap8u().subarray(Number(pOut), Number(pOut) + nOut));
+        return nOut;
+      };
+    }
+    sqlite3.vfs.installVfs({ vfs: { struct: s, methods } });
+    byVfs.set(s.pointer, v);
+    vfses.set(dir, v);
+    return v.name;
+  };
+  const vfsNamed = (name) => {
+    for (const v of vfses.values()) if (v.name === name) return v;
+    throw new Error("sqlite: no VFS " + name);
+  };
   return {
     setTokenizers(names, make, free, tokenize) {
       ftsNames = names;
       goTok = { make, free, tokenize };
       makeFtsTokenizer();
     },
-    // install keeps the files of a pool that fails to start, and starts it
-    // again when asked again after a failure, such as another worker's hold.
-    install: (name, capacity) =>
-      sqlite3.installOpfsSAHPoolVfs({
-        name,
-        initialCapacity: capacity,
-        preserveOnInitFailure: true,
-        forceReinitIfPreviouslyFailed: true,
-      }),
+    // install makes the VFS of the directory dir and gives its name.
+    install: installVfs,
+    // prepareFile opens the handle of path before SQLite opens it, creating the
+    // file when create is set. A companion is a journal or WAL, which release
+    // removes when it is empty.
+    async prepareFile(vfs, path, create, companion) {
+      const v = vfsNamed(vfs);
+      await v.removing.get(path);
+      const known = v.files.get(path);
+      if (known) {
+        known.refs++;
+        return;
+      }
+      const parts = names(path);
+      const dir = await dirOf(v, parts.slice(0, -1));
+      const fh = await dir.getFileHandle(parts[parts.length - 1], { create });
+      const sah = await fh.createSyncAccessHandle();
+      if (v.files.has(path)) {
+        sah.close();
+        v.files.get(path).refs++;
+        return;
+      }
+      v.files.set(path, { sah, refs: 1, deleted: false, companion });
+    },
+    releaseFile: (vfs, path) => release(vfsNamed(vfs), path),
+    // missed gives the path the last xOpen that failed wanted, once.
+    missed(vfs) {
+      const v = vfsNamed(vfs);
+      const path = v.missed;
+      v.missed = "";
+      return path;
+    },
     open: (name, flags, vfs) =>
       stacked(1, (pp) => {
         const zName = wasm.allocCString(name), zVfs = wasm.allocCString(vfs);
@@ -220,14 +496,29 @@ globalThis.liustackSQLiteBridge = (sqlite3) => {
         bytes.fill(0);
       }
     },
-    exec(db, sql) {
-      const z = wasm.allocCString(sql);
-      try {
-        return x.sqlite3_exec(db, z, 0, 0, 0);
-      } finally {
-        wasm.dealloc(z);
-      }
-    },
+    // exec runs the statements of sql in turn and gives the result code and,
+    // after a failure, the byte offset in sql of the statement that failed.
+    exec: (db, sql) =>
+      stacked(2, (pp, pTail) => {
+        const [z, n] = wasm.allocCString(sql, true);
+        try {
+          for (let at = z; at < z + n; ) {
+            let rc = x.sqlite3_prepare_v3(db, at, z + n - at, 0, pp, pTail);
+            const stmt = wasm.peekPtr(pp);
+            if (rc === 0 && stmt) {
+              while ((rc = x.sqlite3_step(stmt)) === ROW);
+              rc = x.sqlite3_finalize(stmt);
+            }
+            if (rc !== 0) return [rc, at - z];
+            const next = wasm.peekPtr(pTail);
+            if (!next || next === at) break;
+            at = next;
+          }
+          return [0, 0];
+        } finally {
+          wasm.dealloc(z);
+        }
+      }),
     // prepare gives [rc, stmt], with rc -1 when sql holds more than one
     // statement. stmt is 0 for SQL of only spaces and comments.
     prepare: (db, sql) =>

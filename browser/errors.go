@@ -11,9 +11,9 @@ import (
 	"github.com/liustack/sqlite/browser/internal/wire"
 )
 
-// ErrBusy is what Install returns while another tab or worker of the origin
-// holds the pool.
-var ErrBusy = errors.New("sqlite: another tab or worker holds the pool")
+// ErrBusy is what Open returns while another tab or worker of the origin
+// holds a file of the database.
+var ErrBusy = errors.New("sqlite: another tab or worker holds the database")
 
 // An Error is a failure SQLite reported, the same type as remote.Error.
 type Error = wire.Error

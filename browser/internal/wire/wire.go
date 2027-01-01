@@ -37,9 +37,6 @@ const (
 	OpStmtClose              // stmt
 	OpNext                   // cursor → rows
 	OpCursorClose            // cursor
-	OpFiles                  // → names
-	OpRemove                 // name
-	OpReserve                // count
 )
 
 // The status of an answer: an Error follows StatusSQLite (AppendError), a

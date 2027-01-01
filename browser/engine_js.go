@@ -194,8 +194,8 @@ func await(ctx context.Context, p js.Value) (js.Value, error) {
 	}
 }
 
-// isBusy reports whether err says another context holds the pool's files: a
-// sync access handle cannot open on a file that has one open elsewhere.
+// isBusy reports whether err says another context holds a file: a sync
+// access handle cannot open on a file that has one open elsewhere.
 func isBusy(err error) bool {
 	for e := err; e != nil; e = errors.Unwrap(e) {
 		if j, ok := e.(jsError); ok {
@@ -211,97 +211,91 @@ func isBusy(err error) bool {
 	return false
 }
 
-// A Pool holds the database files of one opfs-sahpool VFS of the origin.
+// isNotFound reports whether err says a file or directory is not there.
+func isNotFound(err error) bool {
+	var j jsError
+	return errors.As(err, &j) && js.Value(j).Type() == js.TypeObject && js.Value(j).Get("name").String() == "NotFoundError"
+}
+
+// A Pool opens the databases whose files are under one directory of the
+// origin private file system, at their paths: /data/app.db is the file
+// data/app.db of the directory.
 type Pool struct {
 	bridge js.Value
-	util   js.Value // the VFS's PoolUtil
 	vfs    string
 }
 
-// Install loads the engine and takes the pool named name, whose files go in
-// the directory ".name" of the origin private file system, with room for at
-// least capacity files: a database and its journal or WAL are two. It fails
-// with ErrBusy while another tab or worker of the origin holds the pool, and
-// can be called again once that one lets it go. A pool whose files cannot be
-// read fails and keeps them, rather than start over empty.
-func Install(ctx context.Context, name string, capacity int) (*Pool, error) {
+// Install loads the engine and makes the Pool of the directory dir of the
+// origin private file system, which it creates if it is not there. Each
+// call for dir gives a Pool of the same files.
+func Install(ctx context.Context, dir string) (*Pool, error) {
+	if dir == "" || strings.ContainsAny(dir, "/\\") {
+		return nil, fmt.Errorf("sqlite: %q names no directory of the origin private file system", dir)
+	}
 	b, err := engine()
 	if err != nil {
 		return nil, err
 	}
 	var promise js.Value
-	if err := catch(func() { promise = b.Call("install", name, capacity) }); err != nil {
+	if err := catch(func() { promise = b.Call("install", dir) }); err != nil {
 		return nil, err
 	}
-	util, err := await(ctx, promise)
+	name, err := await(ctx, promise)
 	if err != nil {
-		if isBusy(err) {
-			return nil, fmt.Errorf("%w: %w", ErrBusy, err)
-		}
-		return nil, fmt.Errorf("sqlite: install pool %s: %w", name, err)
+		return nil, fmt.Errorf("sqlite: install %s: %w", dir, err)
 	}
-	p := &Pool{bridge: b, util: util, vfs: util.Get("vfsName").String()}
-	if err := p.Reserve(ctx, capacity); err != nil {
+	return &Pool{bridge: b, vfs: name.String()}, nil
+}
+
+// prepare opens the handle of path, the file of a database, or a journal or
+// WAL when companion is set, before SQLite opens it. Each prepare takes a hold
+// that release gives back.
+func (p *Pool) prepare(ctx context.Context, path string, create, companion bool) error {
+	var promise js.Value
+	if err := catch(func() { promise = p.bridge.Call("prepareFile", p.vfs, path, create, companion) }); err != nil {
+		return err
+	}
+	_, err := await(ctx, promise)
+	switch {
+	case err == nil:
+		return nil
+	case isBusy(err):
+		return fmt.Errorf("%w: %s: %w", ErrBusy, path, err)
+	case isNotFound(err):
+		return fmt.Errorf("sqlite: %s: %w", path, fs.ErrNotExist)
+	}
+	return fmt.Errorf("sqlite: open %s: %w", path, err)
+}
+
+func (p *Pool) release(path string) { p.bridge.Call("releaseFile", p.vfs, path) }
+
+// companions are the files of a database that SQLite opens beside it: its
+// WAL and its rollback journal. Temporary files are in memory.
+var companions = []string{"-wal", "-journal"}
+
+// prepareDatabase prepares the file of a database at path and its
+// companions, and gives the paths it took holds of.
+func (p *Pool) prepareDatabase(ctx context.Context, path string, create bool) ([]string, error) {
+	if err := p.prepare(ctx, path, create, false); err != nil {
 		return nil, err
 	}
-	return p, nil
-}
-
-// Reserve makes room in the pool for at least n files. The room stays for
-// later workers.
-func (p *Pool) Reserve(ctx context.Context, n int) error {
-	var promise js.Value
-	if err := catch(func() { promise = p.util.Call("reserveMinimumCapacity", n) }); err != nil {
-		return err
+	held := []string{path}
+	for _, suffix := range companions {
+		if err := p.prepare(ctx, path+suffix, true, true); err != nil {
+			for _, h := range held {
+				p.release(h)
+			}
+			return nil, err
+		}
+		held = append(held, path+suffix)
 	}
-	_, err := await(ctx, promise)
-	return err
+	return held, nil
 }
 
-// Files lists the names of the files in the pool.
-func (p *Pool) Files() []string {
-	names := p.util.Call("getFileNames")
-	out := make([]string, names.Length())
-	for i := range out {
-		out[i] = names.Index(i).String()
-	}
-	return out
-}
-
-// Remove deletes the file name, which no open database may be using. A
-// database's journal or WAL is a file of its own.
-func (p *Pool) Remove(name string) error {
-	var removed bool
-	if err := catch(func() { removed = p.util.Call("unlink", poolPath(name)).Truthy() }); err != nil {
-		return err
-	}
-	if !removed {
-		return fmt.Errorf("sqlite: remove %s: %w", name, fs.ErrNotExist)
-	}
-	return nil
-}
-
-// Pause lets the pool's files go, for another tab or worker to Install it.
-// It fails while a database of the pool is open.
-func (p *Pool) Pause() error {
-	return catch(func() { p.util.Call("pauseVfs") })
-}
-
-// Resume takes the pool's files back after Pause.
-func (p *Pool) Resume(ctx context.Context) error {
-	var promise js.Value
-	if err := catch(func() { promise = p.util.Call("unpauseVfs") }); err != nil {
-		return err
-	}
-	_, err := await(ctx, promise)
-	return err
-}
-
-// Open opens the database of dsn in the pool.
+// Open opens the database of dsn, a path under the Pool's directory.
 func (p *Pool) Open(dsn string) (*sql.DB, error) { return p.open(dsn, nil) }
 
-// OpenEncrypted opens the SQLCipher database of dsn in the pool with a raw
-// 32-byte key. The caller may clear key after return, and the pool clears its
+// OpenEncrypted opens the SQLCipher database of dsn with a raw 32-byte key. The caller may clear key after return, and the pool clears its
 // own copy on Close.
 func (p *Pool) OpenEncrypted(dsn string, key []byte) (*sql.DB, error) {
 	if len(key) != 32 {
@@ -329,7 +323,7 @@ func (p *Pool) open(dsn string, key *[32]byte) (*sql.DB, error) {
 	return db, nil
 }
 
-// poolPath is name as the pool names its files: from its root.
+// poolPath is name as the VFS names its files: from the directory's root.
 func poolPath(name string) string {
 	if !strings.HasPrefix(name, "/") {
 		return "/" + name

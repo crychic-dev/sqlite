@@ -138,13 +138,15 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if c.readOnly {
 		flags = openReadOnly
 	}
+	held, err := c.pool.prepareDatabase(ctx, c.name, !c.readOnly)
+	if err != nil {
+		return nil, err
+	}
 	r := c.pool.bridge.Call("open", c.name, flags, c.pool.vfs)
-	cn := &conn{b: c.pool.bridge, db: r.Index(1).Int(), txlock: c.txlock}
+	cn := &conn{b: c.pool.bridge, pool: c.pool, held: held, db: r.Index(1).Int(), txlock: c.txlock}
 	if rc := r.Index(0).Int(); rc != 0 {
 		err := cn.lastError(rc)
-		if cn.db != 0 {
-			cn.b.Call("close", cn.db)
-		}
+		cn.Close()
 		return nil, fmt.Errorf("sqlite: open %s: %w", c.name, err)
 	}
 	if err := cn.setup(c); err != nil {
@@ -157,6 +159,8 @@ func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 // conn is a connection to a database of the pool. db is its sqlite3 pointer.
 type conn struct {
 	b      js.Value
+	pool   *Pool
+	held   []string // the paths prepared for it, given back as it closes
 	db     int
 	txlock string
 	closed bool
@@ -226,11 +230,42 @@ func (c *conn) lastError(rc int) error {
 	return wire.NewError(code, r.Index(1).String())
 }
 
+// exec runs the statements of sql. One that fails for a file the VFS has no
+// handle of runs again, with the statements after it, once the file is
+// prepared: SQLite opens a file before it changes anything for it.
 func (c *conn) exec(sql string) error {
-	if rc := c.b.Call("exec", c.db, sql).Int(); rc != 0 {
-		return c.lastError(rc)
+	for {
+		r := c.b.Call("exec", c.db, sql)
+		rc := r.Index(0).Int()
+		if rc == 0 {
+			return nil
+		}
+		if rc != sqliteCantOpen || !c.prepareMissed() {
+			return c.lastError(rc)
+		}
+		sql = sql[r.Index(1).Int():]
 	}
-	return nil
+}
+
+// SQLITE_CANTOPEN (sqlite3.h), what the VFS answers for a file it has no
+// handle of.
+const sqliteCantOpen = 14
+
+// prepareMissed prepares the file that the VFS last found no handle of, such
+// as a database that ATTACH names, with its companions, and reports whether
+// there was one: the statement that failed for it may run again, as SQLite
+// opens such a file before it changes anything.
+func (c *conn) prepareMissed() bool {
+	path := c.b.Call("missed", c.pool.vfs).String()
+	if path == "" {
+		return false
+	}
+	held, err := c.pool.prepareDatabase(context.Background(), path, true)
+	if err != nil {
+		return false
+	}
+	c.held = append(c.held, held...)
+	return true
 }
 
 // encode puts args in the connection's argument buffer and gives its length.
@@ -334,7 +369,15 @@ func (c *conn) Close() error {
 		return nil
 	}
 	c.closed = true
-	if rc := c.b.Call("close", c.db).Int(); rc != 0 {
+	var rc int
+	if c.db != 0 {
+		rc = c.b.Call("close", c.db).Int()
+	}
+	for _, path := range c.held {
+		c.pool.release(path)
+	}
+	c.held = nil
+	if rc != 0 {
 		return wire.NewError(rc, "cannot close")
 	}
 	return nil
@@ -423,7 +466,11 @@ func (s *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (drive
 	if err != nil {
 		return nil, err
 	}
-	if rc := s.c.b.Call("run", s.ptr, s.c.argsJS, n).Int(); rc != 0 {
+	rc := s.c.b.Call("run", s.ptr, s.c.argsJS, n).Int()
+	if rc == sqliteCantOpen && s.c.prepareMissed() {
+		rc = s.c.b.Call("run", s.ptr, s.c.argsJS, n).Int()
+	}
+	if rc != 0 {
 		return nil, s.c.lastError(rc)
 	}
 	js.CopyBytesToGo(s.c.meta[:], s.c.b.Get("meta"))

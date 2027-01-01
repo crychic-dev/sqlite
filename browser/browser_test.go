@@ -32,12 +32,12 @@ var pools atomic.Int64
 // install takes a pool of its own for the test.
 func install(t *testing.T) (*Pool, string) {
 	t.Helper()
-	name := fmt.Sprintf("test%d", pools.Add(1))
-	p, err := Install(context.Background(), name, 8)
+	dir := fmt.Sprintf("test%d", pools.Add(1))
+	p, err := Install(context.Background(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p, name
+	return p, dir
 }
 
 // An opener opens databases as a Pool does in the worker, or as a remote.Pool
@@ -47,16 +47,16 @@ type opener interface {
 	OpenEncrypted(dsn string, key []byte) (*sql.DB, error)
 }
 
-// eachOpener runs f on a pool of its own, opening the databases with the
-// pool, then with a remote.Pool that Serve answers over a pipe.
-func eachOpener(t *testing.T, f func(t *testing.T, o opener, p *Pool)) {
+// eachOpener runs f on a directory of its own, opening the databases with a
+// Pool of it, then with a remote.Pool that Serve answers over a pipe.
+func eachOpener(t *testing.T, f func(t *testing.T, o opener, dir string)) {
 	t.Run("pool", func(t *testing.T) {
-		p, _ := install(t)
-		f(t, p, p)
+		p, dir := install(t)
+		f(t, p, dir)
 	})
 	t.Run("remote", func(t *testing.T) {
-		p, _ := install(t)
-		f(t, serve(t, p), p)
+		p, dir := install(t)
+		f(t, serve(t, p), dir)
 	})
 }
 
@@ -104,7 +104,7 @@ func open(t *testing.T, o opener, dsn string) *sql.DB {
 
 func TestValuesRoundTrip(t *testing.T) { eachOpener(t, testValuesRoundTrip) }
 
-func testValuesRoundTrip(t *testing.T, o opener, p *Pool) {
+func testValuesRoundTrip(t *testing.T, o opener, dir string) {
 	db := open(t, o, "file:/v.db")
 	if _, err := db.Exec("CREATE TABLE v (i INTEGER, j INTEGER, f REAL, s TEXT, b BLOB, n TEXT, at DATETIME, ok INTEGER)"); err != nil {
 		t.Fatal(err)
@@ -134,7 +134,7 @@ func testValuesRoundTrip(t *testing.T, o opener, p *Pool) {
 
 func TestResultAndNamedParameters(t *testing.T) { eachOpener(t, testResultAndNamedParameters) }
 
-func testResultAndNamedParameters(t *testing.T, o opener, p *Pool) {
+func testResultAndNamedParameters(t *testing.T, o opener, dir string) {
 	db := open(t, o, "/r.db")
 	if _, err := db.Exec("CREATE TABLE r (id INTEGER PRIMARY KEY, x)"); err != nil {
 		t.Fatal(err)
@@ -162,7 +162,7 @@ func testResultAndNamedParameters(t *testing.T, o opener, p *Pool) {
 
 func TestTransactions(t *testing.T) { eachOpener(t, testTransactions) }
 
-func testTransactions(t *testing.T, o opener, p *Pool) {
+func testTransactions(t *testing.T, o opener, dir string) {
 	db := open(t, o, "/t.db")
 	if _, err := db.Exec("CREATE TABLE t (x)"); err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func testTransactions(t *testing.T, o opener, p *Pool) {
 
 func TestStatements(t *testing.T) { eachOpener(t, testStatements) }
 
-func testStatements(t *testing.T, o opener, p *Pool) {
+func testStatements(t *testing.T, o opener, dir string) {
 	db := open(t, o, "/s.db")
 	if _, err := db.Exec("CREATE TABLE a (x); CREATE TABLE b (y); INSERT INTO a VALUES (1); -- done"); err != nil {
 		t.Fatal(err)
@@ -238,7 +238,7 @@ func testStatements(t *testing.T, o opener, p *Pool) {
 
 func TestWALPersists(t *testing.T) { eachOpener(t, testWALPersists) }
 
-func testWALPersists(t *testing.T, o opener, p *Pool) {
+func testWALPersists(t *testing.T, o opener, dir string) {
 	db, err := o.Open("/w.db?_pragma=foreign_keys(1)")
 	if err != nil {
 		t.Fatal(err)
@@ -259,14 +259,14 @@ func testWALPersists(t *testing.T, o opener, p *Pool) {
 	if _, err := db.Exec("INSERT INTO w VALUES (8)"); err == nil {
 		t.Fatal("mode=ro wrote")
 	}
-	if !slices.Contains(p.Files(), "/w.db") {
-		t.Fatalf("Files() = %q, want /w.db in it", p.Files())
+	if names := opfsNames(t, dir); !slices.Contains(names, "w.db") {
+		t.Fatalf("the directory holds %q, want w.db", names)
 	}
 }
 
 func TestEncrypted(t *testing.T) { eachOpener(t, testEncrypted) }
 
-func testEncrypted(t *testing.T, o opener, p *Pool) {
+func testEncrypted(t *testing.T, o opener, dir string) {
 	key := bytes.Repeat([]byte{7}, 32)
 	db, err := o.OpenEncrypted("/e.db", key)
 	if err != nil {
@@ -276,9 +276,7 @@ func testEncrypted(t *testing.T, o opener, p *Pool) {
 		t.Fatal(err)
 	}
 	db.Close()
-	raw := p.util.Call("exportFile", "/e.db")
-	file := make([]byte, raw.Length())
-	js.CopyBytesToGo(file, raw)
+	file := opfsRead(t, dir, "e.db")
 	if bytes.HasPrefix(file, []byte("SQLite format 3\x00")) || bytes.Contains(file, []byte("hidden words")) {
 		t.Fatal("the file on disk is plain SQLite")
 	}
@@ -301,110 +299,287 @@ func testEncrypted(t *testing.T, o opener, p *Pool) {
 	}
 }
 
-func TestRemove(t *testing.T) {
-	p, _ := install(t)
-	db := open(t, p, "/gone.db?_pragma=journal_mode(delete)")
-	if _, err := db.Exec("CREATE TABLE g (x)"); err != nil {
-		t.Fatal(err)
+// A database's files are files of the directory at their paths, and its
+// journal and WAL go when it closes.
+func TestFilesAtTheirPaths(t *testing.T) {
+	p, dir := install(t)
+	for _, dsn := range []string{"/rollback.db?_pragma=journal_mode(delete)", "/wal.db"} {
+		db := open(t, p, dsn)
+		if _, err := db.Exec("CREATE TABLE g (x); INSERT INTO g VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
 	}
-	db.Close()
-	if err := p.Remove("gone.db"); err != nil {
-		t.Fatal(err)
+	if names := opfsNames(t, dir); !slices.Equal(names, []string{"rollback.db", "wal.db"}) {
+		t.Fatalf("the directory holds %q, want the two databases alone", names)
 	}
-	if slices.Contains(p.Files(), "/gone.db") {
-		t.Fatal("the file is still there")
+	if _, err := p.Open("/missing/dir.db"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Open in a directory that is not there: %v, want fs.ErrNotExist", err)
 	}
-	if err := p.Remove("/gone.db"); err == nil {
-		t.Fatal("removed a file twice")
-	}
-}
-
-func TestPauseResume(t *testing.T) {
-	p, _ := install(t)
-	db := open(t, p, "/p.db")
-	if _, err := db.Exec("CREATE TABLE p (x)"); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Pause(); err == nil {
-		t.Fatal("paused with a database open")
-	}
-	db.Close()
-	if err := p.Pause(); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.Resume(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	db = open(t, p, "/p.db")
-	if _, err := db.Exec("INSERT INTO p VALUES (1)"); err != nil {
-		t.Fatal(err)
+	if _, err := p.Open("file:/absent.db?mode=ro"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Open of an absent file with mode=ro: %v, want fs.ErrNotExist", err)
 	}
 }
 
-// holder runs in a worker of its own: it writes a database into a pool and
-// holds the pool until told to let it go.
+// A connection holds its database in the exclusive locking mode, as a
+// connection of a process does, and lets it go as it closes.
+func TestConnectionsShareTheFile(t *testing.T) {
+	p, _ := install(t)
+	a := open(t, p, "/two.db?_pragma=journal_mode(delete)")
+	if _, err := a.Exec("CREATE TABLE s (x)"); err != nil {
+		t.Fatal(err)
+	}
+	var e *Error
+	if _, err := p.Open("/two.db?_pragma=journal_mode(delete)"); !errors.As(err, &e) || e.Code() != 5 {
+		t.Fatalf("a second connection beside one in the exclusive locking mode: %v, want SQLITE_BUSY", err)
+	}
+	a.Close()
+	b := open(t, p, "/two.db?_pragma=journal_mode(delete)")
+	if _, err := b.Exec("INSERT INTO s VALUES (1)"); err != nil {
+		t.Fatalf("a write once the first closed: %v", err)
+	}
+}
+
+func TestAttach(t *testing.T) {
+	p, _ := install(t)
+	db := open(t, p, "/main.db")
+	// The statements before ATTACH run once.
+	if _, err := db.Exec("CREATE TABLE m (x); INSERT INTO m VALUES (1); ATTACH '/other.db' AS other; CREATE TABLE other.o (x); INSERT INTO other.o VALUES (5); DETACH other"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM m").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("%d rows before ATTACH, %v, want 1", n, err)
+	}
+	// Temporary files, as a large sort or VACUUM makes, are in memory.
+	if _, err := db.Exec("CREATE TEMP TABLE tmp (x); VACUUM"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("VACUUM INTO '/copy.db'"); err != nil {
+		t.Fatalf("VACUUM INTO: %v", err)
+	}
+	if _, err := db.Exec("ATTACH ? AS again", "/again.db"); err != nil {
+		t.Fatalf("ATTACH with an argument: %v", err)
+	}
+	db.Close()
+	other := open(t, p, "/other.db")
+	var x int
+	if err := other.QueryRow("SELECT x FROM o").Scan(&x); err != nil || x != 5 {
+		t.Fatalf("x = %d, %v in the attached database", x, err)
+	}
+	cp := open(t, p, "/copy.db")
+	if err := cp.QueryRow("SELECT count(*) FROM m").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("%d rows in the copy, %v, want 1", n, err)
+	}
+}
+
+// holder runs in a worker of its own and holds the file it is told of.
 const holder = `self.onmessage = async (e) => {
-  importScripts(e.data.script);
-  const sqlite3 = await sqlite3InitModule({ locateFile: () => e.data.wasm, print: () => {} });
-  const pool = await sqlite3.installOpfsSAHPoolVfs({ name: e.data.name });
-  const db = new pool.OpfsSAHPoolDb("/kept.db");
-  db.exec("CREATE TABLE k (x); INSERT INTO k VALUES (42)");
-  db.close();
-  self.onmessage = () => { pool.pauseVfs(); postMessage("released"); };
+  const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(e.data.dir);
+  const sah = await (await dir.getFileHandle(e.data.name)).createSyncAccessHandle();
+  self.onmessage = () => { sah.close(); postMessage("released"); };
   postMessage("held");
 };
 `
 
-func TestBusyWhileAnotherWorkerHoldsThePool(t *testing.T) {
-	name := fmt.Sprintf("held%d", pools.Add(1))
-	script := blobURL(engineJS, "text/javascript")
-	wasm := blobURL(engineWasm, "application/wasm")
-	boot := blobURL([]byte(holder), "text/javascript")
-	defer revoke(script)
-	defer revoke(wasm)
-	defer revoke(boot)
-	w := js.Global().Get("Worker").New(boot)
-	defer w.Call("terminate")
-	said := make(chan string, 2)
-	onMessage := js.FuncOf(func(_ js.Value, args []js.Value) any {
-		said <- args[0].Get("data").String()
-		return nil
-	})
-	defer onMessage.Release()
-	w.Set("onmessage", onMessage)
-	w.Call("postMessage", map[string]any{"script": script, "wasm": wasm, "name": name})
-	wait := func(want string) {
-		t.Helper()
-		select {
-		case got := <-said:
-			if got != want {
-				t.Fatalf("the holder said %q, want %q", got, want)
-			}
-		case <-time.After(20 * time.Second):
-			t.Fatalf("the holder did not say %q", want)
-		}
+func TestBusyWhileAnotherContextHoldsTheFile(t *testing.T) {
+	p, dir := install(t)
+	db := open(t, p, "/kept.db")
+	if _, err := db.Exec("CREATE TABLE k (x); INSERT INTO k VALUES (42)"); err != nil {
+		t.Fatal(err)
 	}
-	wait("held")
-	if _, err := Install(context.Background(), name, 8); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Install while another worker holds the pool: %v, want ErrBusy", err)
+	db.Close()
+	w, said := startWorker(t, holder)
+	w.Call("postMessage", map[string]any{"dir": dir, "name": "kept.db"})
+	said.wait(t, "held")
+	if _, err := p.Open("/kept.db"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("Open while another worker holds the file: %v, want ErrBusy", err)
 	}
 	w.Call("postMessage", "release")
-	wait("released")
-	p, err := Install(context.Background(), name, 8)
-	if err != nil {
-		t.Fatalf("Install once the other worker let go: %v", err)
-	}
-	// The Install that failed kept the pool's files.
-	db := open(t, p, "/kept.db")
+	said.wait(t, "released")
+	db = open(t, p, "/kept.db")
 	var x int
 	if err := db.QueryRow("SELECT x FROM k").Scan(&x); err != nil || x != 42 {
 		t.Fatalf("x = %d, %v, want 42", x, err)
 	}
 }
 
+// crasher runs the engine in a worker of its own, runs the statements it is
+// given on a database and stops there, for the test to end the worker with
+// the database open, as a tab that is closed or crashes ends it.
+const crasher = `self.onmessage = async (e) => {
+  importScripts(e.data.script);
+  const sqlite3 = await sqlite3InitModule({ locateFile: () => e.data.wasm, print: () => {} });
+  const b = liustackSQLiteBridge(sqlite3);
+  const vfs = await b.install(e.data.dir);
+  const path = "/crash.db";
+  await b.prepareFile(vfs, path, true, false);
+  for (const s of ["-wal", "-journal"]) await b.prepareFile(vfs, path + s, true, true);
+  const [rc, db] = b.open(path, 6, vfs);
+  if (rc) return postMessage("open failed " + rc);
+  for (const sql of e.data.sql) {
+    if (b.exec(db, sql)[0]) return postMessage(sql + ": " + b.error(db)[1]);
+  }
+  postMessage("done");
+};
+`
+
+// A database whose worker ended in the middle of a write opens as SQLite
+// recovers it: a transaction that did not commit rolls back from the hot
+// journal, and one that committed to the WAL stays.
+func TestCrashRecovery(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		sql  []string
+		want int
+	}{
+		{"journal", []string{
+			"PRAGMA locking_mode=EXCLUSIVE", "PRAGMA journal_mode=DELETE", "PRAGMA cache_size=2",
+			"CREATE TABLE t (x)", "INSERT INTO t VALUES (1)",
+			"BEGIN", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO t SELECT randomblob(500) FROM n",
+		}, 1},
+		{"wal", []string{
+			"PRAGMA locking_mode=EXCLUSIVE", "PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0",
+			"CREATE TABLE t (x)", "INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)",
+		}, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, dir := install(t)
+			script := blobURL(append(append(append([]byte{}, engineJS...), '\n'), bridgeJS...), "text/javascript")
+			wasm := blobURL(engineWasm, "application/wasm")
+			defer revoke(script)
+			defer revoke(wasm)
+			w, said := startWorker(t, crasher)
+			stmts := make([]any, len(c.sql))
+			for i, s := range c.sql {
+				stmts[i] = s
+			}
+			w.Call("postMessage", map[string]any{"script": script, "wasm": wasm, "dir": dir, "sql": stmts})
+			said.wait(t, "done")
+			w.Call("terminate")
+			if c.name == "journal" {
+				if names := opfsNames(t, dir); !slices.Contains(names, "crash.db-journal") || len(opfsRead(t, dir, "crash.db-journal")) == 0 {
+					t.Fatalf("no hot journal after the crash: %q", names)
+				}
+			}
+			// The ended worker's handles go a moment after.
+			var db *sql.DB
+			var err error
+			for range 50 {
+				if db, err = p.Open("/crash.db?_pragma=journal_mode"); !errors.Is(err, ErrBusy) {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var n int
+			if err := db.QueryRow("SELECT count(*) FROM t").Scan(&n); err != nil || n != c.want {
+				t.Fatalf("count = %d, %v, want %d", n, err, c.want)
+			}
+			var ok string
+			if err := db.QueryRow("PRAGMA integrity_check").Scan(&ok); err != nil || ok != "ok" {
+				t.Fatalf("integrity_check = %q, %v", ok, err)
+			}
+		})
+	}
+}
+
+// said holds what a worker of startWorker posts.
+type said chan string
+
+func (s said) wait(t *testing.T, want string) {
+	t.Helper()
+	select {
+	case got := <-s:
+		if got != want {
+			t.Fatalf("the worker said %q, want %q", got, want)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("the worker did not say %q", want)
+	}
+}
+
+// startWorker starts a worker of source, ended as the test ends.
+func startWorker(t *testing.T, source string) (js.Value, said) {
+	t.Helper()
+	boot := blobURL([]byte(source), "text/javascript")
+	t.Cleanup(func() { revoke(boot) })
+	w := js.Global().Get("Worker").New(boot)
+	s := make(said, 4)
+	onMessage := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		s <- args[0].Get("data").String()
+		return nil
+	})
+	w.Set("onmessage", onMessage)
+	t.Cleanup(func() {
+		w.Call("terminate")
+		onMessage.Release()
+	})
+	return w, s
+}
+
+// opfsDir is the directory dir of the origin private file system.
+func opfsDir(t *testing.T, dir string) js.Value {
+	t.Helper()
+	ctx := context.Background()
+	root, err := await(ctx, js.Global().Get("navigator").Get("storage").Call("getDirectory"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := await(ctx, root.Call("getDirectoryHandle", dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// opfsNames lists the names in the directory dir, sorted.
+func opfsNames(t *testing.T, dir string) []string {
+	t.Helper()
+	it := opfsDir(t, dir).Call("keys")
+	var names []string
+	for {
+		next, err := await(context.Background(), it.Call("next"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next.Get("done").Bool() {
+			break
+		}
+		names = append(names, next.Get("value").String())
+	}
+	slices.Sort(names)
+	return names
+}
+
+// opfsRead reads the file name of the directory dir, also one a handle holds.
+func opfsRead(t *testing.T, dir, name string) []byte {
+	t.Helper()
+	ctx := context.Background()
+	fh, err := await(ctx, opfsDir(t, dir).Call("getFileHandle", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := await(ctx, fh.Call("getFile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf, err := await(ctx, f.Call("arrayBuffer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	arr := js.Global().Get("Uint8Array").New(buf)
+	out := make([]byte, arr.Length())
+	js.CopyBytesToGo(out, arr)
+	return out
+}
+
 func TestTokenizers(t *testing.T) { eachOpener(t, testTokenizers) }
 
-func testTokenizers(t *testing.T, o opener, p *Pool) {
+func testTokenizers(t *testing.T, o opener, dir string) {
 	db := open(t, o, "/fts.db")
 	if _, err := db.Exec("CREATE VIRTUAL TABLE zh USING fts5(body, tokenize='porter chinese1'); CREATE VIRTUAL TABLE ml USING fts5(body, tokenize='multilingual1')"); err != nil {
 		t.Fatal(err)
@@ -510,30 +685,6 @@ func TestRemoteBatches(t *testing.T) {
 	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestRemoteFiles(t *testing.T) {
-	p, _ := install(t)
-	r := serve(t, p)
-	ctx := context.Background()
-	db := open(t, r, "/f.db?_pragma=journal_mode(delete)")
-	if _, err := db.Exec("CREATE TABLE f (x)"); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-	if err := r.Reserve(ctx, 12); err != nil {
-		t.Fatal(err)
-	}
-	names, err := r.Files(ctx)
-	if err != nil || !slices.Contains(names, "/f.db") {
-		t.Fatalf("Files() = %q, %v", names, err)
-	}
-	if err := r.Remove(ctx, "f.db"); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Remove(ctx, "f.db"); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("Remove of a file that is gone: %v, want fs.ErrNotExist", err)
 	}
 }
 

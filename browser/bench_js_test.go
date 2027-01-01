@@ -31,7 +31,7 @@ var benchPools atomic.Int64
 // it is not nil, and through a Remote when remote is set.
 func benchDB(b *testing.B, key []byte, remote bool, pragmas string) *sql.DB {
 	b.Helper()
-	p, err := Install(context.Background(), fmt.Sprintf("bench%d", benchPools.Add(1)), 8)
+	p, err := Install(context.Background(), fmt.Sprintf("bench%d", benchPools.Add(1)))
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func BenchmarkScan(b *testing.B) {
 }
 
 func BenchmarkIndex(b *testing.B) {
-	p, err := Install(context.Background(), fmt.Sprintf("bench%d", benchPools.Add(1)), 8)
+	p, err := Install(context.Background(), fmt.Sprintf("bench%d", benchPools.Add(1)))
 	if err != nil {
 		b.Fatal(err)
 	}

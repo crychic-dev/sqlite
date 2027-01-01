@@ -150,31 +150,6 @@ func (p *Pool) open(dsn string, key *[32]byte) (*sql.DB, error) {
 	return db, nil
 }
 
-// Files lists the names of the files in the pool.
-func (p *Pool) Files(ctx context.Context) ([]string, error) {
-	rd, err := p.call(ctx, request(wire.OpFiles))
-	if err != nil {
-		return nil, err
-	}
-	names := make([]string, rd.U32())
-	for i := range names {
-		names[i] = rd.String()
-	}
-	return names, rd.Err()
-}
-
-// Remove deletes the file name of the pool, as browser.Pool.Remove does.
-func (p *Pool) Remove(ctx context.Context, name string) error {
-	_, err := p.call(ctx, wire.AppendString(request(wire.OpRemove), name))
-	return err
-}
-
-// Reserve makes room in the pool for at least n files.
-func (p *Pool) Reserve(ctx context.Context, n int) error {
-	_, err := p.call(ctx, binary.LittleEndian.AppendUint32(request(wire.OpReserve), uint32(n)))
-	return err
-}
-
 type connector struct {
 	p   *Pool
 	dsn string
