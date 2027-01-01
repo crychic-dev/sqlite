@@ -10,7 +10,8 @@
 # unseen, and stay in the history of every clone.
 #
 # Allowed: engine/sqlite3.c, the amalgamation as released, the images of
-# assets/, and the dictionary of the tokenizer chinese1, which programs embed.
+# assets/, the dictionary of the tokenizer chinese1 and the engine of package
+# browser (browser/sqlite3.wasm, made by browser.nix), which programs embed.
 # Data that tests need and that is larger goes in a download pinned
 # by its hash, as engine/vendor.sh does.
 set -eu
@@ -29,6 +30,7 @@ while IFS="$(printf '\t')" read -r eol path; do
 	engine/sqlite3.c) continue ;;
 	assets/*.png) continue ;;
 	internal/chinese/jieba/jieba.dict) continue ;;
+	browser/sqlite3.wasm) continue ;;
 	esac
 	if [ "$eol" = "w/-text" ]; then
 		echo "check-files.sh: $path is binary" >&2

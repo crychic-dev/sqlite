@@ -23,6 +23,10 @@
         {
           default = engine;
           inherit (engine) llvm;
+          browser = import ./browser.nix {
+            inherit pkgs;
+            inherit (engine) sqlcipher;
+          };
         }
       );
     };

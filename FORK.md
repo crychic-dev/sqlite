@@ -1,6 +1,6 @@
 # crychic-dev/sqlite
 
-Downstream fork of [liustack/sqlite](https://github.com/liustack/sqlite) adding optional, CGO-free SQLCipher encryption (`OpenEncrypted`) for Crychic.
+Downstream fork of [liustack/sqlite](https://github.com/liustack/sqlite) adding optional, CGO-free SQLCipher encryption (`OpenEncrypted`) and a driver for the same engine in a browser's worker (package `browser`) for Crychic.
 
 ## Branches and Versioning
 
@@ -18,6 +18,7 @@ Hand-written additions stay isolated from upstream driver code:
 - `engine/sqlcipher_cfg.h`, `engine/crypto_host.c`, `engine/sqlcipher.patch`, `engine/libc/sys/time.h`: SQLCipher compile configuration and host shim.
 - `flake.nix`, `flake.lock`, `sqlcipher.nix`, `scripts/sync-sqlcipher.sh`: reproducible amalgamation and assembly generation via `nixpkgs`.
 - `sqlcipher_test.go`, `defaults_test.go`: encrypted pool, WAL, and `SQLCIPHER` CLI interop tests.
+- `browser/`, `engine/wasm.c`, `browser.nix`, `scripts/sync-browser.sh`, the `browser` output of `flake.nix` and `make test-browser`: the `database/sql` driver for `GOOS=js GOARCH=wasm` in a dedicated worker, over SQLite's `opfs-sahpool` VFS, with `engine/sqlite3.c` built by SQLite's ext/wasm and libtomcrypt. `browser/sqlite3.js` and `browser/sqlite3.wasm` are generated and checked in.
 
 ## Regenerating the Engine
 
@@ -26,6 +27,14 @@ SQLCipher amalgamation and both `amd64`/`arm64` Go assembly targets are generate
 ```sh
 out=$(nix build --no-link --print-out-paths .#)
 scripts/sync-sqlcipher.sh "$out"
+```
+
+The engine of package `browser` is built from the same `engine/sqlite3.c`, and regenerated with it:
+
+```sh
+out=$(nix build --no-link --print-out-paths .#browser)
+scripts/sync-browser.sh "$out"
+CHROME=$(command -v chromium) make test-browser
 ```
 
 Verify generated assembly against `engine/` using the pinned `nixpkgs` LLVM 22.1.8:

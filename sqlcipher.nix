@@ -72,5 +72,8 @@ pkgs.stdenv.mkDerivation {
     cp ${amalgamation}/* $out/engine/
     cp -r internal/csqlite $out/internal/
   '';
-  passthru.llvm = tools;
+  passthru = {
+    llvm = tools;
+    sqlcipher = amalgamation.src;
+  };
 }

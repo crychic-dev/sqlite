@@ -3,7 +3,7 @@
 # Use of this source code is governed by the MIT license in LICENSE at the
 # root of this repository.
 
-.PHONY: bench bench-docs check check-gen gen pass test-gen vendor-check
+.PHONY: bench bench-docs check check-gen gen pass test-browser test-gen vendor-check
 
 # The cases of SQLite's fuzzcheck, once go run scripts/fuzzdata.go put them in
 # .build/fuzzdata (docs/internals/testing.md).
@@ -52,6 +52,12 @@ pass:
 test-gen: pass
 	GEN_LLVM=$$(scripts/llvm-bin.sh) GEN_SHADOW_PASS=$(CURDIR)/.build/shadow.so \
 		go test -count=1 -timeout 30m ./internal/goasm/...
+
+# The tests of package browser, in a worker of headless Chrome or Chromium
+# (CHROME names it, see browser/internal/wasmtest).
+test-browser:
+	go build -o .build/wasmtest ./browser/internal/wasmtest
+	GOOS=js GOARCH=wasm go test -count=1 -exec $(CURDIR)/.build/wasmtest ./browser
 
 # The driver benchmarks (bench/README.md), for example
 # make bench ARGS="-count 2 -drivers liustack,mattn".
